@@ -5423,6 +5423,7 @@ dependencies = [
  "litellm-infra-tokenizer",
  "litellm-ports",
  "litellm-util",
+ "rand 0.8.8",
  "rust-embed",
  "rust_decimal",
  "serde",

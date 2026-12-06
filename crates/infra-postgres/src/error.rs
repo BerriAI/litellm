@@ -25,6 +25,17 @@ pub enum DbError {
     Query(#[from] sqlx::Error),
 }
 
+impl DbError {
+    /// Whether a statement gave up waiting for a lock under `lock_timeout` (SQLSTATE 55P03
+    /// `lock_not_available`): the lock holder was busy, the database is not unwell.
+    pub fn is_lock_timeout(&self) -> bool {
+        match self {
+            DbError::Query(sqlx::Error::Database(db)) => db.code().as_deref() == Some("55P03"),
+            _ => false,
+        }
+    }
+}
+
 /// Failure to build the connection pools or to probe durable commits.
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {

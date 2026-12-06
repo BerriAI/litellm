@@ -55,6 +55,7 @@ litellm-infra-guardrails-local.workspace = true
 litellm-infra-guardrails-saas.workspace = true
 litellm-infra-guardrails-cloud.workspace = true
 serde_json.workspace = true
+rand.workspace = true
 litellm-infra-prompt-sources.workspace = true
 litellm-infra-a2a.workspace = true
 litellm-infra-sandbox-client.workspace = true

@@ -1573,6 +1573,12 @@ const BILLING_LEASE_TTL: &str = "billing.lease_ttl";
 const BILLING_ACCRUAL_LOOKBACK_DAYS: &str = "billing.accrual_lookback_days";
 const BILLING_RECONCILIATION_SLA: &str = "billing.retention.reconciliation_sla";
 const BILLING_PARTITION_LOCK_TIMEOUT: &str = "billing.partition_lock_timeout";
+const BILLING_PARTITION_STARTUP_ATTEMPTS: &str = "billing.partition_startup_attempts";
+const BILLING_PARTITION_STARTUP_BACKOFF: &str = "billing.partition_startup_backoff";
+/// Most attempts of one start-up partition `ensure` (ruling 133).
+const MAX_PARTITION_STARTUP_ATTEMPTS: u32 = 20;
+/// Longest first delay between two start-up partition `ensure` attempts (ruling 133).
+const MAX_PARTITION_STARTUP_BACKOFF: Duration = Duration::from_secs(60);
 /// Largest `lock_timeout` PostgreSQL accepts, in milliseconds (`INT_MAX`).
 const PG_MAX_LOCK_TIMEOUT_MS: u128 = 2_147_483_647;
 /// Largest `billing.retention.spend_events`: 100 years.
@@ -1614,6 +1620,14 @@ pub(crate) struct BillingSection {
     /// 2147483647 ms (the PostgreSQL limit).
     #[serde(deserialize_with = "de_duration")]
     pub(crate) partition_lock_timeout: Duration,
+    /// Attempts of each start-up partition `ensure` that times out on a lock another instance
+    /// holds ([协调方按推荐裁定 2026-12-06：ruling 133]): 1 to 20. Running out of them still fails
+    /// the start-up.
+    pub(crate) partition_startup_attempts: NonZeroU32,
+    /// Delay before the second start-up `ensure` attempt; it doubles per attempt and is jittered
+    /// between half and one and a half times (ruling 133): at most 60 s.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) partition_startup_backoff: Duration,
     backlog: BacklogSection,
     pub(crate) retention: RetentionSection,
 }
@@ -1628,6 +1642,8 @@ impl Default for BillingSection {
             maintenance: false,
             accrual_lookback_days: DEFAULT_PTU_LOOKBACK_DAYS,
             partition_lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            partition_startup_attempts: NonZeroU32::new(5).unwrap_or(NonZeroU32::MIN),
+            partition_startup_backoff: Duration::from_millis(250),
             backlog: BacklogSection::default(),
             retention: RetentionSection::default(),
         }
@@ -1651,6 +1667,18 @@ impl BillingSection {
             return Err(invalid(
                 BILLING_PARTITION_LOCK_TIMEOUT,
                 "must be a whole number of milliseconds from 1ms to 2147483647ms",
+            ));
+        }
+        if self.partition_startup_attempts.get() > MAX_PARTITION_STARTUP_ATTEMPTS {
+            return Err(invalid(
+                BILLING_PARTITION_STARTUP_ATTEMPTS,
+                "must be 1 to 20",
+            ));
+        }
+        if self.partition_startup_backoff > MAX_PARTITION_STARTUP_BACKOFF {
+            return Err(invalid(
+                BILLING_PARTITION_STARTUP_BACKOFF,
+                "must be at most 60s",
             ));
         }
         validate_lease(&self.lease_settings()).map_err(|error| match error {

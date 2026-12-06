@@ -237,6 +237,8 @@ recovery_interval = "60s"
 recovery_batch = 100
 accrual_lookback_days = 7
 partition_lock_timeout = "500ms"
+partition_startup_attempts = 5
+partition_startup_backoff = "250ms"
 
 [billing.backlog]
 org_deployment_threshold = 100
@@ -433,6 +435,31 @@ async fn p2_config_rules_exit_2_with_the_key_path_only() {
             text("30d"),
             "billing.partition_lock_timeout",
             Some("30d"),
+        ),
+        // Ruling 133: the start-up partition retry is bounded.
+        (
+            "billing.partition_startup_attempts",
+            int(0),
+            "billing.partition_startup_attempts",
+            None,
+        ),
+        (
+            "billing.partition_startup_attempts",
+            int(21),
+            "billing.partition_startup_attempts",
+            None,
+        ),
+        (
+            "billing.partition_startup_backoff",
+            text("0s"),
+            "billing.partition_startup_backoff",
+            Some("0s"),
+        ),
+        (
+            "billing.partition_startup_backoff",
+            text("61s"),
+            "billing.partition_startup_backoff",
+            Some("61s"),
         ),
         (
             "billing.retention.spend_events",
@@ -664,4 +691,115 @@ async fn shutdown_stops_the_backlog_guard_cleanly() {
         "{}",
         server.output_text()
     );
+}
+
+/// Takes the session advisory lock `litellm_ensure_partitions` serializes `spend_events` on, the
+/// lock a starting instance waits for while another one creates that table's partitions.
+async fn hold_spend_events_partition_lock(conn: &mut sqlx::PgConnection) {
+    let locked = sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_lock('spend_events'::regclass::oid::bigint) AS "locked!""#
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap();
+    assert!(
+        locked,
+        "the spend_events partition lock is free in a fresh database"
+    );
+}
+
+async fn release_spend_events_partition_lock(conn: &mut sqlx::PgConnection) {
+    let unlocked = sqlx::query_scalar!(
+        r#"SELECT pg_advisory_unlock('spend_events'::regclass::oid::bigint) AS "unlocked!""#
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap();
+    assert!(unlocked);
+}
+
+/// The billing defaults of `fx` with the start-up partition retry set to `attempts` and
+/// `backoff` behind a 500 ms `lock_timeout`.
+fn partition_retry_config(fx: &Fixture, attempts: i64, backoff: &str) -> toml::Table {
+    let mut config = billing_defaults(fx);
+    set(&mut config, "billing.partition_lock_timeout", text("500ms"));
+    set(
+        &mut config,
+        "billing.partition_startup_attempts",
+        toml::Value::Integer(attempts),
+    );
+    set(
+        &mut config,
+        "billing.partition_startup_backoff",
+        text(backoff),
+    );
+    config
+}
+
+/// Ruling 133: two instances that start together while the partition lock of `spend_events` is
+/// held past their `lock_timeout` retry the start-up `ensure`, and both come up once it is free.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn instances_starting_together_behind_a_held_partition_lock_retry_and_both_come_up() {
+    let fx = Fixture::new("server_p2_partition_retry");
+    let pool = fx.db.pool().await.unwrap();
+    let mut holder = pool.acquire().await.unwrap();
+    hold_spend_events_partition_lock(&mut holder).await;
+    let config = partition_retry_config(&fx, 5, "250ms");
+    let first = fx.spawn("server_p2_partition_retry_a", &config, &[]);
+    let second = fx.spawn("server_p2_partition_retry_b", &config, &[]);
+    for server in [&first, &second] {
+        let retry = server
+            .wait_for_log(
+                |line| event(line) == Some("partition_ensure_retry"),
+                STARTUP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(str_field(&retry, "table"), Some("spend_events"), "{retry}");
+    }
+    release_spend_events_partition_lock(&mut holder).await;
+    first.wait_ready(STARTUP).await.unwrap();
+    second.wait_ready(STARTUP).await.unwrap();
+    drop(holder);
+    pool.close().await;
+}
+
+/// Ruling 133: a partition lock held past every attempt still fails the start-up (fail closed):
+/// exit 4, `partition_ensure_failed` in step `postgres`, after `attempts − 1` retries.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_partition_lock_held_past_every_attempt_still_fails_startup() {
+    let fx = Fixture::new("server_p2_partition_exhausted");
+    let pool = fx.db.pool().await.unwrap();
+    let mut holder = pool.acquire().await.unwrap();
+    hold_spend_events_partition_lock(&mut holder).await;
+    let config = partition_retry_config(&fx, 2, "50ms");
+    let mut server = fx.spawn("server_p2_partition_exhausted", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(4), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(str_field(&failed, "step"), Some("postgres"), "{failed}");
+    assert_eq!(
+        str_field(&failed, "error_kind"),
+        Some("partition_ensure_failed"),
+        "{failed}"
+    );
+    let retries = server
+        .log_lines()
+        .iter()
+        .filter(|line| event(line) == Some("partition_ensure_retry"))
+        .count();
+    assert_eq!(
+        retries,
+        1,
+        "two attempts retry once: {}",
+        server.output_text()
+    );
+    release_spend_events_partition_lock(&mut holder).await;
+    drop(holder);
+    pool.close().await;
 }

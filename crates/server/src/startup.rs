@@ -207,6 +207,7 @@ use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::tenancy::{CascadeMode, TenancyRepo};
 use litellm_util::secret::SecretValue;
+use rand::RngCore as _;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -215,11 +216,11 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
-    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RdsIamSection, RedisTopology,
-    SentrySection, ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT,
-    TASK_READINESS_PROBE, TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token,
-    check_master_key, check_metrics_token, redis_node_key,
+    self, BillingSection, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection,
+    POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RdsIamSection,
+    RedisTopology, SentrySection, ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER,
+    TASK_HEARTBEAT, TASK_READINESS_PROBE, TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind,
+    check_drain_token, check_master_key, check_metrics_token, redis_node_key,
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
@@ -442,7 +443,7 @@ async fn run_billing_import(
     let pools = maintenance_pools(&boot, cfg, "litellm_billing_import").await?;
     // The partitions of this month and the coming ones, so no record lands in the DEFAULT
     // partition; a record of an earlier month needs the partition the restored database has.
-    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    ensure_partitions(&pools, &cfg.billing).await?;
     let import = BillingImport::new(
         PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgIdempotencyRepo::new(&pools),
@@ -2749,7 +2750,7 @@ async fn postgres(
         fail(POSTGRES, exit, kind)(error)
     })?;
     check_durability(&pools, cfg.postgres.durability).await?;
-    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    ensure_partitions(&pools, &cfg.billing).await?;
     let document = embedded::document().map_err(fail(POSTGRES, Exit::Other, "catalog_invalid"))?;
     let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen))
         .upsert_embedded(
@@ -2808,26 +2809,84 @@ async fn postgres(
 /// tables) ahead before the instance takes traffic (E-T12-1): until an admin instance's
 /// `partition_maintenance` runs, a settlement would otherwise land in a DEFAULT partition, which
 /// makes that month's creation fail for good.
-async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
-    let partitions = PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen));
+async fn ensure_partitions(pools: &PgPools, billing: &BillingSection) -> Result<(), StartupError> {
+    let partitions =
+        PgPartitionMaintenance::new(pools, billing.partition_lock_timeout, Arc::new(UlidGen));
     for t in PartitionedTable::ALL {
-        let created = partitions
-            .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
-            .await
-            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
-        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+        ensure_table(
+            &partitions,
+            billing,
+            t,
+            partitions_ahead(t, DEFAULT_AHEAD_MONTHS),
+        )
+        .await?;
     }
     // The request log tables too: a row written before the first daily job run would sit in a DEFAULT
     // partition and make the creation of its day fail.
     for t in PartitionedTable::REQUEST_LOG {
-        let created = partitions
-            .ensure_unfenced(t, litellm_app::request_log::jobs::partitions_ahead(t))
-            .await
-            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
-        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+        let ahead = litellm_app::request_log::jobs::partitions_ahead(t);
+        ensure_table(&partitions, billing, t, ahead).await?;
     }
     Ok(())
 }
+
+/// The start-up `ensure` of one table ([协调方按推荐裁定 2026-12-06：ruling 133]). Instances that
+/// start together serialize on the table's advisory lock, so one may wait past `lock_timeout`
+/// while another creates its partitions: only that lock timeout is retried, after a doubling,
+/// jittered delay, up to `billing.partition_startup_attempts` attempts. Any other error, and the
+/// last timeout, fail the start-up (fail closed).
+async fn ensure_table(
+    partitions: &PgPartitionMaintenance,
+    billing: &BillingSection,
+    t: PartitionedTable,
+    ahead: i32,
+) -> Result<(), StartupError> {
+    let attempts = billing.partition_startup_attempts.get();
+    let mut attempt = 1;
+    loop {
+        match partitions.ensure_unfenced(t, ahead).await {
+            Ok(created) => {
+                tracing::info!(event = "partitions_ensured", table = t.name(), created);
+                return Ok(());
+            }
+            Err(error) if error.is_lock_timeout() && attempt < attempts => {
+                let delay = startup_retry_delay(billing.partition_startup_backoff, attempt);
+                tracing::warn!(
+                    event = "partition_ensure_retry",
+                    table = t.name(),
+                    attempt,
+                    attempts,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed")(
+                    error,
+                ));
+            }
+        }
+    }
+}
+
+/// `backoff × 2^(attempt − 1)`, times a random factor from 0.5 to 1.5 so that instances that
+/// started together do not retry together (ruling 133).
+fn startup_retry_delay(backoff: Duration, attempt: u32) -> Duration {
+    let doubled =
+        backoff.saturating_mul(1 << attempt.saturating_sub(1).min(STARTUP_RETRY_DOUBLINGS));
+    let permille = STARTUP_RETRY_JITTER_MIN_PERMILLE
+        + rand::rngs::OsRng.next_u32() % (STARTUP_RETRY_JITTER_SPAN_PERMILLE + 1);
+    doubled.mul_f64(f64::from(permille) / f64::from(PERMILLE))
+}
+
+/// Most doublings of the start-up retry delay: 20 attempts double it at most 19 times.
+const STARTUP_RETRY_DOUBLINGS: u32 = 19;
+/// The jitter factor of the start-up retry delay, in thousandths: 500 to 1500.
+const STARTUP_RETRY_JITTER_MIN_PERMILLE: u32 = 500;
+const STARTUP_RETRY_JITTER_SPAN_PERMILLE: u32 = 1000;
+/// Thousandths in one.
+const PERMILLE: u32 = 1000;
 
 fn seed_failure(error: SeedError) -> StartupError {
     let (exit, kind) = match &error {

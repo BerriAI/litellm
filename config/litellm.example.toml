@@ -302,6 +302,11 @@ accrual_lookback_days = 7
 # lock_timeout of the partition create/drop transactions (they lock the parent table): whole
 # milliseconds, 1ms to 2147483647ms.
 partition_lock_timeout = "500ms"
+# Start-up partition creation of instances that start together: a lock timeout is retried up to
+# this many attempts, after a delay that starts at the backoff, doubles and is jittered (x0.5 to
+# x1.5); running out still fails the start-up. Attempts 1 to 20, backoff non-zero, at most 60s.
+partition_startup_attempts = 5
+partition_startup_backoff = "250ms"
 
 [billing.backlog]
 # Uncertain operations above which admissions stop: of one organization on one deployment, and
