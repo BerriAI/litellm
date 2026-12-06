@@ -500,6 +500,7 @@ P3 已有的只是 `litellm-protocol::responses` 类型、`ports::provider::Resp
 - [x] **Step 3: 实现 `DeploymentParams` 字段、两个 `JobEndpoint` 与路由。**
 - [x] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite jobs::fine_tuning jobs::video failed_job_billing`，期望 PASS。
 - [x] **Step 5: 提交** `feat(jobs): fine-tuning and video jobs with configurable failed-job billing`。
+- [x] **回写 2026-12-06（[用户裁定 2026-12-06：ruling 76]，车道 config-deps）**：`failed_job_billing` 没有默认值；上文"默认 `Charged`"与"`VideoEndpoint` 派发前报配置错误"作废。视频类 deployment（精确组：模型在目录或覆盖价里有视频秒数价格；通配组：适配器提供视频端口）未声明时在写入处拒绝：管理 API 422 `validation_failed`（`params.failed_job_billing`），seed 由 `check-config --seed` 与启动以退出码 2 拒绝（seed 新增 `failed_job_billing` 键）；请求时的 500 路径删除。测试 `domain::router::p4_params::video_deployment_without_failed_job_billing_is_refused_and_any_other_passes`、`app::admin::models_admin::video_deployment_without_failed_job_billing_is_validation_error`、`http_identity::admin_models::video_deployment_without_failed_job_billing_is_refused_on_create_and_patch`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused`、`server::seed::{check_config_refuses_seed_video_deployment_without_failed_job_billing, seed_video_deployment_without_failed_job_billing_refuses_to_start}`。
 
 ### Task 20: eval runs、assistants runs 与 interactions（§8.18.3 D 表末四行、A.2-g04 的 interactions）
 

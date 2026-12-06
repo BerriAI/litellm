@@ -1,6 +1,8 @@
 use std::num::NonZeroU32;
 
-use litellm_domain::router::policy::{DeploymentParams, FailedJobBilling, PolicyError};
+use litellm_domain::router::policy::{
+    DeploymentParams, FailedJobBilling, PolicyError, check_failed_job_billing,
+};
 use rust_decimal::Decimal;
 use serde_json::json;
 
@@ -126,4 +128,21 @@ fn failed_job_billing_parses_charged_and_free_and_rejects_other() {
         None,
         "null means undeclared"
     );
+}
+
+#[test]
+fn video_deployment_without_failed_job_billing_is_refused_and_any_other_passes() {
+    let undeclared = DeploymentParams::default();
+    assert_eq!(
+        check_failed_job_billing(&undeclared, true),
+        Err(PolicyError::FailedJobBillingUndeclared)
+    );
+    assert_eq!(check_failed_job_billing(&undeclared, false), Ok(()));
+    for declared in [FailedJobBilling::Charged, FailedJobBilling::Free] {
+        let params = DeploymentParams {
+            failed_job_billing: Some(declared),
+            ..DeploymentParams::default()
+        };
+        assert_eq!(check_failed_job_billing(&params, true), Ok(()));
+    }
 }

@@ -11,13 +11,16 @@ use std::str::FromStr;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
+use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::credential::{
     CredentialError, CredentialKind, credential_aad, parse_payload, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, DeploymentId, InstanceId, ModelGroupId};
 use litellm_domain::router::policy::{
-    DeploymentParams, Endpoint, PolicyError, RoutingPolicy, validate_upstream_model,
+    DeploymentParams, Endpoint, FailedJobBilling, PolicyError, RoutingPolicy,
+    check_failed_job_billing, validate_upstream_model,
 };
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::config::{
     ConfigScope, DeploymentRow, GroupSettings, ModelGroupRow, SeedOutcome, SeedRepo, SeedRepoError,
     SeedRows,
@@ -26,8 +29,13 @@ use litellm_ports::credentials::NewCredential;
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
 use litellm_util::seed::SeedSyntaxError;
 pub use litellm_util::seed::{SeedCredential, SeedModelGroup};
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
+
+use crate::admin::models::family_priced;
+use crate::catalog::lookup;
 
 /// A parsed seed file: the format of `litellm_util::seed`, with the typed endpoint. The
 /// `litellm` CLI reads the same file with the same parser.
@@ -118,6 +126,49 @@ fn unknown(kind: &'static str, name: &str) -> SeedError {
     }
 }
 
+fn invalid_deployment(deployment: &SeedDeployment, error: PolicyError) -> SeedError {
+    SeedError::InvalidDeployment {
+        model_group: deployment.model_group.clone(),
+        error,
+    }
+}
+
+/// The params of a seed deployment: its `failed_job_billing`, read by the names the deployment
+/// params take, and the defaults for the rest.
+fn deployment_params(deployment: &SeedDeployment) -> Result<DeploymentParams, SeedError> {
+    let failed_job_billing = deployment
+        .failed_job_billing
+        .as_deref()
+        .map(|value| {
+            FailedJobBilling::deserialize(value.into_deserializer()).map_err(
+                |_: serde::de::value::Error| {
+                    invalid_deployment(deployment, PolicyError::FailedJobBillingValue)
+                },
+            )
+        })
+        .transpose()?;
+    Ok(DeploymentParams {
+        failed_job_billing,
+        ..DeploymentParams::default()
+    })
+}
+
+/// Every seed deployment whose model `catalog` prices for video seconds declares
+/// `failed_job_billing` (user ruling 76). Seed groups are exact, so the model is the upstream
+/// model itself. `check-config` and startup run it against the embedded catalog, the one a fresh
+/// database activates.
+pub fn check_video_deployments(
+    doc: &SeedDocument,
+    catalog: &CatalogDocument,
+) -> Result<(), SeedError> {
+    doc.deployments.iter().try_for_each(|deployment| {
+        let video = lookup(catalog, &deployment.provider, &deployment.upstream_model)
+            .is_some_and(|entry| family_priced(&entry.lowered.prices, EndpointFamily::Video));
+        check_failed_job_billing(&deployment_params(deployment)?, video)
+            .map_err(|error| invalid_deployment(deployment, error))
+    })
+}
+
 /// Checks payload structure and scope of every credential, unique names and every reference.
 pub fn validate(doc: &SeedDocument) -> Result<(), SeedError> {
     let credentials = unique(
@@ -147,10 +198,8 @@ pub fn validate(doc: &SeedDocument) -> Result<(), SeedError> {
             .and_then(|()| {
                 validate_upstream_model(ModelGroupKind::Exact, &deployment.upstream_model)
             })
-            .map_err(|error| SeedError::InvalidDeployment {
-                model_group: deployment.model_group.clone(),
-                error,
-            })?;
+            .map_err(|error| invalid_deployment(deployment, error))?;
+        deployment_params(deployment)?;
         if let Some(name) = &deployment.credential
             && !credentials.contains(name.as_str())
         {
@@ -271,7 +320,7 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 weight: 1,
                 region: None,
                 tags: Vec::new(),
-                params: DeploymentParams::default(),
+                params: deployment_params(seed)?,
                 credential_id,
                 enabled: seed.enabled,
                 version: 1,

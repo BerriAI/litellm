@@ -67,6 +67,10 @@ pub struct SeedDeployment<E = toml::Value> {
     pub credential: Option<String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    /// How a failed video job of the deployment is billed, `charged` or `free`: a video deployment
+    /// must declare it (user ruling 76). Kept as text here; the server checks the value.
+    #[serde(default)]
+    pub failed_job_billing: Option<String>,
 }
 
 fn enabled_by_default() -> bool {

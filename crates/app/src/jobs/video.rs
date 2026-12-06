@@ -4,7 +4,7 @@
 //! A remix, an edit or an extension names a video the caller owns. The gateway reads that video
 //! from its own rows, runs the new job on the deployment that holds it, and sends the provider
 //! its own id of the clip, never the id the client wrote. How a failed job is billed is declared
-//! by the deployment and never guessed.
+//! by the deployment, refused when written without it (user ruling 76), and never guessed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -495,17 +495,6 @@ impl VideoService {
         })
     }
 
-    fn declared(&self, deployment: &DeploymentRow) -> Result<(), AppError> {
-        if deployment.params.failed_job_billing.is_none() {
-            tracing::error!(event = "video_deployment_config", deployment = %deployment.id,
-                "the deployment does not declare failed_job_billing");
-            return Err(AppError::Internal(
-                "the video deployment does not declare how failed jobs are billed",
-            ));
-        }
-        Ok(())
-    }
-
     /// The label of the dearest resolution the entry prices, for a request that names no size.
     fn dearest(snapshot: &Snapshot, deployment: &DeploymentRow, model: &str) -> String {
         snapshot
@@ -544,7 +533,6 @@ impl VideoService {
             .into_iter()
             .find(|d| self.endpoint.port(d).is_some())
             .ok_or(AppError::ModelNotFound)?;
-        self.declared(&deployment)?;
         let upstream_model = upstream_model_of(&deployment, captured.as_deref()).into_owned();
         Ok((group, deployment, upstream_model))
     }
@@ -692,7 +680,6 @@ impl VideoService {
         operation: &'static str,
     ) -> Result<video::Video, AppError> {
         let upstream_model = upstream_model_of(&base.deployment, None).into_owned();
-        self.declared(&base.deployment)?;
         let row = self
             .dispatch(
                 principal,

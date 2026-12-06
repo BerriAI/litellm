@@ -22,6 +22,7 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, ModelGroupId, OrgId, UserId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
@@ -59,8 +60,8 @@ pub(super) type Routing =
 
 const KEK: &str = "kek-model-rig";
 
-/// The adapters the cases know of: `openai` (with an alias and an embeddings batch limit), `ollama`
-/// and `anthropic`.
+/// The adapters the cases know of: `openai` (with an alias, an embeddings batch limit and video
+/// jobs), `ollama` and `anthropic`.
 pub(super) struct Directory;
 
 impl ProviderDirectory for Directory {
@@ -74,6 +75,10 @@ impl ProviderDirectory for Directory {
 
     fn adapter_max_batch(&self, deployment: &DeploymentRow) -> Option<u32> {
         (deployment.provider == "openai").then_some(100)
+    }
+
+    fn serves_video(&self, deployment: &DeploymentRow) -> bool {
+        deployment.provider == "openai"
     }
 
     fn providers(&self) -> Vec<ProviderEntry> {
@@ -120,6 +125,9 @@ pub(super) fn actor(role: Role, scope: RoleScope) -> Actor {
 
 pub(super) const ACTIVE_KEK: &str = KEK;
 
+/// The one model the rig's catalog prices for video seconds.
+pub(super) const VIDEO_MODEL: &str = "sora-2";
+
 /// A key ring holding one fresh key encryption key named `id`.
 pub(super) fn key_ring_of(id: &str) -> KeyRing {
     let mut material = Zeroizing::new([0u8; 32]);
@@ -129,8 +137,8 @@ pub(super) fn key_ring_of(id: &str) -> KeyRing {
 }
 
 impl Rig {
-    /// `priced` says whether the catalog prices every model: it decides whether a deployment may
-    /// declare extra endpoints.
+    /// `priced` says whether the catalog prices every model on every family but video: it decides
+    /// whether a deployment may declare extra endpoints. Only `VIDEO_MODEL` is priced for video.
     pub(super) async fn new(case: &str, priced: bool) -> Rig {
         let db = TestDb::fresh(case).unwrap();
         let pool = db.pool().await.unwrap();
@@ -210,9 +218,10 @@ impl Rig {
             Arc::new(
                 move |_owner: Option<OrgId>,
                       _provider: &str,
-                      _model: &str,
-                      _family: litellm_domain::usage::detail::EndpointFamily| {
-                    priced
+                      model: &str,
+                      family: EndpointFamily| match family {
+                    EndpointFamily::Video => model == VIDEO_MODEL,
+                    _ => priced,
                 },
             ),
             Arc::new(ReachabilityProbe::new(outbound)),
