@@ -193,11 +193,11 @@ class FalAIJobSettlement:
                 elif isinstance(await self._creators.renew_lease(creator.response_id, lease), CreatorGone):
                     return
                 try:
-                    response = await client.get(
+                    status_response: Final = await client.get(
                         _append_path(url, "status"), headers=headers, timeout=10, follow_redirects=False
                     )
-                    if response.is_success:
-                        if _RESPONSE.validate_json(response.content).get("status") != "COMPLETED":
+                    if status_response.is_success:
+                        if _RESPONSE.validate_json(status_response.content).get("status") != "COMPLETED":
                             continue
                         async with client.stream(
                             "GET", url, headers=headers, timeout=10, follow_redirects=False
@@ -206,8 +206,9 @@ class FalAIJobSettlement:
                                 if await self._settle(creator, result.headers):
                                     return
                                 continue
-                            response = result
-                    if _retriable(response):
+                            if _retriable(result):
+                                continue
+                    elif _retriable(status_response):
                         continue
                     if unexpected_failure_seen:
                         break
