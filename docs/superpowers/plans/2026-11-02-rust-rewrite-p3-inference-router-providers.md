@@ -1221,3 +1221,17 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+本计划 D 表与 Task 7、21、25 中关于 `unknown_model_policy: allow_unpriced` 与 `wildcard_unpriced_hard_budget_rejected` 的文字是历史记录，按 ruling 71 不再成立，不回改原文。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.4.2.2 `allow_unpriced` 整体移除 | unpriced-admission lane G1：domain `UnknownModelPolicy` 删除，`WildcardPolicy` 经 `WildcardPolicyDocument` 加载，写 `allow_unpriced` 报 `WildcardPolicyError::AllowUnpricedRemoved`（指明自定义价或显式 0.0）；`inference::models::{servable, expand_wildcard}`、`inference::pipeline::check_wildcard` 删除放行分支；测试 `domain::models::a_wildcard_policy_naming_allow_unpriced_is_refused_with_the_replacement_named`、`app::models::wildcard_expansion`、`app::jobs_p3::discovery_writes_discovered_models` | 已实现，待编译验证 |
+| §8.4.2.3 目录外模型：任何作用域拒绝；组内任一 deployment 缺价整组拒绝 | unpriced-admission lane G1：`inference::pipeline::bound_over` 让"任何作用域都拒绝"的原因优先；测试 `app::inference::pipeline::an_unpriced_model_is_refused_under_no_soft_or_hard_budget`、`app::inference::pipeline::unpriced_calls_are_refused_with_or_without_a_tag_hard_budget`（取代断言零预留放行的旧用例） | 已实现，待编译验证 |
+| §11 测试表"未定价模型在三种作用域"行（原"通配 group 目录外模型 `allow_unpriced`"行） | 同上两个 pipeline 用例 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §8.4.2.2、§8.4.2.3、§11 测试表行的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。

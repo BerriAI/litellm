@@ -1590,3 +1590,15 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 `Price` 缺价：未定价计量单位在任何作用域准入拒绝 | unpriced-admission lane G1：`domain::cost::bound::PRICE_MISSING` 并入 `Unboundable::refused_under_every_scope`；`app::admission::AdmissionService::pending` 的判定不变（唯一决策点）；测试 `domain::bound::a_missing_price_is_refused_under_every_scope_and_other_reasons_only_under_a_hard_budget`、`app::admission::e2e::a_missing_price_is_refused_under_no_soft_or_hard_budget` | 已实现，待编译验证 |
+| §8.7.1 裁定 39/42 回写：按预留结算不再由缺价零预留到达；无法定价的用量走 `settle_at_reservation` | unpriced-admission lane G9：`app::billing::settle_item_at_reservation`，`session::engine` 与 `resources::vector_store_api` 的无法定价分支改走它 | 已实现，待编译验证 |
+| §8.10.8 第 5 步、E-P7T19-3：工具价格显式 0.0，`ToolCallPlan.price: Money` | unpriced-admission lane G1（MCP 部分）：`domain::mcp::price::price_for` 返回 `Money`，准入按"价格非 0 或硬预算"预占 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §6.4、§8.7.1 裁定 39/42 回写、§8.10.8、§8.10.16 的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。

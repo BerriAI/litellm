@@ -1777,3 +1777,15 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 缺价拒绝对 P5 服务端点生效（媒体、interactions、stt、tts） | unpriced-admission lane G1：服务上界返回的 `price_missing` 经 `refused_under_every_scope` 在任何作用域拒绝；此前"refused at admission"的说法只在硬预算下成立，现已成立；测试补断言：`infra_providers::vendor_media_services::an_image_service_whose_model_has_no_catalog_price_is_refused_at_admission`、`infra_providers::google::vertex_audio`、`vertex_gemini_tts`、`p5_s5a`、`bedrock::transcription::transcription_bound_refuses_a_model_without_a_per_second_price`、`nvidia_riva`、`p5_e1::a_documented_cap_still_needs_a_price_for_the_model` | 已实现，待编译验证 |
+| §8.18.10 E-T14b-1 作废：向量库搜索缺价在任何作用域拒绝 | unpriced-admission lane G1：`resources::vector_store_api` 的 `price_missing` 由准入拒绝；测试 `app::resources::vector_stores::an_unpriced_vector_store_search_is_refused_under_no_soft_or_hard_budget` | 已实现，待编译验证 |
+| §8.18.5.3 实时窗口：网关自计计价表报 `messages_not_capped`（只在硬预算拒绝），真正缺价在任何作用域拒绝 | unpriced-admission lane G1：`domain::session::turn_bound::bound`；测试 `domain::session::turn_bound::turn_bound_of_a_gateway_metered_table_is_refused_for_its_uncapped_messages_under_a_hard_budget_only` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §6.4、§8.18.10 E-T14b-1、§8.18.5.3 的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
