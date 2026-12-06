@@ -4486,9 +4486,7 @@ def _rate_table_with_flat_prices(
     return table
 
 
-def _without_overridden_price_variants(
-    entry: Mapping[str, object], value: Mapping[str, object]
-) -> Mapping[str, object]:
+def without_overridden_price_variants(entry: Mapping[str, object], value: Mapping[str, object]) -> Mapping[str, object]:
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
@@ -4518,7 +4516,7 @@ def pricing_with_overrides(
     overrides: Final = {
         name: value for name, value in registration.items() if value is not None and is_server_derived_pricing_key(name)
     }
-    return update_dictionary(dict(_without_overridden_price_variants(model_info, overrides)), overrides)
+    return update_dictionary(dict(without_overridden_price_variants(model_info, overrides)), overrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4547,7 +4545,7 @@ def _fallback_registration(key: str, provider: str, value: Mapping[str, object])
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
-    inherited: Final = match.entry if match.names_the_row else _without_overridden_price_variants(match.entry, value)
+    inherited: Final = match.entry if match.names_the_row else without_overridden_price_variants(match.entry, value)
     own_fields: Final = {name: field_value for name, field_value in inherited.items() if name != "litellm_provider"}
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 

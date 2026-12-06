@@ -117,7 +117,8 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     if not isinstance(schedule, list):
         return {}
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
-    kept: Final = _NOT_A_PRICE if SCHEDULED_PRICING in registered else _NOT_A_PRICE | registered
+    protected: Final = registered if SCHEDULED_PRICING not in registered else frozenset[str]()
+    kept: Final = _NOT_A_PRICE | protected
     entries: Final = _SCHEDULE.validate_python([entry for entry in schedule if isinstance(entry, Mapping)])  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
     dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
     due: Final = sorted(
@@ -125,7 +126,15 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
         key=lambda pair: pair[0],
     )
     prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
-    return {name: value for name, value in prices.items() if name not in kept and _differs(row, name, value)}
+    scheduled_prices: Final = {name: value for name, value in prices.items() if name not in kept}
+    if not protected or not scheduled_prices:
+        return {name: value for name, value in scheduled_prices.items() if _differs(row, name, value)}
+
+    from litellm.utils import without_overridden_price_variants
+
+    overrides: Final = {name: row.get(name) for name in protected}
+    compatible_prices: Final = without_overridden_price_variants(scheduled_prices, overrides)
+    return {name: value for name, value in compatible_prices.items() if _differs(row, name, value)}
 
 
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:

@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
@@ -109,6 +110,44 @@ def test_a_price_read_before_the_switch_is_replaced_after_it() -> None:
 
     assert (before, after) == ((_PROMO, _PROMO), (_REGULAR, _REGULAR))
     assert litellm.model_cost[_MODEL]["input_cost_per_token"] == _REGULAR
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        pytest.param({}, (4.0, 6.0), id="catalog-only"),
+        pytest.param({"input_cost_per_token": 7.0}, (7.0, 6.0), id="registered-input"),
+        pytest.param({"output_cost_per_token": 8.0}, (4.0, 8.0), id="registered-output"),
+    ],
+)
+def test_catalog_schedule_tiers_keep_registered_flat_prices(
+    registration: Mapping[str, float], expected: tuple[float, float]
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row(
+                {
+                    "effective_at": "2026-12-01T00:00:00Z",
+                    "tiered_pricing": [
+                        {"range": [0, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 6.0}
+                    ],
+                },
+            ),
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        litellm.register_model({_MODEL: dict(registration)})
+        before: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai")
+
+    with time_machine.travel(_SWITCH, tick=False):
+        after: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai")
+
+    assert before == (
+        registration.get("input_cost_per_token", _PROMO),
+        registration.get("output_cost_per_token", _PROMO),
+    )
+    assert after == expected
 
 
 def test_a_switch_inside_an_hour_is_applied_by_the_first_lookup_of_the_next_hour() -> None:
