@@ -1288,3 +1288,27 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
 
 **双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 126，budget-fallbacks lane）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记收尾审计 T6（`budget_fallbacks` 在 crates 中缺失）。
+
+| 设计条目 | 计划任务 / 实现 | 验收用例 |
+|---|---|---|
+| §8.3 Fallback"预算 fallback 链"：配置（`FallbackPolicy.budget`，请求不能指定） | `domain::router::fallback::{FallbackPolicy.budget, budget_chain}` | `domain::router::retry::the_budget_chain_is_never_chosen_by_an_upstream_error_and_keeps_each_group_once` |
+| §8.3 触发条件（第一次准入被所请求组自身的按模型预算拒绝；owner 整体预算不触发） | `domain::router::fallback::opens_budget_chain`、`inference::pipeline::{serve, budget_fallback}` | `domain::router::retry::only_a_budget_on_the_requested_group_itself_opens_its_budget_chain`、`app::inference::budget_fallbacks::an_owner_budget_breach_does_not_open_the_budget_chain` |
+| §8.3 目标重新授权（可见范围 SSOT），调用者不可见的跳过 | `router::Router::budget_fallback_targets` 与 `fallback_targets` 共用 `authorized_targets` → `fallback_target` | `app::inference::budget_fallbacks::a_budget_fallback_the_caller_cannot_see_is_not_used_and_the_breach_is_402` |
+| §8.3 目标按自己的价格独立准入，命中后为服务组并标记 fallback | `inference::pipeline::{budget_fallback, retarget}`、`Frozen.budget_from`、`requested_group_id`、`attempt::serve_upstream` 的已尝试路径 | `app::inference::budget_fallbacks::a_model_budget_breach_is_served_by_the_budget_fallback_at_its_own_price` |
+| §8.3 价格缺失按 `price_missing` 拒绝，不 clamp | 同上（`bound_over` + 准入） | `app::inference::budget_fallbacks::an_unpriced_budget_fallback_is_refused_price_missing_and_nothing_is_sent` |
+| §8.3 目标自身预算拒绝时试下一个 | 同上 | `app::inference::budget_fallbacks::a_budget_fallback_over_its_own_budget_is_passed_over_for_the_next` |
+| §8.3 无预算链时 402 照旧（通用链不是预算链） | 同上 | `app::inference::budget_fallbacks::a_model_budget_breach_without_a_budget_fallback_is_402_and_nothing_is_written` |
+| §8.3 / §8.23.18 校验：自引用、成环、owner 可用性、全局默认值 | `domain::admin::fallback_graph::{every_target, check, check_defaults}` | `domain::fallback_graph::a_budget_chain_is_checked_like_the_other_chains` |
+| §8.23.18 管理接口 body/回复增加 `budget`；被预算链引用的组不能删除 | `app::admin::routing::{FallbackDraft.budget, put_fallbacks, check_graph}`、`api_http::admin::routing::{FallbackBody, FallbacksReply}`、`infra_postgres::admin_models::fallback_referrers` | `app::admin::models_admin::delete_group_named_only_by_a_budget_chain_is_refused` |
+| §8.3 不触发：重试或其他 fallback 的准入、smart router 组、`disable_fallbacks`、单次 attempt | `inference::pipeline::budget_fallback` 的前置判断 | 由上列用例覆盖重试外的主路径；smart、`disable_fallbacks`、单次 attempt 三个分支没有专门用例（变异候选） |
+| 附录 A.3.3 `model_max_budget_limiter` 行 | 状态保持"实现中"，待 RC 运行验收（ruling 128 口径） | 同上六个 `app::inference::budget_fallbacks::*` |
+
+### 双向审查结论（ruling 126 补行）
+
+**核对范围**：设计 §8.3"预算 fallback 链"各小项（配置、触发、可证明未计费、逐个尝试、命中后、不触发、差异、测试）、§8.23.18 的 `budget` 回写与附录 A.3.3 行，对上表 11 行。**正向**：每个小项至少一行；"差异"（key 级改为组级、旧数据不导入）是设计说明，没有代码任务。**反向**：表中每个实现都回指 §8.3、§8.23.18 或 A.3.3，没有超范围项。**不匹配清单**：不触发的三个分支（smart、`disable_fallbacks`、单次 attempt）没有专门用例，已在表中写明并列为变异候选，未改设计。

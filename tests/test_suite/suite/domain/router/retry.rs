@@ -3,7 +3,11 @@ use std::time::Duration;
 
 use litellm_domain::UnknownVariant;
 use litellm_domain::ids::ModelGroupId;
-use litellm_domain::router::fallback::{FallbackKind, fallback_chain};
+use litellm_domain::limits::{LimitScope, ScopeKind};
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::fallback::{
+    FallbackKind, budget_chain, fallback_chain, opens_budget_chain,
+};
 use litellm_domain::router::retry::{RetryPolicy, next_delay};
 use litellm_domain::router::timeouts::{RequestBudget, budget_allows, request_budget};
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
@@ -178,6 +182,7 @@ fn fallback_classified_before_generic() {
         generic: vec![mg(1), mg(2), mg(1)],
         context_window: vec![mg(10), mg(2), mg(10)],
         content_policy: vec![mg(20)],
+        budget: vec![mg(30), mg(1)],
     };
     use FallbackKind::*;
     // a non-empty classified chain replaces the generic one: no fall-through to generic
@@ -232,6 +237,58 @@ fn fallback_classified_before_generic() {
     assert_eq!(
         fallback_chain(UpstreamErrorClass::Server, &FallbackPolicy::default()),
         []
+    );
+}
+
+/// Design §8.3, ruling 126: the budget chain opens on an admission refusal only, so no upstream
+/// error ever selects it, and it keeps each group once in its order.
+#[test]
+fn the_budget_chain_is_never_chosen_by_an_upstream_error_and_keeps_each_group_once() {
+    let p = FallbackPolicy {
+        budget: vec![mg(30), mg(31), mg(30)],
+        ..FallbackPolicy::default()
+    };
+    assert_eq!(budget_chain(&p), [mg(30), mg(31)]);
+    assert_eq!(budget_chain(&FallbackPolicy::default()), []);
+    for class in [
+        UpstreamErrorClass::BadRequest,
+        UpstreamErrorClass::ContextWindow,
+        UpstreamErrorClass::ContentPolicy,
+        UpstreamErrorClass::RateLimited,
+        UpstreamErrorClass::Auth,
+        UpstreamErrorClass::PaymentRequired,
+        UpstreamErrorClass::NotFound,
+        UpstreamErrorClass::Timeout,
+        UpstreamErrorClass::Server,
+        UpstreamErrorClass::Overloaded,
+        UpstreamErrorClass::Connection,
+    ] {
+        assert_eq!(fallback_chain(class, &p), [], "{class:?}");
+    }
+}
+
+/// Design §8.3, ruling 126: a refusal of a per-model budget on the requested group, whoever owns
+/// it, opens the group's budget chain; an owner's whole budget or another group's does not.
+#[test]
+fn only_a_budget_on_the_requested_group_itself_opens_its_budget_chain() {
+    let group = mg(1);
+    let on = |kind: ScopeKind, resource: ModelGroupId| {
+        LimitScope::owner(kind, "owner").with_resource(ResourceRef::ModelGroup(resource))
+    };
+    assert!(opens_budget_chain(&on(ScopeKind::Key, group), group));
+    assert!(opens_budget_chain(&on(ScopeKind::Team, group), group));
+    assert!(opens_budget_chain(&on(ScopeKind::EndUser, group), group));
+    assert!(
+        !opens_budget_chain(&LimitScope::owner(ScopeKind::Key, "owner"), group),
+        "the key's whole budget"
+    );
+    assert!(
+        !opens_budget_chain(&LimitScope::owner(ScopeKind::Team, "owner"), group),
+        "the team's whole budget"
+    );
+    assert!(
+        !opens_budget_chain(&on(ScopeKind::Key, mg(2)), group),
+        "another group's budget"
     );
 }
 

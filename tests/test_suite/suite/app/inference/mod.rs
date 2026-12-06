@@ -1,6 +1,7 @@
 pub(crate) mod attached;
 mod audio;
 mod bridged;
+mod budget_fallbacks;
 mod cache_control;
 mod completions_fanout;
 mod continuation;

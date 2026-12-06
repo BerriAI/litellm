@@ -59,6 +59,7 @@ fn fallbacks_json(chains: &FallbackPolicy, version: u64) -> Response {
             general: shape(&chains.generic),
             context_window: shape(&chains.context_window),
             content_policy: shape(&chains.content_policy),
+            budget: shape(&chains.budget),
             version,
         })),
         version,
@@ -110,6 +111,8 @@ pub(crate) struct FallbackBody {
     context_window: Vec<String>,
     #[serde(default)]
     content_policy: Vec<String>,
+    #[serde(default)]
+    budget: Vec<String>,
 }
 
 async fn write_fallbacks<Au: AdminAuthority, R: RoutingFlows>(
@@ -126,6 +129,7 @@ async fn write_fallbacks<Au: AdminAuthority, R: RoutingFlows>(
         generic: body.general.into_iter().map(reference).collect(),
         context_window: body.context_window.into_iter().map(reference).collect(),
         content_policy: body.content_policy.into_iter().map(reference).collect(),
+        budget: body.budget.into_iter().map(reference).collect(),
     };
     let (chains, new_version) = st
         .service
@@ -258,6 +262,9 @@ pub struct FallbacksReply {
     pub context_window: Value,
     #[schema(value_type = Vec<String>)]
     pub content_policy: Value,
+    /// The budget chain: tried when a budget on this group refuses the first admission.
+    #[schema(value_type = Vec<String>)]
+    pub budget: Value,
     pub version: u64,
 }
 

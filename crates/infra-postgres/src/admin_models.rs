@@ -310,7 +310,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
               WHERE deleted_at IS NULL AND id <> $1
                 AND (routing_policy #> '{fallbacks,generic}' ? $2
                   OR routing_policy #> '{fallbacks,context_window}' ? $2
-                  OR routing_policy #> '{fallbacks,content_policy}' ? $2)
+                  OR routing_policy #> '{fallbacks,content_policy}' ? $2
+                  OR routing_policy #> '{fallbacks,budget}' ? $2)
               ORDER BY id",
             to_uuid(group.ulid()),
             group.to_string()

@@ -1,9 +1,13 @@
 //! Fallback chains (§8.3): after retries are spent, the classified chain for the error takes
 //! precedence over (replaces) the group's generic chain. Targets are model group ids (§6.3).
+//! The budget chain is apart: it is tried when a budget on the group itself refuses the
+//! request's first admission, never after an upstream error.
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::ModelGroupId;
+use crate::limits::LimitScope;
+use crate::resource::ResourceRef;
 
 use super::error_class::UpstreamErrorClass;
 
@@ -13,6 +17,9 @@ pub struct FallbackPolicy {
     pub generic: Vec<ModelGroupId>,
     pub context_window: Vec<ModelGroupId>,
     pub content_policy: Vec<ModelGroupId>,
+    /// The groups tried when a budget on this group refuses the request's first admission
+    /// (`budget_fallbacks`, design §8.3 and appendix A.3.3, ruling 126).
+    pub budget: Vec<ModelGroupId>,
 }
 
 /// The chain a target came from.
@@ -52,9 +59,29 @@ pub fn fallback_chain(
     let (kind, groups) = classified
         .filter(|(_, groups)| !groups.is_empty())
         .unwrap_or((FallbackKind::Generic, &policy.generic));
+    once_each(groups)
+        .into_iter()
+        .map(|group| (kind, group))
+        .collect()
+}
+
+/// The budget chain of `policy` in order, each group once (design §8.3, ruling 126).
+pub fn budget_chain(policy: &FallbackPolicy) -> Vec<ModelGroupId> {
+    once_each(&policy.budget)
+}
+
+/// Whether a budget refusal on `scope` opens the budget chain of `group`: only a budget on that
+/// group itself (any owner's per-model budget) does. A refusal of an owner's whole budget does
+/// not, since every target would spend from the same budget.
+pub fn opens_budget_chain(scope: &LimitScope, group: ModelGroupId) -> bool {
+    scope.resource == Some(ResourceRef::ModelGroup(group))
+}
+
+/// `groups` in order, each group at its first position only.
+fn once_each(groups: &[ModelGroupId]) -> Vec<ModelGroupId> {
     groups.iter().fold(Vec::new(), |mut chain, group| {
-        if !chain.iter().any(|(_, seen)| seen == group) {
-            chain.push((kind, *group));
+        if !chain.contains(group) {
+            chain.push(*group);
         }
         chain
     })

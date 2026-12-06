@@ -24,6 +24,7 @@ use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::ContinuityDomain;
+use litellm_domain::router::fallback::opens_budget_chain;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::event::{EventControls, TraceRef};
 use litellm_ports::billing::{AdmitEffect, OperationKey};
@@ -165,6 +166,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// was taken over, and once step 0 ran, the decision (§8.24.1). `requested` is then the
     /// group the router chose.
     pub(super) smart: Option<SmartState>,
+    /// The group the client asked for when a budget on it refused the first admission and its
+    /// budget chain serves the call instead (design §8.3, ruling 126); `requested` is then the
+    /// budget fallback.
+    pub(super) budget_from: Option<ModelGroupId>,
 }
 
 impl<E: CallEndpoint> Frozen<E> {
@@ -179,12 +184,14 @@ impl<E: CallEndpoint> Frozen<E> {
         self.internal.map_or(0, |call| call.part_index)
     }
 
-    /// The group the client asked for: the router group of a routed call, `requested` otherwise
-    /// (`requested_group` of the usage event).
+    /// The group the client asked for: the router group of a routed call, the group a budget
+    /// fallback stands in for, `requested` otherwise (`requested_group` of the usage event).
     pub(super) fn requested_group_id(&self) -> ModelGroupId {
         self.smart
             .as_ref()
-            .map_or(self.requested.group, |state| state.router.id)
+            .map_or(self.budget_from.unwrap_or(self.requested.group), |state| {
+                state.router.id
+            })
     }
 }
 
@@ -838,6 +845,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let frozen = Frozen {
             attached,
             smart,
+            budget_from: None,
             guardrails: Arc::new(guardrails),
             internal: origin.4,
             spent: Arc::default(),
@@ -1275,6 +1283,28 @@ pub(super) fn covers_requested_output<E: CallEndpoint>(
     })
 }
 
+/// Makes the admitted budget fallback `target` the call's requested group, with the bound it was
+/// admitted at and its output cap; the request is re-encoded only when the cap changed.
+fn retarget<E: CallEndpoint>(
+    f: &mut Frozen<E>,
+    target: ResolvedModel,
+    (bound, unboundable): (UpperBound, Option<Unboundable>),
+    cap: u64,
+) -> Result<(), AppError> {
+    if E::GENERATES && cap != f.max_output {
+        let param = E::output_cap_param(&f.req);
+        E::set_output_cap(&mut f.req, cap, param);
+        f.body =
+            serde_json::to_value(&f.req).map_err(|_| AppError::Internal("request encoding"))?;
+        f.frozen = frozen_request::<E>(&f.req, &f.body, f.input.uncached, f.frozen.priced_at);
+    }
+    f.max_output = cap;
+    f.requested = target;
+    f.bound = bound;
+    f.unboundable = unboundable;
+    Ok(())
+}
+
 /// Removes the parameters the client asked to drop (`litellm.drop`, a `GroupOpt` control) from
 /// the request; the names that were present are reported in `x-litellm-dropped-params`.
 fn drop_params<R: serde::Serialize + serde::de::DeserializeOwned>(
@@ -1380,7 +1410,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
-        let (f, ticket) = self.run_pre_phase(f, ticket?).await?;
+        let (f, ticket, affinity, budget_row) = match ticket {
+            Ok(ticket) => (f, ticket, affinity, None),
+            Err(refusal) => {
+                let (f, ticket, target) = Box::pin(self.budget_fallback(f, refusal)).await?;
+                let route_request = self.route_request(&f, &f.requested, &excluded);
+                let affinity = svc.router.affinity_lookup(&route_request).await;
+                (f, ticket, affinity, Some(target))
+            }
+        };
+        let row = budget_row.as_ref().unwrap_or(row);
+        let (f, ticket) = self.run_pre_phase(f, ticket).await?;
         if f.smart.is_none() {
             let pending = self.shadow_pending(&f, None);
             let served = self.serve_admitted(f, row, ticket, affinity, seen).await;
@@ -1411,6 +1451,91 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Err(error)
             }
         }
+    }
+
+    /// The answer to a refused first admission (design §8.3 `budget_fallbacks`, ruling 126). A
+    /// refusal by a budget on the requested group itself opens the group's budget chain: nothing
+    /// of the request was written (the refused admission rolled back and compensated its
+    /// counters) and nothing was dispatched, so the original is provably unbilled. Each target is
+    /// authorized for the caller again, skipped when it cannot produce the client's output cap
+    /// (ruling 97), and admitted on its own bound; one whose own budget refuses too is passed
+    /// over, any other refusal (a missing price, a limit) is the answer. Without a target that
+    /// admits, the original refusal stands. The admitted target becomes the requested group.
+    async fn budget_fallback(
+        &self,
+        mut f: Frozen<E>,
+        refusal: AdmissionFailure,
+    ) -> Result<(Frozen<E>, Ticket, ModelGroupRow), AppError> {
+        let opens = matches!(
+            &refusal,
+            AdmissionFailure::BudgetExceeded { scope }
+                if opens_budget_chain(scope, f.requested.group)
+        );
+        if !opens
+            || f.smart.is_some()
+            || f.controls.disable_fallbacks == Some(true)
+            || f.single_attempt()
+        {
+            return Err(refusal.into());
+        }
+        let first = OperationKey {
+            request_id: f.request_id,
+            attempt_index: 0,
+            part_index: f.part(),
+            slot: Slot::PRIMARY,
+        };
+        let targets = self.svc.router.budget_fallback_targets(
+            &f.principal,
+            f.requested.group,
+            f.requested.captured.as_deref(),
+        );
+        for target in targets {
+            if !covers_requested_output(&f, &target) {
+                tracing::info!(target = %target.group, "budget fallback below the client output cap skipped");
+                continue;
+            }
+            let Some(row) = group_row(&f.snapshot, &f.principal, target.group).cloned() else {
+                continue;
+            };
+            let rows = group_deployments(&f.snapshot, &f.principal, target.group);
+            let Bound { bound, unboundable } = self.bound_over(
+                &f.snapshot,
+                &f.frozen,
+                f.price,
+                &rows,
+                target.captured.as_deref(),
+            );
+            let cap = self.output_cap_for(&f, &target)?;
+            let mut plan = self.plan(
+                &f,
+                target.group,
+                None,
+                None,
+                first,
+                (bound.clone(), unboundable),
+            );
+            plan.max_output = cap;
+            let plan = self.with_parts(&f, &target, None, plan).await?;
+            let plan = self.with_attached(&f, plan, 0);
+            let admitted = self.admit_plan(&f, plan).await;
+            match admitted {
+                Ok(ticket) => {
+                    let from = f.requested.group;
+                    if let Err(error) = retarget(&mut f, target, (bound, unboundable), cap) {
+                        self.svc.admission.abandon(ticket).await;
+                        return Err(error);
+                    }
+                    f.budget_from = Some(from);
+                    tracing::info!(event = "budget_fallback", from = %from, to = %row.id);
+                    return Ok((f, ticket, row));
+                }
+                Err(AdmissionFailure::BudgetExceeded { scope }) => {
+                    tracing::info!(target = %target.group, %scope, "budget fallback over budget too");
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+        Err(refusal.into())
     }
 
     /// Steps 5b to 10 of a call whose operations are admitted and whose pre-call operations ran.

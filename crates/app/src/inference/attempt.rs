@@ -195,7 +195,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             pre: Some(ticket),
             next_attempt: 0,
             affinity,
-            path: vec![f.requested.group],
+            // A budget fallback's call starts on the fallback, the refused group already behind it.
+            path: f
+                .budget_from
+                .into_iter()
+                .chain([f.requested.group])
+                .collect(),
             last: None,
             last_route: None,
             bridged: None,
