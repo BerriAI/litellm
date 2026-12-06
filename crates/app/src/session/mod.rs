@@ -9,6 +9,8 @@ mod helpers;
 mod realtime;
 mod ws_responses;
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
@@ -73,7 +75,7 @@ pub struct SessionSummary {
 }
 
 /// What the gateway enforces on one upstream session (§8.18.5.2, §8.18.5.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOverrides {
     /// The cap on a response's output tokens: the deployment's `max_response_output_tokens`.
     pub max_response_output_tokens: Option<u64>,
@@ -83,6 +85,9 @@ pub struct SessionOverrides {
     /// `intent=transcription`, or a provider whose realtime sessions only transcribe, whatever the
     /// client asks.
     pub transcription_only: bool,
+    /// The input transcription models a client may name: the deployment's
+    /// `realtime_transcription_models` (ruling 132). Any other is refused.
+    pub transcription_models: BTreeSet<String>,
 }
 
 /// What the gateway makes of a frame from the client.
@@ -178,14 +183,21 @@ pub trait SessionEndpoint: Send + Sync + 'static {
     /// manual start of responses put back.
     fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes;
 
-    /// The error event that refuses a client frame the gateway does not forward (coordinator
-    /// ruling 100 of 2026-12-06): the session stays open with its previous settings and nothing is
-    /// billed for the frame. `None` forwards it.
+    /// The error event that refuses a client frame the gateway does not forward: an event type or
+    /// a field outside the dialect's allowlist (user ruling 2026-12-06, ruling 123), or an output
+    /// cap above the deployment's (coordinator ruling 100). The session stays open with its
+    /// previous settings and the frame counts toward nothing the window bills. `None` forwards it.
     fn refuse_client(
         _frame: &[u8],
         _kind: ClientFrameKind,
         _o: &SessionOverrides,
     ) -> Option<Bytes> {
+        None
+    }
+
+    /// The input transcription model a forwarded `session.update` names, which prices the
+    /// transcription the window reports from then on (ruling 132). `None` names none.
+    fn transcription_model(_frame: &[u8]) -> Option<String> {
         None
     }
 

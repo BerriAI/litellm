@@ -413,6 +413,38 @@ async fn ptu_and_tpm_must_be_positive_and_schema_check_maps_to_validation() {
     );
 }
 
+/// Ruling 132: a declared realtime transcription model without a price is refused at write.
+#[tokio::test]
+async fn realtime_transcription_model_without_price_is_validation_error() {
+    let unpriced = Rig::new("models_transcription_unpriced", false).await;
+    let group = unpriced.group(&unpriced.root, None, "global").await;
+    let mut draft = deployment_draft(group.id, "https://api.example.com");
+    draft.params = DeploymentParams {
+        realtime_transcription_models: BTreeSet::from(["gpt-4o-transcribe".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let refused = unpriced
+        .models
+        .create_deployment(&unpriced.root, draft.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        paths(&refused)
+            .iter()
+            .any(|path| path == "params.realtime_transcription_models"),
+        "{:?}",
+        paths(&refused)
+    );
+    let priced = Rig::new("models_transcription_priced", true).await;
+    let group = priced.group(&priced.root, None, "global").await;
+    draft.group = group.id;
+    priced
+        .models
+        .create_deployment(&priced.root, draft)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn extra_endpoint_without_price_is_validation_error() {
     let unpriced = Rig::new("models_unpriced", false).await;

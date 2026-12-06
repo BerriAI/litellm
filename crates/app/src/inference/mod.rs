@@ -124,7 +124,8 @@ pub use stream::{
 };
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
-pub(crate) use media_gate::unique_keys;
+pub(crate) use gemini_native::reject_live_pointers;
+pub(crate) use media_gate::{is_data_url, unique_keys};
 pub(crate) use pipeline::{
     charge_of, check_wildcard, deployment_url, group_output_capacity, price_version, zero_bound,
 };

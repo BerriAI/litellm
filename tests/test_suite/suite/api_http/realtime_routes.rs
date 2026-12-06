@@ -644,6 +644,64 @@ async fn helper_bodies_are_judged_as_the_one_document_the_upstream_reads() {
     .await;
 }
 
+/// User ruling 2026-12-06 (ruling 123): a `client_secrets` or `transcription_sessions` body with a
+/// field outside the helper's allowlist (a stored prompt, a hosted tool, an unknown key at any
+/// depth) is refused with 400 naming the field before anything is admitted or sent; a body of
+/// documented fields goes upstream with only those fields.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn realtime_client_secret_unknown_session_key_is_refused() {
+    bounded(async {
+        let w = world("rt_helper_allowlist", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        let mcp = json!([{"type": "mcp", "server_label": "x", "server_url": "https://example.com"}]);
+        let refused = [
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP, "prompt": {"id": "pmpt_1"}}}), "session.prompt"),
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP, "tools": mcp}}), "session.tools[0]"),
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP, "unknown": 1}}), "session.unknown"),
+            (SECRET_PATHS[0], json!({"model": GROUP, "extra": 1}), "extra"),
+            (SECRET_PATHS[1], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": 30, "extra": 1}}), "expires_after.extra"),
+            (SECRET_PATHS[2], json!({"model": GROUP, "session": {}}), "session"),
+            (SECRET_PATHS[3], json!({"model": GROUP, "tools": []}), "tools"),
+        ];
+        for (path, body, field) in &refused {
+            let (status, _, answer) = send(
+                &w.site.app,
+                post(path, Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+            let text = String::from_utf8_lossy(&answer).to_string();
+            assert!(text.contains(field), "{path} {body}: {text}");
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
+        assert_eq!(operations(&w).await, 0);
+
+        let documented = json!({
+            "expires_after": {"anchor": "created_at", "seconds": 30},
+            "session": {"type": "realtime", "model": GROUP, "instructions": "be brief",
+                        "output_modalities": ["audio"],
+                        "audio": {"output": {"voice": "marin"}},
+                        "tools": [{"type": "function", "name": "f", "parameters": {}}]},
+        });
+        let (status, _, _) = send(
+            &w.site.app,
+            post(SECRET_PATHS[0], Some(w.site.key()), "application/json", &documented.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = w.site.rig.stub_realtime.helper_calls();
+        let forwarded: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let mut expected = documented;
+        expected["session"]["model"] = json!(MODEL);
+        expected["session"]["max_output_tokens"] = json!(CAP);
+        assert_eq!(forwarded, expected, "only the documented fields go upstream");
+        w.site.close().await;
+    })
+    .await;
+}
+
 const HELPER_PATHS: [(&str, &str, &str); 6] = [
     (
         "/v1/realtime/client_secrets",
@@ -787,7 +845,7 @@ async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
         // naming the limit, never lowered; nothing is admitted or sent.
         let session = |cap: Value| {
             json!({
-                "expires_after": {"anchor": "created_at", "seconds": 7200},
+                "expires_after": {"anchor": "created_at", "seconds": 60},
                 "session": {"model": GROUP, "max_output_tokens": cap,
                             "audio": {"input": {"transcription": {"model": GROUP}}}},
             })
@@ -836,6 +894,101 @@ async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
                 MODEL
             );
         }
+        w.site.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06 (ruling 125): a short-lived key asked to outlive the deployment's longest
+/// call (60 seconds here) or to live less than the realtime API's 10 seconds is refused with 400
+/// naming the range, never shortened or lengthened; nothing is admitted or sent. A key that states
+/// no lifetime lives the longest call.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_short_lived_key_outside_the_longest_call_is_refused_not_shortened() {
+    bounded(async {
+        let w = world("rt_key_lifetime", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        let refused = [
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": 7200}})),
+            (SECRET_PATHS[1], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": 5}})),
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": "61"}})),
+            (SECRET_PATHS[2], json!({"model": GROUP,
+                "client_secret": {"expires_at": {"anchor": "created_at", "seconds": 600}}})),
+        ];
+        for (path, body) in &refused {
+            let (status, _, answer) = send(
+                &w.site.app,
+                post(path, Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+            let text = String::from_utf8_lossy(&answer).to_string();
+            assert!(text.contains("from 10 to 60"), "{path} {body}: {text}");
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
+        assert_eq!(operations(&w).await, 0);
+        for body in [
+            json!({"session": {"model": GROUP}, "expires_after": {"anchor": "created_at", "seconds": 30}}),
+            json!({"session": {"model": GROUP}}),
+        ] {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(SECRET_PATHS[0], Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let sent: Vec<Value> = w
+            .site
+            .rig
+            .stub_realtime
+            .helper_calls()
+            .iter()
+            .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+            .collect();
+        assert_eq!(sent[0]["expires_after"]["seconds"], 30, "sent as asked");
+        assert_eq!(sent[1]["expires_after"]["seconds"], 60, "a missing lifetime is the longest call");
+        w.site.close().await;
+    })
+    .await;
+}
+
+/// Ruling 132: a transcription session that states no key lifetime gets the longest call (60
+/// seconds here) like a client secret, and one it states within the range goes as asked.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_transcription_session_without_a_lifetime_lives_the_longest_call() {
+    bounded(async {
+        let w = world("rt_transcription_lifetime", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        for body in [
+            json!({"model": GROUP}),
+            json!({"model": GROUP, "client_secret": {"expires_at": {"seconds": 30}}}),
+        ] {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(SECRET_PATHS[2], Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let sent: Vec<Value> = w
+            .site
+            .rig
+            .stub_realtime
+            .helper_calls()
+            .iter()
+            .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent[0]["client_secret"]["expires_at"],
+            json!({"anchor": "created_at", "seconds": 60})
+        );
+        assert_eq!(sent[1]["client_secret"]["expires_at"]["seconds"], 30, "sent as asked");
         w.site.close().await;
     })
     .await;

@@ -245,6 +245,32 @@ async fn the_session_carries_frames_both_ways() {
     assert!(matches!(&sent[0], SocketMessage::Text(text) if text.as_bytes() == frame));
 }
 
+/// User ruling 2026-12-06 (ruling 123): a `session.update` that names a model goes upstream naming
+/// the deployment's model, the one on the upgrade URL; a frame without one goes byte for byte.
+#[tokio::test]
+async fn a_session_update_naming_another_model_goes_upstream_with_the_deployment_model() {
+    let (socket, sent) = socket(Vec::new());
+    let dialer = ScriptedDialer::with(Ok(socket));
+    let adapter = openai_adapter(Flavor::OpenAi, dialer);
+    let target = Target::new("openai", "https://api.openai.com/v1", "gpt-realtime");
+    let (view, creds) = (target.view(), bearer());
+    let mut session = adapter.connect(&view, &creds, open(&[])).await.unwrap();
+    let update = json!({"type": "session.update",
+                        "session": {"model": "gpt-4o-realtime-preview", "instructions": "x"}});
+    let plain = br#"{"type":"session.update","session":{"instructions":"x"}}"#;
+    for frame in [Bytes::from(update.to_string()), Bytes::from_static(plain)] {
+        session.sink.send(ClientFrameBytes(frame)).await.unwrap();
+    }
+    let sent = sent.lock().unwrap();
+    let SocketMessage::Text(first) = &sent[0] else {
+        panic!("a text frame");
+    };
+    let first: serde_json::Value = serde_json::from_str(first).unwrap();
+    assert_eq!(first["session"]["model"], "gpt-realtime");
+    assert_eq!(first["session"]["instructions"], "x");
+    assert!(matches!(&sent[1], SocketMessage::Text(text) if text.as_bytes() == plain));
+}
+
 #[tokio::test]
 async fn a_text_frame_that_is_not_json_ends_the_stream_with_a_malformed_error() {
     let (socket, _) = socket(vec![SocketMessage::Text("not json".to_owned())]);

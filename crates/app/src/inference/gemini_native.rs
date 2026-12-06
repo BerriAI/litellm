@@ -13,6 +13,7 @@ use litellm_protocol::generate_content::{
     self as gc, Candidate, Chunk, Content, GenerationConfig, Invocation, Part, Response, Tool,
 };
 use litellm_protocol::{chat, messages, responses};
+use serde::Deserialize;
 use serde_json::json;
 
 use super::media_gate::pointer_free;
@@ -128,6 +129,51 @@ fn reject_content_pointers<'a>(contents: impl Iterator<Item = &'a Content>) -> R
 
 fn unreadable() -> String {
     "the request cannot be read".to_owned()
+}
+
+/// The messages of a Gemini Live client frame that carry contents and tools.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveFrame {
+    setup: Option<LiveSetup>,
+    client_content: Option<LiveTurns>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveSetup {
+    system_instruction: Option<Content>,
+    tools: Option<Vec<Tool>>,
+}
+
+#[derive(Deserialize)]
+struct LiveTurns {
+    turns: Option<Vec<Content>>,
+}
+
+/// The gate of a Gemini Live client frame (user ruling 2026-12-06, ruling 123): the whole frame,
+/// the turns and system instruction it carries and its tools are held to the generateContent gate,
+/// so a Live session points at nothing a generateContent request could not.
+pub(crate) fn reject_live_pointers(frame: &[u8]) -> Result<(), String> {
+    let whole: serde_json::Value = serde_json::from_slice(frame).map_err(|_| unreadable())?;
+    pointer_free(&whole)?;
+    let LiveFrame {
+        setup,
+        client_content,
+    } = serde_json::from_slice(frame).map_err(|_| unreadable())?;
+    let turns = client_content
+        .and_then(|content| content.turns)
+        .unwrap_or_default();
+    let instruction = setup
+        .as_ref()
+        .and_then(|setup| setup.system_instruction.as_ref());
+    reject_content_pointers(turns.iter().chain(instruction))?;
+    reject_tool_pointers(
+        setup
+            .as_ref()
+            .and_then(|setup| setup.tools.as_deref())
+            .unwrap_or_default(),
+    )
 }
 
 fn reject_tool_pointers(tools: &[Tool]) -> Result<(), String> {

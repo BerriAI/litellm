@@ -26,7 +26,8 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::router::lar1::validate_type as validate_lar1_type;
 use litellm_domain::router::policy::{
-    Endpoint, check_extra_endpoints, check_failed_job_billing, validate_deployment_tags,
+    Endpoint, check_extra_endpoints, check_failed_job_billing, check_transcription_models,
+    validate_deployment_tags,
     validate_upstream_model,
 };
 use litellm_domain::usage::detail::EndpointFamily;
@@ -960,6 +961,13 @@ where
             check_extra_endpoints(&d.params, &|family| {
                 self.prices
                     .priced(d.owner_org, &d.provider, &d.upstream_model, family)
+            }),
+        );
+        fields.check(
+            "params.realtime_transcription_models",
+            check_transcription_models(&d.params, &|model| {
+                self.prices
+                    .priced(d.owner_org, &d.provider, model, EndpointFamily::Audio)
             }),
         );
         let serves_video = if group.kind == ModelGroupKind::Wildcard {

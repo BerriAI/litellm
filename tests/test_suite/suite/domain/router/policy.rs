@@ -138,6 +138,7 @@ pub(crate) fn full_deployment_params() -> DeploymentParams {
         compact: true,
         conversation_store: true,
         max_response_output_tokens: Some(nz(2048)),
+        realtime_transcription_models: BTreeSet::from(["gpt-4o-transcribe".to_owned()]),
         agent_max_cost: Some(rust_decimal::Decimal::new(25, 1)),
         failed_job_billing: Some(FailedJobBilling::Charged),
         tag_routing: DeploymentTagRouting {
