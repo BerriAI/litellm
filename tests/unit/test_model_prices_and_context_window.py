@@ -256,6 +256,51 @@ def test_vertex_gemini_flash_rows_carry_the_documented_retirement_date(prices: d
     assert prices[f"{prefix}{model}"]["deprecation_date"] == VERTEX_GEMINI_FLASH_RETIREMENT_DATES[model]
 
 
+def _sampling_flags_with_bedrock_twins(
+    prices: Mapping[str, Mapping[str, object]], converse: tuple[str, ...], key: str
+) -> frozenset[object]:
+    bare: Final = key.split("/")[-1]
+    twins: Final = tuple(twin for twin in converse if twin == bare or twin.endswith(f".{bare}"))
+    return frozenset(prices[row].get("supports_sampling_params", True) for row in (key, *twins))
+
+
+def test_bedrock_mantle_rows_agree_on_supports_sampling_params_with_their_bedrock_twins(
+    prices: Mapping[str, Mapping[str, object]],
+) -> None:
+    """A Mantle Responses row gates sampling params like the Bedrock rows of the same model, so a request takes the
+    same drop-or-400 path whichever AWS endpoint serves it"""
+    converse: Final = tuple(key for key, row in prices.items() if row.get("litellm_provider") == "bedrock_converse")
+    mantle: Final = tuple(
+        key
+        for key, row in prices.items()
+        if (row.get("litellm_provider"), row.get("mode")) == ("bedrock_mantle", "responses")
+    )
+    disagreeing: Final = tuple(
+        key for key in mantle if len(_sampling_flags_with_bedrock_twins(prices, converse, key)) > 1
+    )
+    assert mantle
+    assert disagreeing == ()
+
+
+def test_bedrock_daybreak_rows_allow_effort_none_like_the_openai_model_they_are_built_on(
+    prices: Mapping[str, Mapping[str, object]],
+) -> None:
+    """Daybreak Blue is the same-named GPT model with extra safeguards, so its Bedrock and Mantle rows accept
+    reasoning effort none exactly when that GPT model's OpenAI row does"""
+    daybreak: Final = tuple(
+        (key, f"gpt-{key.split('gpt-daybreak-blue-')[1]}")
+        for key, row in prices.items()
+        if "gpt-daybreak-blue-" in key and row.get("litellm_provider") in ("bedrock_converse", "bedrock_mantle")
+    )
+    disagreeing: Final = tuple(
+        key
+        for key, base in daybreak
+        if prices[key].get("supports_none_reasoning_effort") != prices[base].get("supports_none_reasoning_effort")
+    )
+    assert daybreak
+    assert disagreeing == ()
+
+
 OPENAI_REASONING_FAMILY_MARKERS = ("codex", "deep-research", "chat-latest")
 
 

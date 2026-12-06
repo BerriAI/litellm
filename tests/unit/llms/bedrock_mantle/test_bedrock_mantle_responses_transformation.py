@@ -9,7 +9,8 @@ gate, the URL construction for both paths, and the shared Bearer auth.
 
 import copy
 import logging
-from typing import Final
+from collections.abc import Mapping
+from typing import Final, Literal
 
 import pytest
 from botocore.exceptions import (
@@ -22,6 +23,7 @@ import litellm
 from litellm.llms.bedrock_mantle.responses.transformation import (
     BedrockMantleResponsesAPIConfig,
 )
+from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
@@ -535,6 +537,190 @@ class TestBedrockMantleSamplingParams:
             drop_params=False,
         )
         assert mapped["top_p"] == 0.9
+
+    @pytest.mark.parametrize(
+        ("model", "row_key"),
+        [
+            ("openai.sampling-test-model", "bedrock_mantle/openai.sampling-test-model"),
+            ("us-east-2/openai.sampling-test-model", "bedrock_mantle/openai.sampling-test-model"),
+            ("us-east-2/openai.sampling-test-model", "bedrock_mantle/us-east-2/openai.sampling-test-model"),
+        ],
+        ids=["bare-row", "region-prefix-reads-the-bare-row", "regional-row"],
+    )
+    @pytest.mark.parametrize("effort", ["medium", "none"])
+    def test_a_row_without_sampling_support_refuses_or_drops_both_params(
+        self,
+        local_cost_map: None,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        row_key: str,
+        effort: Literal["medium", "none"],
+    ) -> None:
+        row: Final = {"litellm_provider": "bedrock_mantle", "mode": "responses", "supports_sampling_params": False}
+        monkeypatch.setitem(litellm.model_cost, row_key, row)
+        request: Final[ResponsesAPIOptionalRequestParams] = {
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "reasoning": {"effort": effort},
+        }
+        with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support temperature"):
+            BedrockMantleResponsesAPIConfig().map_openai_params(
+                response_api_optional_params=request, model=model, drop_params=False
+            )
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request, model=model, drop_params=True
+        )
+
+        assert mapped == {"reasoning": {"effort": effort}}, mapped
+
+    @pytest.mark.parametrize(
+        "model",
+        ["openai.gpt-daybreak-blue-6-sol", "openai.gpt-daybreak-blue-99-example"],
+        ids=["listed-daybreak-row", "unlisted-daybreak-name"],
+    )
+    def test_daybreak_follows_the_gpt_5_sampling_rule(self, local_cost_map: None, model: str) -> None:
+        with pytest.raises(litellm.UnsupportedParamsError, match="top_p"):
+            BedrockMantleResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"top_p": 1}, model=model, drop_params=False
+            )
+
+        dropped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.0, "top_p": 0.9, "stream": True},
+            model=model,
+            drop_params=True,
+        )
+        kept: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 1}, model=model, drop_params=False
+        )
+
+        assert (dropped, kept) == ({"stream": True}, {"temperature": 1})
+
+    @pytest.mark.parametrize(
+        "model",
+        ["openai.gpt-daybreak-blue-5.6-sol", "openai.gpt-daybreak-blue-99-example"],
+        ids=["5.6-sol", "unlisted-name"],
+    )
+    def test_daybreak_keeps_temperature_at_an_explicit_effort_none(self, local_cost_map: None, model: str) -> None:
+        request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request, model=model, drop_params=False
+        )
+
+        assert mapped == {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+    @pytest.mark.parametrize(
+        "row_key",
+        [
+            "bedrock_mantle/openai.gpt-daybreak-blue-99-example",
+            "bedrock_mantle/us-east-2/openai.gpt-daybreak-blue-99-example",
+        ],
+        ids=["bare-row", "regional-row"],
+    )
+    def test_daybreak_row_refusing_effort_none_drops_sampling_at_effort_none(
+        self, local_cost_map: None, monkeypatch: pytest.MonkeyPatch, row_key: str
+    ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            row_key,
+            {"litellm_provider": "bedrock_mantle", "mode": "responses", "supports_none_reasoning_effort": False},
+        )
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "top_p": 0.5, "reasoning": {"effort": "none"}},
+            model="us-east-2/openai.gpt-daybreak-blue-99-example",
+            drop_params=True,
+        )
+
+        assert mapped == {"reasoning": {"effort": "none"}}, mapped
+
+    @pytest.mark.parametrize(
+        "row_key",
+        ["bedrock_mantle/openai.sampling-test-model", "bedrock_mantle/us-east-2/openai.sampling-test-model"],
+        ids=["bare-row", "regional-row"],
+    )
+    def test_a_row_without_the_flag_forwards_both_params(
+        self, local_cost_map: None, monkeypatch: pytest.MonkeyPatch, row_key: str
+    ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost, row_key, {"litellm_provider": "bedrock_mantle", "mode": "responses"}
+        )
+        request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "top_p": 0.9}
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request, model="us-east-2/openai.sampling-test-model", drop_params=False
+        )
+
+        assert mapped == request, mapped
+
+    @pytest.mark.parametrize(
+        ("mantle_allows_none", "bare_allows_none", "kept"),
+        [
+            (True, False, {"temperature": 0.2, "reasoning": {"effort": "none"}}),
+            (False, True, {"reasoning": {"effort": "none"}}),
+        ],
+        ids=["mantle-row-allows-effort-none", "only-the-bare-name-row-allows-it"],
+    )
+    def test_effort_none_keeps_sampling_only_when_the_mantle_row_allows_it(
+        self,
+        local_cost_map: None,
+        monkeypatch: pytest.MonkeyPatch,
+        mantle_allows_none: bool,
+        bare_allows_none: bool,
+        kept: Mapping[str, object],
+    ) -> None:
+        rows: Final = litellm.model_cost
+        monkeypatch.setitem(
+            rows,
+            "bedrock_mantle/openai.sampling-test-model",
+            {
+                "litellm_provider": "bedrock_mantle",
+                "mode": "responses",
+                "supports_sampling_params": False,
+                "supports_none_reasoning_effort": mantle_allows_none,
+            },
+        )
+        monkeypatch.setitem(
+            rows,
+            "sampling-test-model",
+            {"litellm_provider": "openai", "mode": "responses", "supports_none_reasoning_effort": bare_allows_none},
+        )
+        monkeypatch.setattr(
+            litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "sampling-test-model"}
+        )
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "reasoning": {"effort": "none"}},
+            model="openai.sampling-test-model",
+            drop_params=True,
+        )
+
+        assert mapped == kept, mapped
+
+    def test_a_gpt_name_follows_its_mantle_row_that_refuses_effort_none(
+        self, local_cost_map: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rows: Final = litellm.model_cost
+        monkeypatch.setitem(
+            rows,
+            "bedrock_mantle/openai.gpt-5.6-sol",
+            {
+                "litellm_provider": "bedrock_mantle",
+                "mode": "responses",
+                "supports_sampling_params": False,
+                "supports_none_reasoning_effort": False,
+            },
+        )
+        monkeypatch.setitem(rows, "gpt-5.6-sol", {**rows["gpt-5.6-sol"], "supports_none_reasoning_effort": True})
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "reasoning": {"effort": "none"}},
+            model="openai.gpt-5.6-sol",
+            drop_params=True,
+        )
+
+        assert mapped == {"reasoning": {"effort": "none"}}, mapped
 
 
 class TestBedrockMantleResponsesWebSearch:
