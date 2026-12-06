@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO shadow_eval_attempts\n               (id, job_id, request_id, outcome, router_group_id, error, created_at)\n             VALUES ($1, $2, $3, 'error', $4, $5, now() - make_interval(secs => $6))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09bd45305287367b2d7a28e4b2f006e3bcdb625632ab254dd1f290f684e68702"
+}

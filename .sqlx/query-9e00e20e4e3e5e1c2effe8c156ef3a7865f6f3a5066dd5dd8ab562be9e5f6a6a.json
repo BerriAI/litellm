@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, '*', 0.25), ($1, 'read', 1.5), ($2, '*', 9)\n             ON CONFLICT (server_id, tool_name) DO UPDATE SET unit_price = EXCLUDED.unit_price",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e00e20e4e3e5e1c2effe8c156ef3a7865f6f3a5066dd5dd8ab562be9e5f6a6a"
+}

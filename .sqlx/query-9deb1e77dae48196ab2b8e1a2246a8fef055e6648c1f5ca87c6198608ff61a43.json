@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,\n                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,\n                variables_credential_id,\n                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_id,\n                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c\n                  WHERE c.id = oauth_client_id) AS linked_client_method,\n                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_credential_id,\n                allow_caller_credential_override, static_headers, forward_headers,\n                visibility, network_exposure, approval_status, allowed_tools,\n                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,\n                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,\n                allow_elicitation, sampling_default_model_group_id, retry_read_only, version\n           FROM mcp_servers\n          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))\n          ORDER BY id",
+  "query": "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,\n                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,\n                variables_credential_id,\n                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_id,\n                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c\n                  WHERE c.id = oauth_client_id) AS linked_client_method,\n                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_credential_id,\n                allow_caller_credential_override, static_headers, forward_headers,\n                visibility, network_exposure, approval_status, allowed_tools,\n                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,\n                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,\n                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,\n                (SELECT p.unit_price FROM mcp_tool_prices p\n                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price\n           FROM mcp_servers\n          WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1\n          ORDER BY name, id",
   "describe": {
     "columns": [
       {
@@ -187,12 +187,16 @@
         "ordinal": 36,
         "name": "version",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 37,
+        "name": "default_price",
+        "type_info": "Numeric"
       }
     ],
     "parameters": {
       "Left": [
-        "Bool",
-        "UuidArray"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -232,8 +236,9 @@
       false,
       true,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "3075599020bb79e0d2fa39c098ace92b4eca497a94fe2b04945acddfd2453f9b"
+  "hash": "9deb1e77dae48196ab2b8e1a2246a8fef055e6648c1f5ca87c6198608ff61a43"
 }

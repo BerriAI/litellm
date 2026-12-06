@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO passthrough_endpoints (id, org_id, path, target, auth, cost_per_request) VALUES ($1, $2, $3, 'https://upstream.invalid', $4, 0)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7693c87fc2f5629a2f9aa442fa0ad2499c15f0d6f0acfbd4b3bc1865583a235"
+}

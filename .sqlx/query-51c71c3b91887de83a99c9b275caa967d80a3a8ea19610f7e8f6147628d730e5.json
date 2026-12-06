@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.unit_price::text AS \"price!\" FROM mcp_tool_prices p\n             JOIN mcp_servers s ON s.id = p.server_id\n            WHERE s.name = 'priced' AND p.tool_name = '*'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "price!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "51c71c3b91887de83a99c9b275caa967d80a3a8ea19610f7e8f6147628d730e5"
+}

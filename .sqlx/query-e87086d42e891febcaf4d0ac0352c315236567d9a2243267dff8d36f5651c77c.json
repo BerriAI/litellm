@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id AS \"id!\", COALESCE(k.name, t.name, u.email) AS \"name!\"\n               FROM shadow_eval_jobs j\n               LEFT JOIN api_keys k ON j.target_type = 'key' AND k.id = j.target_id AND k.deleted_at IS NULL\n               LEFT JOIN teams t ON j.target_type = 'team' AND t.id = j.target_id AND t.deleted_at IS NULL\n               LEFT JOIN users u ON j.target_type = 'user' AND u.id = j.target_id AND u.deleted_at IS NULL\n               WHERE j.group_id = $1 AND COALESCE(k.name, t.name, u.email) IS NOT NULL\n               ORDER BY j.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "e87086d42e891febcaf4d0ac0352c315236567d9a2243267dff8d36f5651c77c"
+}

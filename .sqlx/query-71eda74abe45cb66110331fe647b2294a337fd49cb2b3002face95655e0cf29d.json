@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM mcp_tool_prices WHERE server_id = $1 AND tool_name = '*'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71eda74abe45cb66110331fe647b2294a337fd49cb2b3002face95655e0cf29d"
+}

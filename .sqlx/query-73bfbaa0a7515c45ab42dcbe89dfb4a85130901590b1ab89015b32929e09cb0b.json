@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id, allow_streaming, cost_per_request)\n         VALUES ($1, NULL, '/pt/ws', $2, $3, true, 0)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "73bfbaa0a7515c45ab42dcbe89dfb4a85130901590b1ab89015b32929e09cb0b"
+}
