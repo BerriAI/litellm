@@ -319,6 +319,37 @@ impl SearchToolRepo for PgSearchToolRepo {
         rows.into_iter().map(ToolDbRow::into_stored).collect()
     }
 
+    async fn list_visible_to_teams(
+        &self,
+        teams: &[TeamId],
+    ) -> Result<Vec<StoredSearchTool>, SearchRepoError> {
+        let teams: Vec<Uuid> = teams.iter().map(|team| to_uuid(team.ulid())).collect();
+        let rows = sqlx::query_as!(
+            ToolDbRow,
+            r#"SELECT t.id, t.owner_org, t.name, t.provider, t.credential_id, t.params, t.info,
+                      t.fallbacks,
+                      (extract(epoch from t.created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from t.updated_at) * 1000000)::bigint AS "updated_us!",
+                      t.version
+                 FROM search_tools t
+                WHERE t.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM teams tm
+                               WHERE tm.id = ANY($1) AND tm.deleted_at IS NULL
+                                 AND (t.owner_org = tm.org_id
+                                      OR (t.owner_org IS NULL
+                                          AND EXISTS (SELECT 1 FROM grants g
+                                                       WHERE g.search_tool_id = t.id
+                                                         AND (g.org_id = tm.org_id
+                                                              OR g.team_id = tm.id)))))
+                ORDER BY t.id"#,
+            &teams
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(ToolDbRow::into_stored).collect()
+    }
+
     async fn update(
         &self,
         entry: &AuditEntry,

@@ -1,4 +1,5 @@
-//! Deferred crypto-shred of team data keys (design §6.1, §8.16; P4 follow-up to Task 27, E-T27-8).
+//! Deferred crypto-shred of team data keys (design §6.1, §8.16; P4 follow-up to Task 27, E-T27-8)
+//! and of the private credentials of deleted organizations.
 
 use std::time::Duration;
 
@@ -7,19 +8,23 @@ use base64::engine::general_purpose::STANDARD;
 use litellm_app::jobs::Job;
 use litellm_app::secrets::shred::DekCryptoShred;
 use litellm_app::secrets::{SealError, TeamSealer};
-use litellm_domain::ids::{InstanceId, OrgId, TeamId, UserId};
+use litellm_domain::credential::{CredentialKind, credential_aad};
+use litellm_domain::ids::{CredentialId, InstanceId, OrgId, TeamId, UserId};
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::jobs::PgJobLock;
-use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::team_deks::{PgDekShredRepo, PgTeamDekRepo};
 use litellm_infra_secrets::KeyRing;
+use litellm_ports::config::ConfigScope;
+use litellm_ports::credentials::{CredentialRepo, NewCredential};
 use litellm_ports::jobs::{JobError, JobLock, LeaderLease};
 use litellm_ports::secrets::{
-    DekRepoError, DekShredRepo, KekId, KekState, KekStore, RewrapPhase, ShredBlock, ShredOutcome,
-    TeamDekError,
+    DekRepoError, DekRowId, DekShredRepo, Envelope, KekId, KekState, KekStore, RewrapPhase,
+    SealedRecord, ShredBlock, ShredOutcome, TeamDekError, WrappedDekRepo,
 };
-use litellm_ports::tenancy::CascadeMode;
+use litellm_ports::tenancy::{CascadeMode, TenancyError};
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -799,6 +804,633 @@ async fn blocked_teams_do_not_starve_later_ones() {
             let blocked = e.dek_rows(*team).await == 1;
             assert_eq!(e.effect(*team).await, Some(!blocked));
         }
+        e.close().await;
+    })
+    .await;
+}
+
+const SECRET: &[u8] = b"sk-org-private";
+
+impl Env {
+    /// A credential owned by `org`, sealed under the active KEK the way the credential service
+    /// seals one (AAD `credential:<id>`).
+    async fn org_credential(&self, org: OrgId, name: &str) -> CredentialId {
+        let id = CredentialId::new(Ulid::new());
+        let sealed = Envelope::seal(&self.ring(), &kek(), &credential_aad(id), SECRET).unwrap();
+        PgCredentialRepo::new(&self.h.pools)
+            .insert(&NewCredential {
+                id,
+                scope: ConfigScope::Org(org),
+                owner_user: None,
+                name: name.to_owned(),
+                kind: CredentialKind::ApiKey,
+                allowed_provider: Some("openai".to_owned()),
+                allowed_origins: vec!["https://api.openai.com".to_owned()],
+                sealed,
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn stored_credential(&self, id: CredentialId) -> (SealedRecord, bool) {
+        let row = sqlx::query!(
+            r#"SELECT kek_id, wrapped_dek, ciphertext, shredded_at IS NOT NULL AS "shredded!"
+                 FROM credentials WHERE id = $1"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_one(&self.h.pool)
+        .await
+        .unwrap();
+        let sealed = SealedRecord {
+            kek_id: KekId(row.kek_id),
+            wrapped_dek: row.wrapped_dek,
+            ciphertext: row.ciphertext,
+        };
+        (sealed, row.shredded)
+    }
+
+    async fn assert_credential_readable(&self, id: CredentialId) {
+        let (sealed, shredded) = self.stored_credential(id).await;
+        assert!(!shredded);
+        assert_eq!(
+            Envelope::open(&self.ring(), &sealed, &credential_aad(id))
+                .unwrap()
+                .as_slice(),
+            SECRET
+        );
+    }
+
+    async fn assert_credential_shredded(&self, id: CredentialId) {
+        let (sealed, shredded) = self.stored_credential(id).await;
+        assert!(shredded);
+        assert!(sealed.wrapped_dek.is_empty());
+        assert!(sealed.ciphertext.is_empty());
+        assert!(Envelope::open(&self.ring(), &sealed, &credential_aad(id)).is_err());
+    }
+
+    async fn org_effect(&self, org: OrgId) -> Option<bool> {
+        sqlx::query_scalar!(
+            r#"SELECT completed_at IS NOT NULL AS "done!" FROM deferred_effects
+                WHERE kind = 'org_credential_shred' AND org_id = $1"#,
+            to_uuid(org.ulid())
+        )
+        .fetch_optional(&self.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn org_audit_rows(&self, org: OrgId) -> Vec<serde_json::Value> {
+        sqlx::query_scalar!(
+            "SELECT details FROM audit_log
+              WHERE action = 'organization.credential_shred' AND target_id = $1",
+            org.to_string()
+        )
+        .fetch_all(&self.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn delete_org(&self, org: OrgId) {
+        self.h.tenancy.delete_org(&self.h.root, org).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn organization_deletion_shreds_its_private_credentials_and_leaves_other_orgs_readable() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials").await;
+        let doomed = e.h.org(&format!("doomed-{}", Ulid::new())).await;
+        let kept = e.h.org(&format!("kept-{}", Ulid::new())).await;
+        let first = e.org_credential(doomed, "first").await;
+        let second = e.org_credential(doomed, "second").await;
+        let other = e.org_credential(kept, "other").await;
+        let job = job(&e.h.pools, 10);
+
+        assert_eq!(e.org_effect(doomed).await, None);
+        e.delete_org(doomed).await;
+        assert_eq!(e.org_effect(doomed).await, Some(false));
+        e.assert_credential_readable(first).await;
+
+        e.run(&job).await.unwrap();
+
+        assert_eq!(e.org_effect(doomed).await, Some(true));
+        e.assert_credential_shredded(first).await;
+        e.assert_credential_shredded(second).await;
+        assert_eq!(
+            e.org_audit_rows(doomed).await,
+            vec![serde_json::json!({ "credentials": 2 })]
+        );
+        assert_eq!(e.org_effect(kept).await, None);
+        e.assert_credential_readable(other).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn org_credentials_outlive_a_team_whose_shred_is_blocked_and_go_with_it() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_wait").await;
+        let (org, team) = e.team().await;
+        let credential = e.org_credential(org, "deployment").await;
+        let resource = e.resource(org, team, "deleting").await;
+        e.delete(team).await;
+        e.delete_org(org).await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        assert_eq!(e.effect(team).await, Some(false));
+        assert_eq!(e.org_effect(org).await, Some(false));
+        assert_eq!(
+            repo.shred_org_credentials(&e.lease(&job).await, org)
+                .await
+                .unwrap(),
+            ShredOutcome::Blocked(ShredBlock::TeamShredsPending(1))
+        );
+        e.assert_credential_readable(credential).await;
+        assert!(e.org_audit_rows(org).await.is_empty());
+
+        e.set_resource_state(&resource, "deleted").await;
+        e.run(&job).await.unwrap();
+
+        assert_eq!(e.effect(team).await, Some(true));
+        assert_eq!(e.org_effect(org).await, Some(true));
+        e.assert_credential_shredded(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn repeated_runs_shred_org_credentials_once() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_idempotent").await;
+        let org = e.h.org(&format!("org-{}", Ulid::new())).await;
+        let credential = e.org_credential(org, "c").await;
+        e.delete_org(org).await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        let version = sqlx::query_scalar!(
+            "SELECT version FROM credentials WHERE id = $1",
+            to_uuid(credential.ulid())
+        )
+        .fetch_one(&e.h.pool)
+        .await
+        .unwrap();
+        e.run(&job).await.unwrap();
+
+        assert_eq!(
+            repo.shred_org_credentials(&e.lease(&job).await, org)
+                .await
+                .unwrap(),
+            ShredOutcome::AlreadyDone
+        );
+        assert_eq!(e.org_audit_rows(org).await.len(), 1);
+        assert_eq!(
+            sqlx::query_scalar!(
+                "SELECT version FROM credentials WHERE id = $1",
+                to_uuid(credential.ulid())
+            )
+            .fetch_one(&e.h.pool)
+            .await
+            .unwrap(),
+            version
+        );
+        e.assert_credential_shredded(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_failed_org_completion_rolls_the_credential_shred_back() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_atomic").await;
+        let org = e.h.org(&format!("org-{}", Ulid::new())).await;
+        let credential = e.org_credential(org, "c").await;
+        e.delete_org(org).await;
+        let job = job(&e.h.pools, 10);
+        sqlx::query!(
+            "CREATE FUNCTION refuse_org_completion() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN
+                    IF NEW.kind = 'org_credential_shred' THEN
+                      RAISE EXCEPTION 'completion refused';
+                    END IF;
+                    RETURN NEW;
+                  END $$"
+        )
+        .execute(&e.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TRIGGER refuse_org_completion BEFORE UPDATE ON deferred_effects
+               FOR EACH ROW EXECUTE FUNCTION refuse_org_completion()"
+        )
+        .execute(&e.h.pool)
+        .await
+        .unwrap();
+
+        assert!(e.run(&job).await.is_err());
+        assert_eq!(e.org_effect(org).await, Some(false));
+        assert!(e.org_audit_rows(org).await.is_empty());
+        e.assert_credential_readable(credential).await;
+
+        sqlx::query!("DROP TRIGGER refuse_org_completion ON deferred_effects")
+            .execute(&e.h.pool)
+            .await
+            .unwrap();
+        e.run(&job).await.unwrap();
+        assert_eq!(e.org_effect(org).await, Some(true));
+        e.assert_credential_shredded(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_locked_or_live_org_keeps_its_credentials() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_blocked").await;
+        let busy = e.h.org(&format!("busy-{}", Ulid::new())).await;
+        let live = e.h.org(&format!("live-{}", Ulid::new())).await;
+        let busy_credential = e.org_credential(busy, "c").await;
+        let live_credential = e.org_credential(live, "c").await;
+        e.delete_org(busy).await;
+        sqlx::query!(
+            "INSERT INTO deferred_effects (kind, org_id) VALUES ('org_credential_shred', $1)",
+            to_uuid(live.ulid())
+        )
+        .execute(&e.h.pool)
+        .await
+        .unwrap();
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+        let lease = e.lease(&job).await;
+
+        let writer_pool = e.h.db.pool().await.unwrap();
+        let mut writer = writer_pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM organizations WHERE id = $1 FOR KEY SHARE",
+            to_uuid(busy.ulid())
+        )
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.shred_org_credentials(&lease, busy).await.unwrap(),
+            ShredOutcome::Blocked(ShredBlock::Busy)
+        );
+        e.assert_credential_readable(busy_credential).await;
+        writer.rollback().await.unwrap();
+
+        assert_eq!(
+            repo.shred_org_credentials(&lease, live).await.unwrap(),
+            ShredOutcome::Blocked(ShredBlock::OrgLive)
+        );
+
+        e.run(&job).await.unwrap();
+        e.assert_credential_shredded(busy_credential).await;
+        assert_eq!(e.org_effect(live).await, Some(false));
+        e.assert_credential_readable(live_credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_deposed_leader_shreds_no_org_credential() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_fenced").await;
+        let org = e.h.org(&format!("org-{}", Ulid::new())).await;
+        let credential = e.org_credential(org, "c").await;
+        e.delete_org(org).await;
+        let job = job(&e.h.pools, 10);
+        let stale = e.lock.try_acquire(Job::name(&job)).await.unwrap().unwrap();
+        e.lock.release(&stale).await.unwrap();
+        let _current = e.lock.try_acquire(Job::name(&job)).await.unwrap().unwrap();
+
+        assert!(matches!(
+            PgDekShredRepo::new(&e.h.pools)
+                .shred_org_credentials(&stale, org)
+                .await,
+            Err(DekRepoError::Fenced(_))
+        ));
+        assert_eq!(e.org_effect(org).await, Some(false));
+        e.assert_credential_readable(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_shredded_credential_is_left_out_of_the_kek_rewrap() {
+    bounded(async {
+        let e = env("dek_shred_org_credentials_rewrap").await;
+        let doomed = e.h.org(&format!("doomed-{}", Ulid::new())).await;
+        let kept = e.h.org(&format!("kept-{}", Ulid::new())).await;
+        let shredded = e.org_credential(doomed, "c").await;
+        let live = e.org_credential(kept, "c").await;
+        e.delete_org(doomed).await;
+        let job = job(&e.h.pools, 10);
+        e.run(&job).await.unwrap();
+
+        let lease = e.lease(&job).await;
+        let rows = PgWrappedDekRepo::new(&e.h.pools)
+            .next_batch(&lease, &KekId("k2".to_owned()), 1000)
+            .await
+            .unwrap();
+        let credentials: Vec<DekRowId> = rows
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| matches!(id, DekRowId::Credential(_)))
+            .collect();
+        assert!(credentials.contains(&DekRowId::Credential(live)));
+        assert!(!credentials.contains(&DekRowId::Credential(shredded)));
+        e.close().await;
+    })
+    .await;
+}
+
+impl Env {
+    /// A deployment private to `org`, in a model group of `org`.
+    async fn private_deployment(&self, org: OrgId) -> sqlx::types::Uuid {
+        let group = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            group,
+            to_uuid(org.ulid()),
+            format!("group-{group}")
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        let deployment = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model)
+             VALUES ($1, $2, $3, 'openai', '{}'::jsonb, 'gpt-test')",
+            deployment,
+            group,
+            to_uuid(org.ulid())
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        deployment
+    }
+
+    async fn bind(&self, resource: &str, deployment: sqlx::types::Uuid, state: &str) {
+        sqlx::query!(
+            "INSERT INTO managed_resource_bindings
+               (resource_id, deployment_id, provider_resource_id_enc, state)
+             VALUES ($1, $2, '\\x01', $3)",
+            resource,
+            deployment,
+            state
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+    }
+
+    /// An organization whose deleted team left a `deleting` file bound in `binding` state on a
+    /// deployment private to the organization.
+    async fn bound_org(&self, binding: &str) -> (OrgId, String) {
+        let (org, team) = self.team().await;
+        let resource = self.resource(org, team, "deleting").await;
+        self.delete(team).await;
+        let deployment = self.private_deployment(org).await;
+        self.bind(&resource, deployment, binding).await;
+        (org, resource)
+    }
+
+    async fn org_live(&self, org: OrgId) -> bool {
+        sqlx::query_scalar!(
+            r#"SELECT deleted_at IS NULL AS "live!" FROM organizations WHERE id = $1"#,
+            to_uuid(org.ulid())
+        )
+        .fetch_one(&self.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn org_delete_audits(&self, org: OrgId) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log
+                WHERE action = 'organization.delete' AND target_id = $1"#,
+            org.to_string()
+        )
+        .fetch_one(&self.h.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn org_deletion_is_refused_while_a_private_deployment_holds_a_live_binding() {
+    bounded(async {
+        let e = env("org_delete_bound_deployments").await;
+        for state in ["creating", "active", "deleting"] {
+            let (org, resource) = e.bound_org(state).await;
+            assert_eq!(
+                e.h.tenancy.delete_org(&e.h.root, org).await,
+                Err(TenancyError::ResourceBindings {
+                    count: 1,
+                    kinds: vec!["file".to_owned()],
+                }),
+                "{state}"
+            );
+            assert!(e.org_live(org).await, "{state}: nothing was written");
+            assert_eq!(e.org_delete_audits(org).await, 0, "{state}");
+            assert_eq!(e.org_effect(org).await, None, "{state}");
+
+            e.set_resource_state(&resource, "deleted").await;
+            e.delete_org(org).await;
+            assert!(!e.org_live(org).await, "{state}: allowed once the resource is deleted");
+            assert_eq!(e.org_delete_audits(org).await, 1, "{state}");
+        }
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletion() {
+    bounded(async {
+        let e = env("org_delete_bound_other").await;
+        let (blocked, _) = e.bound_org("active").await;
+        for state in ["deleted", "failed"] {
+            let (org, _) = e.bound_org(state).await;
+            e.delete_org(org).await;
+            assert!(!e.org_live(org).await, "{state}");
+        }
+        let (org, team) = e.team().await;
+        let resource = e.resource(org, team, "deleting").await;
+        e.delete(team).await;
+        let foreign = e.private_deployment(blocked).await;
+        e.bind(&resource, foreign, "active").await;
+        e.delete_org(org).await;
+        assert!(!e.org_live(org).await, "a copy on another org's deployment is not this org's");
+        assert!(matches!(
+            e.h.tenancy.delete_org(&e.h.root, blocked).await,
+            Err(TenancyError::ResourceBindings { count: 2, .. })
+        ));
+        assert!(e.org_live(blocked).await);
+        e.close().await;
+    })
+    .await;
+}
+
+impl Env {
+    /// A `pending` lost provider copy of `resource` (owned by `team`) on `deployment`, reached with
+    /// the credentials of `credential_owner`.
+    async fn lost_copy(
+        &self,
+        resource: &str,
+        team: TeamId,
+        credential_owner: Option<OrgId>,
+        deployment: sqlx::types::Uuid,
+    ) -> sqlx::types::Uuid {
+        let id = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO lost_provider_copies
+               (id, resource_id, kind, team_id, owner_org, deployment_id, provider,
+                provider_object_enc, next_attempt_at)
+             VALUES ($1, $2, 'file', $3, $4, $5, 'openai', '\\x01', now())",
+            id,
+            resource,
+            to_uuid(team.ulid()),
+            credential_owner.map(|org| to_uuid(org.ulid())),
+            deployment
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn end_lost_copy(&self, id: sqlx::types::Uuid) {
+        sqlx::query!(
+            "UPDATE lost_provider_copies SET state = 'deleted' WHERE id = $1",
+            id
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_holds_the_team_key_shred_until_it_ends() {
+    bounded(async {
+        let e = env("dek_shred_lost_copy_team").await;
+        let (org, team, sealed) = e.sealed_team().await;
+        let resource = e.resource(org, team, "deleted").await;
+        let deployment = e.private_deployment(org).await;
+        let lost = e.lost_copy(&resource, team, Some(org), deployment).await;
+        e.delete(team).await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        assert_eq!(e.dek_rows(team).await, 1);
+        assert_eq!(
+            repo.shred(&e.lease(&job).await, team).await.unwrap(),
+            ShredOutcome::Blocked(ShredBlock::LostCopiesPending(1))
+        );
+        assert_eq!(
+            e.sealer()
+                .await
+                .open(team, AAD, &sealed)
+                .await
+                .unwrap()
+                .as_slice(),
+            PLAIN,
+            "the lost copy's provider id stays readable for its retry"
+        );
+
+        e.end_lost_copy(lost).await;
+        e.run(&job).await.unwrap();
+        assert_eq!(e.dek_rows(team).await, 0);
+        assert_eq!(e.effect(team).await, Some(true));
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_on_the_org_credentials_holds_the_org_credential_shred() {
+    bounded(async {
+        let e = env("dek_shred_lost_copy_org").await;
+        let doomed = e.h.org(&format!("doomed-{}", Ulid::new())).await;
+        let credential = e.org_credential(doomed, "c").await;
+        let deployment = e.private_deployment(doomed).await;
+        e.delete_org(doomed).await;
+        // A copy made with the deleted organization's credentials by a team of another
+        // organization: its team's own shred does not hold the organization's.
+        let (other_org, other_team) = e.team().await;
+        let resource = e.resource(other_org, other_team, "deleted").await;
+        let lost = e
+            .lost_copy(&resource, other_team, Some(doomed), deployment)
+            .await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        assert_eq!(e.org_effect(doomed).await, Some(false));
+        assert_eq!(
+            repo.shred_org_credentials(&e.lease(&job).await, doomed)
+                .await
+                .unwrap(),
+            ShredOutcome::Blocked(ShredBlock::LostCopiesPending(1))
+        );
+        e.assert_credential_readable(credential).await;
+
+        e.end_lost_copy(lost).await;
+        e.run(&job).await.unwrap();
+        assert_eq!(e.org_effect(doomed).await, Some(true));
+        e.assert_credential_shredded(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_on_a_private_deployment_refuses_the_org_deletion() {
+    bounded(async {
+        let e = env("org_delete_lost_copy").await;
+        let (org, team) = e.team().await;
+        let resource = e.resource(org, team, "deleted").await;
+        e.delete(team).await;
+        let deployment = e.private_deployment(org).await;
+        let lost = e.lost_copy(&resource, team, Some(org), deployment).await;
+
+        assert_eq!(
+            e.h.tenancy.delete_org(&e.h.root, org).await,
+            Err(TenancyError::ResourceBindings {
+                count: 1,
+                kinds: vec!["file".to_owned()],
+            })
+        );
+        assert!(e.org_live(org).await);
+        e.end_lost_copy(lost).await;
+        e.delete_org(org).await;
+        assert!(!e.org_live(org).await);
         e.close().await;
     })
     .await;

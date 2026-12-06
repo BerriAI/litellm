@@ -4,9 +4,12 @@
 //! `attackDetected` is a failure, never an allow.
 //!
 //! Billing is by text record. The unit size (1000 characters) and the free and paid tiers are
-//! from the design, not from the API reference, and are unverified. The price is not here: it
-//! comes from the catalog or an instance's price override.
+//! from the design, not from the API reference, and are unverified. Both tiers declare and report
+//! the record. The free tier states its price, an explicit 0.0 (ruling 14), so it is never priced
+//! by a missing catalog row. The paid tier's price comes from the catalog. An instance's price
+//! override replaces either.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use futures_util::future::BoxFuture;
@@ -14,6 +17,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::money::UnitPrice;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_ports::guardrail::{
@@ -121,19 +125,20 @@ impl GuardrailDriver for AzurePromptShieldDriver {
     fn metering(&self, cfg: &ResolvedGuardrail) -> Option<Metering> {
         let s = settings(cfg).ok()?;
         let per_unit = NonZeroU64::new(CHARS_PER_RECORD)?;
+        let unit = GuardrailUnitName::new(RECORD_UNIT);
         Some(Metering {
             provider: CATALOG_PROVIDER.to_owned(),
             model: CATALOG_MODEL.to_owned(),
-            units: match s.tier {
-                CostTier::Free => Vec::new(),
-                CostTier::Paid => vec![UnitRule {
-                    unit: GuardrailUnitName::new(RECORD_UNIT),
-                    basis: UnitBasis::Chars { per_unit },
-                }],
-            },
+            units: vec![UnitRule {
+                unit: unit.clone(),
+                basis: UnitBasis::Chars { per_unit },
+            }],
             in_spend: false,
             free_on_failure: false,
-            unit_prices: Default::default(),
+            unit_prices: match s.tier {
+                CostTier::Free => BTreeMap::from([(unit, UnitPrice::ZERO)]),
+                CostTier::Paid => BTreeMap::new(),
+            },
         })
     }
 
@@ -154,12 +159,10 @@ impl GuardrailDriver for AzurePromptShieldDriver {
             for piece in pieces {
                 let body = json!({ "userPrompt": piece.body, "documents": [] });
                 let answer = post(cx.cfg, cx.egress, &s.base, "text:shieldPrompt", &body).await?;
-                if s.tier == CostTier::Paid {
-                    cx.units.report(
-                        GuardrailUnitName::new(RECORD_UNIT),
-                        records(piece.body.chars().count()),
-                    );
-                }
+                cx.units.report(
+                    GuardrailUnitName::new(RECORD_UNIT),
+                    records(piece.body.chars().count()),
+                );
                 match attack_detected(&answer) {
                     Some(true) => return Ok(blocked(self.name(), CATEGORY)),
                     Some(false) => {}

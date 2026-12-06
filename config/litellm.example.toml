@@ -117,6 +117,30 @@ analytics_statement_timeout = "30s"
 # On shutdown, longest wait per pool for checked-out connections to come back.
 close_timeout = "30s"
 
+[postgres.watchdog]
+# DB health watchdog: every `interval` each pool is probed under `probe_timeout`. A probe that
+# times out or fails with a connection error rebuilds that pool (at most once per `cooldown`);
+# a primary pool whose sessions are read only (failover) is rebuilt with a doubling backoff
+# capped at 10 minutes. Every rebuild is an ERROR line and an ops alert. Connections in use are
+# never dropped: each is replaced when it is next acquired.
+enabled = true
+interval = "30s"
+probe_timeout = "5s"
+cooldown = "15s"
+
+# RDS IAM token authentication of every PostgreSQL connection (pools, LISTEN and job lock
+# sessions). Optional. When set, no connection URL may carry a password and each must ask for TLS
+# (sslmode=require, verify-ca or verify-full). The identity is the host's AWS identity (default
+# chain), optionally with `role_arn` assumed on top. Tokens are replaced `refresh_before` their
+# 15 minute expiry; new connections use the current token and open ones are kept. A token that
+# cannot be issued refuses the connection; nothing falls back to a password.
+# [postgres.rds_iam]
+# region = "us-east-1"
+# role_arn = "arn:aws:iam::123456789012:role/litellm-db"
+# external_id = "..."
+# refresh_before = "3m"
+# retry_interval = "30s"
+
 [redis]
 # "single" (one `url`) or "cluster" (seed node `urls`). URLs may carry a password: use a
 # secret reference for them. Redis being unreachable does not block startup or readiness, but
@@ -256,7 +280,8 @@ break_glass = false
 
 [billing]
 # Lease of a dispatched billing operation; renewed every lease_ttl / 5 by its gateway. It must
-# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`) and
+# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`), must
+# not exceed retention.reconciliation_sla (`lease_ttl_above_reconciliation_sla`) and
 # should far exceed the time from admission to dispatch: until dispatch nothing renews it, and an
 # expired reservation is cancelled by recovery (the request then fails closed).
 lease_ttl = "600s"
@@ -288,8 +313,8 @@ refresh = "10s"
 [billing.retention]
 # spend_events detail retention, in whole months (1 to 1200).
 spend_events = "13 months"
-# Reconciliation SLA; final operations are archived 2 × lease_ttl + reconciliation_sla after
-# they end (the tombstone fence).
+# Reconciliation SLA, at most 1200 months; final operations are archived
+# 2 × lease_ttl + reconciliation_sla after they end (the tombstone fence).
 reconciliation_sla = "30d"
 # Optional size cap of spend_events: the oldest months are dropped while it is exceeded, never
 # the current month, a month with open operations, or the previous month within month_margin of
@@ -363,6 +388,13 @@ estimate_margin_permille = 100
 l1_capacity_bytes = 268435456
 # A cache lookup that takes longer is a miss.
 lookup_timeout = "200ms"
+# Buffered writes of the Redis L2 (absent: every entry is written at once). The buffer is written by
+# pipeline when it holds flush_size entries, every flush_interval, and at shutdown. Every instance
+# must carry the same section. flush_size 1 to 10000, flush_interval at most 60s; out of range is
+# refused. Not valid with [cache.object].
+# [cache.redis_batch]
+# flush_size = 100
+# flush_interval = "1s"
 
 [retention]
 # Days request logs are kept for an organization that sets no retention. 0 keeps nothing.
@@ -667,6 +699,10 @@ notify_recovery = false
 # endpoint = "https://api.openai.com/v1/organization/costs"
 
 [guardrails]
+# The most characters one output token of a response is assumed to carry when a priced guardrail
+# check of the response is bounded from the output token cap (1 to 4096; default 64). A value
+# outside the range is refused at startup, never clamped.
+# output_chars_per_token = 64
 # The bound on one vendor call of a guardrail that sets no timeout of its own.
 default_timeout = "10s"
 # The retrieve tool of a compressing guardrail (headroom or compresr with `enable_retrieval`):

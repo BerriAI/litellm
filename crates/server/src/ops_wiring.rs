@@ -321,8 +321,14 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
     let cache_routes = cache::router(
         identity.admin_auth(),
         Arc::new(CacheAdminService::new(
-            LayeredCacheAdmin::new(RedisCacheAdmin::new(redis, keys), cache_layers)
-                .with_key_delete(cache_l2),
+            LayeredCacheAdmin::new(
+                match cfg.cache.write_batch() {
+                    Some(batch) => RedisCacheAdmin::new(redis, keys).with_write_fence(batch),
+                    None => RedisCacheAdmin::new(redis, keys),
+                },
+                cache_layers,
+            )
+            .with_key_delete(cache_l2),
             PgIdempotencyRepo::new(pools),
             PgAuditSink::new(pools),
             UlidGen,

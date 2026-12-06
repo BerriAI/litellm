@@ -103,6 +103,7 @@ fn action_of(subject_or_action: &str, action: &str) -> Action {
         ("erase_request_logs", _) => Action::EraseRequestLogs,
         ("run_health_check", _) => Action::RunHealthCheck,
         ("update_org_profile", _) => Action::UpdateOrgProfile,
+        ("review_guardrail", _) => Action::ReviewGuardrail,
         (resource, "read") => Action::Read(resource_named(resource)),
         (resource, "write") => Action::Write(resource_named(resource)),
         (resource, "test") => Action::Test(resource_named(resource)),

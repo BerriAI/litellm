@@ -105,7 +105,7 @@ fn a_spec_that_asks_to_be_attested_is_served_unattested_until_the_attestation_is
     std::fs::write(d.join("a.toml"), spec("acme_ai", &[], "attested")).unwrap();
     let specs = load(&d);
     assert_eq!(trust_of(&specs, "acme_ai"), Trust::Unverified);
-    assert!(specs.attested("acme_ai").is_none());
+    assert!(specs.loaded().attested("acme_ai").is_none());
 
     let hash = specs.loaded().get("acme_ai").unwrap().hash();
     let attested = BTreeSet::from([("acme_ai".to_owned(), hash)]);
@@ -113,7 +113,7 @@ fn a_spec_that_asks_to_be_attested_is_served_unattested_until_the_attestation_is
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
     assert_eq!(trust_of(&specs, "acme_ai"), Trust::Attested);
     assert_eq!(
-        specs.attested("acme_ai"),
+        specs.loaded().attested("acme_ai"),
         Some(("acme_ai".to_owned(), hash))
     );
 
@@ -124,7 +124,7 @@ fn a_spec_that_asks_to_be_attested_is_served_unattested_until_the_attestation_is
         Trust::Unverified,
         "a flagged attestation stops counting"
     );
-    assert!(specs.attested("acme_ai").is_none());
+    assert!(specs.loaded().attested("acme_ai").is_none());
 
     let other = BTreeSet::from([("acme_ai".to_owned(), [0u8; 32])]);
     specs.refresh(&other);
@@ -199,4 +199,70 @@ fn an_edited_file_that_no_longer_validates_keeps_its_last_good_version_served() 
     assert_eq!(report.kept_last_good, ["acme_ai"]);
     assert!(specs.serves("acme_ai"));
     assert!(specs.loaded().get("acme_ai").is_some());
+}
+
+fn hash_of(specs: &AppendedSpecs, id: &str) -> [u8; 32] {
+    specs.loaded().get(id).unwrap().hash()
+}
+
+#[test]
+fn a_breach_is_charged_to_the_attestation_of_the_spec_the_running_adapter_was_built_from() {
+    let d = dir("appended_specs_running_attestation");
+    std::fs::write(d.join("a.toml"), spec("acme_ai", &["acme"], "attested")).unwrap();
+    let specs = load(&d);
+    let built_hash = hash_of(&specs, "acme_ai");
+    specs.refresh(&BTreeSet::from([("acme_ai".to_owned(), built_hash)]));
+    assert!(
+        specs.attested("acme_ai").is_none(),
+        "no adapter runs before the registry is built"
+    );
+    specs.built(&Arc::new(ProviderRegistry::default()));
+    let running = Some(("acme_ai".to_owned(), built_hash));
+    assert_eq!(specs.attested("acme_ai"), running);
+    assert_eq!(
+        specs.attested("acme"),
+        running,
+        "an alias names the same spec"
+    );
+
+    // The file changes and its new hash is attested too: the adapter still runs the old spec,
+    // so a breach is charged to the old attestation, not to one of a spec that never ran.
+    let edited = spec("acme_ai", &["acme"], "attested").replace("api.acme.test", "api2.acme.test");
+    std::fs::write(d.join("a.toml"), edited).unwrap();
+    specs.refresh(&none());
+    let edited_hash = hash_of(&specs, "acme_ai");
+    assert_ne!(edited_hash, built_hash);
+    specs.refresh(&BTreeSet::from([
+        ("acme_ai".to_owned(), built_hash),
+        ("acme_ai".to_owned(), edited_hash),
+    ]));
+    assert_eq!(trust_of(&specs, "acme_ai"), Trust::Attested);
+    assert_eq!(specs.attested("acme_ai"), running);
+
+    // The edited file without any attestation leaves the running adapter's answer unchanged.
+    specs.refresh(&none());
+    assert_eq!(trust_of(&specs, "acme_ai"), Trust::Unverified);
+    assert_eq!(specs.attested("acme_ai"), running);
+    assert!(specs.serves("acme_ai"));
+}
+
+#[test]
+fn a_spec_added_after_the_adapters_were_built_has_no_attestation_to_charge() {
+    let d = dir("appended_specs_added_after_build");
+    std::fs::write(d.join("a.toml"), spec("acme_ai", &[], "unverified")).unwrap();
+    let specs = load(&d);
+    specs.built(&Arc::new(ProviderRegistry::default()));
+    std::fs::write(d.join("b.toml"), spec("beta_ai", &[], "attested")).unwrap();
+    specs.refresh(&none());
+    let added = hash_of(&specs, "beta_ai");
+    specs.refresh(&BTreeSet::from([("beta_ai".to_owned(), added)]));
+    assert_eq!(trust_of(&specs, "beta_ai"), Trust::Attested);
+    assert!(
+        specs.attested("beta_ai").is_none(),
+        "no adapter runs the added spec before the next start"
+    );
+    assert!(
+        specs.attested("acme_ai").is_none(),
+        "an unverified spec has no attestation"
+    );
 }

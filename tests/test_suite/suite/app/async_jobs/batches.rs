@@ -38,7 +38,7 @@ use litellm_test_suite::stubs::StubBound;
 use litellm_test_suite::tenant::GroupPolicy;
 use ulid::Ulid;
 
-use super::{Recorder, World, completed_usage, money, world_limited};
+use super::{Recorder, World, completed_usage, money, world_limited, world_with_policy};
 use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::bounded;
 
@@ -201,7 +201,11 @@ fn hard(limit: &str) -> Budget {
 }
 
 async fn batches_world(case: &str, budget: Budget, rate: Option<RateLimits>) -> Batches {
-    let w = world_limited(case, budget, rate).await;
+    batches_on(world_limited(case, budget, rate).await)
+}
+
+/// The batches service over the world `w`.
+fn batches_on(w: World) -> Batches {
     let stub = StubBatches::new();
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let endpoint = Arc::new(BatchesEndpoint::new(
@@ -379,6 +383,56 @@ async fn create_without_bounds_is_refused_under_hard_budget_and_conservative_und
         soft_world.w.close().await;
     })
     .await;
+}
+
+/// User ruling 2026-12-06: a batch whose stored bounds carry image units, which the batch channel
+/// does not price, is refused at admission under every scope (no budget, a soft budget, a hard
+/// budget), even when another refusal of the batch would only be refused under a hard budget.
+#[tokio::test]
+async fn a_batch_with_unpriced_image_units_is_refused_under_no_soft_or_hard_budget() {
+    let soft = Budget {
+        hard_limit: None,
+        soft_limit: Some(money("100")),
+        period: BudgetPeriod::Month,
+    };
+    for (name, key_policy) in [
+        ("batch_images_none", None),
+        (
+            "batch_images_soft",
+            Some(crate::app::admission::e2e::policy(Some(soft), None)),
+        ),
+        (
+            "batch_images_hard",
+            Some(crate::app::admission::e2e::policy(Some(hard("100")), None)),
+        ),
+    ] {
+        bounded(async move {
+            let b = batches_on(world_with_policy(name, key_policy).await);
+            let owner = b.w.owner().await;
+            let file = b
+                .file(
+                    &owner,
+                    "batch",
+                    vec![GroupBound {
+                        image_units: 3,
+                        ..bound(b.w.group, 10_000, 5_000)
+                    }],
+                )
+                .await;
+            let error = b.create(&owner, &file).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    AppError::Admission(AdmissionFailure::Unboundable(refusal))
+                        if refusal.reason == "price_missing" && refusal.unit == "image_units"
+                ),
+                "{name}: {error:?}"
+            );
+            assert!(locked(&b.stub.submitted_files).is_empty(), "{name}");
+            b.w.close().await;
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

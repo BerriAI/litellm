@@ -6,15 +6,18 @@
 //! transaction pooling mode rejects; connect to PostgreSQL (or a session-mode pooler) directly.
 
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio_util::sync::CancellationToken;
 
 use litellm_ports::alerting::DbFailureClass;
 
 use crate::error::PoolError;
+use crate::pool_auth::{PgCredential, Refreshed, refresh_tokens};
 
 /// Maximum connections per pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,82 @@ pub struct PoolsConfig {
     pub close_timeout: Duration,
 }
 
+/// One of the isolated pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolName {
+    Auth,
+    Admission,
+    Admin,
+    Jobs,
+    Analytics,
+    Logging,
+}
+
+impl PoolName {
+    pub const ALL: [PoolName; 6] = [
+        PoolName::Auth,
+        PoolName::Admission,
+        PoolName::Admin,
+        PoolName::Jobs,
+        PoolName::Analytics,
+        PoolName::Logging,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PoolName::Auth => "auth",
+            PoolName::Admission => "admission",
+            PoolName::Admin => "admin",
+            PoolName::Jobs => "jobs",
+            PoolName::Analytics => "analytics",
+            PoolName::Logging => "logging",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PoolName::Auth => 0,
+            PoolName::Admission => 1,
+            PoolName::Admin => 2,
+            PoolName::Jobs => 3,
+            PoolName::Analytics => 4,
+            PoolName::Logging => 5,
+        }
+    }
+}
+
+/// The instant before which a pool's connections are retired: a connection opened earlier is
+/// closed when it is next acquired, and the pool opens a new one in its place.
+#[derive(Debug, Default)]
+struct RetireMark(Mutex<Option<Instant>>);
+
+impl RetireMark {
+    fn set(&self, at: Instant) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+    }
+
+    /// Whether a connection of age `age` was opened at or after the mark.
+    fn keeps(&self, age: Duration) -> bool {
+        match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            None => true,
+            Some(mark) => Instant::now()
+                .checked_sub(age)
+                .is_some_and(|opened| opened >= mark),
+        }
+    }
+}
+
+/// Cancels its token when dropped: the refresh task of a pool set ends with the last handle to
+/// it, so a set that is never closed (a one-shot command) leaves no task behind.
+#[derive(Debug)]
+struct StopOnDrop(CancellationToken);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// The isolated pools: auth, admission, admin, jobs, analytics and logging.
 #[derive(Debug, Clone)]
 pub struct PgPools {
@@ -68,11 +147,30 @@ pub struct PgPools {
     jobs: PgPool,
     analytics: PgPool,
     logging: PgPool,
+    /// Analytics reads go to the read replica, whose sessions are read only by design.
+    analytics_on_replica: bool,
+    credential: PgCredential,
+    /// One mark per pool, in [`PoolName::ALL`] order.
+    retired: Arc<[RetireMark; 6]>,
+    /// Stops the token refresh of RDS IAM authentication at `close` or when the last clone of
+    /// these pools is dropped ([协调方按推荐裁定 2026-12-06：ruling 105]).
+    stop: Arc<StopOnDrop>,
 }
 
 impl PgPools {
-    /// Opens every pool with one eager connection so an unreachable database fails here.
+    /// Opens every pool with one eager connection so an unreachable database fails here; the
+    /// connections authenticate with what the URL carries.
     pub async fn connect(cfg: &PoolsConfig) -> Result<PgPools, PoolError> {
+        PgPools::connect_with(cfg, PgCredential::Url).await
+    }
+
+    /// As [`PgPools::connect`], every connection authenticating with `credential`. With RDS IAM
+    /// tokens a refresh task keeps every pool on a current token until [`PgPools::close`]; a token
+    /// that cannot be issued fails here with [`PoolError::IamToken`].
+    pub async fn connect_with(
+        cfg: &PoolsConfig,
+        credential: PgCredential,
+    ) -> Result<PgPools, PoolError> {
         if cfg.close_timeout.is_zero() {
             return Err(PoolError::Config("close_timeout must not be zero"));
         }
@@ -100,16 +198,86 @@ impl PgPools {
             "statement_timeout",
             cfg.admission_statement_timeout.as_millis().to_string(),
         )]);
-        let open = |opts: &PgConnectOptions, size: u32| open_pool(opts.clone(), size, cfg);
-        Ok(PgPools {
+        let retired: Arc<[RetireMark; 6]> = Arc::default();
+        let mut opened = Vec::with_capacity(PoolName::ALL.len());
+        let mut first_expiry: Option<SystemTime> = None;
+        for name in PoolName::ALL {
+            let (base, size) = match name {
+                PoolName::Auth => (&primary, cfg.sizes.auth),
+                PoolName::Admission => (&admission_opts, cfg.sizes.admission),
+                PoolName::Admin => (&primary, cfg.sizes.admin),
+                PoolName::Jobs => (&primary, cfg.sizes.jobs),
+                PoolName::Analytics => (&analytics_opts, cfg.sizes.analytics),
+                PoolName::Logging => (&primary, cfg.sizes.logging),
+            };
+            let (options, expires_at) = credential.issue(base.clone()).await?;
+            if let Some(at) = expires_at {
+                first_expiry = Some(first_expiry.map_or(at, |first| first.min(at)));
+            }
+            let pool = open_pool(options, size, cfg, Arc::clone(&retired), name).await?;
+            opened.push(Refreshed {
+                name: name.as_str(),
+                pool,
+                base: base.clone(),
+            });
+        }
+        let pool = |name: PoolName| opened[name.index()].pool.clone();
+        let pools = PgPools {
             close_timeout: cfg.close_timeout,
-            auth: open(&primary, cfg.sizes.auth).await?,
-            admission: open(&admission_opts, cfg.sizes.admission).await?,
-            admin: open(&primary, cfg.sizes.admin).await?,
-            jobs: open(&primary, cfg.sizes.jobs).await?,
-            analytics: open(&analytics_opts, cfg.sizes.analytics).await?,
-            logging: open(&primary, cfg.sizes.logging).await?,
-        })
+            auth: pool(PoolName::Auth),
+            admission: pool(PoolName::Admission),
+            admin: pool(PoolName::Admin),
+            jobs: pool(PoolName::Jobs),
+            analytics: pool(PoolName::Analytics),
+            logging: pool(PoolName::Logging),
+            analytics_on_replica: cfg.read_replica_url.is_some(),
+            credential: credential.clone(),
+            retired,
+            stop: Arc::new(StopOnDrop(CancellationToken::new())),
+        };
+        if let (PgCredential::RdsIam(iam), Some(first_expiry)) = (&credential, first_expiry) {
+            tokio::spawn(refresh_tokens(
+                Arc::clone(iam),
+                opened,
+                first_expiry,
+                pools.stop.0.clone(),
+            ));
+        }
+        Ok(pools)
+    }
+
+    /// How the connections of these pools authenticate; a session opened beside them (the
+    /// `LISTEN` and job lock sessions) takes its credential from here.
+    pub fn credential(&self) -> &PgCredential {
+        &self.credential
+    }
+
+    /// The pool `name`.
+    pub fn pool(&self, name: PoolName) -> &PgPool {
+        match name {
+            PoolName::Auth => &self.auth,
+            PoolName::Admission => &self.admission,
+            PoolName::Admin => &self.admin,
+            PoolName::Jobs => &self.jobs,
+            PoolName::Analytics => &self.analytics,
+            PoolName::Logging => &self.logging,
+        }
+    }
+
+    /// Whether the sessions of pool `name` are on the primary, where they must accept writes.
+    pub fn on_primary(&self, name: PoolName) -> bool {
+        !(name == PoolName::Analytics && self.analytics_on_replica)
+    }
+
+    /// Rebuilds pool `name` without dropping a connection in use: every connection open now is
+    /// closed the next time it is acquired, and the pool opens new ones in their place.
+    pub fn rebuild(&self, name: PoolName) {
+        self.retired[name.index()].set(Instant::now());
+        tracing::warn!(
+            event = "db_pool_rebuilt",
+            pool = name.as_str(),
+            "connections open now are replaced as they are next acquired"
+        );
     }
 
     pub fn auth(&self) -> &PgPool {
@@ -141,6 +309,7 @@ impl PgPools {
     /// to come back (graceful drain, §5.3). A pool that does not drain is logged at WARN and
     /// reported as `PoolError::CloseTimeout`; the other pools are still closed.
     pub async fn close(&self) -> Result<(), PoolError> {
+        self.stop.0.cancel();
         let t = self.close_timeout;
         let results = tokio::join!(
             close_pool("auth", &self.auth, t),
@@ -195,15 +364,42 @@ fn base_options(url: &SecretValue, application_name: &str) -> Result<PgConnectOp
         .options([("synchronous_commit", "on")]))
 }
 
+/// Checks a connection URL for RDS IAM authentication without connecting: it carries no password
+/// (the token is the password, and a URL password would only ever be a silent fallback) and it
+/// requires TLS (`sslmode` `require`, `verify-ca` or `verify-full`), so a token never travels in
+/// clear. The URL itself is never part of the error.
+pub fn check_iam_url(url: &SecretValue) -> Result<(), PoolError> {
+    let options = connect_options(url)?;
+    let parsed = url::Url::parse(url.expose()).map_err(|_| PoolError::InvalidUrl)?;
+    let query_password = parsed.query_pairs().any(|(name, _)| name == "password");
+    if parsed.password().is_some() || query_password {
+        return Err(PoolError::Config(
+            "a connection url carries a password while rds iam authentication is configured",
+        ));
+    }
+    match options.get_ssl_mode() {
+        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => Ok(()),
+        PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer => Err(PoolError::Config(
+            "rds iam authentication needs sslmode require, verify-ca or verify-full",
+        )),
+    }
+}
+
 async fn open_pool(
     opts: PgConnectOptions,
     max_connections: u32,
     cfg: &PoolsConfig,
+    retired: Arc<[RetireMark; 6]>,
+    name: PoolName,
 ) -> Result<PgPool, PoolError> {
     PgPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(1)
         .acquire_timeout(cfg.acquire_timeout)
+        .before_acquire(move |_, meta| {
+            let keep = retired[name.index()].keeps(meta.age);
+            Box::pin(async move { Ok(keep) })
+        })
         .connect_with(opts)
         .await
         .map_err(PoolError::Connect)

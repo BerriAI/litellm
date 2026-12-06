@@ -29,7 +29,7 @@ use litellm_domain::state::license::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const TABLE_C_IDS: [&str; 42] = [
+const TABLE_C_IDS: [&str; 43] = [
     "saml_sso",
     "org_idp",
     "scim",
@@ -63,6 +63,7 @@ const TABLE_C_IDS: [&str; 42] = [
     "alert.pagerduty",
     "alert.email_sendgrid",
     "alert.email_resend",
+    "email_events",
     "request_callback_override",
     "priority_reservation",
     "email_branding",
@@ -107,7 +108,7 @@ const DENY: [&str; 8] = [
     "worker_registry",
 ];
 
-const SKIP: [&str; 15] = [
+const SKIP: [&str; 16] = [
     "custom_public_routes",
     "guardrail_opt_out",
     "guardrail_dynamic_params",
@@ -118,6 +119,7 @@ const SKIP: [&str; 15] = [
     "alert.pagerduty",
     "alert.email_sendgrid",
     "alert.email_resend",
+    "email_events",
     "request_callback_override",
     "priority_reservation",
     "email_branding",
@@ -125,7 +127,7 @@ const SKIP: [&str; 15] = [
     "console_admin_assistant",
 ];
 
-const PLATFORM: [&str; 14] = [
+const PLATFORM: [&str; 15] = [
     "oauth2_introspection",
     "custom_sso_webhook",
     "custom_public_routes",
@@ -140,6 +142,7 @@ const PLATFORM: [&str; 14] = [
     "alert.pagerduty",
     "alert.email_sendgrid",
     "alert.email_resend",
+    "email_events",
 ];
 
 const PLATFORM_OR_ORG: [&str; 14] = [
@@ -221,10 +224,10 @@ fn net(s: &str) -> IpNet {
 
 #[test]
 fn feature_ids_match_design_table_c() {
-    assert_eq!(FeatureId::ALL.len(), 42);
+    assert_eq!(FeatureId::ALL.len(), 43);
     let actual: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
     assert_eq!(actual, TABLE_C_IDS);
-    assert_eq!(actual.iter().collect::<BTreeSet<_>>().len(), 42);
+    assert_eq!(actual.iter().collect::<BTreeSet<_>>().len(), 43);
     for f in FeatureId::ALL {
         assert_eq!(FeatureId::from_str(f.id()).unwrap(), f);
     }
@@ -238,7 +241,7 @@ fn behaviors_match_design_table_c() {
     let block = ids_where(|f| f.behavior() == UnlicensedBehavior::BlockRequest);
     let deny = ids_where(|f| f.behavior() == UnlicensedBehavior::DenyNewConfig);
     let skip = ids_where(|f| f.behavior() == UnlicensedBehavior::SkipWithAlert);
-    assert_eq!((block.len(), deny.len(), skip.len()), (19, 8, 15));
+    assert_eq!((block.len(), deny.len(), skip.len()), (19, 8, 16));
     assert_eq!(block, names(&BLOCK));
     assert_eq!(deny, names(&DENY));
     assert_eq!(skip, names(&SKIP));
@@ -388,7 +391,8 @@ fn shape_of(f: FeatureId) -> Shape {
         | FeatureId::RequestCallbackOverride
         | FeatureId::TeamMetadataValidationHook
         | FeatureId::AdminMcp
-        | FeatureId::ConsoleAdminAssistant => Shape::Enabled,
+        | FeatureId::ConsoleAdminAssistant
+        | FeatureId::EmailEvents => Shape::Enabled,
         FeatureId::PriorityReservation
         | FeatureId::AutoRouter
         | FeatureId::Projects

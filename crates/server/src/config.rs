@@ -28,7 +28,7 @@ use litellm_app::billing::{
 };
 use litellm_app::bridge::{EffortBudgets, EffortTable};
 use litellm_app::config::ReloadConfig;
-use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::config::seed::{check_video_deployments, parse_seed, validate};
 use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
 use litellm_app::integrations::LoggingSettings;
@@ -47,7 +47,6 @@ use litellm_app::uploads::{BodyLimits, UploadRoute};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::catalog::beta_headers::MAX_BETA_CATALOG_BYTES;
 use litellm_domain::controls::rules::Capability;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
@@ -59,12 +58,14 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
+use litellm_infra_cloud_auth::aws::is_valid_region;
 use litellm_infra_guardrails_local::cel::PolicyCelConfig;
 use litellm_infra_http::record::{ExchangeRecorder, RecordConfig};
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
+use litellm_infra_postgres::pool_watchdog::WatchdogConfig;
 use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
 use litellm_infra_prompt_sources::EngineLimits;
 use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
@@ -222,7 +223,8 @@ pub(crate) fn load_server_section(path: &Path) -> Result<ServerSection, ConfigEr
     })
 }
 
-/// Reads and checks the seed file at `path` (syntax, payloads, references) and returns its text.
+/// Reads and checks the seed file at `path` (syntax, payloads, references, and the
+/// `failed_job_billing` of its video deployments against the embedded catalog) and returns its text.
 /// Errors name the credential or reference at fault and never echo a payload.
 pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
     let bytes = std::fs::read(path)
@@ -230,6 +232,9 @@ pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
     let text = String::from_utf8(bytes).map_err(|_| invalid("seed", "not UTF-8"))?;
     let document = parse_seed(&text).map_err(|error| invalid("seed", error))?;
     validate(&document).map_err(|error| invalid("seed", error))?;
+    let catalog = litellm_infra_catalog::embedded::document()
+        .map_err(|error| invalid("seed", format!("the embedded price catalog: {error}")))?;
+    check_video_deployments(&document, &catalog).map_err(|error| invalid("seed", error))?;
     Ok(text)
 }
 
@@ -498,6 +503,7 @@ impl BootstrapConfig {
                 "must not be shorter than integrations.event_log_retention",
             ));
         }
+        self.postgres.check()?;
         self.cache.check()?;
         self.request_log.check()?;
         self.license.check()?;
@@ -967,6 +973,83 @@ pub(crate) struct PostgresSection {
     pub(crate) admission_statement_timeout: Duration,
     #[serde(default)]
     pools: PoolsSection,
+    /// RDS IAM token authentication of every PostgreSQL connection; unset, the URLs carry the
+    /// credential ([用户裁定 2026-12-06：ruling 92]).
+    #[serde(default)]
+    pub(crate) rds_iam: Option<RdsIamSection>,
+    #[serde(default)]
+    pub(crate) watchdog: WatchdogSection,
+}
+
+/// The token lifetime RDS grants; `refresh_before` must leave a token some of it.
+const RDS_TOKEN_VALIDITY: Duration = Duration::from_secs(900);
+
+/// `[postgres.rds_iam]`: the AWS identity whose RDS IAM tokens authenticate the connections. The
+/// identity is the host's (default chain), optionally with a role assumed on top, as the AWS
+/// secret backend takes it; it never comes from environment configuration of this program.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RdsIamSection {
+    pub(crate) region: String,
+    #[serde(default)]
+    pub(crate) role_arn: Option<String>,
+    #[serde(default)]
+    pub(crate) external_id: Option<String>,
+    /// How long before a token expires it is replaced (the reference refreshes 180 s early).
+    #[serde(
+        default = "default_rds_iam_refresh_before",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) refresh_before: Duration,
+    /// How long a failed refresh waits before it tries again.
+    #[serde(
+        default = "default_rds_iam_retry_interval",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) retry_interval: Duration,
+}
+
+fn default_rds_iam_refresh_before() -> Duration {
+    Duration::from_secs(180)
+}
+
+fn default_rds_iam_retry_interval() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// `[postgres.watchdog]`: the DB health watchdog (the reference's `PRISMA_HEALTH_WATCHDOG_*`
+/// defaults: on, every 30 s, 5 s probe timeout, 15 s between rebuilds).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct WatchdogSection {
+    pub(crate) enabled: bool,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) probe_timeout: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) cooldown: Duration,
+}
+
+impl Default for WatchdogSection {
+    fn default() -> Self {
+        WatchdogSection {
+            enabled: true,
+            interval: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(5),
+            cooldown: Duration::from_secs(15),
+        }
+    }
+}
+
+impl WatchdogSection {
+    pub(crate) fn watchdog_config(&self) -> WatchdogConfig {
+        WatchdogConfig {
+            interval: self.interval,
+            probe_timeout: self.probe_timeout,
+            cooldown: self.cooldown,
+        }
+    }
 }
 
 fn default_durability() -> Durability {
@@ -1002,6 +1085,41 @@ impl PostgresSection {
             application_name,
             close_timeout: pools.close_timeout,
         }
+    }
+
+    /// The rules of `[postgres.rds_iam]` and `[postgres.watchdog]` that need no secret; the URLs
+    /// are checked against RDS IAM authentication once resolved (`pools::check_iam_url`).
+    fn check(&self) -> Result<(), ConfigError> {
+        if let Some(iam) = &self.rds_iam {
+            if !is_valid_region(&iam.region) {
+                return Err(invalid(
+                    "postgres.rds_iam.region",
+                    "must match ^[a-z0-9-]{1,32}$",
+                ));
+            }
+            if iam.role_arn.as_deref().is_some_and(str::is_empty) {
+                return Err(invalid("postgres.rds_iam.role_arn", "must not be empty"));
+            }
+            if iam.external_id.is_some() && iam.role_arn.is_none() {
+                return Err(invalid(
+                    "postgres.rds_iam.external_id",
+                    "needs postgres.rds_iam.role_arn",
+                ));
+            }
+            if iam.refresh_before >= RDS_TOKEN_VALIDITY {
+                return Err(invalid(
+                    "postgres.rds_iam.refresh_before",
+                    "must be shorter than the 15 minute token lifetime",
+                ));
+            }
+        }
+        if self.watchdog.probe_timeout >= self.watchdog.interval {
+            return Err(invalid(
+                "postgres.watchdog.probe_timeout",
+                "must be shorter than postgres.watchdog.interval",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1459,6 +1577,14 @@ const BILLING_PARTITION_LOCK_TIMEOUT: &str = "billing.partition_lock_timeout";
 const PG_MAX_LOCK_TIMEOUT_MS: u128 = 2_147_483_647;
 /// Largest `billing.retention.spend_events`: 100 years.
 const MAX_RETENTION_MONTHS: u32 = 1200;
+/// Largest `billing.retention.reconciliation_sla`: [`MAX_RETENTION_MONTHS`] humantime months of
+/// 30.44 days (2 630 016 s) each, about 100 years. With `lease_ttl` at most this value the fence
+/// age `2 × lease_ttl + reconciliation_sla` stays far inside the microsecond range of the SQL
+/// interval maths.
+const MAX_RECONCILIATION_SLA: Duration =
+    Duration::from_secs(MAX_RETENTION_MONTHS as u64 * HUMANTIME_MONTH_SECS);
+/// One month as humantime parses `"1month"`.
+const HUMANTIME_MONTH_SECS: u64 = 2_630_016;
 
 /// `[billing]` (design §8.7, §8.7.1, §8.16; plan D7–D9, D23, E-T12-1, E-T22-1).
 ///
@@ -1509,10 +1635,14 @@ impl Default for BillingSection {
 }
 
 impl BillingSection {
-    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7), an accrual lookback that stays
-    /// younger than the archive fence age (E-T12-1) and a partition `lock_timeout` PostgreSQL
-    /// takes as given (whole milliseconds, 1 ms to `INT_MAX` ms). Errors name the key, never a
-    /// value.
+    /// `retention.reconciliation_sla` at most [`MAX_RECONCILIATION_SLA`], and the cross-key rules:
+    /// `lease_ttl > pg_failover_rto` (D7), `lease_ttl` at most
+    /// `retention.reconciliation_sla` (§8.7: the operations of a crashed holder reach `uncertain`
+    /// only when its lease expires, and §8.7.1 sizes the fence on the reconciliation SLA, so a
+    /// lease past the SLA would hide them from reconciliation longer than the SLA itself), an
+    /// accrual lookback that stays younger than the archive fence age (E-T12-1) and a partition
+    /// `lock_timeout` PostgreSQL takes as given (whole milliseconds, 1 ms to `INT_MAX` ms).
+    /// Errors name the key, never a value.
     fn check(&self) -> Result<(), ConfigError> {
         let lock_timeout = self.partition_lock_timeout;
         if !lock_timeout.subsec_nanos().is_multiple_of(1_000_000)
@@ -1529,6 +1659,19 @@ impl BillingSection {
                 "lease_ttl_not_above_rto: must exceed billing.pg_failover_rto",
             ),
         })?;
+        if self.retention.reconciliation_sla > MAX_RECONCILIATION_SLA {
+            return Err(invalid(
+                BILLING_RECONCILIATION_SLA,
+                "must be at most 1200 months",
+            ));
+        }
+        if self.lease_ttl > self.retention.reconciliation_sla {
+            return Err(invalid(
+                BILLING_LEASE_TTL,
+                "lease_ttl_above_reconciliation_sla: must not exceed \
+                 billing.retention.reconciliation_sla",
+            ));
+        }
         check_lookback(self.accrual_lookback_days, self.archive_age()?).map_err(|error| {
             let reason = match error {
                 PtuConfigError::NoDays => "must be at least 1",
@@ -3073,7 +3216,7 @@ impl Default for GuardrailsSection {
     fn default() -> Self {
         GuardrailsSection {
             enabled: true,
-            output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
+            output_chars_per_token: DEFAULT_OUTPUT_CHARS_PER_TOKEN,
             results_retention_days: 90,
             default_timeout: Duration::from_secs(10),
             retrieval_originals_ttl: litellm_app::platform::compression::DEFAULT_ORIGINALS_TTL,
@@ -3320,6 +3463,11 @@ fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
     bounded(d, MAX_RETENTION_DAYS, "results_retention_days")
 }
 
+/// `[guardrails] output_chars_per_token` when unset (user ruling 2026-12-06, ruling 73): the most
+/// characters one output token of a response is assumed to carry when a guardrail check of the
+/// response is bounded from the output token cap. A value outside 1 to
+/// [`MAX_OUTPUT_CHARS_PER_TOKEN`] is refused at startup, never clamped.
+const DEFAULT_OUTPUT_CHARS_PER_TOKEN: u64 = 64;
 const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
 
 /// `[cache]` (plan Task 26, Tasks 36 and 37): the in-process L1, the bound on a lookup, and the
@@ -3334,6 +3482,8 @@ pub(crate) struct CacheSection {
     pub(crate) semantic: Option<CacheSemanticSection>,
     /// Absent: Redis is the L2.
     pub(crate) object: Option<CacheObjectSection>,
+    /// Absent: every write goes to the Redis L2 at once.
+    pub(crate) redis_batch: Option<CacheRedisBatchSection>,
 }
 
 impl Default for CacheSection {
@@ -3343,17 +3493,85 @@ impl Default for CacheSection {
             lookup_timeout: Duration::from_millis(200),
             semantic: None,
             object: None,
+            redis_batch: None,
         }
     }
 }
 
 impl CacheSection {
     fn check(&self) -> Result<(), ConfigError> {
+        if let Some(batch) = &self.redis_batch {
+            batch.check(self.object.is_some())?;
+        }
         if let Some(semantic) = &self.semantic {
             semantic.check()?;
         }
         if let Some(object) = &self.object {
             object.check()?;
+        }
+        Ok(())
+    }
+
+    /// The write buffer of the Redis L2, when `[cache.redis_batch]` is set (checked at load).
+    pub(crate) fn write_batch(&self) -> Option<litellm_infra_redis::WriteBatch> {
+        let batch = self.redis_batch.as_ref()?;
+        Some(litellm_infra_redis::WriteBatch {
+            flush_size: NonZeroUsize::new(batch.flush_size)?,
+            flush_interval: batch.flush_interval,
+        })
+    }
+}
+
+/// The most entries one write of the buffer may carry.
+const MAX_REDIS_BATCH_FLUSH_SIZE: usize = 10_000;
+/// The longest a buffered write may wait.
+const MAX_REDIS_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// `[cache.redis_batch]` (appendix A.3.4 redis batch, ruling 70; the reference's
+/// `redis_batch_writing_buffer` and `redis_flush_size`): the Redis L2 buffers its writes in memory
+/// and writes them by pipeline when `flush_size` are held, every `flush_interval`, and at shutdown.
+/// Every instance must carry the same section: a flush or a delete fences buffered writes for a
+/// lifetime derived from `flush_interval`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheRedisBatchSection {
+    #[serde(default = "default_redis_batch_flush_size")]
+    pub(crate) flush_size: usize,
+    #[serde(
+        default = "default_redis_batch_flush_interval",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) flush_interval: Duration,
+}
+
+fn default_redis_batch_flush_size() -> usize {
+    100
+}
+
+fn default_redis_batch_flush_interval() -> Duration {
+    Duration::from_secs(1)
+}
+
+impl CacheRedisBatchSection {
+    /// A value out of range is refused, never clamped.
+    fn check(&self, object_l2: bool) -> Result<(), ConfigError> {
+        if object_l2 {
+            return Err(invalid(
+                "cache.redis_batch",
+                "is only valid when Redis is the L2 (no [cache.object])",
+            ));
+        }
+        if !(1..=MAX_REDIS_BATCH_FLUSH_SIZE).contains(&self.flush_size) {
+            return Err(invalid(
+                "cache.redis_batch.flush_size",
+                format!("must be from 1 to {MAX_REDIS_BATCH_FLUSH_SIZE}"),
+            ));
+        }
+        if self.flush_interval > MAX_REDIS_BATCH_FLUSH_INTERVAL {
+            return Err(invalid(
+                "cache.redis_batch.flush_interval",
+                "must be at most 60s",
+            ));
         }
         Ok(())
     }

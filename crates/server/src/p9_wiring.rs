@@ -1142,10 +1142,14 @@ pub(crate) async fn cache_backends(parts: CacheParts<'_>) -> Result<CacheBackend
     );
     let section = &parts.cfg.cache;
     let l2 = match &section.object {
-        None => L2Store::Redis(litellm_infra_redis::RedisCache::new(
-            parts.redis.clone(),
-            parts.keys.clone(),
-        )),
+        None => {
+            let redis =
+                litellm_infra_redis::RedisCache::new(parts.redis.clone(), parts.keys.clone());
+            L2Store::Redis(match section.write_batch() {
+                Some(batch) => redis.with_write_batch(batch),
+                None => redis,
+            })
+        }
         Some(object) => object_store(object, &egress, &clock, parts.resolver).await?,
     };
     let semantic = match &section.semantic {
@@ -1274,6 +1278,7 @@ async fn object_store(
                         tenant,
                         client,
                         &reference(resolver, secret).await?,
+                        litellm_infra_cloud_auth::azure::AzureCloud::Public,
                     )
                 }
                 _ => litellm_infra_cloud_auth::azure::AzureAuth::default_chain(),
@@ -1335,14 +1340,14 @@ async fn semantic_store(
 }
 
 impl litellm_ports::cache_admin::TeamFlush for L2Store {
-    /// The object stores are flushed here; Redis keys are retired by the base cache admin, so a
-    /// Redis L2 has nothing left to remove in this layer.
+    /// The object stores are flushed here; Redis keys are retired by the base cache admin (behind
+    /// the namespace fence), so a Redis L2 only drops the writes this instance still buffers.
     fn flush_team<'a>(
         &'a self,
         team: litellm_domain::ids::TeamId,
     ) -> BoxFuture<'a, Result<u64, litellm_ports::cache::CacheError>> {
         match self {
-            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(0))),
+            L2Store::Redis(store) => Box::pin(std::future::ready(Ok(store.forget_team(team)))),
             L2Store::S3(store) => store.flush_team(team),
             L2Store::Gcs(store) => store.flush_team(team),
             L2Store::AzureBlob(store) => store.flush_team(team),
@@ -1351,6 +1356,18 @@ impl litellm_ports::cache_admin::TeamFlush for L2Store {
 }
 
 impl CacheBackends {
+    /// The Redis L2 whose write buffer must be flushed periodically and at shutdown, when
+    /// `[cache.redis_batch]` is set.
+    pub(crate) fn write_flusher(
+        &self,
+        cfg: &crate::config::BootstrapConfig,
+    ) -> Option<litellm_infra_redis::RedisCache> {
+        match (&*self.l2, cfg.cache.write_batch()) {
+            (L2Store::Redis(store), Some(_)) => Some(store.clone()),
+            _ => None,
+        }
+    }
+
     /// The layers a team flush must clear besides the Redis keys: the object store L2 and the
     /// semantic vectors.
     pub(crate) fn flush_layers(&self) -> Vec<Arc<dyn litellm_ports::cache_admin::TeamFlush>> {
@@ -1367,13 +1384,16 @@ impl CacheBackends {
 
 impl litellm_ports::cache_admin::KeyDelete for L2Store {
     /// An object store L2 removes the entry here; for a Redis L2 the base cache admin has
-    /// already removed it.
+    /// already removed it (behind the key fence), and the write this instance buffers is dropped.
     fn delete_key<'a>(
         &'a self,
         k: &'a litellm_ports::cache::CacheKey,
     ) -> BoxFuture<'a, Result<(), litellm_ports::cache::CacheError>> {
         match self {
-            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(()))),
+            L2Store::Redis(store) => {
+                store.forget_key(k);
+                Box::pin(std::future::ready(Ok(())))
+            }
             L2Store::S3(store) => store.delete_key(k),
             L2Store::Gcs(store) => store.delete_key(k),
             L2Store::AzureBlob(store) => store.delete_key(k),

@@ -132,12 +132,40 @@ pub struct GcpServiceAccountPayload {
     pub service_account_json: Option<SecretField>,
 }
 
+/// The Azure cloud whose Entra ID authority a service principal's secret is sent to. Closed list:
+/// any other value is refused when the payload is parsed, and nothing outside the payload (no
+/// environment variable) can change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AzureCloud {
+    /// Azure public cloud, `login.microsoftonline.com`.
+    #[default]
+    Public,
+    /// Azure Government, `login.microsoftonline.us`.
+    UsGovernment,
+    /// Azure operated by 21Vianet, `login.chinacloudapi.cn`.
+    China,
+}
+
+impl AzureCloud {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::UsGovernment => "us_government",
+            Self::China => "china",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AzureClientSecretPayload {
     pub tenant_id: String,
     pub client_id: String,
     pub client_secret: SecretField,
+    /// The cloud of the tenant; a payload that names none is the public cloud.
+    #[serde(default)]
+    pub cloud: AzureCloud,
 }
 
 /// The settings of a personal provider connection (`per_user_oauth`, [用户裁定 2026-12-04：ruling

@@ -1152,7 +1152,7 @@ async fn debug_and_logs_carry_no_token_material() {
 
 #[tokio::test]
 async fn keycloak_client_credentials_roundtrip() {
-    let Some(admin) = KeycloakAdmin::connect("oauth_keycloak_client_credentials").unwrap() else {
+    let Some(admin) = KeycloakAdmin::connect(&litellm_test_suite::test_id!()).unwrap() else {
         return;
     };
     let rig = Rig::new("oauth_keycloak").await;
@@ -2694,7 +2694,7 @@ async fn state_code_verifier_and_tokens_never_in_logs_spans_or_debug() {
 
 #[tokio::test]
 async fn keycloak_authorization_code_with_identity_binding() {
-    let Some(admin) = KeycloakAdmin::connect("oauth_keycloak_authorization_code").unwrap() else {
+    let Some(admin) = KeycloakAdmin::connect(&litellm_test_suite::test_id!()).unwrap() else {
         return;
     };
     let env = CodeEnv::new("oauth_keycloak_code").await;

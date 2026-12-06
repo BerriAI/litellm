@@ -508,6 +508,16 @@ impl From<litellm_app::admin::failure::AdminFailure> for AdminError {
                 "dependent rows exist",
             )
             .with_details(json!({"kind": kind, "count": count})),
+            F::ResourceBindings { count, kinds } => AdminError::new(
+                StatusCode::CONFLICT,
+                "cascade_conflict",
+                "dependent rows exist",
+            )
+            .with_details(json!({
+                "kind": "ResourceBindings",
+                "count": count,
+                "resource_kinds": kinds,
+            })),
             F::Validation { fields } => AdminError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_failed",

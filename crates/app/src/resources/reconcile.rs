@@ -12,12 +12,12 @@ use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::managed::binding::{backoff, compensation_backoff};
 use litellm_domain::state::managed_resource::{BindingState, ResourceEvent, ResourceState};
-use litellm_ports::provider::DeleteOutcome;
-use litellm_ports::resources::{BindingRow, ResourceRow};
+use litellm_ports::provider::{DeleteOutcome, ProviderResourceRef};
+use litellm_ports::resources::{BindingRow, LostCopyEnd, LostCopyRow, ResourceRow};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use super::{BindingDeleter, BindingTarget, ManagedResourceService, store_error};
+use super::{BindingDeleter, BindingTarget, ManagedResourceService, lost_copy_aad, store_error};
 use crate::error::AppError;
 use crate::router::deployment_row;
 
@@ -37,6 +37,10 @@ pub struct ReconcileReport {
     pub deleted: usize,
     pub orphaned: usize,
     pub pending: usize,
+    /// Lost provider copies deleted on retry, and those whose retry budget ran out (user
+    /// ruling 80).
+    pub lost_deleted: usize,
+    pub lost_exhausted: usize,
 }
 
 impl ManagedResourceService {
@@ -226,6 +230,7 @@ impl ManagedResourceService {
                 DeletionProgress::Pending => report.pending += 1,
             }
         }
+        self.retry_lost_copies(now, &mut report).await?;
         Ok(report)
     }
 
@@ -253,6 +258,120 @@ impl ManagedResourceService {
         tracing::error!(event = "managed_resource_orphaned_without_deleter", resource = %row.id,
             kind = %row.kind, team = %row.owner.team);
         Ok(true)
+    }
+
+    /// Retries the due lost provider copies (user ruling 80): each attempt is claimed by its
+    /// attempt count, deleted through the kind's deleter on the copy's deployment (credentials
+    /// of that deployment, never a fallback), and ended as `deleted` (with an audit row), tried
+    /// again after the binding backoff, or `exhausted` with an alert once the budget of 24
+    /// attempts or 7 days is spent.
+    async fn retry_lost_copies(
+        &self,
+        now: Timestamp,
+        report: &mut ReconcileReport,
+    ) -> Result<(), AppError> {
+        let due = self
+            .repo
+            .due_lost_copies(now, self.cfg.batch)
+            .await
+            .map_err(store_error)?;
+        for lost in due {
+            match self.retry_lost_copy(&lost, now).await {
+                Ok(Some(LostCopyEnd::Deleted)) => report.lost_deleted += 1,
+                Ok(Some(LostCopyEnd::Exhausted { .. })) => report.lost_exhausted += 1,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(event = "lost_copy_retry_failed", resource = %lost.resource,
+                        deployment = %lost.deployment, %error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One attempt on `lost`; the end it wrote, `None` when another instance holds the attempt.
+    async fn retry_lost_copy(
+        &self,
+        lost: &LostCopyRow,
+        now: Timestamp,
+    ) -> Result<Option<LostCopyEnd>, AppError> {
+        let Some(claimed) = self
+            .repo
+            .claim_lost_copy(lost.id, lost.attempts)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(None);
+        };
+        let outcome = self.delete_lost_copy(lost).await;
+        let end = match outcome {
+            Ok(()) => LostCopyEnd::Deleted,
+            Err(error) => match compensation_backoff(claimed, lost.created_at, now) {
+                Some(wait) => LostCopyEnd::Retry {
+                    next_attempt_at: now
+                        .checked_add(SignedDuration::try_from(wait).unwrap_or(SignedDuration::MAX))
+                        .unwrap_or(Timestamp::MAX),
+                    error,
+                },
+                None => LostCopyEnd::Exhausted { error },
+            },
+        };
+        let written = self
+            .repo
+            .finish_lost_copy(lost.id, claimed, &end)
+            .await
+            .map_err(store_error)?;
+        if !written {
+            tracing::warn!(event = "lost_copy_attempt_superseded", resource = %lost.resource,
+                deployment = %lost.deployment, claimed);
+            return Ok(None);
+        }
+        if matches!(end, LostCopyEnd::Exhausted { .. }) {
+            tracing::error!(event = "lost_provider_copy_exhausted", resource = %lost.resource,
+                kind = %lost.kind, deployment = %lost.deployment, team = %lost.team,
+                attempts = claimed);
+        }
+        Ok(Some(end))
+    }
+
+    /// Deletes the copy on its deployment; the failure is the text a client may read.
+    async fn delete_lost_copy(&self, lost: &LostCopyRow) -> Result<(), String> {
+        let Some(deleter) = self.deleter_of(&lost.kind) else {
+            return Err("the resource kind has no deleter here".to_owned());
+        };
+        let provider = self
+            .sealer
+            .open(
+                lost.team,
+                &lost_copy_aad(&lost.resource, lost.deployment),
+                lost.provider_ref.as_slice(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "lost_copy_reference_unreadable",
+                    resource = %lost.resource, %error);
+                "the provider reference is unreadable".to_owned()
+            })?;
+        let provider = String::from_utf8(provider.to_vec())
+            .map_err(|_| "the provider reference is unreadable".to_owned())?;
+        let snapshot = self.snapshot.load();
+        let deployment = deployment_row(&snapshot, lost.org, lost.deployment)
+            .ok_or_else(|| "the deployment is not configured".to_owned())?;
+        let target = BindingTarget {
+            deployment,
+            org: lost.org,
+        };
+        match deleter
+            .delete_binding(&target, &ProviderResourceRef::new(provider))
+            .await
+        {
+            Ok(DeleteOutcome::Deleted | DeleteOutcome::AlreadyGone) => Ok(()),
+            Err(error) => {
+                tracing::warn!(event = "lost_copy_delete_failed", resource = %lost.resource,
+                    deployment = %lost.deployment, class = ?error.class, status = ?error.status);
+                Err(AppError::Upstream(error).client_message())
+            }
+        }
     }
 
     async fn stale_creating(&self, now: Timestamp) -> Result<Vec<ResourceRow>, AppError> {

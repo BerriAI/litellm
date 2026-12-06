@@ -1,3 +1,4 @@
+pub(crate) mod admin_lists;
 mod config;
 pub(crate) mod delivery;
 mod egress_entries;

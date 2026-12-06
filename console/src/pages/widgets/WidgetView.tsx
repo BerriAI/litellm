@@ -13,7 +13,7 @@ import { TraceLink } from './TraceLink';
 import { UiPlugins } from './UiPlugins';
 import { TransformRequest } from './TransformRequest';
 
-function Body({ name }: { name: WidgetPanel['name'] }) {
+function Body({ name, owner }: { name: WidgetPanel['name']; owner: string | undefined }) {
   switch (name) {
     case 'spend_export':
       return <SpendExport />;
@@ -32,7 +32,7 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
     case 'trace_link':
       return <TraceLink />;
     case 'evaluation_settings':
-      return <EvaluationSettings />;
+      return owner === undefined ? null : <EvaluationSettings owner={owner} />;
     case 'mcp_draft_oauth':
       return <McpDraftOAuth />;
   }
@@ -42,11 +42,12 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
  * to the caller who holds the permission the widget needs. */
 export function WidgetView({ panel }: { panel: WidgetPanel }) {
   const { t } = useTranslation();
-  const { can } = useMe();
+  const { can, me } = useMe();
+  const owner = me === undefined ? undefined : (me.user_id ?? me.caller);
   const allowed = panel.needs === undefined || can(panel.needs);
   return (
     <div role="group" aria-label={t(`widgets.${panel.name}`)}>
-      {allowed ? <Body name={panel.name} /> : null}
+      {allowed ? <Body name={panel.name} owner={owner} /> : null}
     </div>
   );
 }

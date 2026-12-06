@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use litellm_app::config::seed::{
-    SeedDocument, SeedError, SeedImporter, parse_seed, seed_sha256, validate,
+    SeedDocument, SeedError, SeedImporter, check_video_deployments, parse_seed, seed_sha256,
+    validate,
 };
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::credential::{CredentialError, CredentialKind, parse_payload};
@@ -535,4 +536,40 @@ async fn pre_existing_names_are_a_conflict_and_roll_back() {
         h.close().await;
     })
     .await;
+}
+
+/// A seed deployment of a model the embedded catalog prices for video seconds must declare
+/// `failed_job_billing` (user ruling 76); a chat model needs none, and an unknown value is refused
+/// by the structural checks.
+#[test]
+fn seed_video_deployment_without_failed_job_billing_is_refused() {
+    let catalog = litellm_infra_catalog::embedded::document().unwrap();
+    let deployment = |model: &str, billing: &str| {
+        parsed(&format!(
+            "[[model_groups]]\nname = \"g\"\n[[deployments]]\nmodel_group = \"g\"\nprovider = \"openai\"\nendpoint = {{ kind = \"url\", base_url = \"https://a.example\" }}\nupstream_model = \"{model}\"\n{billing}"
+        ))
+    };
+    assert_eq!(
+        check_video_deployments(&deployment("sora-2", ""), &catalog),
+        Err(SeedError::InvalidDeployment {
+            model_group: "g".to_owned(),
+            error: PolicyError::FailedJobBillingUndeclared,
+        })
+    );
+    for declared in ["charged", "free"] {
+        let doc = deployment("sora-2", &format!("failed_job_billing = \"{declared}\"\n"));
+        validate(&doc).unwrap();
+        check_video_deployments(&doc, &catalog).unwrap();
+    }
+    check_video_deployments(&deployment("gpt-4o", ""), &catalog).unwrap();
+    assert_eq!(
+        validate(&deployment(
+            "sora-2",
+            "failed_job_billing = \"sometimes\"\n"
+        )),
+        Err(SeedError::InvalidDeployment {
+            model_group: "g".to_owned(),
+            error: PolicyError::FailedJobBillingValue,
+        })
+    );
 }

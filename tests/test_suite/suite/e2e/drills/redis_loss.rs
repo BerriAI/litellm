@@ -59,7 +59,7 @@ async fn wait_for_spend_events(gateway: &Gateway, expected: i64) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn redis_total_loss_degrades_per_section_13_1() {
-    let test = "e2e::drills::redis_total_loss_degrades_per_section_13_1";
+    let test = &litellm_test_suite::test_id!();
     if !require_binary(test, "redis-server", "--version") {
         return;
     }
@@ -156,7 +156,7 @@ async fn redis_total_loss_degrades_per_section_13_1() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn redis_cluster_failover_meets_the_frozen_rto_with_the_ledger_untouched() {
-    let test = "e2e::drills::redis_cluster_failover_meets_the_frozen_rto_with_the_ledger_untouched";
+    let test = &litellm_test_suite::test_id!();
     let Some(vars) = require_drill(test, &[CLUSTER_URLS, FAILOVER_CMD]) else {
         return;
     };

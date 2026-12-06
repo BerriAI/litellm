@@ -1,4 +1,4 @@
-//! Bridges B1–B10 request direction and target selection (§7.5, D18): the client requests are
+//! Bridges B1–B9 request direction and target selection (§7.5, D18): the client requests are
 //! written here; every expected target body is written out independently of the bridge code.
 
 mod audio_speech;

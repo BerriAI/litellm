@@ -230,6 +230,10 @@ pub enum PolicyError {
     CallSecondsWithoutWebrtc,
     #[error("agent_max_cost must be greater than zero")]
     AgentMaxCost,
+    #[error("a video deployment must declare failed_job_billing (charged or free)")]
+    FailedJobBillingUndeclared,
+    #[error("failed_job_billing must be charged or free")]
+    FailedJobBillingValue,
     #[error("lar1 thresholds must satisfy 0 < low < medium < high < 1")]
     Lar1Thresholds,
 }
@@ -480,7 +484,8 @@ pub struct DeploymentParams {
     pub max_response_output_tokens: Option<NonZeroU32>,
     /// Upper bound on the cost of one agent interaction.
     pub agent_max_cost: Option<Decimal>,
-    /// How a failed asynchronous job is settled; a video deployment must declare it.
+    /// How a failed asynchronous job is settled; a video deployment must declare it
+    /// (`check_failed_job_billing`).
     pub failed_job_billing: Option<FailedJobBilling>,
     /// The deployment's own say in tag routing (§8.24.8).
     pub tag_routing: DeploymentTagRouting,
@@ -514,6 +519,20 @@ pub fn check_extra_endpoints(
         .map_or(Ok(()), |family| {
             Err(PolicyError::ExtraEndpointUnpriced(*family))
         })
+}
+
+/// A video deployment must declare how a failed job is billed; there is no default (user ruling
+/// 76, §8.18.3 D). `serves_video` says whether the deployment is one: its model is priced for
+/// video seconds, or it is a wildcard deployment whose adapter serves video jobs.
+pub fn check_failed_job_billing(
+    params: &DeploymentParams,
+    serves_video: bool,
+) -> Result<(), PolicyError> {
+    if serves_video && params.failed_job_billing.is_none() {
+        Err(PolicyError::FailedJobBillingUndeclared)
+    } else {
+        Ok(())
+    }
 }
 
 /// Settlement of an async job whose upstream run failed (§8.18.4).

@@ -122,7 +122,7 @@ fn reject_all(_: &str, _: &Alert) -> bool {
 #[test]
 fn alert_type_names_match_appendix_a38() {
     let names: Vec<&str> = AlertType::ALL.iter().map(|a| a.name()).collect();
-    assert_eq!(names.len(), 46);
+    assert_eq!(names.len(), 47);
     assert_eq!(names[..27], A38_DESIGNED);
     assert_eq!(names[27..42], A38_OPS);
     assert_eq!(names[42], "ops_alert_channel_down");
@@ -131,8 +131,9 @@ fn alert_type_names_match_appendix_a38() {
         ["license_feature_skipped", "license_usage_drift"]
     );
     assert_eq!(names[45], "key_rotated");
+    assert_eq!(names[46], "appended_spec_attestation_breached");
     let unique: std::collections::BTreeSet<_> = names.iter().collect();
-    assert_eq!(unique.len(), 46);
+    assert_eq!(unique.len(), 47);
     for a in AlertType::ALL {
         assert_eq!(AlertType::from_str(a.name()), Ok(a));
     }
@@ -141,6 +142,10 @@ fn alert_type_names_match_appendix_a38() {
     assert!(ops[..27].iter().all(|o| !o));
     assert!(ops[27..45].iter().all(|o| *o));
     assert!(!ops[45], "key_rotated is a key alert, not an ops alert");
+    assert!(
+        ops[46],
+        "a breached appended spec attestation is an ops alert (ruling 88)"
+    );
 }
 
 #[test]

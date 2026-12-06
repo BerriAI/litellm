@@ -175,6 +175,17 @@ async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_w
                 format!("/vector_stores/{store}/files/{file}"),
                 Value::Null,
             ),
+            // [用户裁定 2026-12-06：ruling 91] file update and content.
+            (
+                "POST",
+                format!("/vector_stores/{store}/files/{file}"),
+                json!({"attributes": {"team": "red"}}),
+            ),
+            (
+                "GET",
+                format!("/vector_stores/{store}/files/{file}/content"),
+                Value::Null,
+            ),
         ];
         for (method, tail, body) in &routes {
             let mut answers = Vec::new();
@@ -217,6 +228,21 @@ async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_w
                 "{method} {tail}: {answers:?}"
             );
         }
+        // A file update carries `attributes` and nothing else: any other field is refused before
+        // the store is looked up, so it can never travel upstream.
+        let widened = json!({"attributes": {"team": "red"}, "file_id": "file-other"});
+        let mut req = request(
+            "POST",
+            &format!("/v1/vector_stores/{store}/files/{file}"),
+            Some(site.key()),
+            Body::from(widened.to_string()),
+        );
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let (status, _, _) = send(&site.app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         site.close().await;
     })
     .await;

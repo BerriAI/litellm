@@ -1105,7 +1105,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T43-4**：`TargetRef` 增加 `Guardrail`，计费明细的 `family` 暂用 `moderations`（`EndpointFamily` 没有 guardrail 家族，未新增以免牵动持久化与指标标签）。
 - **E-T43-6（用户裁定 A，2026-11-14，取代"命中时 post_call 不执行"的早先设想）**：响应缓存命中仍执行 `post_call`，缓存保存的是上游原始响应，命中必须重新执行 `post_call` 才能交付脱敏或检查后的响应。结算与其他调用一样依插件声明的事实（单元数、厂商是否被调用）：没有调用厂商的检查（本地驱动或被跳过）按未调用结算为零，调用了厂商的付费检查按实际单元数计费，缓存查找本身不计费。结算事实经 `PluginOutcome.settlement` 的新类型字段送达（`PluginSettlement { units, vendor: VendorCall }`，付费的插件每个 hook 都必须声明，免费插件为 `None`），插件链按 `(plugin, hook)` 记入 `SettlementLog`，`GuardrailAttached::plan` 冻结 `GuardrailDuring`、`GuardrailPost` 草案，`AttachedRuntime::settle` 在 `dispatch_attempt` 之后用声明替换未调用记录；流式中止按已结束检查的单元数（`StreamGuard::settlement`）结算。`post_call` 的上界取输出 token 上限乘 `GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（64，见保留问题 H-T43-1）。
 - **E-T43-7（流式守卫接线，协调者裁定）**：`StreamGuard` 由绑定器按实例的 `stream_policy` 与 `stream_scope` 构建，管道在 `begin_stream` 返回响应前检查开头的 chunk，提交点前的阻断以真实 HTTP 状态失败（设计 §8.20.6），持久化的 Responses 流保存守卫放行后的内容，`reversible` 在 token 映射存在前拒绝为 `InvalidInstance`，`during_call` 检查在驱动调用中被客户端断开打断时按未调用结算为零。`StreamGuard::settlements` 按 guardrail 给出已结束检查的单元数，经 `SettlementLog` 进入 `post_call` 结算。
-- **保留问题 H-T43-1**：`GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（post_call 上界的字符换算，当前 64）是工程取值，设计没有给出；取值过低会使实际单元数超过预占，过高会增大预占，需用户确认或改为配置项。
+- **保留问题 H-T43-1**：`GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（post_call 上界的字符换算，当前 64）是工程取值，设计没有给出；取值过低会使实际单元数超过预占，过高会增大预占，需用户确认或改为配置项。 **[用户裁定 2026-12-06：ruling 73] 已关闭**：改为引导配置键 `[guardrails] output_chars_per_token`，默认 64，必须 > 0（上限 4096），越界拒绝不截断；domain 常量删除；测试 `server::config::check_config_bounds_the_guardrail_keys`。
 - **E-T43-5（余项）**：实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
 
 ### Task 44: `apply_guardrail` 端点与 guardrail 管理 API（§8.20.7、§8.22.6 guardrail 各行、§8.11.6）
@@ -1132,7 +1132,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T44-4（挂载）**：`GET/PUT /guardrails/{id}/mounts` 整体替换挂载集合，组织的实例只能挂在本组织的实体上（实体所属组织读自存储行），全局实例可挂任意存在的实体。团队、项目、key 三类挂载属 `scoped_guardrails`，按 `check_write` 的四类写入矩阵：无 license 时创建与扩大被拒，收窄与删除放行。
 - **E-T44-5（test 端点）**：`POST /guardrails/test` 对实例草稿执行一次，需与实例写入同样的授权与校验，不经准入、不计费、不落库、模型调用一律拒绝（`RefusingModels`），返回 verdict、原因、改写后的文本、检测摘要与耗时。
 - **E-T44-6（未做，登记为欠账）**：`content-filter-lists` 全部路由（CRUD、`/validate`、内置类别只读查询）与 `guardrail-usage`（overview、`/{id}`、logs，来自 `guardrail_rollups` 与 `guardrail_results`）未建，`guardrail_results` 的写入方（E-T43-5 余项）尚不存在，用量接口没有数据来源；`guardrails/test` 的 CEL 编译期 cost 估算未接入（cel 驱动在 `infra-guardrails-local`，app 层无依赖）；创建的 `Idempotency-Key` 未做（名字唯一约束使重试得到 409）；`price_override`、`in_spend`、`logging_only` 三列无运行时读取方，管理接口不接受（`in_spend` 经 `params.in_spend`）；`guardrail-drivers` 不含配置 schema 与 `decision_model_providers` 的实际内容（decision_model 已 deferred，列表恒空）；`policies*` 归 P9。
-- **E-T44-7（content-filter-lists 与 guardrail-usage，协调方 2026-11-25，按推荐，设计 §8.22.6 已回写）**：上传文件只收 JSON（`blocked_words` 为 `{"blocked_words":[{keyword, action BLOCK|MASK, description?}]}`，`category` 经内置目录同一解析器校验），不引入 YAML 依赖，因为内容过滤驱动只加载 JSON；单文件上限 1 MB，条目上限 10000，校验错误不回显调用者取值。文件名不做唯一约束（需要改 DDL，当前没有按名引用的读取方），以 id 标识。列表只返回调用者可见组织的行，平台管理员的列表只含全局文件（与 guardrail 列表一致），按 id 读取遵循 `readable(owner_org)`。内置类别、模板与 major_airlines 对任一能读 guardrail 的调用者开放，只读，名字只在内嵌表里精确匹配，不触碰文件系统。`guardrail-usage` 只覆盖 `subject_kind = 'guardrail'`（policy 用量归 P9），按调用者可读组织收窄，平台读者看全部；窗口默认最近 30 天（UTC），给出两端时须有序且不超过 366 天；日志用 `(created_at, request_id, guardrail_id, mode)` 键集游标。`guardrail_results` 与 `guardrail_rollups` 仍无写入方（等 `guardrail_logging` 内置消费者），所以这些接口在消费者建成前返回空。E-T44-6 中仍欠：`test` 的 CEL cost 估算、`Idempotency-Key`、`guardrails:review` scope。
+- **E-T44-7（content-filter-lists 与 guardrail-usage，协调方 2026-11-25，按推荐，设计 §8.22.6 已回写）**：上传文件只收 JSON（`blocked_words` 为 `{"blocked_words":[{keyword, action BLOCK|MASK, description?}]}`，`category` 经内置目录同一解析器校验），不引入 YAML 依赖，因为内容过滤驱动只加载 JSON；单文件上限 1 MB，条目上限 10000，校验错误不回显调用者取值。文件名不做唯一约束（需要改 DDL，当前没有按名引用的读取方），以 id 标识。列表只返回调用者可见范围的行，按 id 读取遵循 `readable(owner_org)`；~~平台管理员的列表只含全局文件（与 guardrail 列表一致）~~ 已由 [用户裁定 2026-12-06：ruling 81] 取代：平台读者的 guardrail 与 content-filter-list 列表含全部组织的行，与按 id 读取一致。内置类别、模板与 major_airlines 对任一能读 guardrail 的调用者开放，只读，名字只在内嵌表里精确匹配，不触碰文件系统。`guardrail-usage` 只覆盖 `subject_kind = 'guardrail'`（policy 用量归 P9），按调用者可读组织收窄，平台读者看全部；窗口默认最近 30 天（UTC），给出两端时须有序且不超过 366 天；日志用 `(created_at, request_id, guardrail_id, mode)` 键集游标。`guardrail_results` 与 `guardrail_rollups` 仍无写入方（等 `guardrail_logging` 内置消费者），所以这些接口在消费者建成前返回空。E-T44-6 中仍欠：`test` 的 CEL cost 估算、`Idempotency-Key`、`guardrails:review` scope。
 
 - **E-T44-8（guardrail 用量写入，协调方 2026-11-26，按推荐，设计 §8.22.6 已回写）**：`guardrail_results` 与 `guardrail_rollups` 现有写入方。请求结束后由 `BoundGuardrails` 的 Drop 在后台经 `GuardrailVerdictWriter` 写 `guardrail_verdict` 行到 `event_outbox`（非事务、尽力而为，失败计入 `guardrail_verdict` / `PermanentEvent` 并 WARN，请求不受影响），`guardrail_logging` 内置消费者经 `GuardrailResultSink` 在一个事务内写结果行与 rollup，重投不重复累加。5 个变异（丢 sources、不计失败指标、重投非幂等、Drop 不写、模式写错）均由具名测试杀死。欠账：流式 guard 的结果不记录；`logging_only` 内容检查消费者未建；`guardrail_results.cost` 仍为 0。
 
@@ -1755,6 +1755,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.22.4 db_exceptions 旁路 | 有界队列与补写 | 68 |
 | §8.22.5 授权核实结论 | 门控的渠道 | 64 |
 | §8.22.6 管理 API | integrations、logging-policy、guardrails、guardrail-drivers、content-filter-lists、guardrail-usage、alert-*、email-event-settings | 18、44、69；`policies*` 归 P9 |
+| §8.22.6 列表的可见范围（实现期回写 2026-12-06，L7 visible-scope-ssot） | integrations、exports、plugin consents、guardrails、content-filter-lists、guardrail-usage 的列表收窄只取 `domain::admin::visible_scope`（`Visibility::of`）；读不到该资源的调用者得到无 `next` 的空页；integrations 页查询排除 internal consumer；[用户裁定 2026-12-06：ruling 81] 平台读者的 guardrail 与 content-filter-list 列表含全部组织的行，与按 id 读取一致（取代 E-T44-7 的"只含全局文件"） | 18、44 |
 | §8.11.6 guardrail 部分 | 资源与门控 `scoped_guardrails` | 44、39 |
 | §8.11.9 集成与告警部分 | 资源与门控 | 18、69、64、14 |
 | §8.6 during_call 语义 | 每 attempt 重复触发 | 40（D9） |
@@ -2069,3 +2070,61 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：SMTP 事件邮件的授权门控（2026-12-06，用户裁定 ruling 74）
+
+### Task 73: `email_events` FeatureId 与 SMTP 事件邮件门控（§8.17.4 表 B、表 C，§8.22.3，附录 A.3.1 smtp_email、A.3.8）
+
+**Files:**
+- Modify: `crates/domain/src/license/feature.rs`（`FeatureId::EmailEvents` = `email_events`，`skip_with_alert`，平台作用域，计数 43）
+- Modify: `crates/app/src/alerting/email_events.rs`（`event_mail_feature`）、`crates/app/src/alerting/channels.rs`（`EMAIL_EVENTS_UNLICENSED`，`send` 在投递前判定，无门控时失败关闭）、`crates/app/src/alerting/invitation.rs`（`EmailInvitationDelivery::new` 必须带门控）、`crates/app/src/alerting/mod.rs`
+- Modify: `crates/server/src/p8_wiring.rs`、`crates/server/src/identity_wiring.rs`、`crates/server/src/startup.rs`（邀请投递在身份装配内用同一个 `Gate` 构造）
+- Modify: `docs/parity/ledger.toml`（证据 `a3-1-54-license`，`license_gate = true`）
+- Test: `tests/test_suite/suite/app/alerting/key_mail.rs`、`tests/test_suite/suite/app/alerting/invitation.rs`、`tests/test_suite/suite/domain/license.rs`
+
+- [x] **Step 1: 测试**：`app::alerting::key_mail::the_smtp_event_mail_is_sent_only_while_the_license_grants_email_events`（未授权不发并给原因、授权后发送、授权中途失效后停发）、`app::alerting::key_mail::an_smtp_event_mail_without_a_license_gate_is_not_sent`、`app::alerting::key_mail::only_the_smtp_event_mails_need_email_events_and_the_budget_mail_stays_core`、`app::alerting::invitation::the_invitation_mail_is_sent_only_while_the_license_grants_email_events`；`domain::license` 的注册表用例更新为 43 个 id。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- app::alerting::key_mail app::alerting::invitation domain::license infra_alerting::gated xtask::parity`；`cargo sqlx prepare`（新 `query!` 文本见报告）。
+- [x] **Step 4: 回写**：设计 §8.17.4 表 B 与表 C、§8.22.3 表与裁定段、附录 A.3.1 smtp_email 行、A.3.8 渠道段、P6 门控状态段计数。
+
+### 设计 ↔ 计划对照表（ruling 74 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §8.17.4 表 B：`smtp_email.py` 行改为 `email_events` | Task 73 | P8，ruling 74 |
+| §8.17.4 表 C：`email_events` 行（`skip_with_alert`，失败关闭，原因可观测） | Task 73 | P8，ruling 74 |
+| §8.22.3 email 事件邮件行与 ruling 74 段 | Task 73 | P8，ruling 74 |
+| 附录 A.3.1 `smtp_email [ENT]` 行：授权门控证据 | Task 73 | P8，ruling 74 |
+| 附录 A.3.8 渠道段：只列已注册的特性 | Task 73 | P8，ruling 74 |
+
+### 双向审查结论（ruling 74）
+
+**核对范围**：上表五个设计条目与 Task 73。**正向**：ruling 74 的要求（新增特性、门控 SMTP 事件邮件、未授权不发且原因可观测、授权发送、授权中途失效停发、R10 证据、设计三处改写、A.3.8 特性名）均有对应实现、用例或回写。**反向**：Task 73 每个改动文件都追溯到上表各行。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 73，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.20 during_call 与 post_call 的计费（Task 43）：post_call 上界的字符换算系数 | Task 43 H-T43-1 关闭：引导配置 `[guardrails] output_chars_per_token`（默认 64，1 到 4096，越界拒绝），`server::config::DEFAULT_OUTPUT_CHARS_PER_TOKEN`，domain 常量删除，`config/litellm.example.toml` 写明；测试 `server::config::check_config_bounds_the_guardrail_keys` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 73 补行）
+
+**核对范围**：本节一行与设计 §8.20 Task 43 计费段的 ruling 73 回写。**正向**：该设计条目有一行。**反向**：本节只追加该配置键的实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane billing-controls）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 lane billing-controls 在本阶段范围内的两项裁定（来源 `.superpowers/resume-2026-12-03/audit-2026-12-06-p7-p12.md` 的 P2-7、D5）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.20.5 跨驱动计费规则（[用户裁定 2026-12-06：P2-7 常设规则，依 ruling 14/71]） | `azure/prompt_shield` 免费档声明并上报 `text_records`，驱动在 `Metering.unit_prices` 显式写 0.0；付费档不写，由目录定价 | Task 50 补丁：`crates/infra-guardrails-cloud/src/azure_prompt_shield.rs`、`crates/domain/src/money.rs`（`UnitPrice::ZERO`） |
+| §8.20.5 实例 `price_override` 与驱动声明价格的关系 | runner 把实例覆盖价叠在驱动声明的价格之上（`unit_prices.extend`），覆盖者胜 | Task 50 补丁：`crates/app/src/guardrails/{apply,binder}.rs`、`crates/ports/src/guardrail.rs` 文档 |
+| §8.20.5 验收 | 免费检查以 0 预占并按上报记录以 0 结算；实例覆盖价替换驱动声明的 0 | `infra_guardrails::cloud_b::{a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_the_catalog, text_records_are_reported_on_the_free_and_the_paid_tier}`、`app::guardrails::billing::{a_free_check_stating_zero_without_a_catalog_price_is_admitted_and_settles_zero, an_instance_price_override_replaces_the_price_a_driver_states}` |
+| 附录 A.3.13.5 `include_guardrail_response`（[用户裁定 2026-12-06：ruling 93]） | 控制解析（`litellm.include_guardrail_response`，`Open`，顶层旧名拒绝并指名继任） | Task 16b 补丁：`crates/domain/src/controls/{mod,rules,legacy}.rs` |
+| 附录 A.3.13.5 `include_guardrail_response` 效果 | 非流式响应加 `guardrail_information: [{guardrail, verdict}]`，只含名与 `pass`/`rewrite`/`block`；流式与未绑定 guardrail 的请求不加 | Task 16b 补丁：`crates/app/src/guardrails/runner.rs`（`CheckVerdict`）、`plugin.rs`（`GuardrailReport`）、`binder.rs`（追加绑定） |
+| 附录 A.3.13.5 错误路径与边界 | 非布尔值 400 `Invalid`；顶层旧名 400 `Unknown` 指名继任；未运行的 guardrail 不列；fail-closed 记 `block`，fail-open 记 `pass`；被阻断请求的错误体不携带列表（裁定为"可以"，不在本 lane 范围） | `domain::controls::include_guardrail_response_is_an_open_boolean_control_and_its_root_form_names_it`、`app::guardrails::plugin::{the_guardrail_report_names_each_guardrail_that_ran_with_its_verdict_only, a_refusing_check_reports_block_and_a_failed_open_one_reports_pass}`、`app::guardrails::binder::a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only` |
+| 附录 A.3.13.5 prompt 行（[用户裁定 2026-12-06：ruling 93]） | 单元格改写为已实现的顶层旧名，不提供 `litellm.prompt` 别名 | 仅设计回写，无代码改动（已有 `app::inference::prompt::*` 用例） |
+
+**双向审查结论**：正向，上表每个设计条目都有对应改动或用例；反向，本 lane 在本阶段范围内的每个提交（`fix(guardrails): prompt shield free tier ...`、`feat(guardrails): litellm.include_guardrail_response ...`）都能追溯到上表条目，无超范围改动。不匹配项：被阻断请求的错误体携带列表未做（裁定允许不做），记为可选后续。

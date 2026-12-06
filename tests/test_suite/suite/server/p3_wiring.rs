@@ -537,14 +537,10 @@ impl Gateway {
         &self.pool
     }
 
-    /// The configuration the gateway's servers start with, edited by `configure`, and the
-    /// environment they get: what a command line run against the same database needs.
+    /// The configuration the gateway's servers start with, edited by `configure`: what a command
+    /// line run against the same database needs (its secrets are the fixture's files).
     pub(crate) fn config_with(&self, configure: impl FnOnce(&mut toml::Table)) -> toml::Table {
         self.peer_config(configure)
-    }
-
-    pub(crate) fn env(&self) -> Vec<(&'static str, String)> {
-        self.fx.env()
     }
 
     /// The base64 key material of the KEK `k1` of this gateway (test only).
@@ -1662,6 +1658,72 @@ async fn lease_ttl_below_pre_dispatch_bound_exits_2() {
     assert_eq!(
         str_field(&failed, "error_kind"),
         Some("lease_ttl_below_pre_dispatch_bound"),
+        "{failed}"
+    );
+}
+
+/// [用户裁定 2026-12-06：ruling 92] `[postgres.rds_iam]` and `[postgres.watchdog]` are refused
+/// when malformed, and RDS IAM authentication over a URL without TLS refuses to start: the token
+/// would travel in clear, and nothing falls back to the URL's own credential.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start() {
+    let fx = Fixture::new("server_rds_iam_rules");
+    let iam = |key: &'static str, value: &'static str| {
+        move |config: &mut toml::Table| {
+            set(config, "postgres.rds_iam.region", text("us-east-1"));
+            set(config, key, text(value));
+        }
+    };
+    for (case, key, value) in [
+        (
+            "server_rds_iam_region",
+            "postgres.rds_iam.region",
+            "US_EAST_1",
+        ),
+        (
+            "server_rds_iam_refresh",
+            "postgres.rds_iam.refresh_before",
+            "15m",
+        ),
+        (
+            "server_rds_iam_external_id",
+            "postgres.rds_iam.external_id",
+            "ext",
+        ),
+    ] {
+        let (code, stderr) = config_exit(&fx, case, iam(key, value));
+        assert_eq!(code, Some(2), "{case}: {stderr}");
+        assert!(stderr.contains(key), "{case}: {stderr}");
+    }
+    let (code, stderr) = config_exit(&fx, "server_watchdog_probe", |config| {
+        set(config, "postgres.watchdog.interval", text("5s"));
+        set(config, "postgres.watchdog.probe_timeout", text("5s"));
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("postgres.watchdog.probe_timeout"),
+        "{stderr}"
+    );
+    let (code, stderr) = config_exit(&fx, "server_rds_iam_valid", |config| {
+        set(config, "postgres.rds_iam.region", text("us-east-1"));
+        set(config, "postgres.rds_iam.refresh_before", text("3m"));
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // The rig's URLs ask for no TLS: with RDS IAM configured the server refuses to start.
+    let mut config = fx.config();
+    set(&mut config, "postgres.rds_iam.region", text("us-east-1"));
+    let mut server = fx.spawn("server_rds_iam_no_tls", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(2), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(
+        str_field(&failed, "error_kind"),
+        Some("postgres_rds_iam_invalid"),
         "{failed}"
     );
 }

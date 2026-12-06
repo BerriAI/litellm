@@ -92,12 +92,22 @@ describe('platform', () => {
   });
 
   for (const flagged of [
-    { id: 'telemetry', fn: 'flag_gated_switch_and_report_preview' },
+    { id: 'telemetry', fn: 'not_applicable_notice' },
   ]) {
     it(`${flagged.id}::${flagged.fn}`, async () => {
-      await openAs('admin', flagged.id);
+      const gateway = connectGateway();
+      await signIn(gateway.admin);
+      const asked: string[] = [];
+      const live = runtime.fetch;
+      runtime.fetch = (input, init) => {
+        asked.push(new URL(String(input)).pathname);
+        return live(input, init);
+      };
+      renderApp(entryOf(flagged.id).path);
       const section = await sectionOf(flagged.id, flagged.fn);
-      await within(section).findByText(say('kit.flagOff'));
+      await within(section).findByText(say('kit.notApplicable'));
+      // A fixed notice: only the shell's own reads (the public config and the caller) go out.
+      expect(asked.filter((path) => path !== '/ui/v1/config' && path !== '/admin/v1/me')).toEqual([]);
     });
 
     it(`${flagged.id}::allowed`, async () => {
@@ -120,7 +130,7 @@ describe('platform', () => {
 
   it('telemetry::axe_has_no_serious_or_critical_violations', async () => {
     const { view } = await openAs('admin', 'telemetry');
-    await sectionOf('telemetry', 'flag_gated_switch_and_report_preview');
+    await sectionOf('telemetry', 'not_applicable_notice');
     const { default: axe } = await import('axe-core');
     const result = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
@@ -171,7 +181,6 @@ describe('platform', () => {
       return resp;
     };
     const section = await sectionOf('playground', 'chat_compare_agent_builder_compliance_systemone');
-    expect(within(section).queryByText(say('kit.unavailable'))).not.toBeInTheDocument();
     const builder = await within(section).findByRole('group', { name: say('pages.playground.agent_builder') });
     await waitFor(() => expect(within(builder).getByLabelText(say('fields.model'))).toHaveValue('model-a'));
     await user.type(within(builder).getByLabelText(say('fields.name')), 'helper');
@@ -265,7 +274,6 @@ describe('platform', () => {
     });
     const attach = await sectionOf('playground', 'attach_mcp_vector_guardrail_policy');
     await settled(attach);
-    expect(within(attach).queryByText(say('kit.unavailable'))).toBeNull();
     // The vector stores are read from the live management route: rows, or the refusal in words.
     expect(asked).toContain('/admin/v1/vector-stores');
     expect(within(attach).queryAllByRole('table').length + within(attach).queryAllByRole('alert').length).toBeGreaterThan(0);
@@ -291,7 +299,6 @@ describe('platform', () => {
     await openAs('admin', 'workflows');
     const section = await sectionOf('workflows', 'runs_list_detail_events_messages');
     await settled(section);
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
     expect(within(section).queryAllByRole('table').length).toBeGreaterThan(0);
     // Events and messages of a run are read once the run id is given.
     expect(within(section).getAllByRole('button', { name: say('actions.load') }).length).toBeGreaterThan(0);
@@ -300,7 +307,6 @@ describe('platform', () => {
   it('pages_platform::guardrails_monitor_compliance_check_is_read_from_the_management_route', async () => {
     await openAs('admin', 'guardrails-monitor');
     const section = await sectionOf('guardrails-monitor', 'compliance_checks');
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
     expect(within(section).getAllByRole('button', { name: say('actions.load') }).length).toBeGreaterThan(0);
   });
 

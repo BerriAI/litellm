@@ -1372,7 +1372,7 @@
 | `chat/credentials` | `list_connections`、`start_device_flow`、`poll_states`、`disconnect` | 自己 | 无 | P5 |
 | `connect` | `pick_server`、`per_server_oauth_or_byok`、`client_config` | 自己 | 无 | P7 |
 | `model_hub`、`model_hub_table` | `public_catalog_cards`、`table_view`、`works_without_login_when_enabled` | 无 | 无 | P9 |
-| `moyai` | `flag_gated_connect_code`（OD-14，默认只显示未启用） | 无 | 无 | A.4 |
+| `moyai` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_connect_code`） | 无 | 无 | A.4 |
 | `change-password` | `change_password` | 已登录 | 无 | P6 |
 
 - [ ] **Step 1: 写失败测试**（含公共约定的三态与功能键用例，另有）：`pages_top::onboarding_uses_the_p6_routes_not_a_second_set`（OD-10）、`pages_top::chat_never_uses_the_session_cookie_for_inference`、`pages_top::playground_key_is_never_written_to_browser_storage`。
@@ -1514,7 +1514,7 @@
 | `workflows` | `runs_list_detail_events_messages` | 无 | P9 |
 | `search-tools` | `crud`、`providers_list`、`connection_test` | 无 | P9 |
 | `model-hub-table` | `visibility_toggles_for_groups_agents_servers`、`useful_links_and_intro`、`claude_code_plugin_toggle` | 无 | P9 |
-| `telemetry` | `flag_gated_switch_and_report_preview`（OD-14） | 无 | A.4 |
+| `telemetry` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_switch_and_report_preview`） | 无 | A.4 |
 | `ui-theme` | `theme_color_logo_favicon` | `ui_customization` | 无 |
 | `playground` | `chat_compare_agent_builder_compliance_systemone`、`endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime`、`attach_mcp_vector_guardrail_policy` | 无 | P4、P8、P9 |
 
@@ -1757,6 +1757,8 @@
 | §8.26.5（裁定 67） | end_user 与 customer 的 key 拆分：`GET /admin/v1/analytics/keys?end_user_id=`（含 `model_group_id`、`search`），金额与用量取自 `spend_events`，可见范围复用 `scope_params` 谓词 | admin-routes-leftovers 车道（不编号，2026-12-05） | 用例 `http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window`（各拆分之和等于同窗口 `scope_type=end_user` 合计）、`http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown`；A.2 六行转实现中，g33-spend 六行转 route |
 | §8.26.5（裁定 67，agent） | agent 的 key 拆分：`GET /admin/v1/analytics/keys?agent_id=`（含 `model_group_id`、`search`），按 `spend_events.agent_billing_id` 求和，口径与可见范围同 end_user（`KeyOwner::Agent`、`agent_key_totals` 与 end_user 并列） | agent-definitions 车道（不编号，2026-12-05，裁定 63 之后） | 用例 `http_identity::admin_request_logs::agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window`（各 agent 拆分加未归属费用等于同窗口不拆分 key 合计）、`http_identity::admin_request_logs::another_organizations_agent_never_appears_in_a_key_breakdown`；A.2 三行改指用例，g33-spend 三行转 route |
 | 附录 A.2 余项 | policies（删全部版本、validate）、evals cancel、provider 前缀 batches | admin-routes-leftovers 车道 | 语义待用户确认项见进度台账本车道一节 |
+| §8.25.1 公开端点、§8.11.9 `ui-settings`（console-fixes 2026-12-06，P1-4） | 品牌（theme 限 light/dark、logo、favicon、banner）在 console 生效；导航两列表（`nav_visibility`、`page_access`）经 `GET /admin/v1/me` 的 `navigation` 返回并在 console 生效（裁定 82、83）；落地页按 `page_access` 选第一个打开的页面 | console-fixes 车道（不编号） | 用例 `console::pages_shell::*` 八个新例、`http_identity::admin_settings::me_carries_the_page_lists_that_bind_the_caller_and_none_bind_a_ui_settings_writer`、`http_identity::admin_settings::ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set`、`domain::settings::each_namespace_rejects_unknown_fields_and_validates_bounds` |
+| §8.25.2 B `guardrails-monitor`（裁定 4，P2-13） | 评估设置的浏览器存储按登录用户分键 | console-fixes 车道 | 用例 `pages_usage::evaluation_settings_saved_by_one_user_are_not_read_by_another_user_of_the_browser` |
 
 **反向（任务 → 设计条目）。** 无超范围任务。
 

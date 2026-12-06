@@ -51,7 +51,7 @@ use litellm_app::identity::sso::Sso;
 use litellm_app::jobs::DynJob;
 use litellm_app::license::{
     Gate, GateCounters, LicenseApi, LicenseClockTick, LicenseEvaluator, LicenseHandle,
-    LicenseService, LicenseStateRecord, LicenseUsageReconcile, LicenseWriter,
+    LicenseService, LicenseStateRecord, LicenseUsageReconcile, LicenseWriter, RuntimeGate,
 };
 use litellm_app::oauth::authorize::UserTeams;
 use litellm_app::oauth::exchange::IdentityAssertions;
@@ -235,7 +235,7 @@ pub(crate) fn public_base_url(cfg: &BootstrapConfig) -> Result<Url, StartupError
 pub(crate) async fn build(
     parts: IdentityParts<'_>,
     writer: LicenseWriter,
-    delivery: MailDelivery,
+    delivery: impl FnOnce(Arc<dyn RuntimeGate>) -> MailDelivery,
 ) -> Result<Identity, StartupError> {
     let cfg = parts.cfg;
     let policy = cfg.http.global_url_policy();
@@ -396,7 +396,7 @@ pub(crate) async fn build(
     ));
     let invitations = Arc::new(Onboarding {
         invitations: PgInvitationRepo::new(parts.pools),
-        delivery,
+        delivery: delivery(Arc::new(gate.clone())),
         tenancy: PgTenancyRepo::new(parts.pools),
         hasher: Argon2Hasher::new(),
         breached: HibpClient::new(parts.http),
@@ -442,6 +442,7 @@ pub(crate) async fn build(
         Arc::new(MeService::new(
             PgTenancyRepo::new(parts.pools),
             Arc::clone(&license_api),
+            PgSettingsRepo::new(parts.pools),
         )),
         edge.clone(),
     );

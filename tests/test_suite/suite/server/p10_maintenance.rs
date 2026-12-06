@@ -202,9 +202,7 @@ fn cli_files(
     (config_path, file)
 }
 
-fn run_cli(fx: &Fixture, config: &Path, file: &Path, actor: &str) -> Output {
-    let env = fx.env();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+fn run_cli(config: &Path, file: &Path, actor: &str) -> Output {
     run(
         &[
             "--config",
@@ -215,7 +213,7 @@ fn run_cli(fx: &Fixture, config: &Path, file: &Path, actor: &str) -> Output {
             "--actor",
             actor,
         ],
-        &env,
+        &[],
     )
     .unwrap()
 }
@@ -233,7 +231,7 @@ fn output_text(out: &Output) -> String {
 async fn cli_import_is_refused_outside_maintenance_mode() {
     let fx = Fixture::new("server_p10_import_cli_live");
     let (config, file) = cli_files("server_p10_import_cli_live", &fx.config(), None);
-    let out = run_cli(&fx, &config, &file, "root@example.test");
+    let out = run_cli(&config, &file, "root@example.test");
     assert_eq!(out.status.code(), Some(2), "{}", output_text(&out));
     assert!(
         output_text(&out).contains("maintenance_required"),
@@ -258,7 +256,7 @@ async fn cli_requires_an_active_platform_admin_actor() {
     maintenance_on(&mut config);
     let (config, file) = cli_files("server_p10_import_cli_actor", &config, None);
     for actor in ["nobody@example.test", "bill@example.test"] {
-        let out = run_cli(&fx, &config, &file, actor);
+        let out = run_cli(&config, &file, actor);
         assert_eq!(out.status.code(), Some(1), "{actor}: {}", output_text(&out));
         assert!(
             output_text(&out).contains("import_refused"),
@@ -297,7 +295,7 @@ async fn cli_imports_a_file_in_maintenance_and_a_second_run_changes_nothing() {
         Some((OrgId::new(tenant.org), TeamId::new(tenant.team), price)),
     );
 
-    let first = run_cli(&fx, &config, &file, "root@example.test");
+    let first = run_cli(&config, &file, "root@example.test");
     assert_eq!(first.status.code(), Some(0), "{}", output_text(&first));
     assert!(
         String::from_utf8_lossy(&first.stdout).contains(r#""status":"imported""#),
@@ -321,7 +319,7 @@ async fn cli_imports_a_file_in_maintenance_and_a_second_run_changes_nothing() {
             .unwrap();
     assert_eq!((spend, outbox), (1, 1));
 
-    let second = run_cli(&fx, &config, &file, "root@example.test");
+    let second = run_cli(&config, &file, "root@example.test");
     assert_eq!(second.status.code(), Some(0), "{}", output_text(&second));
     assert!(
         String::from_utf8_lossy(&second.stdout).contains(r#""status":"already_imported""#),

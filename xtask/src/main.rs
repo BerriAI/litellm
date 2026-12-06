@@ -34,10 +34,10 @@ use xtask::parity::cli::{
     report_json as parity_report_json, run as run_parity,
 };
 use xtask::parity::gate::Profile;
-use xtask::release::{Context as ReleaseContext, load_live_debts, run_gate};
+use xtask::release::{Context as ReleaseContext, load_live_debts, post_cutover_check, run_gate};
 use xtask::release_check::{
-    ClientMajor, api_path_major, check_changelog, check_client_major, check_versions,
-    collect_versions, fill_formula, parse_checksums, verify_formula,
+    ClientMajor, api_path_major, check_changelog, check_client_major, check_release_tag,
+    check_versions, collect_versions, fill_formula, parse_checksums, verify_formula,
 };
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
@@ -81,6 +81,7 @@ fn main() -> ExitCode {
         Some("strict-scan") => strict_scan_command(args.get(1..).unwrap_or_default()),
         Some("release-gate") => release_gate_command(args.get(1..).unwrap_or_default()),
         Some("live-debts") => live_debts_command(args.get(1..).unwrap_or_default()),
+        Some("post-cutover-check") => post_cutover_check_command(args.get(1..).unwrap_or_default()),
         Some("coverage-gate") => coverage_gate_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
@@ -574,9 +575,15 @@ const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
 const RELEASE_CHANGELOG_USAGE: &str =
     "usage: xtask release-check changelog --version <v> --file <generated changelog>";
 const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
+const RELEASE_VERSIONS_USAGE: &str = "usage: xtask release-check versions [--tag <release tag>]";
 
-fn versions_command() -> ExitCode {
-    match workspace_root().and_then(|root| print_versions(&root)) {
+fn versions_command(flags: &[String]) -> ExitCode {
+    let Ok(mut parsed) = parse_flags(flags, &["tag"]) else {
+        eprintln!("{RELEASE_VERSIONS_USAGE}");
+        return ExitCode::from(2);
+    };
+    let tag = parsed.remove("tag");
+    match workspace_root().and_then(|root| print_versions(&root, tag.as_deref())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("xtask release-check versions: {err}");
@@ -585,11 +592,15 @@ fn versions_command() -> ExitCode {
     }
 }
 
-/// Fails unless the workspace, chart, extension, provider and client versions agree and the
-/// client major matches the API path major.
-fn print_versions(root: &std::path::Path) -> Result<(), XtaskError> {
+/// Fails unless the workspace, chart, extension, provider and client versions agree, the client
+/// major matches the API path major and, when a release tag is given, the tag is `v<workspace>`
+/// (the provider version comes from that tag).
+fn print_versions(root: &std::path::Path, tag: Option<&str>) -> Result<(), XtaskError> {
     let versions = collect_versions(root)?;
     check_versions(&versions)?;
+    if let Some(tag) = tag {
+        check_release_tag(tag, &versions.workspace)?;
+    }
     if let Some(client) = &versions.client {
         let api = api_path_major(&std::fs::read_to_string(
             root.join(xtask::openapi_client::DEFAULT_SPEC),
@@ -608,8 +619,8 @@ fn release_check_command(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("client") {
         return finish("release-check", run_client_check());
     }
-    if args.first().map(String::as_str) == Some("versions") {
-        return versions_command();
+    if let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "versions") {
+        return versions_command(flags);
     }
     if let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "changelog") {
         return changelog_command(flags);
@@ -922,6 +933,27 @@ fn release_gate_command(flags: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("xtask release-gate: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+const POST_CUTOVER_CHECK_USAGE: &str = "usage: xtask post-cutover-check";
+
+/// `post-cutover-check`: run after T-0; fails until the cleanup attestation is complete, which blocks
+/// the "launch closed" step of the cutover runbook (design section 13, ruling 90).
+fn post_cutover_check_command(flags: &[String]) -> ExitCode {
+    if !flags.is_empty() {
+        eprintln!("{POST_CUTOVER_CHECK_USAGE}");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| post_cutover_check(&root)) {
+        Ok(()) => {
+            println!("cleanup attestation complete");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask post-cutover-check: {err}");
             ExitCode::from(1)
         }
     }

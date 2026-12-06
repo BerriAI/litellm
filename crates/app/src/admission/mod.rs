@@ -47,8 +47,8 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
-    evidence_basis,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
+    UsageOrigin, evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
@@ -210,8 +210,8 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: false,
     };
-    /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
-    /// concurrency, no tokens and no operation unless a hard budget applies.
+    /// A free tool call (its price an explicit 0.0, §8.10.8 step 4): the principal's and the
+    /// server's rpm and concurrency, no tokens and no operation unless a hard budget applies.
     pub const TOOL_CALL: AdmissionShape = AdmissionShape {
         name: ShapeLabel::ToolCall,
         counts_rpm: true,
@@ -221,7 +221,7 @@ impl AdmissionShape {
         checks_model_access: false,
     };
     /// A tool call that may reserve (§8.10.8 step 5): [`TOOL_CALL`](Self::TOOL_CALL) with its
-    /// operation admitted when the call is priced or a hard budget applies.
+    /// operation admitted when the call has a non-zero price or a hard budget applies.
     pub const TOOL_CALL_BILLED: AdmissionShape = AdmissionShape {
         name: ShapeLabel::ToolCallBilled,
         billable: true,
@@ -336,15 +336,16 @@ pub struct CallPlan {
 }
 
 /// What step 2 froze for one tool call (§8.10.8): the server and tool, the request's tags and
-/// end-user candidates, the price of the call (`None` for an unpriced tool) and the operations to
-/// admit, each a price contract on the tool.
+/// end-user candidates, the price of the call (an explicit 0.0 for a free tool, §8.10.16: a tool
+/// call is never unpriced, user ruling 2026-12-06) and the operations to admit, each a price
+/// contract on the tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallPlan {
     pub server: McpServerId,
     pub tool: McpToolId,
     pub tags: Vec<String>,
     pub end_user: RequestIdentities,
-    pub price: Option<Money>,
+    pub price: Money,
     pub ops: Vec<PlannedOp>,
 }
 
@@ -883,6 +884,10 @@ pub struct Ticket {
     /// settlement and the abandonment write them together with the call's own items.
     recorded: BTreeMap<OperationId, SettleItem>,
     dispatched: BTreeSet<OperationId>,
+    /// The operations reserved at zero: a placeholder bound admitted for a reason other than a
+    /// missing price, with no hard budget (§8.4.2.3). Their settlement never lands at the
+    /// reservation (user ruling 2026-12-06, see [`Ticket::fail_closed`]).
+    zero_reserved: BTreeSet<OperationId>,
     lease: Option<Lease>,
     keeper: Option<LeaseKeeperHandle>,
     renewal: Option<DropGuard>,
@@ -933,7 +938,33 @@ impl Ticket {
     /// Records how the dispatched attached operation of `item` ends (§8.18.8); a later record for
     /// the same operation replaces the earlier one.
     pub fn record(&mut self, item: SettleItem) {
+        let item = self.fail_closed(item);
         self.recorded.insert(item.op, item);
+    }
+
+    /// User ruling 2026-12-06: an operation reserved at zero whose settlement would be at its
+    /// reservation (a reported meter with no price, or usage that could not all be read) would be
+    /// billed 0. It is settled on the `Unknown` basis instead: a metered operation becomes
+    /// uncertain and waits for a manual resolution at a verified amount, never settled at 0.
+    fn fail_closed(&self, mut item: SettleItem) -> SettleItem {
+        let at_reservation = !item.cost.is_complete() || item.settle_at_reservation.is_some();
+        let priced = matches!(
+            item.event,
+            BillingEvent::Settle { basis } if basis != SettlementBasis::ProvenZero
+                && basis != SettlementBasis::Unknown
+        );
+        if at_reservation && priced && self.zero_reserved.contains(&item.op) {
+            tracing::error!(
+                event = "settlement_unpriced_on_zero_reservation",
+                operation = %item.op,
+                price_missing = item.cost.price_missing.len(),
+            );
+            item.event = BillingEvent::Settle {
+                basis: SettlementBasis::Unknown,
+            };
+            item.settle_at_reservation = None;
+        }
+        item
     }
 
     /// The priced cost of the attached operation of `key` whose settlement is already recorded.
@@ -963,6 +994,7 @@ impl Ticket {
         items
             .iter()
             .cloned()
+            .map(|item| self.fail_closed(item))
             .chain(
                 self.recorded
                     .values()
@@ -1276,9 +1308,9 @@ where
     }
 
     /// Steps 4 and 5 of a tool call (§8.10.8): the principal's rpm and concurrency and the
-    /// server's own `rpm` and `max_concurrent_requests` on the limiter, then, when the call is
-    /// priced or a hard budget applies, its operations in one ledger transaction across the
-    /// principal's budgets. A call with neither skips
+    /// server's own `rpm` and `max_concurrent_requests` on the limiter, then, when the call has a
+    /// non-zero price or a hard budget applies, its operations in one ledger transaction across the
+    /// principal's budgets. A free call (its price an explicit 0.0) with no hard budget skips
     /// PostgreSQL and the ticket has no operations. No token is counted and no model group or
     /// PTU share applies.
     pub async fn admit_tool(
@@ -1310,7 +1342,7 @@ where
                 anthropic_user_id: None,
                 safety_identifier: None,
             },
-            price: None,
+            price: Money::ZERO,
             ops: Vec::new(),
         };
         self.admit_tool(p, AdmissionShape::SESSION, plan).await
@@ -1343,7 +1375,8 @@ where
         let hard_budget = scopes
             .iter()
             .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
-        let ops: Vec<OperationSpec> = if shape.billable && (plan.price.is_some() || hard_budget) {
+        let charged = !plan.price.amount().is_zero() || hard_budget;
+        let ops: Vec<OperationSpec> = if shape.billable && charged {
             plan.ops
                 .iter()
                 .map(|op| spec_for_tool(op, plan.server))
@@ -1566,8 +1599,21 @@ where
         ops: Vec<AdmittedOp>,
         admit_effects: Vec<AdmitEffectResult>,
     ) -> Ticket {
+        let zero_keys: BTreeSet<OperationKey> = pending
+            .batch
+            .iter()
+            .flat_map(|batch| &batch.ops)
+            .filter(|spec| spec.bound.amount == Money::ZERO)
+            .map(|spec| spec.key)
+            .collect();
+        let zero_reserved = ops
+            .iter()
+            .filter(|op| zero_keys.contains(&op.key))
+            .map(|op| op.id)
+            .collect();
         let (cleanup, renewal) = pending.armed.hand_over();
         Ticket {
+            zero_reserved,
             token: pending.token,
             shape: pending.shape,
             headers: pending.headers,
@@ -1641,6 +1687,10 @@ where
                 ),
             }));
         };
+        let items: Vec<SettleItem> = items
+            .into_iter()
+            .map(|item| prev.fail_closed(item))
+            .collect();
         let release = prev.unsettled_reserved(&items);
         let settlement = SettlementBatch {
             lease: prev.lease,
@@ -2333,10 +2383,10 @@ fn server_limits(server: &McpServerRow) -> Option<EffectiveScope> {
     })
 }
 
-/// A priced tool call is admitted on a billable shape with its operation, and every operation of
-/// a tool call is a price contract on the tool itself.
+/// A tool call with a non-zero price is admitted on a billable shape with its operation, and every
+/// operation of a tool call is a price contract on the tool itself.
 fn check_tool_plan(shape: AdmissionShape, plan: &ToolCallPlan) -> Result<(), AdmissionFailure> {
-    if plan.price.is_some() && !(shape.billable && !plan.ops.is_empty()) {
+    if !plan.price.amount().is_zero() && !(shape.billable && !plan.ops.is_empty()) {
         return Err(AdmissionFailure::InvalidPlan(
             "a priced tool call is admitted on a billable shape with its operation".to_owned(),
         ));

@@ -850,7 +850,7 @@ async fn priced_stdio_tool_call_settles_through_the_mcp_billing() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn unpriced_tool_creates_no_operation_but_emits_zero_usage() {
+async fn free_tool_creates_no_operation_but_emits_zero_usage() {
     bounded(async {
         let rig = Rig::open("mcp_call_unpriced", e2e::Setup::default(), priced()).await;
         let outcome = rig.call_tool("free", json!({"text": "hi"})).await.unwrap();
@@ -1126,7 +1126,7 @@ async fn timeout_settles_the_dispatched_call_at_its_price() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn pg_down_blocks_priced_but_not_unpriced_calls() {
+async fn pg_down_blocks_priced_but_not_free_calls() {
     bounded(async {
         let rig = Rig::open("mcp_call_pg_down", e2e::Setup::default(), priced()).await;
         let (quick, repo) = rig.stack.quick_repo().await;
@@ -2579,7 +2579,7 @@ mod tool_policy {
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn with_pg_down_the_snapshot_policy_still_denies_and_unpriced_calls_still_run() {
+    async fn with_pg_down_the_snapshot_policy_still_denies_and_free_calls_still_run() {
         bounded(async {
             let mut rig = Rig::open("mcp_policy_pg_down", e2e::Setup::default(), priced()).await;
             rig.call_tool("free", json!({"text": "a"})).await.unwrap();

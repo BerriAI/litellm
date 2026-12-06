@@ -65,7 +65,7 @@ export function Onboarding() {
         body: { invitation_link: token.token, password },
       });
       const me = await refresh();
-      navigate(landingPath((permission) => me.permissions?.includes(permission) ?? false), {
+      navigate(landingPath((permission) => me.permissions?.includes(permission) ?? false, me.navigation), {
         replace: true,
       });
     } catch (error) {

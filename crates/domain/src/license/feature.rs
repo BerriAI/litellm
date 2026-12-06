@@ -35,6 +35,8 @@ pub enum FeatureId {
     AlertPagerduty,
     AlertEmailSendgrid,
     AlertEmailResend,
+    /// The SMTP event mails (invitation, key created, key rotated; ruling 74).
+    EmailEvents,
     RequestCallbackOverride,
     PriorityReservation,
     EmailBranding,
@@ -80,6 +82,7 @@ persisted_names!(FeatureId, id, {
     AlertPagerduty => "alert.pagerduty",
     AlertEmailSendgrid => "alert.email_sendgrid",
     AlertEmailResend => "alert.email_resend",
+    EmailEvents => "email_events",
     RequestCallbackOverride => "request_callback_override",
     PriorityReservation => "priority_reservation",
     EmailBranding => "email_branding",
@@ -109,7 +112,7 @@ pub enum FeatureScope {
 }
 
 impl FeatureId {
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 43;
 
     pub const ALL: [FeatureId; Self::COUNT] = [
         Self::SamlSso,
@@ -145,6 +148,7 @@ impl FeatureId {
         Self::AlertPagerduty,
         Self::AlertEmailSendgrid,
         Self::AlertEmailResend,
+        Self::EmailEvents,
         Self::RequestCallbackOverride,
         Self::PriorityReservation,
         Self::EmailBranding,
@@ -195,6 +199,7 @@ impl FeatureId {
             | Self::AlertPagerduty
             | Self::AlertEmailSendgrid
             | Self::AlertEmailResend
+            | Self::EmailEvents
             | Self::RequestCallbackOverride
             | Self::PriorityReservation
             | Self::EmailBranding
@@ -227,7 +232,8 @@ impl FeatureId {
             | Self::CallbackGcsPubsub
             | Self::AlertPagerduty
             | Self::AlertEmailSendgrid
-            | Self::AlertEmailResend => FeatureScope::Platform,
+            | Self::AlertEmailResend
+            | Self::EmailEvents => FeatureScope::Platform,
             Self::SamlSso
             | Self::OrgIdp
             | Self::Scim

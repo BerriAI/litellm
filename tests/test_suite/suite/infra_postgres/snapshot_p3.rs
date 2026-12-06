@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use litellm_domain::admission::models::{
-    Discover, ModelCandidate, ModelGroupKind, Resolution, UnknownModelPolicy, WildcardCandidate,
-    WildcardPolicy, resolve_model_group,
+    Discover, ModelCandidate, ModelGroupKind, Resolution, WildcardCandidate, WildcardPolicy,
+    resolve_model_group,
 };
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
@@ -163,7 +163,6 @@ fn wildcard_policy() -> WildcardPolicy {
     WildcardPolicy {
         allow: vec!["llama*".to_owned(), "qwen3".to_owned()],
         deny: vec!["llama-guard*".to_owned()],
-        unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
         discover: Discover::Both,
     }
 }

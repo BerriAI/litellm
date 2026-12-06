@@ -51,7 +51,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::bound::{Exposure, SpecCostBound};
+use crate::bound::{CapTrust, Exposure, SpecCostBound};
 use crate::params::{self, ContentRefused, ParamShape, ParamTarget};
 use crate::quirks::{
     BusinessFailure, ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk,
@@ -171,6 +171,13 @@ impl CompatAdapter {
             upstream: Upstream { spec, hook },
             betas: None,
         })
+    }
+
+    /// This adapter's cost bound reading `trust` before it trusts the spec's enforced output cap
+    /// (an appended spec, whose attestation can be flagged breached while the adapter runs).
+    pub fn with_cap_trust(mut self, trust: Arc<dyn CapTrust>) -> CompatAdapter {
+        self.bound = self.bound.with_cap_trust(trust);
+        self
     }
 
     /// This adapter sending the `anthropic-beta` header of its Messages calls as `catalog` places

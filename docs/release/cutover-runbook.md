@@ -26,6 +26,7 @@ Expected result. One row per privileged action in the step, with `actor_kind` of
 
 1. Parity freeze, 2026-12-31 (T-29). Record `D_freeze` and stop taking new upstream capabilities into the gate. Expected result is a dated entry in `docs/superpowers/live-acceptance-register.md` or the release notes (confirm where the team keeps it).
 2. Recording window, from 2026-12-31 to 2027-01-21 (`D_cut` 2027-01-29 minus 72 hours minus `T_review` 5 days, rulings 58 and 66; calendar in `docs/release/replay-schedule.md`). Expected result is a dated table in that file (present since 2026-12-05) and every batch inside the window.
+2a. Version bump and release candidate freeze, before the first benchmark run and the first drill of items 3 and 4. [用户裁定 2026-12-06：ruling 90] Set `[workspace.package] version` to `1.0.0` (the `litellm-client` crate, the CLI and the server move together, plan decision D11, task 39b) and commit it; that commit is the release candidate source tip. Benchmarks, drills, the rehearsal and the final gate all run on this tip, so their records stay valid (`artifacts_valid`: later commits touch only artifact paths). Any later source change, the bump included, makes them stale and they are run again. Expected result is `version_ga` true in every later gate report.
 3. Benchmark environment, verdict by 2027-01-27 (T-2) on the release candidate source tip. Provision the adr_007 topology and run G1 to G9 three times each. Expected result is a `docs/bench/results/<date>/verdict.toml` with every gate `pass` and `environment = "conforming"`.
 4. Drills, by 2027-01-27 (T-2), on the release candidate source tip. Run the disaster recovery drills in `docs/release/dr-drills.md` (P12 Part D) and the staging rehearsal in `docs/release/rehearsal-procedure.md`. Expected result is a committed drill record and a committed rehearsal record on the release candidate source tip.
 5. Keycloak and Ollama backfill, starting by 2027-01-22 (`D_cut` minus `T_live` 7 days, ruling 66) and every live debt environment in place by 2027-01-25. The user decided these live cases must be verified before cut-over, so "not installed" is not accepted as not applicable. Expected result is those cases green in the strict run.
@@ -85,8 +86,8 @@ Rolling restarts drain by connection type. Plain streams finish within `shutdown
 
 1. On-call mode runs for 14 calendar days. Thresholds in `docs/parity/alert_baseline.toml` switch from `threshold_normal` to `threshold_on_call`, which is half of the normal value, and the implementation team stays on call. Expected result is the on-call handbook in `docs/release/oncall-handbook.md` in use and a dated entry for the start and the end of the period.
 2. Rotate the break-glass credential after the cut-over. Action is to replace `master_key` in the secret store and confirm break-glass is still disabled. Expected result is an audit row for the rotation and no `master_key` audit row afterwards.
-3. Clean up. No Python LiteLLM instance, image, deployment configuration or operations script may remain anywhere. Record each environment in `docs/release/cleanup-attestation.toml` with the check date and the checker, and attach the output of `xtask zero-python` and of the image scan from P11 (`xtask zero-python --image <tar>`, confirm). Expected result is every environment listed and `release-gate --profile cutover` accepting the attestation.
-4. Version. Before GA all versions are `0.y.z`. At GA the `litellm-client` crate is `1.0.0`, and the CLI and the server move together (plan decision D11, task 39b). Expected result is the same version string in the crate, the CLI and the server.
+3. Clean up. No Python LiteLLM instance, image, deployment configuration or operations script may remain anywhere. Record each environment in `docs/release/cleanup-attestation.toml` with the check date and the checker, and attach the output of `xtask zero-python` and of the image scan from P11 (`xtask zero-python --image <tar>`, confirm). Expected result is every environment listed and `xtask post-cutover-check` exiting 0. [用户裁定 2026-12-06：ruling 90] The attestation is not a cutover condition (it can only be written after the Python instances are gone); `xtask post-cutover-check` runs after T-0 and the launch is not closed until it passes.
+4. Version. [用户裁定 2026-12-06：ruling 90] Nothing to do here: the bump to `1.0.0` happened before the release candidate tip was frozen (preparation item 2a). Check that the crate, the CLI and the server report the same version string.
 
 ## What the release gate computes
 
@@ -103,4 +104,5 @@ Rolling restarts drain by connection type. Plain streams finish within `shutdown
 | `live_debts_cleared` | no live acceptance debt remains |
 | `python_free_path` | the zero Python scan passes |
 | `version_ga` | the GA version rule holds |
-| `cleanup_attested` | the cleanup attestation is complete |
+
+[用户裁定 2026-12-06：ruling 90] `cleanup_attested` is no longer a release-gate field. The cleanup attestation is checked after T-0 by `xtask post-cutover-check`, which fails until `docs/release/cleanup-attestation.toml` is complete and blocks closing the launch.

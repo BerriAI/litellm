@@ -310,6 +310,24 @@ pub fn check_versions(versions: &ArtifactVersions) -> Result<(), XtaskError> {
     }
 }
 
+/// Fails unless the release tag is `v` followed by the workspace version. The Terraform provider
+/// declares no version in the tree: goreleaser takes it from this tag (`.Version` is the tag
+/// without its leading `v`, injected as `-X main.version`), so the tag check is what binds the
+/// provider version to the workspace version.
+pub fn check_release_tag(tag: &str, workspace: &str) -> Result<(), XtaskError> {
+    let version = tag
+        .strip_prefix('v')
+        .ok_or_else(|| release_error(format!("release tag `{tag}` does not start with `v`")))?;
+    validate_version(version)?;
+    if version == workspace {
+        Ok(())
+    } else {
+        Err(release_error(format!(
+            "release tag `{tag}` disagrees with the workspace version {workspace}"
+        )))
+    }
+}
+
 /// The workspace crates in the normal dependency closure of the client, read from the declared
 /// dependencies of the workspace members.
 pub fn client_closure(metadata: &serde_json::Value) -> Result<Vec<String>, XtaskError> {
@@ -424,7 +442,8 @@ const CLIENT_MANIFEST_PATH: &str = "crates/client/Cargo.toml";
 /// Reads the versions of the artifacts in the checkout at `root`. The client takes the workspace
 /// version when its manifest says `version.workspace = true`, and is `None` while the crate does
 /// not exist. The provider declares no version in the tree (goreleaser injects it with
-/// `-X main.version` from the release tag), so it is always `None`.
+/// `-X main.version` from the release tag), so it is always `None` and [`check_release_tag`]
+/// binds it instead.
 pub fn collect_versions(root: &std::path::Path) -> Result<ArtifactVersions, XtaskError> {
     let read =
         |relative: &str| std::fs::read_to_string(root.join(relative)).map_err(XtaskError::from);

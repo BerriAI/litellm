@@ -98,6 +98,10 @@ pub const WRITTEN_HERE: &[(AlertType, &str)] = &[
         AlertType::OpsAlertChannelDown,
         "alerting::channels breaker open",
     ),
+    (
+        AlertType::AppendedSpecAttestationBreached,
+        "server providers::reload_once, once per breach of a running appended spec",
+    ),
 ];
 
 /// Replays, every hour, the integrations whose cursor is `misconfigured` or `stalled`. The first

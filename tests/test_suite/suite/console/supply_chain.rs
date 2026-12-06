@@ -172,7 +172,7 @@ fn generated_api_types_match_the_committed_openapi() {
         // No OpenAPI document is published yet (P10 Task 7): recorded, not green.
         let skipped = evaluate(
             mode().unwrap(),
-            "console_supply_chain::generated_api_types_match_the_committed_openapi",
+            &litellm_test_suite::test_id!(),
             &["console/openapi/admin.json (xtask openapi)"],
             skip_log().unwrap(),
         )
@@ -185,11 +185,7 @@ fn generated_api_types_match_the_committed_openapi() {
 
 #[test]
 fn npm_audit_has_no_high_or_critical_in_production_dependencies() {
-    if !ensure_installed(
-        "console_supply_chain::npm_audit_has_no_high_or_critical_in_production_dependencies",
-    )
-    .unwrap()
-    {
+    if !ensure_installed(&litellm_test_suite::test_id!()).unwrap() {
         return;
     }
     let output = std::process::Command::new("npm")
@@ -269,11 +265,7 @@ const INERT_HOSTS: [&str; 7] = [
 
 #[test]
 fn build_output_has_no_inline_script_and_no_absolute_external_url() {
-    if !ensure_installed(
-        "console_supply_chain::build_output_has_no_inline_script_and_no_absolute_external_url",
-    )
-    .unwrap()
-    {
+    if !ensure_installed(&litellm_test_suite::test_id!()).unwrap() {
         return;
     }
     let output = std::process::Command::new("npm")
@@ -324,10 +316,7 @@ fn build_output_has_no_inline_script_and_no_absolute_external_url() {
 #[test]
 fn install_is_reproducible_and_skips_when_node_is_missing() {
     // `ensure_installed` either installs from the lock file or records why it did not.
-    let ran = ensure_installed(
-        "console_supply_chain::install_is_reproducible_and_skips_when_node_is_missing",
-    )
-    .unwrap();
+    let ran = ensure_installed(&litellm_test_suite::test_id!()).unwrap();
     if ran {
         assert!(
             console_dir()

@@ -1,5 +1,5 @@
 # The post-cutover cleanup attestation (design section 13, "cleanup"). It is filled in after the
-# cutover. `release-gate --profile cutover` fails while it has no entry, while an environment
+# cutover. `xtask post-cutover-check` (run after T-0; ruling 90, not a release-gate condition) fails while it has no entry, while an environment
 # named in `expected` has no entry, and while any entry reports Python LiteLLM left over.
 #
 # expected = ["staging", "production"]

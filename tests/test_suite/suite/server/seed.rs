@@ -338,3 +338,55 @@ async fn pre_existing_name_refuses_to_start_with_a_conflict() {
     );
     assert!(!server.output_text().contains(API_KEY));
 }
+
+/// A seed video deployment (a model the embedded catalog prices for video seconds) without
+/// `failed_job_billing`: one group and one deployment, the deployment the file's last table.
+const UNDECLARED_VIDEO_SEED: &str = "[[model_groups]]\nname = \"video-main\"\n[[deployments]]\nmodel_group = \"video-main\"\nprovider = \"openai\"\nendpoint = { kind = \"url\", base_url = \"https://api.openai.com/v1\" }\nupstream_model = \"sora-2\"\n";
+
+/// `check-config --seed` refuses a video deployment that does not declare how a failed job is
+/// billed with exit 2 (user ruling 76), and passes once it declares it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_refuses_seed_video_deployment_without_failed_job_billing() {
+    let fx = Fixture::new("server_seed_check_video");
+    let config = toml::to_string(&fx.config()).unwrap();
+    let (code, _, stderr) = check_seed(
+        "server_seed_check_video_undeclared",
+        &config,
+        UNDECLARED_VIDEO_SEED,
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("failed_job_billing"), "{stderr}");
+    assert!(stderr.contains("video-main"), "{stderr}");
+    let declared = format!("{UNDECLARED_VIDEO_SEED}failed_job_billing = \"free\"\n");
+    let (code, stdout, stderr) = check_seed("server_seed_check_video_declared", &config, &declared);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("configuration ok"), "{stdout}");
+}
+
+/// Startup refuses a seed video deployment without `failed_job_billing` at the bootstrap step,
+/// exit 2, before anything is imported (user ruling 76).
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn seed_video_deployment_without_failed_job_billing_refuses_to_start() {
+    let fx = Fixture::new("server_seed_video_start");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "seed.path",
+        toml::Value::String(write_seed("server_seed_video_start", UNDECLARED_VIDEO_SEED)),
+    );
+    let mut server = fx.spawn("server_seed_video_start", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(2), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(super::str_field(&failed, "step"), Some("bootstrap_config"));
+    assert!(
+        super::str_field(&failed, "error")
+            .unwrap()
+            .contains("failed_job_billing")
+    );
+}

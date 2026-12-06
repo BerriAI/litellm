@@ -668,6 +668,7 @@ impl AdminRig {
             Arc::new(litellm_app::admin::me::MeService::new(
                 PgTenancyRepo::new(&base.pools),
                 Arc::clone(&license_flows),
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             )),
             public_edge.clone(),
         );

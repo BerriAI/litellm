@@ -18,7 +18,7 @@ use litellm_app::resources::storage_meter::{
 };
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
-    FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
+    CopyFailed, FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
     VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingTarget, Deleters, ManagedResourceService, ResourcesConfig};
@@ -36,8 +36,8 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::ResourceRepo;
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, SearchResult, UpdateRequest,
-    VectorStore, VectorStoreFile,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, SearchResult,
+    UpdateFileRequest, UpdateRequest, VectorStore, VectorStoreFile, VectorStoreFileContent,
 };
 use litellm_protocol::{Extra, Nullable};
 use litellm_test_suite::stubs::StubBound;
@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 
 use super::files::UploadFiles;
 use super::{World, leaky, provider_id, world};
+use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::{bounded, capture_logs};
 
@@ -66,6 +67,8 @@ struct StubStores {
     names: Mutex<BTreeMap<String, Option<String>>>,
     deleted_stores: Mutex<Vec<String>>,
     deleted_files: Mutex<Vec<(String, String)>>,
+    /// Attribute updates of attached files: store and file provider ids, and the request.
+    updated_files: Mutex<Vec<(String, String, UpdateFileRequest)>>,
     fail_attach: AtomicBool,
     file_status: Mutex<Option<String>>,
     answer: Mutex<Option<SearchResponse>>,
@@ -262,6 +265,52 @@ impl VectorStoresProvider for StubStores {
         })
     }
 
+    fn update_file_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+        request: &'a UpdateFileRequest,
+    ) -> ProviderFuture<'a, VectorStoreFile> {
+        Box::pin(async move {
+            self.touch();
+            locked(&self.updated_files).push((
+                store.expose().to_owned(),
+                file.expose().to_owned(),
+                request.clone(),
+            ));
+            Ok(StubStores::file_view(
+                store.expose(),
+                file.expose(),
+                "completed",
+            ))
+        })
+    }
+
+    fn file_content_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, VectorStoreFileContent> {
+        Box::pin(async move {
+            self.touch();
+            Ok(VectorStoreFileContent {
+                object: Some("vector_store.file_content.page".to_owned()),
+                file_id: Some(file.expose().to_owned()),
+                filename: Some("doc.txt".to_owned()),
+                attributes: Some(json!({"store": store.expose()})),
+                data: Some(json!([{"type": "text", "text": "chunk one"}])),
+                content: None,
+                has_more: Some(false),
+                next_page: Nullable::Null,
+                extra: Extra::new(),
+            })
+        })
+    }
+
     fn search_on<'a>(
         &'a self,
         store: &'a ProviderResourceRef,
@@ -339,7 +388,7 @@ impl FileCopier for StubCopier {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>> {
         Box::pin(async move {
             locked(&self.copies).push((
                 job.source.deployment.id,
@@ -353,7 +402,8 @@ impl FileCopier for StubCopier {
                     provider_code: None,
                     retry_after: None,
                     sent: false,
-                });
+                }
+                .into());
             }
             Ok(ProviderResourceRef::new(format!(
                 "copy-{}",
@@ -382,7 +432,18 @@ async fn vs_world_with_plugins(
     with_copier: bool,
     plugins: Vec<litellm_app::plugins::PluginBinding>,
 ) -> Vs {
-    let w = super::world_with_plugins(case, deployments, ResourcesConfig::default(), plugins).await;
+    vs_world_on(case, deployments, with_copier, plugins, Setup::default()).await
+}
+
+/// [`vs_world_with_plugins`] for a tenant set up by `setup` (its budgets and limits).
+async fn vs_world_on(
+    case: &str,
+    deployments: usize,
+    with_copier: bool,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+    setup: Setup,
+) -> Vs {
+    let w = super::world_on(case, deployments, ResourcesConfig::default(), plugins, setup).await;
     let stub = Arc::new(StubStores::default());
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let upstream = Arc::new(VectorStoreUpstream::new(
@@ -533,7 +594,7 @@ async fn every_vector_store_entry_point_enforces_ownership() {
         ];
         let mut answers = Vec::new();
         for (who, p, store_id, file_id) in strangers {
-            let results: [(&str, Result<(), AppError>); 8] = [
+            let results: [(&str, Result<(), AppError>); 10] = [
                 ("get", v.vs.get(p, store_id).await.map(drop)),
                 (
                     "update",
@@ -559,6 +620,16 @@ async fn every_vector_store_entry_point_enforces_ownership() {
                     v.vs.delete_file(p, store_id, file_id).await.map(drop),
                 ),
                 (
+                    "update_file",
+                    v.vs.update_file(p, store_id, file_id, update_file_req())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "file_content",
+                    v.vs.file_content(p, store_id, file_id).await.map(drop),
+                ),
+                (
                     "search",
                     v.vs.search(p, store_id, search_req(json!("q")))
                         .await
@@ -579,7 +650,7 @@ async fn every_vector_store_entry_point_enforces_ownership() {
             "{answers:?}"
         );
 
-        let store_as_file: [(&str, Result<(), AppError>); 3] = [
+        let store_as_file: [(&str, Result<(), AppError>); 5] = [
             (
                 "attach",
                 v.vs.attach(owner_p, &store, attach_req(&store))
@@ -593,6 +664,16 @@ async fn every_vector_store_entry_point_enforces_ownership() {
             (
                 "delete_file",
                 v.vs.delete_file(owner_p, &store, &store).await.map(drop),
+            ),
+            (
+                "update_file",
+                v.vs.update_file(owner_p, &store, &store, update_file_req())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "file_content",
+                v.vs.file_content(owner_p, &store, &store).await.map(drop),
             ),
         ];
         for (entry, result) in store_as_file {
@@ -637,6 +718,10 @@ async fn every_vector_store_entry_point_enforces_ownership() {
         v.close().await;
     })
     .await;
+}
+
+fn update_file_req() -> UpdateFileRequest {
+    serde_json::from_value(json!({"attributes": {"team": "red"}})).unwrap()
 }
 
 fn update_req(name: &str) -> UpdateRequest {
@@ -1096,6 +1181,58 @@ async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file()
     .await;
 }
 
+/// [用户裁定 2026-12-06：ruling 91] A file's attributes are replaced on the provider with both
+/// provider ids of its binding, and the answer, like the file's content, speaks gateway ids only.
+#[tokio::test]
+async fn updating_a_file_and_reading_its_content_use_both_provider_ids_and_answer_gateway_ids() {
+    bounded(async {
+        let v = vs_world("vs_file_update", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+
+        let updated =
+            v.vs.update_file(&owner, &store.id, &file, update_file_req())
+                .await
+                .unwrap();
+        assert_eq!(updated.id, file);
+        assert_eq!(updated.vector_store_id.as_deref(), Some(store.id.as_str()));
+        assert_no_provider_ids(&dump(&updated));
+        let sent = locked(&v.stub.updated_files).clone();
+        assert_eq!(sent.len(), 1, "one provider update");
+        assert!(sent[0].0.starts_with("pvs-"), "the store's provider id");
+        assert_eq!(
+            sent[0].1,
+            provider_id(v.lowest(), "a"),
+            "the file's provider id"
+        );
+        assert_eq!(
+            serde_json::to_value(&sent[0].2).unwrap(),
+            json!({"attributes": {"team": "red"}})
+        );
+
+        let content = v.vs.file_content(&owner, &store.id, &file).await.unwrap();
+        assert_eq!(content.file_id.as_deref(), Some(file.as_str()));
+        assert_eq!(
+            content.attributes,
+            Some(json!({"store": store.id})),
+            "a provider id anywhere in the answer becomes the gateway id"
+        );
+        assert_eq!(
+            content.data,
+            Some(json!([{"type": "text", "text": "chunk one"}]))
+        );
+        assert_no_provider_ids(&dump(&content));
+        assert_eq!(
+            v.state_of(&file).await,
+            ResourceState::Active,
+            "the managed file is untouched"
+        );
+        v.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_failed_attachment_during_creation_removes_the_store_and_hides_the_provider_error() {
     bounded(async {
@@ -1539,7 +1676,7 @@ impl FileCopier for Racing {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>> {
         Box::pin(async move {
             let copy = self.inner.copy(FileCopy { ..job }).await?;
             let aad = format!("{}:{}", job.row.id, job.onto.deployment.id);
@@ -2099,7 +2236,7 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
                 })
                 .await;
             assert!(
-                matches!(&refused, Err(e) if e.class == UpstreamErrorClass::BadRequest),
+                matches!(&refused, Err(e) if e.error.class == UpstreamErrorClass::BadRequest),
                 "{what}: {refused:?}"
             );
         }
@@ -2164,6 +2301,74 @@ async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement()
         v.close().await;
     })
     .await;
+}
+
+/// User ruling 2026-12-06: a search of a store whose deployment has no price for its queries is
+/// refused at admission under every scope (no budget, a soft budget only, a hard budget). Nothing
+/// is searched and nothing is reserved, so it is never settled at 0.
+#[tokio::test]
+async fn an_unpriced_vector_store_search_is_refused_under_no_soft_or_hard_budget() {
+    use crate::app::admission::e2e::policy;
+    use crate::infra_postgres::billing::{money, monthly};
+    use litellm_app::admission::AdmissionFailure;
+    use litellm_domain::cost::bound::PRICE_MISSING;
+    use litellm_domain::limits::{Budget, BudgetPeriod};
+    let soft = Budget {
+        hard_limit: None,
+        soft_limit: Some(money("10.00")),
+        period: BudgetPeriod::Month,
+    };
+    for (name, team_policy) in [
+        ("vs_search_unpriced_none", None),
+        ("vs_search_unpriced_soft", Some(policy(Some(soft), None))),
+        (
+            "vs_search_unpriced_hard",
+            Some(policy(Some(monthly("10.00")), None)),
+        ),
+    ] {
+        bounded(async move {
+            let setup = Setup {
+                team_policy,
+                ..Setup::default()
+            };
+            let v = vs_world_on(name, 1, true, Vec::new(), setup).await;
+            let owner = v.w.owner().await;
+            let file = v.file(&owner, "a").await;
+            let store = v.store(&owner, &[&file]).await;
+            let resources =
+                litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+                    Arc::clone(&v.w.rig.svc),
+                    VectorStores::new(
+                        Arc::clone(&v.w.rig.svc.resources),
+                        Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                        Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                        Arc::clone(&v.upstream),
+                        None,
+                    ),
+                );
+            let operations = v.w.rig.stack.operations().await;
+            let refused = resources
+                .search(&owner, &store.id, search_req(json!("q")))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AppError::Admission(AdmissionFailure::Unboundable(refusal)))
+                        if refusal.reason == PRICE_MISSING
+                ),
+                "{name}: {:?}",
+                refused.as_ref().err()
+            );
+            assert!(locked(&v.stub.searches).is_empty(), "{name}: nothing is searched");
+            assert_eq!(
+                v.w.rig.stack.operations().await,
+                operations,
+                "{name}: nothing is reserved"
+            );
+            v.close().await;
+        })
+        .await;
+    }
 }
 
 /// What the management API deletes leaves its audit row here.
@@ -2404,6 +2609,7 @@ async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_mana
     .await;
 }
 
+mod precall;
 mod query_embedding;
 mod rag_ingest;
 mod rag_retrieval;
@@ -2440,6 +2646,153 @@ async fn a_vector_store_list_limit_of_zero_or_above_one_hundred_is_a_bad_request
             "the cap is served"
         );
         v.close().await;
+    })
+    .await;
+}
+
+/// One recorded lost copy (user ruling 80) as stored: its sealed provider id and where it lives.
+struct Tombstone {
+    resource: String,
+    kind: String,
+    deployment: DeploymentId,
+    owner_org: Option<sqlx::types::Uuid>,
+    provider: String,
+    state: String,
+    sealed: Vec<u8>,
+}
+
+impl Cp {
+    async fn tombstones(&self) -> Vec<Tombstone> {
+        sqlx::query!(
+            "SELECT resource_id, kind, deployment_id, owner_org, provider, state, provider_object_enc
+               FROM lost_provider_copies ORDER BY created_at"
+        )
+        .fetch_all(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| Tombstone {
+            resource: r.resource_id,
+            kind: r.kind,
+            deployment: DeploymentId::new(litellm_infra_postgres::ids::from_uuid(r.deployment_id)),
+            owner_org: r.owner_org,
+            provider: r.provider,
+            state: r.state,
+            sealed: r.provider_object_enc,
+        })
+        .collect()
+    }
+
+    /// The provider id a tombstone seals, opened with the team data key under the lost copy AAD.
+    async fn opened(&self, owner: &litellm_app::auth::Principal, t: &Tombstone) -> String {
+        let aad = format!("{}:{}:lost-copy", t.resource, t.deployment);
+        let plain = self
+            .w
+            .rig
+            .bindings_sealer
+            .open(owner.team, aad.as_bytes(), &t.sealed)
+            .await
+            .unwrap();
+        String::from_utf8(plain.to_vec()).unwrap()
+    }
+
+    /// The copies uploaded besides the source.
+    fn copies(&self, file: &CpFile) -> Vec<String> {
+        locked(&self.files.contents)
+            .keys()
+            .filter(|id| **id != file.source)
+            .cloned()
+            .collect()
+    }
+
+    fn assert_lost_copy(&self, t: &Tombstone, file: &CpFile) {
+        assert_eq!(t.resource, file.id);
+        assert_eq!(t.kind, "file");
+        assert_eq!(t.deployment, self.home);
+        assert_eq!(t.owner_org, None, "a global deployment's copy uses platform credentials");
+        assert_eq!(t.provider, STUB_RESPONSES);
+        assert_eq!(t.state, "pending");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_discard_of_a_copy_that_lost_the_race_records_one_sealed_tombstone() {
+    bounded(async {
+        let c = cp_world("vs_cp_lost_tombstone", true).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.refuse_delete).insert(c.home);
+
+        c.vs.attach(&owner, &store, attach_req(&file.id))
+            .await
+            .unwrap();
+        let ours = c.copies(&file);
+        assert_eq!(c.deleted(), ours, "the discard was tried");
+        let tombstones = c.tombstones().await;
+        assert_eq!(tombstones.len(), 1, "exactly one tombstone");
+        c.assert_lost_copy(&tombstones[0], &file);
+        assert_eq!(vec![c.opened(&owner, &tombstones[0]).await], ours);
+        assert!(
+            !String::from_utf8_lossy(&tombstones[0].sealed).contains(&ours[0]),
+            "the provider id is stored sealed"
+        );
+        assert_eq!(
+            c.home_copy(&owner, &file.id).await.as_deref(),
+            Some("winner")
+        );
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_that_failed_its_byte_check_and_could_not_be_deleted_records_one_tombstone() {
+    bounded(async {
+        let c = cp_world("vs_cp_size_tombstone", false).await;
+        let owner = c.w.owner().await;
+        let content = body();
+        let file = c.file(&owner, &content).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.contents)
+            .insert(file.source.clone(), content[..content.len() - 9].to_vec());
+        locked(&c.files.refuse_delete).insert(c.home);
+
+        let short = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(short, Err(AppError::Upstream(_))), "{short:?}");
+        let left = c.copies(&file);
+        assert_eq!(left.len(), 1, "the short copy was uploaded");
+        assert_eq!(c.deleted(), left, "its deletion was tried once");
+        let tombstones = c.tombstones().await;
+        assert_eq!(tombstones.len(), 1, "exactly one tombstone");
+        c.assert_lost_copy(&tombstones[0], &file);
+        assert_eq!(vec![c.opened(&owner, &tombstones[0]).await], left);
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tombstone_that_cannot_be_written_logs_the_orphaned_copy() {
+    bounded(async {
+        let c = cp_world("vs_cp_tombstone_fails", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.refuse_delete).insert(c.home);
+        c.sealer.refuse.store(true, Ordering::SeqCst);
+
+        let (logs, _guard) = capture_logs();
+        let refused = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
+        assert_eq!(c.deleted().len(), 1, "the discard was tried");
+        assert!(c.tombstones().await.is_empty(), "no tombstone could be sealed");
+        assert!(
+            logs.text().contains("vector_store_file_copy_orphaned"),
+            "the orphaned copy is logged"
+        );
+        c.w.close().await;
     })
     .await;
 }

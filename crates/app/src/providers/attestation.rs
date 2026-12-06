@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_domain::alerting::AlertType;
 use litellm_domain::ids::DeploymentId;
+use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
 use litellm_ports::billing::BillingRepo;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
@@ -50,6 +52,33 @@ pub async fn flag_breached_attestations<R: SpecAttestationRepo>(
         }
     }
     Ok(flagged)
+}
+
+/// Delivers one `appended_spec_attestation_breached` ops alert per breach the served specs just
+/// read (design §7.4.6, [用户裁定 2026-12-06：ruling 88]). `breached` lists each breach once (the
+/// served view's transition), and the summary names the spec and its hash, so the outbox dedup
+/// key folds the same breach reported by several instances within the hour into one row. A
+/// failed write never stops the reload.
+pub async fn alert_breached_attestations(ops: &dyn OpsAlertWriter, breached: &[AttestedSpec]) {
+    for (spec_id, hash) in breached {
+        let hash = hex::encode(hash);
+        tracing::error!(
+            event = "appended_spec_attestation_breached",
+            spec_id,
+            spec_hash = %hash,
+            "the attestation of a running appended spec is no longer in force; its output cap is not trusted until it is attested again"
+        );
+        let alert = OpsAlert {
+            alert_type: AlertType::AppendedSpecAttestationBreached,
+            level: AlertType::AppendedSpecAttestationBreached.default_level(),
+            org: None,
+            summary: format!("the attestation of appended spec `{spec_id}` at {hash} is breached"),
+            detail: serde_json::json!({ "spec_id": spec_id, "spec_hash": hash }),
+        };
+        if let Err(error) = ops.emit(&alert).await {
+            tracing::warn!(%error, spec_id, "appended spec breach alert was not written");
+        }
+    }
 }
 
 /// The enabled deployments whose provider no spec serves (§7.4.6): they are never routed

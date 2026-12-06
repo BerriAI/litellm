@@ -8,12 +8,13 @@ use ::xtask::parity::ratchet::load_rc_report;
 use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
-    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage,
-    StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
-    check_drill_records, check_skipped, check_test_args, child_command, cutover,
-    drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
-    load_live_debts, parity_stage, parse_live_debts, path_has_python, plan, preconditions,
-    remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
+    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, REPLAY_SAMPLE_REASON_PREFIX, Report,
+    SKIPPED_FILE, Stage, StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC,
+    check_cleanup_attestation, check_drill_records, check_skipped, check_test_args, child_command,
+    cutover, drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
+    live_skip_findings, load_live_debts, parity_stage, parse_live_debts, path_has_python, plan,
+    post_cutover_check, preconditions, remove_stale_skipped, sdk_lock_versions,
+    workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -254,6 +255,30 @@ fn artifacts_with_an_invalid_source_tip_are_refused() {
 }
 
 #[test]
+fn records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale() {
+    let dir = repo("release_tip_after_version_bump");
+    let before_bump = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    );
+    let rc_tip = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"1.0.0\"\n",
+    );
+    commit(&dir, "docs/release/drills/2027-01-20.toml", "drill");
+    commit(
+        &dir,
+        "docs/bench/results/2027-01-21/verdict.toml",
+        "verdict",
+    );
+    let head = commit(&dir, "docs/release/cleanup-attestation.toml", "attested");
+    assert!(tip_valid(&dir, &rc_tip, &head).unwrap());
+    assert!(!tip_valid(&dir, &before_bump, &head).unwrap());
+}
+
+#[test]
 fn dirty_tree_is_refused_in_cutover_profile() {
     let dir = repo("release_dirty_tree");
     commit(&dir, "crates/a/src/lib.rs", "one");
@@ -396,9 +421,9 @@ mod cutover_state {
 
     #[test]
     fn cutover_profile_fails_while_any_row_is_open() {
-        let green = cutover(&all_stages_ok(), &[], true, true);
+        let green = cutover(&all_stages_ok(), &[], true);
         assert!(green.all_green(), "{:?}", green.failing());
-        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true);
         assert!(!open.no_open_rows);
         assert_eq!(open.failing(), ["no_open_rows"]);
         let mut stages = all_stages_ok();
@@ -407,7 +432,7 @@ mod cutover_state {
                 s.ok = false;
             }
         }
-        let parity_failed = cutover(&stages, &[], true, true);
+        let parity_failed = cutover(&stages, &[], true);
         assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
     }
 
@@ -425,30 +450,42 @@ mod cutover_state {
         ] {
             let mut stages = all_stages_ok();
             stages.retain(|s| s.stage != failing_stage);
-            let state = cutover(&stages, &[], true, true);
+            let state = cutover(&stages, &[], true);
             assert_eq!(state.failing(), [condition], "{failing_stage:?}");
         }
-        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(cutover(&[], &[], true).failing().len(), 8);
         assert_eq!(
-            cutover(&all_stages_ok(), &[], false, true).failing(),
+            cutover(&all_stages_ok(), &[], false).failing(),
             ["version_ga"]
-        );
-        assert_eq!(
-            cutover(&all_stages_ok(), &[], true, false).failing(),
-            ["cleanup_attested"]
         );
     }
 
     #[test]
-    fn cutover_profile_fails_without_a_cleanup_attestation() {
+    fn cutover_conditions_do_not_include_the_cleanup_attestation() {
+        let green = cutover(&all_stages_ok(), &[], true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        assert!(
+            green
+                .items()
+                .iter()
+                .all(|(name, _)| *name != "cleanup_attested")
+        );
+    }
+
+    #[test]
+    fn post_cutover_check_blocks_without_a_complete_cleanup_attestation() {
         assert!(check_cleanup_attestation(ATTESTED).is_ok());
         assert!(check_cleanup_attestation("").is_err());
         assert!(check_cleanup_attestation("expected = []\n").is_err());
-        let shipped =
-            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
-                .unwrap();
-        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        let err = post_cutover_check(&workspace_root())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no environment has been attested"), "{err}");
+        let root = dist_dir("release_post_cutover_check").unwrap();
+        assert!(post_cutover_check(&root).is_err(), "no attestation file");
+        std::fs::create_dir_all(root.join("docs/release")).unwrap();
+        std::fs::write(root.join("docs/release/cleanup-attestation.toml"), ATTESTED).unwrap();
+        post_cutover_check(&root).unwrap();
     }
 
     #[test]
@@ -507,16 +544,18 @@ mod cutover_state {
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
         assert!(json["cutover"].is_null());
-        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], false));
         write_report(&report, &dir).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 9);
         assert_eq!(json["cutover"]["no_open_rows"], false);
-        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["version_ga"], false);
+        assert!(json["cutover"].get("cleanup_attested").is_none());
         assert_eq!(json["cutover"]["gates_green"], true);
         let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
-        assert!(markdown.contains("- cleanup_attested: FAILED"));
+        assert!(markdown.contains("- version_ga: FAILED"));
+        assert!(!markdown.contains("cleanup_attested"));
     }
 }
 
@@ -739,6 +778,96 @@ fn live_debt_ids_must_exist_in_the_test_list() {
     assert_eq!(found[0].rule, ParityRule::R3EvidenceMissing);
 }
 
+/// One run that lists `listed`, all ok, with one skip row `(id, reason)`.
+fn artifact_with_skip(listed: &[&str], id: &str, reason: &str) -> RunArtifact {
+    RunArtifact {
+        run: Run {
+            listed: listed.iter().map(|test| (*test).to_owned()).collect(),
+            outcomes: listed
+                .iter()
+                .map(|test| ((*test).to_owned(), TestOutcome::Ok))
+                .collect(),
+            skipped: vec![SkipRow {
+                test: id.to_owned(),
+                reason: reason.to_owned(),
+            }],
+        },
+        started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        source_tip: "tip".to_owned(),
+        tip_valid: true,
+    }
+}
+
+#[test]
+fn a_skip_row_under_an_id_that_is_not_the_libtest_id_is_a_blocking_finding() {
+    const TEST: &str = "infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot";
+    let debts = [debt(TEST, "")];
+    let runs = [artifact_with_skip(
+        &[TEST],
+        "infra_redis::cluster_keys_with_same_tag_land_in_one_slot",
+        "missing: LITELLM_TEST_REDIS_CLUSTER_URLS",
+    )];
+    for profile in [Profile::Rc, Profile::Cutover] {
+        assert!(live_debts_findings(&debts, &runs, &[], profile).is_empty());
+    }
+    let found = live_skip_findings(&debts, &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0]
+            .detail
+            .contains("`infra_redis::cluster_keys_with_same_tag_land_in_one_slot`"),
+        "{}",
+        found[0].detail
+    );
+}
+
+#[test]
+fn an_opportunistic_or_replay_skip_under_an_unlisted_id_is_a_blocking_finding() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert_eq!(found.len(), 1, "{reason}: {found:?}");
+        assert!(found[0].blocking, "{reason}");
+    }
+}
+
+#[test]
+fn a_live_skip_of_a_listed_test_without_a_debt_is_a_blocking_finding() {
+    let runs = [artifact_with_skip(
+        &["a::one", "a::two"],
+        "a::two",
+        "missing: LITELLM_TEST_KEYCLOAK_URL",
+    )];
+    let found = live_skip_findings(&[debt("a::one", "")], &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0].detail.contains("matches no debt"),
+        "{}",
+        found[0].detail
+    );
+    assert!(live_skip_findings(&[debt("a::two", "")], &runs).is_empty());
+}
+
+#[test]
+fn opportunistic_and_replay_sample_skips_of_listed_tests_need_no_debt() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}: replay/bridges/b6/thinking_to_reasoning"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "a::one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert!(found.is_empty(), "{reason}: {found:?}");
+    }
+}
+
 #[test]
 fn a_waived_debt_needs_a_matching_waiver_record() {
     let runs = [artifact_with("a::one", true, true, true)];
@@ -792,7 +921,10 @@ fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_
         );
         assert_eq!(outcome.stage, Stage::LiveDebts);
         assert_eq!(outcome.ok, ok, "{profile:?}");
-        assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
+        assert_eq!(
+            outcome.detail,
+            format!("{total} debts, {total} unpaid, 0 unaccounted skips")
+        );
     }
 }
 
@@ -819,7 +951,7 @@ fn live_debt_without_an_owner_or_a_reason_is_refused() {
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 89);
+    assert_eq!(debts.len(), 215);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts
@@ -833,7 +965,19 @@ fn committed_live_debts_are_transcribed_from_the_register() {
         .map(|debt| debt.test.as_str())
         .collect();
     assert!(missing.is_empty(), "not in the register: {missing:?}");
-    assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+    let waivers = std::fs::read_to_string(root.join("docs/parity/waivers.toml")).unwrap();
+    let unknown_waivers: Vec<&str> = debts
+        .iter()
+        .filter(|debt| {
+            !debt.waived_by.is_empty()
+                && !waivers.contains(&format!("row = \"{}\"", debt.waived_by))
+        })
+        .map(|debt| debt.test.as_str())
+        .collect();
+    assert!(
+        unknown_waivers.is_empty(),
+        "waived by a row that is not in waivers.toml: {unknown_waivers:?}"
+    );
     for debt in &debts {
         assert_names_a_test_of_the_suite(&root, &debt.test);
     }
@@ -858,8 +1002,12 @@ fn assert_names_a_test_of_the_suite(root: &Path, id: &str) {
         .find(|path| path.is_file())
         .unwrap_or_else(|| panic!("{id}: no module file under {}", suite.display()));
     let source = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let macro_case = lines
+        .windows(2)
+        .any(|pair| pair[0].ends_with("!(") && pair[1] == format!("{name},"));
     assert!(
-        source.contains(&format!("fn {name}(")),
+        source.contains(&format!("fn {name}(")) || macro_case,
         "{id} names no test of {}",
         file.display()
     );

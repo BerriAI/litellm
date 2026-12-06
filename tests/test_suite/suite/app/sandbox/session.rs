@@ -347,8 +347,8 @@ fn profile_value() -> SandboxProfile {
         egress: EgressPolicy::DenyAllExceptGateway,
         allowed_harnesses: BTreeSet::from([Harness::ClaudeCode, Harness::ToolLoop]),
         price: SandboxPrice {
-            per_second: None,
-            per_session: None,
+            per_second: rust_decimal::Decimal::ZERO,
+            per_session: rust_decimal::Decimal::ZERO,
         },
     }
 }

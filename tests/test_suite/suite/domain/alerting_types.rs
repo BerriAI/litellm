@@ -1,4 +1,4 @@
-//! The 46 alert types of appendix A.3.8 against the design tables of §8.22.2 and the P8 write-back
+//! The 47 alert types of appendix A.3.8 against the design tables of §8.22.2 and the P8 write-back
 //! under it: category, default level, dedup window, who may route each type, and which event log
 //! row stands for each type (`alert_of`).
 
@@ -22,7 +22,7 @@ const MINUTE: DedupWindow = DedupWindow::Window(Duration::from_secs(60));
 
 /// type, category, default level, dedup window, whether an org admin may route it
 /// (§8.22.2 table, the P8 Task 7 table and the org-routable list under it).
-const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 46] = [
+const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 47] = [
     (T::LlmExceptions, X, H, MINUTE, true),
     (T::LlmTooSlow, D, L, MINUTE, true),
     (T::LlmRequestsHanging, D, M, PerOperation, true),
@@ -69,6 +69,7 @@ const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 46] = [
     (T::LicenseFeatureSkipped, X, M, PerHour, false),
     (T::LicenseUsageDrift, X, M, PerDay, false),
     (T::KeyRotated, X, H, Once, true),
+    (T::AppendedSpecAttestationBreached, X, H, PerHour, false),
 ];
 
 fn org() -> OrgId {
@@ -110,10 +111,10 @@ fn type_of(kind: EventKind, metadata: Value) -> Option<AlertType> {
 }
 
 #[test]
-fn the_design_table_covers_each_of_the_46_types_once() {
+fn the_design_table_covers_each_of_the_47_types_once() {
     let listed: Vec<AlertType> = DESIGN.iter().map(|row| row.0).collect();
     let unique: std::collections::BTreeSet<_> = listed.iter().collect();
-    assert_eq!(unique.len(), 46);
+    assert_eq!(unique.len(), 47);
     for t in AlertType::ALL {
         assert!(
             listed.contains(&t),
@@ -133,17 +134,18 @@ fn every_type_has_the_category_default_level_and_dedup_window_the_design_table_g
 }
 
 #[test]
-fn eighteen_types_are_in_the_ops_group_and_failed_tracking_spend_is_not_one_of_them() {
+fn nineteen_types_are_in_the_ops_group_and_failed_tracking_spend_is_not_one_of_them() {
     let ops: Vec<&str> = AlertType::ALL
         .iter()
         .filter(|t| t.is_ops())
         .map(|t| t.name())
         .collect();
-    assert_eq!(ops.len(), 18);
+    assert_eq!(ops.len(), 19);
     for named in [
         "ops_alert_channel_down",
         "license_feature_skipped",
         "license_usage_drift",
+        "appended_spec_attestation_breached",
     ] {
         assert!(ops.contains(&named), "{named}");
     }
@@ -196,7 +198,7 @@ fn an_org_admin_route_for_an_org_owned_type_is_refused_globally_and_in_a_foreign
 }
 
 #[test]
-fn a_named_event_row_stands_for_each_of_the_46_types() {
+fn a_named_event_row_stands_for_each_of_the_47_types() {
     for t in AlertType::ALL {
         for kind in [
             EventKind::Alert,

@@ -203,6 +203,12 @@ pub struct MeReply {
     pub teams: Vec<String>,
     #[schema(value_type = Vec<Object>)]
     pub roles: Vec<serde_json::Value>,
+    /// The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation
+    /// lists) and `page_access` (pages the console opens); an empty list sets no limit, both are
+    /// empty for a holder of `ui_settings:write`; null when they could not be read (the console
+    /// then opens no page).
+    #[schema(value_type = Option<Object>)]
+    pub navigation: Option<serde_json::Value>,
 }
 
 /// `{"id"}`: the row that a create made.
@@ -738,6 +744,7 @@ pub struct GrantBody {
         super::search_tools::SearchDenyByDefaultReply,
         super::search_tools::SearchProbeReply,
         super::search_tools::SearchToolProvidersReply,
+        super::search_tools::CallableSearchToolView,
         super::search_tools::SearchToolView,
         super::spend::SpendEventsReply,
         super::spend::SpendEventView,
@@ -2765,6 +2772,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_tool",
         Request::Schema("SearchToolCreateBody"),
         Reply::Created("SearchToolView"),
+        NO_HEADERS,
+    ),
+    (
+        "GET",
+        "/admin/v1/search-tools/callable",
+        "search-tools",
+        "callable",
+        Request::None,
+        Reply::Page("CallableSearchToolView"),
         NO_HEADERS,
     ),
     (

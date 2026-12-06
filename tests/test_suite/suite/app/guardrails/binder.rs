@@ -29,7 +29,6 @@ use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::policy::{DraftCache, PolicyResolver, SnapshotPolicySource};
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::RequestFacts;
@@ -63,6 +62,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{
@@ -777,7 +777,7 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
         models.connect(&rig.svc);
         wire(&rig, registry, models);
         rig.attached
-            .delegate(Arc::new(GuardrailAttached::new(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
+            .delegate(Arc::new(GuardrailAttached::new(OUTPUT_CHARS_PER_TOKEN)));
 
         let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
         assert!(reached_upstream(&outcome), "{outcome:?}");
@@ -2339,6 +2339,52 @@ async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
             .await
             .expect("no guardrail applies, so the body is kept");
         assert!(kept.contains("RAWSECRET-4711"), "{kept}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only() {
+    bounded(async {
+        let mut rig = Rig::open("binder_guardrail_report", Setup::default()).await;
+        let group = rig
+            .group("report", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        install(
+            &mut rig,
+            &[Probe {
+                on: group,
+                name: "report_probe",
+                target: group,
+                marker: Some("never-sent"),
+                priority: 0,
+            }],
+        )
+        .await;
+        let report = |body: &ResponseBody<litellm_app::inference::ChatEndpoint>| {
+            let ResponseBody::Complete(response) = body else {
+                panic!("a complete response was expected");
+            };
+            serde_json::to_value(response).unwrap()["guardrail_information"].clone()
+        };
+
+        let mut asked = body("report", "hi", None);
+        asked["litellm"]["include_guardrail_response"] = json!(true);
+        let served = rig.call(asked, &[]).await.unwrap();
+        assert_eq!(
+            report(&served.body),
+            json!([{ "guardrail": "report_probe", "verdict": "pass" }])
+        );
+
+        let plain = rig.call(body("report", "hi", None), &[]).await.unwrap();
+        assert_eq!(
+            report(&plain.body),
+            Value::Null,
+            "a request that does not ask gets no report"
+        );
         rig.close().await;
     })
     .await;

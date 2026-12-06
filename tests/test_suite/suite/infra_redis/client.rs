@@ -251,7 +251,7 @@ async fn backoff_keeps_the_original_outage_start() {
 #[tokio::test]
 async fn cluster_keys_with_same_tag_land_in_one_slot() {
     let Some(env) = live::require(
-        "infra_redis::cluster_keys_with_same_tag_land_in_one_slot",
+        &litellm_test_suite::test_id!(),
         &["LITELLM_TEST_REDIS_CLUSTER_URLS"],
     )
     .unwrap() else {

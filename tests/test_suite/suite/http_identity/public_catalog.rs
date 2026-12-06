@@ -35,6 +35,10 @@ impl ProviderDirectory for Directory {
         None
     }
 
+    fn serves_video(&self, _deployment: &DeploymentRow) -> bool {
+        false
+    }
+
     fn providers(&self) -> Vec<ProviderEntry> {
         ["openai", "azure", "anthropic"]
             .into_iter()
@@ -252,6 +256,19 @@ fn agent_fields_append_the_inherited_providers_credential_fields_and_drop_the_ma
         fields_of("a2a").is_empty(),
         "the standard agent has no credential fields"
     );
+}
+
+/// `A1:pydantic_ai_agents` is not applicable: a Pydantic AI agent registers as a plain A2A agent,
+/// so the catalog offers no agent type whose provider has no adapter.
+#[test]
+fn agent_fields_offer_no_pydantic_ai_type_because_it_registers_as_a_plain_a2a_agent() {
+    let agents = agent_fields().expect("the bundled agent fields parse");
+    let agents = agents.as_array().unwrap();
+    assert!(agents.iter().any(|a| a["agent_type"] == "a2a"));
+    assert!(agents.iter().all(|a| {
+        a["agent_type"] != "pydantic_ai_agents"
+            && a["litellm_params_template"]["custom_llm_provider"] != "pydantic_ai_agents"
+    }));
 }
 
 #[test]

@@ -1,37 +1,26 @@
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { NavLink } from 'react-router-dom';
 
 import { useMe } from '../auth/AuthProvider';
-import { getFullUiConfig } from '../pages/custom/uiConfig';
-import { visiblePages } from '../routes';
+import type { UiConfigState } from '../pages/custom/uiConfig';
+import { flaggedPages, listedInNav, visiblePages } from '../routes';
 
-/** Pages that exist only while the gateway's console feature flag of that name is on (OD-14). */
-const FLAGGED: ReadonlyMap<string, string> = new Map([
-  ['telemetry', 'telemetry'],
-  ['moyai', 'moyai'],
-]);
-
-/** Navigation lists the pages whose permissions the caller holds. */
-export function Nav() {
+/** Navigation lists the pages whose permissions the caller holds and that the `nav_visibility`
+ * list binding it (from `me`) names. */
+export function Nav({ config }: { config: UiConfigState }) {
   const { t } = useTranslation();
-  const { can } = useMe();
-  const [flags, setFlags] = useState<Record<string, boolean>>({});
-
-  useEffect(() => {
-    getFullUiConfig()
-      .then((reply) => setFlags(reply.data.features ?? {}))
-      .catch(() => undefined);
-  }, []);
+  const { can, me } = useMe();
+  const flags: Record<string, boolean> = typeof config === 'object' ? config.features : {};
 
   return (
     <nav aria-label={t('shell.navigation')}>
       <ul>
         {visiblePages(can)
           .filter((page) => {
-            const flag = FLAGGED.get(page.id);
+            const flag = flaggedPages.get(page.id);
             return flag === undefined || flags[flag] === true;
           })
+          .filter((page) => listedInNav(me?.navigation, page.id))
           .map((page) => (
             <li key={page.id}>
               <NavLink to={page.path}>{t(`nav.${page.id}`)}</NavLink>

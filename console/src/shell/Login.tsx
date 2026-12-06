@@ -108,7 +108,7 @@ export function Login() {
       return;
     }
     const held = (permission: string) => me.permissions?.includes(permission) ?? false;
-    navigate(safeReturnTo(params.get('return_to'), window.location.origin) ?? landingPath(held), {
+    navigate(safeReturnTo(params.get('return_to'), window.location.origin) ?? landingPath(held, me.navigation), {
       replace: true,
     });
   }
@@ -116,6 +116,7 @@ export function Login() {
   const providers = config?.login.providers ?? [];
   return (
     <main id="main" tabIndex={-1}>
+      {config?.brand.logo_url ? <img src={config.brand.logo_url} alt={t('shell.logo')} /> : null}
       <h1>{t('login.title')}</h1>
       <section aria-labelledby="login-local_login">
         <h2 id="login-local_login">{t('pages.login.local_login')}</h2>

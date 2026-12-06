@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, ImageTierBound, Unboundable, UpperBound, apply_estimate_margin,
-    exceeds, image_service_unit, meter_label, output_cap, price_upper_bound,
-    server_tool_calls_bound, token_bound_usage, unit_upper_bound,
+    BOUND_REQUIRED, BoundInputs, BoundUnit, ImageTierBound, PRICE_MISSING, PRICE_REQUIRED,
+    Unboundable, UpperBound, apply_estimate_margin, exceeds, image_service_unit, meter_label,
+    output_cap, price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::meter::{
@@ -519,6 +519,58 @@ fn price_bound_rejects_missing_price() {
             reason: "price_missing"
         })
     );
+}
+
+/// User ruling 2026-12-06: a missing price refuses the call under every scope, budget or not; a
+/// refusal for any other reason (an overflow, an output the gateway cannot cap) only under a hard
+/// budget.
+#[test]
+fn a_missing_price_is_refused_under_every_scope_and_other_reasons_only_under_a_hard_budget() {
+    let lowered = entry("gpt-4o");
+    let usage = Usage {
+        audio_in: 10,
+        ..Usage::default()
+    };
+    let missing = price_upper_bound(&lowered.prices, &lowered.adjustments, &usage, &ctx(AT_PEAK))
+        .unwrap_err();
+    assert_eq!(missing.reason, PRICE_MISSING);
+    assert!(missing.refused_under_every_scope(), "{missing:?}");
+    for reason in [PRICE_REQUIRED, BOUND_REQUIRED] {
+        assert!(Unboundable { unit: "cost", reason }.refused_under_every_scope());
+    }
+    for reason in ["overflow", "output_cap_not_enforced", "missing_input", "price_missing_x"] {
+        assert!(
+            !Unboundable { unit: "cost", reason }.refused_under_every_scope(),
+            "{reason}"
+        );
+    }
+}
+
+/// Of several refusals of one call, the one refused under every scope decides, whatever the order;
+/// between two of the same kind the first stands.
+#[test]
+fn the_stricter_refusal_is_the_one_refused_under_every_scope_in_any_order() {
+    let missing = Unboundable {
+        unit: "image_units",
+        reason: PRICE_MISSING,
+    };
+    let uncapped = Unboundable {
+        unit: "output_text",
+        reason: "output_cap_not_enforced",
+    };
+    let other = Unboundable {
+        unit: "batch_input_bounds",
+        reason: "missing",
+    };
+    assert_eq!(Unboundable::stricter(None, uncapped), uncapped);
+    assert_eq!(Unboundable::stricter(Some(uncapped), missing), missing);
+    assert_eq!(Unboundable::stricter(Some(missing), uncapped), missing);
+    assert_eq!(Unboundable::stricter(Some(uncapped), other), uncapped);
+    let required = Unboundable {
+        unit: "cost",
+        reason: PRICE_REQUIRED,
+    };
+    assert_eq!(Unboundable::stricter(Some(missing), required), missing);
 }
 
 #[test]

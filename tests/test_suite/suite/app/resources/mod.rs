@@ -175,7 +175,18 @@ pub(super) async fn world_with_plugins(
     cfg: ResourcesConfig,
     plugins: Vec<litellm_app::plugins::PluginBinding>,
 ) -> World {
-    let mut rig = Rig::open_full(case, Setup::default(), false, plugins).await;
+    world_on(case, deployments, cfg, plugins, Setup::default()).await
+}
+
+/// [`world_with_plugins`] for a tenant set up by `setup` (its budgets and limits).
+pub(super) async fn world_on(
+    case: &str,
+    deployments: usize,
+    cfg: ResourcesConfig,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+    setup: Setup,
+) -> World {
+    let mut rig = Rig::open_full(case, setup, false, plugins).await;
     let group = rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
         .await;

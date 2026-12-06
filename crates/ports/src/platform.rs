@@ -1407,6 +1407,9 @@ pub struct StoredSandboxProfile {
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
     pub version: u64,
+    /// The stored row states no price: it was written before prices were required (ruling 94)
+    /// and published at 0, so `profile.price` reads 0 and the profile must be repriced.
+    pub price_unstated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1667,6 +1670,14 @@ pub trait SearchToolRepo: Send + Sync {
     fn list_visible(
         &self,
         scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
+    /// The tools the live teams `teams` can see: each team organization's own tools and the
+    /// global ones granted to that organization or to the team itself. A team that is unknown or
+    /// deleted sees nothing.
+    fn list_visible_to_teams(
+        &self,
+        teams: &[TeamId],
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
 
     fn update(

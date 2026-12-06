@@ -65,7 +65,7 @@ async fn run_batch(test: &str, file: &str, expected: &[&str]) {
 #[serial(pg_heavy)]
 async fn shell() {
     run_batch(
-        "console_e2e::shell",
+        &litellm_test_suite::test_id!(),
         "shell.spec.ts",
         &[
             "cookie_login_sets_csrf_and_survives_reload",
@@ -80,7 +80,7 @@ async fn shell() {
 #[serial(pg_heavy)]
 async fn session_flow_with_real_cookies() {
     run_batch(
-        "console_e2e::session_flow_with_real_cookies",
+        &litellm_test_suite::test_id!(),
         "shell.spec.ts",
         &["session_flow_with_real_cookies"],
     )
@@ -91,7 +91,7 @@ async fn session_flow_with_real_cookies() {
 #[serial(pg_heavy)]
 async fn aria() {
     run_batch(
-        "console_e2e::aria",
+        &litellm_test_suite::test_id!(),
         "aria.spec.ts",
         &["aria_opens_with_the_shortcut_and_reaches_the_playground_key_route"],
     )
@@ -102,7 +102,7 @@ async fn aria() {
 #[serial(pg_heavy)]
 async fn api_keys_page() {
     run_batch(
-        "console_e2e::api_keys_page",
+        &litellm_test_suite::test_id!(),
         "api-keys.spec.ts",
         &[
             "api_key_create_shows_the_secret_once_and_never_after_reload",
@@ -116,7 +116,7 @@ async fn api_keys_page() {
 #[serial(pg_heavy)]
 async fn change_password_page() {
     run_batch(
-        "console_e2e::change_password_page",
+        &litellm_test_suite::test_id!(),
         "change-password.spec.ts",
         &["change_password_with_real_cookies_and_back"],
     )
@@ -127,7 +127,7 @@ async fn change_password_page() {
 #[serial(pg_heavy)]
 async fn prompts_page() {
     run_batch(
-        "console_e2e::prompts_page",
+        &litellm_test_suite::test_id!(),
         "prompts.spec.ts",
         &["prompt_page_offers_create_to_a_writer_only"],
     )
@@ -138,7 +138,7 @@ async fn prompts_page() {
 #[serial(pg_heavy)]
 async fn credentials_page() {
     run_batch(
-        "console_e2e::credentials_page",
+        &litellm_test_suite::test_id!(),
         "credentials.spec.ts",
         &["credential_create_shows_no_secret_afterwards"],
     )
@@ -149,7 +149,7 @@ async fn credentials_page() {
 #[serial(pg_heavy)]
 async fn cost_tracking_page() {
     run_batch(
-        "console_e2e::cost_tracking_page",
+        &litellm_test_suite::test_id!(),
         "cost-tracking.spec.ts",
         &["price_override_and_cost_adjustment_edits_are_written_and_the_adjustment_under_if_match"],
     )
@@ -160,7 +160,7 @@ async fn cost_tracking_page() {
 #[serial(pg_heavy)]
 async fn logs_page() {
     run_batch(
-        "console_e2e::logs_page",
+        &litellm_test_suite::test_id!(),
         "logs.spec.ts",
         &["request_log_body_view_is_for_the_platform_admin_only"],
     )
@@ -171,7 +171,7 @@ async fn logs_page() {
 #[serial(pg_heavy)]
 async fn spend_export_page() {
     run_batch(
-        "console_e2e::spend_export_page",
+        &litellm_test_suite::test_id!(),
         "spend-export.spec.ts",
         &["spend_export_create_progress_and_download"],
     )
@@ -203,14 +203,19 @@ fn batch_case(batch: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn top() {
-    run_batch("console_e2e::top", "top.spec.ts", &[&batch_case("top")]).await;
+    run_batch(
+        &litellm_test_suite::test_id!(),
+        "top.spec.ts",
+        &[&batch_case("top")],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn tenancy() {
     run_batch(
-        "console_e2e::tenancy",
+        &litellm_test_suite::test_id!(),
         "tenancy.spec.ts",
         &[&batch_case("tenancy")],
     )
@@ -221,7 +226,7 @@ async fn tenancy() {
 #[serial(pg_heavy)]
 async fn admin_panel() {
     run_batch(
-        "console_e2e::admin_panel",
+        &litellm_test_suite::test_id!(),
         "admin-panel.spec.ts",
         &[&batch_case("admin_panel")],
     )
@@ -232,7 +237,7 @@ async fn admin_panel() {
 #[serial(pg_heavy)]
 async fn models() {
     run_batch(
-        "console_e2e::models",
+        &litellm_test_suite::test_id!(),
         "models.spec.ts",
         &[&batch_case("models")],
     )
@@ -243,7 +248,7 @@ async fn models() {
 #[serial(pg_heavy)]
 async fn usage() {
     run_batch(
-        "console_e2e::usage",
+        &litellm_test_suite::test_id!(),
         "usage.spec.ts",
         &[&batch_case("usage")],
     )
@@ -254,7 +259,7 @@ async fn usage() {
 #[serial(pg_heavy)]
 async fn integrations() {
     run_batch(
-        "console_e2e::integrations",
+        &litellm_test_suite::test_id!(),
         "integrations.spec.ts",
         &[&batch_case("integrations")],
     )
@@ -265,7 +270,7 @@ async fn integrations() {
 #[serial(pg_heavy)]
 async fn platform() {
     run_batch(
-        "console_e2e::platform",
+        &litellm_test_suite::test_id!(),
         "platform.spec.ts",
         &[&batch_case("platform")],
     )
@@ -276,7 +281,7 @@ async fn platform() {
 #[serial(pg_heavy)]
 async fn csp_has_zero_violations_on_every_route() {
     run_batch(
-        "console_e2e::csp_has_zero_violations_on_every_route",
+        &litellm_test_suite::test_id!(),
         "routes.spec.ts",
         &["csp_has_zero_violations_on_every_route"],
     )
@@ -287,7 +292,7 @@ async fn csp_has_zero_violations_on_every_route() {
 #[serial(pg_heavy)]
 async fn color_contrast_and_focus_visibility() {
     run_batch(
-        "console_e2e::color_contrast_and_focus_visibility",
+        &litellm_test_suite::test_id!(),
         "routes.spec.ts",
         &["color_contrast_and_focus_visibility"],
     )
@@ -298,7 +303,7 @@ async fn color_contrast_and_focus_visibility() {
 #[serial(pg_heavy)]
 async fn three_states_for_every_page() {
     run_batch(
-        "console_e2e::three_states_for_every_page",
+        &litellm_test_suite::test_id!(),
         "routes.spec.ts",
         &["three_states_for_every_page"],
     )

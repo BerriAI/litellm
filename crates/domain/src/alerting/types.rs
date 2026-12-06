@@ -67,6 +67,9 @@ pub enum AlertType {
     OpsAlertChannelDown,
     /// A rotated key took effect: its successor was claimed (user ruling 61, 2026-12-05).
     KeyRotated,
+    /// The attestation of a running appended provider spec is no longer in force; its output cap
+    /// is not trusted until it is attested again (design §7.4.6, user ruling 88, 2026-12-06).
+    AppendedSpecAttestationBreached,
 }
 
 persisted_names!(AlertType, name, {
@@ -116,10 +119,11 @@ persisted_names!(AlertType, name, {
     UncertainBacklog => "uncertain_backlog",
     OpsAlertChannelDown => "ops_alert_channel_down",
     KeyRotated => "key_rotated",
+    AppendedSpecAttestationBreached => "appended_spec_attestation_breached",
 });
 
 impl AlertType {
-    pub const ALL: [AlertType; 46] = [
+    pub const ALL: [AlertType; 47] = [
         AlertType::LlmExceptions,
         AlertType::LlmTooSlow,
         AlertType::LlmRequestsHanging,
@@ -166,6 +170,7 @@ impl AlertType {
         AlertType::LicenseFeatureSkipped,
         AlertType::LicenseUsageDrift,
         AlertType::KeyRotated,
+        AlertType::AppendedSpecAttestationBreached,
     ];
 
     /// The 27 types of the legacy system; the remainder is the `ops` group.
@@ -190,6 +195,7 @@ impl AlertType {
                 | AlertType::KekRotationBlocked
                 | AlertType::UncertainBacklog
                 | AlertType::OpsAlertChannelDown
+                | AlertType::AppendedSpecAttestationBreached
         )
     }
 
@@ -239,7 +245,8 @@ impl AlertType {
             | AlertType::BreakGlassUsed
             | AlertType::JobFailed
             | AlertType::KekRotationBlocked
-            | AlertType::OpsAlertChannelDown => Category::Transactional,
+            | AlertType::OpsAlertChannelDown
+            | AlertType::AppendedSpecAttestationBreached => Category::Transactional,
         }
     }
 
@@ -292,7 +299,8 @@ impl AlertType {
             | AlertType::RequestLogWriteFailing
             | AlertType::BreakGlassUsed
             | AlertType::KekRotationBlocked
-            | AlertType::UncertainBacklog => Level::High,
+            | AlertType::UncertainBacklog
+            | AlertType::AppendedSpecAttestationBreached => Level::High,
         }
     }
 }

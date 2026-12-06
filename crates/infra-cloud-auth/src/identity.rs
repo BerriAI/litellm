@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
-use crate::azure::AzureAuth;
+use crate::azure::{AzureAuth, AzureCloud};
 use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth, GigaChatAuth};
 use crate::gcp::GcpAuth;
 use crate::gdch::GdchAuth;
@@ -139,17 +139,18 @@ impl CloudIdentities {
             .map_err(|error| (*error).clone())
     }
 
-    /// The service principal `client_id` of `tenant` with its client secret.
+    /// The service principal `client_id` of `tenant` in `cloud` with its client secret.
     pub fn azure_client_secret(
         &self,
         tenant: &str,
         client_id: &str,
         secret: &SecretValue,
+        cloud: AzureCloud,
     ) -> Result<Arc<AzureAuth>, CloudAuthError> {
-        let key = digest(&[tenant, client_id, secret.expose()]);
+        let key = digest(&[cloud.name(), tenant, client_id, secret.expose()]);
         self.azure
             .try_get_with(key, || {
-                AzureAuth::client_secret(tenant, client_id, secret).map(Arc::new)
+                AzureAuth::client_secret(tenant, client_id, secret, cloud).map(Arc::new)
             })
             .map_err(|error| (*error).clone())
     }

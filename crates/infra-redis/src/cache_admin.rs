@@ -1,6 +1,9 @@
 //! Operator access to the L2 response cache (design §8.23.26; plan P10 Task 23): `CacheAdmin` on
 //! Redis. A namespace is retired by a bounded `SCAN` over its own hash-tagged key pattern with
-//! `UNLINK`, a slice per script call; no `KEYS`, `FLUSHDB` or `FLUSHALL` is ever sent.
+//! `UNLINK`, a slice per script call; no `KEYS`, `FLUSHDB` or `FLUSHALL` is ever sent. When the
+//! cache buffers its writes ([`crate::cache::WriteBatch`]), a retirement and a delete first set the
+//! fence of the namespace or the key, so a buffered write of any instance cannot bring back what
+//! they remove.
 
 use std::time::Duration;
 
@@ -8,6 +11,7 @@ use litellm_ports::cache::{CacheError, CacheKey};
 use litellm_ports::cache_admin::{CacheAdmin, CacheInfo, CacheNamespace};
 use redis::Value;
 
+use crate::cache::{WriteBatch, set_fence};
 use crate::client::RedisClient;
 use crate::error::RedisError;
 use crate::keys::KeySpace;
@@ -21,6 +25,9 @@ pub struct RedisCacheAdmin {
     keys: KeySpace,
     delete: Script,
     flush: Script,
+    put: Script,
+    /// How long a fence lives; `None` when the cache does not buffer its writes.
+    fence_ttl: Option<Duration>,
 }
 
 impl RedisCacheAdmin {
@@ -30,6 +37,22 @@ impl RedisCacheAdmin {
             keys,
             delete: Script::new(include_str!("lua/cache_delete.lua")),
             flush: Script::new(include_str!("lua/cache_flush.lua")),
+            put: Script::new(include_str!("lua/cache_put.lua")),
+            fence_ttl: None,
+        }
+    }
+
+    /// Fences the buffered writes of the cache configured with `batch` (the same bootstrap
+    /// `[cache.redis_batch]` on every instance) before each retirement and delete.
+    pub fn with_write_fence(mut self, batch: WriteBatch) -> RedisCacheAdmin {
+        self.fence_ttl = Some(batch.fence_ttl(self.client.response_timeout()));
+        self
+    }
+
+    async fn fence(&self, key: String) -> Result<(), CacheError> {
+        match self.fence_ttl {
+            Some(ttl) => set_fence(&self.client, &self.put, key, ttl).await,
+            None => Ok(()),
         }
     }
 }
@@ -79,7 +102,10 @@ impl CacheAdmin for RedisCacheAdmin {
     }
 
     async fn delete_key(&self, k: &CacheKey) -> Result<(), CacheError> {
-        let key = self.keys.cache(&k.team.to_string(), &k.digest_hex());
+        let (team, digest) = (k.team.to_string(), k.digest_hex());
+        self.fence(self.keys.cache_key_fence(&team, &digest))
+            .await?;
+        let key = self.keys.cache(&team, &digest);
         self.client
             .eval(&self.delete, &[key], &[])
             .await
@@ -89,6 +115,7 @@ impl CacheAdmin for RedisCacheAdmin {
 
     async fn retire_namespace(&self, ns: &CacheNamespace) -> Result<u64, CacheError> {
         let team = ns.0.to_string();
+        self.fence(self.keys.cache_team_fence(&team)).await?;
         let base = self.keys.scoped("cache", "team", &team, &[""]);
         let anchor = self.keys.scoped("cache", "team", &team, &["flush"]);
         let glob = format!("{}*", glob_literal(&base));

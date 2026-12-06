@@ -8,6 +8,7 @@ pub enum ScanRule {
     DirectEnvRead,
     DirectSkipFileWrite,
     LiveTestWithoutGate,
+    SelectStar,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,16 @@ pub struct Violation {
 }
 
 const SCAN_ROOTS: [&str; 2] = ["tests/test_suite", "xtask"];
+/// Roots scanned only for star projections in SQL; `SCAN_ROOTS` get every rule.
+const SQL_ONLY_ROOTS: [&str; 1] = ["crates"];
+/// Macros whose first string literal is SQL checked at compile time; spelled in two halves so
+/// this file does not match itself. `true` marks the macros whose first argument is a type.
+const SQL_MACROS: [(&str, bool); 3] = [
+    (concat!("query", "!("), false),
+    (concat!("query_as", "!("), true),
+    (concat!("query_scalar", "!("), false),
+];
+const STAR_PRECEDERS: [&str; 4] = ["SELECT", "DISTINCT", "RETURNING", ","];
 const SKIPPED_DIRS: [&str; 3] = ["target", "dist", ".git"];
 const IGNORE_NEEDLE: &str = concat!("#[", "ignore");
 const ENV_NEEDLES: [&str; 2] = [concat!("env::", "var("), concat!("env::", "var_os(")];
@@ -320,12 +331,156 @@ fn gate_violations(text: &str, path: &Path) -> Vec<Violation> {
         .collect()
 }
 
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The content of the Rust string literal (`"..."`, `r"..."` or `r#"..."#`) starting at `at`,
+/// with the offset of its first content byte.
+fn string_literal(text: &str, at: usize) -> Option<(usize, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) == Some(&b'"') {
+        let start = at + 1;
+        let mut index = start;
+        while let Some(byte) = bytes.get(index) {
+            match byte {
+                b'\\' => index += 2,
+                b'"' => return Some((start, text.get(start..index)?)),
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    if bytes.get(at) != Some(&b'r') {
+        return None;
+    }
+    let hashes = bytes
+        .get(at + 1..)?
+        .iter()
+        .take_while(|b| **b == b'#')
+        .count();
+    let quote = at + 1 + hashes;
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let start = quote + 1;
+    let closing = format!("\"{}", "#".repeat(hashes));
+    let end = text.get(start..)?.find(&closing)?;
+    Some((start, text.get(start..start + end)?))
+}
+
+/// The SQL tokens with their byte offsets: upper-cased words and single punctuation bytes;
+/// string literals, quoted identifiers and comments are skipped.
+fn sql_tokens(sql: &str) -> Vec<(usize, String)> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        let skip_to = match byte {
+            b'\'' | b'"' => bytes
+                .get(index + 1..)
+                .and_then(|rest| rest.iter().position(|b| *b == byte))
+                .map_or(bytes.len(), |end| index + end + 2),
+            b'-' if bytes.get(index + 1) == Some(&b'-') => sql
+                .get(index..)
+                .and_then(|rest| rest.find('\n'))
+                .map_or(bytes.len(), |end| index + end),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => sql
+                .get(index..)
+                .and_then(|rest| rest.find("*/"))
+                .map_or(bytes.len(), |end| index + end + 2),
+            _ => index,
+        };
+        if skip_to != index {
+            index = skip_to;
+        } else if is_ident_byte(byte) {
+            let len = bytes.get(index..).map_or(0, |rest| {
+                rest.iter().take_while(|b| is_ident_byte(**b)).count()
+            });
+            let word = sql.get(index..index + len).unwrap_or_default();
+            tokens.push((index, word.to_ascii_uppercase()));
+            index += len;
+        } else {
+            if !byte.is_ascii_whitespace() {
+                tokens.push((index, char::from(byte).to_string()));
+            }
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// Offsets of the star projections in `sql`: a `*` or a qualified `alias.*` that directly
+/// follows SELECT, DISTINCT, RETURNING or a select-list comma. `count(*)`, a row value such as
+/// `f(t.*)` and a multiplication are not projections.
+fn star_projections(sql: &str) -> Vec<usize> {
+    let tokens = sql_tokens(sql);
+    let token = |at: usize| tokens.get(at).map(|(_, token)| token.as_str());
+    let mut out = Vec::new();
+    for (at, (offset, current)) in tokens.iter().enumerate() {
+        if current != "*" {
+            continue;
+        }
+        let qualified = at >= 2
+            && token(at - 1) == Some(".")
+            && token(at - 2).is_some_and(|word| word.bytes().all(is_ident_byte));
+        let head = if qualified { at - 2 } else { at };
+        if head > 0 && token(head - 1).is_some_and(|prev| STAR_PRECEDERS.contains(&prev)) {
+            out.push(*offset);
+        }
+    }
+    out
+}
+
+/// Star projections inside the SQL text of the compile-time checked sqlx macros (design §3:
+/// every query names its columns).
+fn sql_violations(text: &str, path: &Path) -> Vec<Violation> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for (needle, typed) in SQL_MACROS {
+        let mut from = 0usize;
+        while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
+            let at = from + found;
+            from = at + needle.len();
+            if at > 0 && bytes.get(at - 1).copied().is_some_and(is_ident_byte) {
+                continue;
+            }
+            let mut arg = from;
+            if typed {
+                match text.get(arg..).and_then(|rest| rest.find(',')) {
+                    Some(comma) => arg += comma + 1,
+                    None => continue,
+                }
+            }
+            while bytes.get(arg).is_some_and(u8::is_ascii_whitespace) {
+                arg += 1;
+            }
+            let Some((start, sql)) = string_literal(text, arg) else {
+                continue;
+            };
+            out.extend(star_projections(sql).into_iter().map(|offset| Violation {
+                path: path.to_path_buf(),
+                line: line_of(text, start + offset),
+                rule: ScanRule::SelectStar,
+            }));
+        }
+    }
+    out.sort_by_key(|violation| violation.line);
+    out
+}
 pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut files = Vec::new();
     for scan_root in SCAN_ROOTS {
         let dir = root.join(scan_root);
         if dir.is_dir() {
             rust_files(&dir, &mut files)?;
+        }
+    }
+    let mut sql_only = Vec::new();
+    for scan_root in SQL_ONLY_ROOTS {
+        let dir = root.join(scan_root);
+        if dir.is_dir() {
+            rust_files(&dir, &mut sql_only)?;
         }
     }
     let mut violations = Vec::new();
@@ -338,6 +493,11 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
             .replace('\\', "/");
         violations.extend(line_violations(&rel, &text, &file));
         violations.extend(gate_violations(&text, &file));
+        violations.extend(sql_violations(&text, &file));
+    }
+    for file in sql_only {
+        let text = std::fs::read_to_string(&file)?;
+        violations.extend(sql_violations(&text, &file));
     }
     Ok(violations)
 }

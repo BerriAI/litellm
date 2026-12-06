@@ -1572,10 +1572,10 @@ async fn a_server_budget_reserves_only_its_own_servers_calls() {
     .await;
 }
 
-/// §8.10.8 step 5: a call with no price and no hard budget never reaches PostgreSQL, so it is
-/// admitted while the database is down. A priced call is not.
+/// §8.10.8 step 5: a free call (its price an explicit 0.0, §8.10.16) with no hard budget never
+/// reaches PostgreSQL, so it is admitted while the database is down. A call with a price is not.
 #[tokio::test]
-async fn unpriced_call_without_budget_skips_pg() {
+async fn free_call_without_budget_skips_pg() {
     bounded(async {
         let s = e2e::Stack::open("adm_tool_skip_pg", e2e::Setup::default()).await;
         let cap = SpanCapture::install();
@@ -1614,13 +1614,13 @@ async fn unpriced_call_without_budget_skips_pg() {
     .await;
 }
 
-/// An unpriced call under a hard budget is still admitted in the ledger: its zero-bound operation
-/// is what makes the budget judge it.
+/// A free call under a hard budget is still admitted in the ledger: its zero-bound operation is
+/// what makes the budget judge it.
 #[tokio::test]
-async fn unpriced_call_under_a_hard_budget_is_admitted_in_the_ledger() {
+async fn free_call_under_a_hard_budget_is_admitted_in_the_ledger() {
     bounded(async {
         let s = e2e::Stack::open(
-            "adm_tool_unpriced_budget",
+            "adm_tool_free_budget",
             e2e::Setup {
                 team_policy: Some(e2e::policy(Some(monthly("10.00")), None)),
                 ..e2e::Setup::default()

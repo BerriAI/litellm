@@ -5,7 +5,7 @@
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::admin::VisibleScope;
-use litellm_domain::ids::{ApiKeyId, DeploymentId, ModelGroupId, TeamId};
+use litellm_domain::ids::{ApiKeyId, DeploymentId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::jobs::bounds::GroupBound;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::responses::Owner;
@@ -99,6 +99,55 @@ pub struct MetadataPatch {
 pub struct Finish {
     pub bytes: u64,
     pub bounds: Vec<GroupBound>,
+}
+
+/// A provider copy no binding names whose deletion failed (user ruling 80): the compensation
+/// retries it. `provider_ref` is sealed under the team data key of `team`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLostCopy {
+    pub id: Ulid,
+    /// The managed resource the copy was made of.
+    pub resource: ManagedId,
+    pub kind: String,
+    pub team: TeamId,
+    /// The owner of the credential the copy is reached with: the deployment's organization,
+    /// `None` for a global deployment.
+    pub credential_owner: Option<OrgId>,
+    pub deployment: DeploymentId,
+    pub provider: String,
+    pub provider_ref: SealedBytes,
+    pub last_error: String,
+    /// When the first retry is due.
+    pub next_attempt_at: Timestamp,
+}
+
+/// A `pending` lost copy as the compensation reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostCopyRow {
+    pub id: Ulid,
+    pub resource: ManagedId,
+    pub kind: String,
+    pub team: TeamId,
+    /// The organization of the resource's team: the scope its deployment is resolved in.
+    pub org: OrgId,
+    pub deployment: DeploymentId,
+    pub provider_ref: SealedBytes,
+    pub attempts: u32,
+    pub created_at: Timestamp,
+}
+
+/// How one retry of a lost copy ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LostCopyEnd {
+    /// The provider deleted it (or it was already gone): `deleted`, with an audit row.
+    Deleted,
+    /// Still there: tried again at `next_attempt_at`.
+    Retry {
+        next_attempt_at: Timestamp,
+        error: String,
+    },
+    /// The retry budget is spent: `exhausted`, alerted by the caller.
+    Exhausted { error: String },
 }
 
 pub trait ResourceRepo: Send + Sync {
@@ -282,4 +331,31 @@ pub trait ResourceRepo: Send + Sync {
         owner: &'a Owner,
         kind: &'a str,
     ) -> BoxFuture<'a, Result<u64, ResourceStoreError>>;
+
+    /// Records a lost provider copy, `pending` with one attempt made.
+    fn put_lost_copy(&self, copy: NewLostCopy) -> BoxFuture<'_, Result<(), ResourceStoreError>>;
+
+    /// `pending` lost copies whose next attempt is due at `now`, oldest due first.
+    fn due_lost_copies(
+        &self,
+        now: Timestamp,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<LostCopyRow>, ResourceStoreError>>;
+
+    /// Takes the next attempt of a `pending` lost copy that has made `seen` attempts, as
+    /// `claim_binding`; `None` when another instance took it first.
+    fn claim_lost_copy(
+        &self,
+        id: Ulid,
+        seen: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>, ResourceStoreError>>;
+
+    /// Ends the attempt `claimed` of a `pending` lost copy; false when a newer attempt took over
+    /// or it already ended. `Deleted` writes the audit row in the same transaction.
+    fn finish_lost_copy<'a>(
+        &'a self,
+        id: Ulid,
+        claimed: u32,
+        end: &'a LostCopyEnd,
+    ) -> BoxFuture<'a, Result<bool, ResourceStoreError>>;
 }

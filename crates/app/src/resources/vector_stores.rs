@@ -29,8 +29,9 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::{MetadataPatch, ResourceRow};
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateRequest, VectorStore,
-    VectorStoreFile, VectorStoreFilePage, VectorStorePage,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateFileRequest,
+    UpdateRequest, VectorStore, VectorStoreFile, VectorStoreFileContent, VectorStoreFilePage,
+    VectorStorePage,
 };
 use litellm_protocol::{Extra, Nullable, Page, files};
 use serde::{Deserialize, Serialize};
@@ -256,6 +257,35 @@ impl VectorStoreUpstream {
             .await
     }
 
+    async fn update_file(
+        &self,
+        target: &BindingTarget<'_>,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+        request: &UpdateFileRequest,
+    ) -> Result<VectorStoreFile, UpstreamError> {
+        let session = self.session(target).await?;
+        let view = session.view();
+        session
+            .port
+            .update_file_on(&view, &session.credentials, store, file, request)
+            .await
+    }
+
+    async fn file_content(
+        &self,
+        target: &BindingTarget<'_>,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+    ) -> Result<VectorStoreFileContent, UpstreamError> {
+        let session = self.session(target).await?;
+        let view = session.view();
+        session
+            .port
+            .file_content_on(&view, &session.credentials, store, file)
+            .await
+    }
+
     async fn search(
         &self,
         target: &BindingTarget<'_>,
@@ -413,7 +443,7 @@ impl VectorStoreFilesEndpoint {
 
 impl ResourceEndpoint for VectorStoreFilesEndpoint {
     type Create = Attach;
-    type Update = ();
+    type Update = UpdateFileRequest;
     type View = VectorStoreFile;
     const KIND: &'static str = "vector_store_file";
     const PREFIX: &'static str = "vsf";
@@ -466,13 +496,18 @@ impl ResourceEndpoint for VectorStoreFilesEndpoint {
         })
     }
 
+    /// The attributes of the attachment, replaced on the provider with both provider ids of the
+    /// binding.
     fn update_on<'a>(
         &'a self,
-        _: &'a BindingTarget<'a>,
-        _: &'a ProviderResourceRef,
-        _: &'a (),
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+        req: &'a UpdateFileRequest,
     ) -> BoxFuture<'a, Result<VectorStoreFile, UpstreamError>> {
-        Box::pin(std::future::ready(Err(refused())))
+        Box::pin(async move {
+            let (store, file) = decode_binding(provider)?;
+            self.upstream.update_file(target, &store, &file, req).await
+        })
     }
 
     fn delete_on<'a>(
@@ -496,14 +531,29 @@ pub struct FileCopy<'a> {
     pub onto: &'a BindingTarget<'a>,
 }
 
+/// Why a copy failed. `left` is a copy the provider did make that must not be kept (its content
+/// did not check out); the caller deletes it like any other unbound copy, so a failed deletion is
+/// recorded as a lost copy (user ruling 80).
+#[derive(Debug, Clone)]
+pub struct CopyFailed {
+    pub error: UpstreamError,
+    pub left: Option<ProviderResourceRef>,
+}
+
+impl From<UpstreamError> for CopyFailed {
+    fn from(error: UpstreamError) -> CopyFailed {
+        CopyFailed { error, left: None }
+    }
+}
+
 /// Puts a copy of a managed file on another deployment: reads it from the source binding and
-/// uploads it to the target, streaming. The result is the provider id of the copy, which exists
-/// on the provider only when the call succeeded.
+/// uploads it to the target, streaming. The result is the provider id of the copy; a copy the
+/// provider made that failed its checks comes back in [`CopyFailed::left`].
 pub trait FileCopier: Send + Sync {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>>;
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>>;
 
     /// Deletes a copy no binding names.
     fn discard<'a>(
@@ -877,6 +927,63 @@ impl VectorStores {
         render_file(view, &store.id, &file, &rewriter)
     }
 
+    /// Replaces the attributes of the attachment `raw_file` of the store on the provider
+    /// ([用户裁定 2026-12-06：ruling 91]); the answer is the attachment as `get_file` reads it.
+    pub async fn update_file(
+        &self,
+        principal: &Principal,
+        raw_store: &str,
+        raw_file: &str,
+        request: UpdateFileRequest,
+    ) -> Result<VectorStoreFile, AppError> {
+        let store = self.store_row(principal, raw_store).await?;
+        let child = self.child(principal, &store, raw_file).await?;
+        // An attachment still being created has no binding the attributes could be written to.
+        if child.state == ResourceState::Creating {
+            return Err(AppError::ResourceNotReady);
+        }
+        let unchanged = MetadataPatch {
+            metadata: None,
+            expires_at: None,
+        };
+        self.resources
+            .update(
+                &*self.files,
+                child.id.as_str(),
+                principal,
+                unchanged,
+                Some(&request),
+            )
+            .await?;
+        self.get_file(principal, raw_store, raw_file).await
+    }
+
+    /// The parsed text of the attachment `raw_file` as the provider pages it, with the provider's
+    /// ids turned into the gateway's ([用户裁定 2026-12-06：ruling 91]).
+    pub async fn file_content(
+        &self,
+        principal: &Principal,
+        raw_store: &str,
+        raw_file: &str,
+    ) -> Result<VectorStoreFileContent, AppError> {
+        let store = self.store_row(principal, raw_store).await?;
+        let child = self.child(principal, &store, raw_file).await?;
+        let (deployment, composite) = self.child_binding(&child).await?;
+        let (store_ref, file_ref) = decode_binding(&composite)?;
+        let content = {
+            let snapshot = self.resources.snapshot.load();
+            let target = target_of(&snapshot, child.owner.org, deployment)?;
+            self.upstream
+                .file_content(&target, &store_ref, &file_ref)
+                .await?
+        };
+        let file = ManagedId::parse(raw_file).map_err(|_| AppError::NotFound)?;
+        let rewriter = IdRewriter::new([(store.id.clone(), store_ref), (file.clone(), file_ref)]);
+        let mut value = serde_json::to_value(content).map_err(internal)?;
+        rewriter.rewrite_response(&mut value, &STORE_ID_FIELDS);
+        serde_json::from_value(value).map_err(internal)
+    }
+
     pub async fn delete_file(
         &self,
         principal: &Principal,
@@ -1085,22 +1192,33 @@ impl VectorStores {
             })
             .ok_or(AppError::ResourceNotReady)?;
         let row = self.resources.row(&file.id).await?;
-        let copy = {
+        let (copied, onto_row) = {
             let snapshot = self.resources.snapshot.load();
             let source_target = target_of(&snapshot, row.owner.org, from)?;
             let onto = target_of(&snapshot, row.owner.org, deployment)?;
-            copier
+            let copied = copier
                 .copy(FileCopy {
                     row: &row,
                     source: &source_target,
                     file: &source,
                     onto: &onto,
                 })
-                .await?
+                .await;
+            (copied, onto.deployment.clone())
+        };
+        let copy = match copied {
+            Ok(copy) => copy,
+            Err(failed) => {
+                if let Some(left) = &failed.left {
+                    self.discard_copy(copier.as_ref(), &row, &onto_row, left)
+                        .await;
+                }
+                return Err(AppError::Upstream(failed.error));
+            }
         };
         let adopted = self.resources.adopt_copy(&row, deployment, &copy).await;
         if !matches!(adopted, Ok(true)) {
-            self.discard_copy(copier.as_ref(), row.owner.org, deployment, &copy)
+            self.discard_copy(copier.as_ref(), &row, &onto_row, &copy)
                 .await;
         }
         adopted?;
@@ -1112,24 +1230,32 @@ impl VectorStores {
         }
     }
 
+    /// Deletes a copy of `row` on `onto` that no binding names; when the deletion fails the copy
+    /// is recorded as lost and the compensation retries it (user ruling 80).
     async fn discard_copy(
         &self,
         copier: &dyn FileCopier,
-        org: OrgId,
-        deployment: DeploymentId,
+        row: &ResourceRow,
+        onto: &DeploymentRow,
         copy: &ProviderResourceRef,
     ) {
         let removed = {
             let snapshot = self.resources.snapshot.load();
-            match target_of(&snapshot, org, deployment) {
-                Ok(onto) => copier
-                    .discard(&onto, copy)
+            match target_of(&snapshot, row.owner.org, onto.id) {
+                Ok(target) => copier
+                    .discard(&target, copy)
                     .await
                     .map_err(AppError::Upstream),
                 Err(error) => Err(error),
             }
         };
-        if let Err(error) = removed {
+        let Err(error) = removed else {
+            return;
+        };
+        let deployment = onto.id;
+        tracing::warn!(event = "vector_store_file_copy_discard_failed", %deployment, %error);
+        let text = error.client_message();
+        if let Err(error) = self.resources.record_lost_copy(row, onto, copy, &text).await {
             tracing::error!(event = "vector_store_file_copy_orphaned", %deployment, %error);
         }
     }

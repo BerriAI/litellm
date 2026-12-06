@@ -331,6 +331,18 @@ async fn ragflow_search_update_files_and_a_stored_reference_that_is_not_a_name_a
         .await
         .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    // [用户裁定 2026-12-06：ruling 91] file update and content are the OpenAI wire's only.
+    let attributes = serde_json::from_value(json!({"attributes": {"team": "red"}})).unwrap();
+    let error = stores
+        .update_file_on(&view, &credentials, &store, &file, &attributes)
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    let error = stores
+        .file_content_on(&view, &credentials, &store, &file)
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
     let traversal = ProviderResourceRef::new("../admin");
     let error = stores
         .get_on(&view, &credentials, &traversal)

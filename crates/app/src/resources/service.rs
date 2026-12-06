@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use futures_util::future::join_all;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{Action, Decision, Subject, Target, authorize};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, TeamId};
 use litellm_domain::managed::ManagedId;
+use litellm_domain::managed::binding::backoff;
 use litellm_domain::managed::ownership::{Reach, client_visible, reference_reach, visible};
 use litellm_domain::managed::placement::{creation_event, required_bindings};
 use litellm_domain::responses::{Access, Owner, Viewer};
@@ -19,7 +20,7 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{ProviderResourceRef, UpstreamError};
 use litellm_ports::resources::{
-    BindingRow, MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow,
+    BindingRow, MetadataPatch, NewBinding, NewLostCopy, NewResource, ResourceRepo, ResourceRow,
 };
 use litellm_ports::responses::SealedBytes;
 use moka::future::Cache;
@@ -27,8 +28,8 @@ use serde_json::Value;
 
 use super::{
     BindingDeleter, BindingSealer, BindingTarget, Deleters, ResolvedBinding, ResolvedRef,
-    ResourceEndpoint, ResourceRefSet, ResourcesConfig, batch_input_aad, binding_aad, seal_error,
-    store_error,
+    ResourceEndpoint, ResourceRefSet, ResourcesConfig, batch_input_aad, binding_aad, lost_copy_aad,
+    seal_error, store_error,
 };
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
@@ -364,6 +365,52 @@ impl ManagedResourceService {
             .map_err(store_error);
         self.evict(row.owner.team, &row.id).await;
         adopted
+    }
+
+    /// Records a copy of `row` on `onto` that no binding names and whose deletion failed with
+    /// `error` (user ruling 80): `pending`, its provider id sealed under the team data key, first
+    /// retried by the compensation after the first backoff step.
+    pub async fn record_lost_copy(
+        &self,
+        row: &ResourceRow,
+        onto: &DeploymentRow,
+        copy: &ProviderResourceRef,
+        error: &str,
+    ) -> Result<(), AppError> {
+        let sealed = self
+            .sealer
+            .seal(
+                row.owner.team,
+                &lost_copy_aad(&row.id, onto.id),
+                copy.expose().as_bytes(),
+            )
+            .await
+            .map_err(seal_error)?;
+        let wait = SignedDuration::try_from(backoff(0))
+            .map_err(|_| AppError::Internal("the lost copy backoff is out of range"))?;
+        let next_attempt_at = self
+            .clock
+            .now()
+            .checked_add(wait)
+            .map_err(|_| AppError::Internal("the lost copy backoff is out of range"))?;
+        self.repo
+            .put_lost_copy(NewLostCopy {
+                id: self.ids.ulid(),
+                resource: row.id.clone(),
+                kind: row.kind.clone(),
+                team: row.owner.team,
+                credential_owner: onto.owner_org,
+                deployment: onto.id,
+                provider: onto.provider.clone(),
+                provider_ref: SealedBytes::new(sealed),
+                last_error: error.to_owned(),
+                next_attempt_at,
+            })
+            .await
+            .map_err(store_error)?;
+        tracing::warn!(event = "lost_provider_copy_recorded", resource = %row.id,
+            deployment = %onto.id, team = %row.owner.team);
+        Ok(())
     }
 
     /// The enabled deployments of every group the caller may use; a group the caller may not use,

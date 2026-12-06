@@ -222,7 +222,7 @@ pub(super) fn resolve_target<A: ApiAuthentication + 'static>(
         .settings
         .as_ref()
         .ok_or(AppError::ModelUnavailable { group: row.id })?;
-    check_wildcard(&snapshot, principal, row, settings, &requested)?;
+    check_wildcard(&snapshot, principal, row, &requested)?;
     Ok(Target {
         requested,
         row: row.clone(),

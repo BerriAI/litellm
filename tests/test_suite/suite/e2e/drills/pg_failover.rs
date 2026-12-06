@@ -29,7 +29,7 @@ const AFTER_HOOK: Duration = Duration::from_secs(120);
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn pg_failover_under_load_meets_the_frozen_rto_and_rpo() {
-    let test = "e2e::drills::pg_failover_under_load_meets_the_frozen_rto_and_rpo";
+    let test = &litellm_test_suite::test_id!();
     let Some(vars) = require_drill(test, &[CMD_VAR, ADMIN_VAR]) else {
         return;
     };

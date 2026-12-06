@@ -44,6 +44,10 @@ Status: Accepted **[用户决定]**（2026-11-03，项目负责人：Linux 部�
 | 官方向量 | `test-data/` 含 merlin、phaos、aleksey、xmldsig11-interop 等共 7.7 MB；Rust 测试约 267 个单元加 30 个集成。**没有专门的 SAML XSW 向量集** | 实测（文件存在）；通过率为自述未复跑 |
 | 其余候选的攻击样本 | `saml-rs`、`risaml`、`nornir-auth-saml`、`saml` 的防御检查来自读源码与关键字统计，**没有跑任何攻击样本** | 源码阅读未实测 |
 
+**公告复审 2026-12-06（[用户裁定 2026-12-06：ruling 75]，对照本地 advisory-db 与 crates.io 索引，未运行 cargo）。** ① RUSTSEC-2023-0071 现标 `patched = [">= 0.10.0"]`，rsa 0.10.0 于 2026-11-08 发布；kryptering 0.8.0（2026-12-03）改为依赖 rsa ^0.10，但 bergshamra 0.11.1 仍钉 kryptering =0.7.0（rsa =0.10.0-rc.19），bergshamra-keys 仍用 rsa 0.9.10，所以上表"我们无法自行换版本"的结论不变，豁免续期到 2027-01-15。复审发现 `util/jws.rs::sign_compact` 的 RS256 签名走未盲化的 `Signer::try_sign`（网关 token、MCP jwt_signer、private_key_jwt、sandbox token），已改为 `RandomizedSigner::try_sign_with_rng`；工作区唯一的 RSA 解密是 sandbox runner 打开的 OAEP 密钥信封，只在验过网关签发的调用 token 之后执行。下文"重新启用的条件"的前半（rsa 发布修复版）已满足，后半（bergshamra 跟进 kryptering 0.8）尚未满足，加密断言继续拒绝。② RUSTSEC-2026-0387（crypto-bigint 0.5.5，经 p256 0.13）续期到 2027-01-15：p256 0.14.0 已是稳定版，剩余暴露由我们把 util、infra-cloud-auth、test-suite 升到 p256 0.14 消除，不再受外部阻塞。③ hickory 已升到 0.26.4；`im` 系公告的忽略理由与替换任务见 deny.toml 与 P6 计划 Task 34。
+
+**未结供应链欠账（[协调方按推荐裁定 2026-12-06：ruling 101]）。** `kryptering 0.7.0`（由 `bergshamra =0.11.1` 精确钉入）又精确钉死预发布版 `rsa =0.10.0-rc.19`，与"只用正式稳定版依赖"的规则冲突，且该预发布版受 RUSTSEC-2023-0071 影响；deny.toml `[bans].skip` 中的 `rsa@0.10.0-rc.19` 与 `crypto-bigint@0.7.10` 两条即为此。我们无法在不改引擎的前提下移除它。跟进：bergshamra 发布基于 `kryptering 0.8`（依赖 rsa ^0.10，正式版 0.10.0 已于 2026-11-08 发布）的版本后，升级 bergshamra 并重新 vendor，删除这两条 skip，同时把 util、infra-identity、infra-cloud-auth、test-suite 升到 rsa 0.10 并移除 RUSTSEC-2023-0071 豁免；在此之前每次豁免复审（下次 2027-01-15）核对 bergshamra 是否已发布。替代路径：若到复审日上游仍未跟进，评估在 vendor 副本中把 kryptering 换成 0.8（需要新 ADR）。
+
 ## Decision
 
 **用 `bergshamra-dsig`、`bergshamra-keys`、`bergshamra-xml`、`bergshamra-c14n`（均 `=0.11.1`）加 `uppsala =0.12.0` 做 XML-DSig 验签引擎，只启用 `rustcrypto` 后端，关闭 `legacy-algorithms`、`post-quantum`、`pkcs11`。SAML 协议层（Response、Assertion、Conditions、Audience、InResponseTo、重放、元数据、AuthnRequest 签名）在 `infra-identity` 里自己写。V1 不支持加密断言（EncryptedAssertion）。**

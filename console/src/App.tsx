@@ -4,7 +4,7 @@ import { Navigate, Route, Routes, useLocation, useSearchParams } from 'react-rou
 import { useAuth, useMe } from './auth/AuthProvider';
 import { loginPath } from './auth/session';
 import { Aria } from './aria/Aria';
-import { Layout } from './shell/Layout';
+import { Layout, PageGate } from './shell/Layout';
 import { Login } from './shell/Login';
 import { pageElement } from './pages/registry';
 import { landingPath, pages, publicPageIds } from './routes';
@@ -16,9 +16,9 @@ function PageStub({ id }: { id: string }) {
 }
 
 function Landing() {
-  const { can } = useMe();
+  const { can, me } = useMe();
   const [params] = useSearchParams();
-  return <Navigate to={legacyPageRedirect(params) ?? landingPath(can)} replace />;
+  return <Navigate to={legacyPageRedirect(params) ?? landingPath(can, me?.navigation)} replace />;
 }
 
 function Protected() {
@@ -64,7 +64,7 @@ export function App() {
             <Route
               key={page.id}
               path={page.path}
-              element={pageElement(page) ?? <PageStub id={page.id} />}
+              element={<PageGate id={page.id}>{pageElement(page) ?? <PageStub id={page.id} />}</PageGate>}
             />
           ))}
         <Route path="*" element={<p role="alert">{t('shell.notFound')}</p>} />

@@ -333,7 +333,8 @@ struct RefreshReply {
     error: Option<String>,
 }
 
-/// Turns the refresh token of an `oauth_device` credential into an access token.
+/// The [`OauthExchanger`]: trades a refresh token (RFC 6749 section 6) or, for GitHub Copilot, a
+/// GitHub token for an access token.
 pub struct OauthTokenExchange {
     egress: TokenEgress,
     copilot: CopilotTokenExchange,

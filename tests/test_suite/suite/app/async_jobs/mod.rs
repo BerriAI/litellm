@@ -44,7 +44,7 @@ use litellm_domain::usage::Usage;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{AsyncJobRepo, AsyncJobRow, JobMetrics, PollOutcome};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{CancelAck, JobPoll, ProviderJobRef, UpstreamError};
+use litellm_ports::provider::{CancelAck, JobPoll, ProviderJobRef, UpstreamError, request_in_scope};
 use litellm_test_suite::tenant::GroupPolicy;
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -108,6 +108,8 @@ pub(super) struct StubJobs {
     pub(super) finalizes: AtomicUsize,
     pub(super) seen_refs: Mutex<Vec<String>>,
     pub(super) hold_poll: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The gateway request each provider call ran within (`request_in_scope`), in call order.
+    pub(super) scopes: Mutex<Vec<(&'static str, Option<RequestId>)>>,
 }
 
 impl StubJobs {
@@ -126,6 +128,7 @@ impl StubJobs {
             finalizes: AtomicUsize::new(0),
             seen_refs: Mutex::new(Vec::new()),
             hold_poll: Mutex::new(None),
+            scopes: Mutex::new(Vec::new()),
         }
     }
 
@@ -161,6 +164,7 @@ impl JobEndpoint for StubJobs {
         _: &'a (),
     ) -> BoxFuture<'a, Result<ProviderJobRef, UpstreamError>> {
         Box::pin(async move {
+            locked(&self.scopes).push(("submit", request_in_scope()));
             self.submits.fetch_add(1, Ordering::SeqCst);
             locked(&self.submit).clone().map(ProviderJobRef::new)
         })
@@ -172,6 +176,7 @@ impl JobEndpoint for StubJobs {
         job: &'a ProviderJobRef,
     ) -> BoxFuture<'a, Result<JobPoll<StubStatus>, UpstreamError>> {
         Box::pin(async move {
+            locked(&self.scopes).push(("poll", request_in_scope()));
             locked(&self.seen_refs).push(job.expose().to_owned());
             let hold = locked(&self.hold_poll).take();
             if let Some(hold) = hold {
@@ -193,6 +198,7 @@ impl JobEndpoint for StubJobs {
         _: &'a ProviderJobRef,
     ) -> BoxFuture<'a, Result<CancelAck, UpstreamError>> {
         Box::pin(async move {
+            locked(&self.scopes).push(("cancel", request_in_scope()));
             self.cancels.fetch_add(1, Ordering::SeqCst);
             locked(&self.cancel).clone()
         })
@@ -206,6 +212,7 @@ impl JobEndpoint for StubJobs {
         _: JobTerminal,
     ) -> BoxFuture<'a, Result<Finalized, UpstreamError>> {
         Box::pin(async move {
+            locked(&self.scopes).push(("finalize", request_in_scope()));
             self.finalizes.fetch_add(1, Ordering::SeqCst);
             locked(&self.finalize).clone()
         })
@@ -265,10 +272,18 @@ pub(super) async fn world_limited(
     budget: Budget,
     rate: Option<litellm_domain::limits::RateLimits>,
 ) -> World {
+    world_with_policy(case, Some(policy(Some(budget), rate))).await
+}
+
+/// [`world_limited`] for a key whose limit policy is `key_policy` (`None`: no budget at all).
+pub(super) async fn world_with_policy(
+    case: &str,
+    key_policy: Option<litellm_domain::limits::LimitPolicy>,
+) -> World {
     let mut rig = Rig::open_full(
         case,
         Setup {
-            key_policy: Some(policy(Some(budget), rate)),
+            key_policy,
             ..Setup::default()
         },
         false,

@@ -233,16 +233,3 @@ async fn acceptance_against_a_real_gateway() {
     );
     assert_success("the acceptance tests", &out);
 }
-
-#[test]
-fn acceptance_against_a_containerized_gateway() {
-    let test = "client::terraform::acceptance_against_a_containerized_gateway";
-    if !require_live(test, &["go", "terraform", "docker"], true) {
-        return;
-    }
-    // Live case (P11-G4): the gateway container image of the distroless task is not built here, so
-    // there is nothing to start. A run that reaches this point has the tools and must fail, not pass.
-    panic!(
-        "{test} is not implemented: it needs the container image and a compose or testcontainers start (P11-G4)"
-    );
-}

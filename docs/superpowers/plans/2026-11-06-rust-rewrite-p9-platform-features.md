@@ -784,6 +784,19 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [x] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [x] **Step 5: 提交** `feat(rag): retrieval augmented query with attached search and rerank`。
 
+### Task 34b: chat 请求的 vector store pre-call 检索（§8.23.8 "chat 请求的 vector store pre-call 检索"，§8.18.8，用户裁定 2026-12-06 ruling 89，lane vector-precall）
+
+**Files:**
+- Create: `crates/app/src/inference/rag/precall.rs`；Modify: `crates/app/src/inference/rag/query.rs`（共用 helper 可见性与 `fence`/`fenced_all`）、`crates/app/src/inference/rag/mod.rs`、`crates/server/src/startup.rs`（`VectorStorePreCall` 包在 `RagAttached` 外层，唯一挂接点，不改 `pipeline.rs`）
+- Test: `tests/test_suite/suite/app/resources/vector_stores/precall.rs`（`rag_retrieval.rs` 的 `answer`、`upstream_messages`、`call_of` 改为 `pub(super)` 复用）
+
+**Interfaces:**
+- Consumes: Task 34 的 `RagQueryLimits`、`StoresFactory`、`chunk_texts`、`with_context`、`last_user_text`、`refused_run`、围栏；P4 的 `AttachedRuntime`/`AttachedPlan`/`AttachedCarry`；`VectorStoreResources::{search_group, search_pricing, search_unmetered}`。
+- Produces: `VectorStorePreCall<A>`（`AttachedRuntime`）、`parse_ask`、`consumed`、`PreCallAsk`、`StoreAsk`。无 DDL、无新 `query!`、无新配置键（上限复用 `[rag] query_*`）。
+- [x] **Step 1: 写测试**：`vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream`、`retrieved_text_cannot_close_the_fence_or_change_the_system_message`、`a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search`、`an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets`、`the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion`、`two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named`、`a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream`、`retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it`、`malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched`。
+- [x] **Step 2: 实现**（未编译，等编译槽）。 [ ] **Step 3: 过滤测试** `cargo test --profile release-fast --test test_suite app::resources::vector_stores::precall`，并回归 `app::resources::vector_stores::rag_retrieval`。
+- [x] **Step 4: 提交** `feat(rag): vector store pre-call search for chat requests`。
+
 ---
 
 ## Part G：压缩与缓存后端
@@ -988,7 +1001,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - Consumes: **保留期上限复用 P3 Task 45b 已落地的 `domain::cache::{RetentionLimits, cache_ttl}` 与 `ports::cache::RetentionSource`（E-T45-1），真实数据源由 Task 4 提供**；Task 5 的 `SubCallRunner`（`Independent`，`origin` 取 `ShadowEval` 与 `Judge`）；P8 Task 62 的 `InternalConsumer` 与 `event_payloads`/`logging_policy`；`budget_accounts`（`ScopeKind::ShadowEvalJob` 已存在）；参考源 `P/management_endpoints/auto_router_endpoints.py:1704-2057` 与 `litellm/integrations/shadow_eval_logger.py`。
 - Produces（新增）：`shadow::{sample(job_id, request_id, pct) -> bool}`（`sha256(job_id:request_id)[:8]/2^64·100 < pct`）、`validate_job(req) -> Result<(), JobIssue>`（目标 key、team、user 三类合计 1 至 100，`shadow_percentage` 0.1 至 100 保留 2 位，judge 默认 `anthropic/claude-sonnet-5` 须为普通模型且不得是候选路由器的目标，持续 1 至 30 天默认 7，每目标 `max_budget` 默认 10 美元范围 0.01 至 10,000，旧 `max_turns` 参数被拒绝，内部固定 10,000 次尝试安全阀，forward 至多 4 个候选路由器、reverse 单路由器）；`ShadowEvalConsumer: InternalConsumer`（读 `usage` 事件，只处理 chat、anthropic messages、responses，跳过 `origin != user`，活动任务缓存 10 s）；重放正文只对开启了 shadow eval 的目标在 post_call 暂存 Redis（team DEK 加密，TTL = `min(10 分钟, 保留期)`，保留期 0 或日志已脱敏则该请求计 `withheld`，OD-10），outbox 不带正文；执行：每实例并发上限 16（可配），溢出计 `shed`；影子与 judge 调用是独立子调用，归属被采样请求的 team，**照常经过准入**，被预算拒绝计 `withheld`；盲评随机交换 A/B，judge `temperature = 0`、`max_tokens = 4096`、输出严格 `{preference: A|B|tie, confidence ∈ [0,1]}`，无法解析记 error attempt，截断上限（prompt 合计 24000、每个回复 8000、工具定义 2000 字符）；任务级 `max_budget` 是 `budget_accounts(scope = shadow_eval_job)` 的硬限额（原子预占，不再超出）；`shadow_eval_attempts` 只追加，funnel 计数 `not_sampled`、`unjudgeable`、`shed`、`withheld` 在 start 时预置零行；每个 `(目标类型, 目标 id, 方向)` 只能有一个活动 leg（start 前先给已过期或预算耗尽的 leg 盖 `stopped_at`，仍冲突 409）；`ShadowEvalCloseJob`（`Schedule::Every(1 min)`，选主，对已过期或预算耗尽的 leg 盖 `stopped_at` 并收尾 funnel，对等"shadow eval 收尾"任务）；管理 API `/admin/v1/shadow-evals`（start、list、get、stop），RBAC：全局路由器需 platform_admin，私有路由器需 org_admin，目标必须在其管理范围内。
 - [x] **Step 1: 写失败测试**：`domain::shadow::sampling_is_deterministic_and_matches_the_formula_at_the_edges`、`job_validation_table_incl_target_count_pct_precision_judge_rules_and_duration`、`app::router::shadow::job_budget_is_a_hard_account_and_is_never_exceeded_under_concurrent_replays`（改坏版本：事后累计导致超出必须失败）、`only_chat_messages_and_responses_user_origin_events_are_sampled`、`shadow_and_judge_calls_have_their_own_origins_and_are_not_counted_as_requests`、`shadow_calls_go_through_admission_and_a_budget_denial_counts_withheld`、`judge_output_not_matching_the_schema_is_an_error_attempt_never_a_preference`（reply 文本试图改写 judge 指令，注入边界）、`ab_swap_hides_the_arm_identity_from_the_judge`、`truncation_limits_are_applied_before_the_judge_call`、`staged_body_is_sealed_expires_by_the_minimum_retention_and_zero_retention_means_withheld`、`outbox_events_never_carry_the_request_body`、`concurrency_above_16_is_shed`、`one_active_leg_per_target_and_direction_is_409_after_expired_legs_are_closed`、`targets_outside_the_callers_admin_scope_are_403`、`consumer_never_samples_another_orgs_events`（跨租户）、`stop_ends_sampling_and_lets_in_flight_attempts_finish`、`close_job_stops_expired_and_budget_exhausted_legs_once_on_the_leader`、`replay_inherits_the_sampled_requests_team_and_never_widens_its_permissions`、`judge_model_that_is_a_router_target_is_rejected`。
-- [x] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
+- [x] **Step 2: CP 红灯。** [x] **Step 3: 实现**（管理 API、执行半与读取汇总均已写入，汇总见 lane shadow-eval-summaries）。 [ ] **Step 4: 过滤测试**（待编译槽）。
 - [x] **Step 5: 提交** `feat(routing): shadow evaluation with hard job budgets and blind judging`。
 
 ### Task 47: tag 路由（§8.24.8，OD-15）
@@ -1289,6 +1302,16 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.26.5（裁定 67，agent，裁定 63 之后） | `GET /admin/v1/analytics/keys?agent_id=` 的 agent key 拆分（`KeyOwner::Agent`、`agent_key_totals`） | 不在本计划内：P10 计划 §8.26.5 行承接，由 lane agent-definitions 交付（8d61335ae8，合入 admin-routes-leftovers 5efda18fb8 之后） |
 | §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
 | §8.23.8 PDF worker 参数（2026-12-05 审计 C5 回写） | 固定的 `--max-pages`、`--max-chars`、`--sandbox` 为准，worker 拒绝重复的取值参数，网关 `args` 不再重复限额 | 16（final lane authz-and-worker-fixes） |
+| §8.23.8 vector store pre-call（裁定 89）：触发 | 顶层 `vector_store_ids` 或 chat 请求中命名 store 的 `file_search` 工具；无 `messages` 的请求的工具不动 | 34b（`parse_ask`、`store_tools`；用例 `malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched`） |
+| §8.23.8 vector store pre-call（裁定 89）：解析与错误路径 | 非空 id 列表、工具键白名单、`max_num_results` 1 至 `query_max_top_k`、与 `retrieval_config` 互斥、store 数上限、最后一条为 user 文本，违者 400 | 34b（同上用例） |
+| §8.23.8 vector store pre-call（裁定 89）：可见范围 SSOT | 范围外与不存在的 id 同一 404，全部查到后才计 rpm | 34b（`drafts`；用例 `a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search`） |
+| §8.23.8 vector store pre-call（裁定 89）：计费 | 每 store 一个 `RagVectorSearch` 附属 operation，同一准入事务预占与结算；无价格在任何预算作用域下拒绝（裁定 71） | 34b（用例 `the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion`、`two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named`、`an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets`） |
+| §8.23.8 vector store pre-call（裁定 89）：注入与围栏 | 每 store 一条 `user` 围栏消息，按列出顺序插在最后一条消息前，围栏标签转义，`refreeze` 重跑 pre_call 链 | 34b（用例 `vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream`、`retrieved_text_cannot_close_the_fence_or_change_the_system_message`） |
+| §8.23.8 vector store pre-call（裁定 89）：上限 | 整个请求的块数与字节数超 `[rag]` 上限 400，不丢块不切块，已执行的检索照常结算 | 34b（用例 `retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it`） |
+| §8.23.8 vector store pre-call（裁定 89）：不放宽上游 | `vector_store_ids` 与命名 store 的 `file_search` 工具被消费，不发往上游 | 34b（`consumed`；用例 `a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream`） |
+| §8.23.8 vector store pre-call（裁定 89）：与参考的偏差 | 检索失败拒绝（非 annotate）、未知 id 404、最后一条须为 user 文本 | 34b（记录于设计；失败路径复用 `refused_run`） |
+| §8.23.8 vector store pre-call（裁定 89）：响应回写 `search_results` | 参考写入 `provider_specific_fields` | 不在计划内：[协调方按推荐裁定 2026-12-06：ruling 99] 豁免（不适用，结果在注入上下文与账本中），DESIGN-GAP 已关闭 |
+| A.3.1 vector_store_pre_call_hook 行（裁定 89） | 状态由"未开始"改为"实现中"，待编译验收 | 34b |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
 | §8.23.11 | Response polling | 不在 P9（P4 Task 9） |
@@ -1314,6 +1337,12 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.24.5 | quality_router | 43 |
 | §8.24.6 | lar1_routing | 43 |
 | §8.24.7 | savings baseline、benchmarks、baseline cache、shadow eval、其他 auto_router 管理路由 | 43、44b、45、46 |
+| §8.24.7 shadow eval 汇总：数据 | 读取时从 `shadow_eval_attempts` 计算，error attempt 不计入判定；PG 按 (leg, tier, real_model, router_group_id) 分组一次（`ShadowEvalAdminRepo::judged_cells`，`AttemptCell`） | 46（lane shadow-eval-summaries，commit 6840db4d74） |
+| §8.24.7 shadow eval 汇总：分组 | `by_tier`（未分类为 `UNCLASSIFIED`）、`by_model`（真实臂模型）、`by_router`（路由器组 id）、每个 leg 的 `verdicts`；按判定数降序 | 46（lane shadow-eval-summaries，`shadow_evals::job_json`） |
+| §8.24.7 shadow eval 汇总：口径 | 胜率与平局率为判定数的百分比（1 位小数）；置信度只平均已记录值（3 位小数）；缓存命中的轮次不计入两侧花费；真实臂花费加上已上报的分类器成本；作业合计含 errors、judge_cost、各 leg funnel 之和 | 46（lane shadow-eval-summaries） |
+| §8.24.7 shadow eval 汇总：呈现与可见范围 | 只在读取单个作业时返回 `summaries`，列表与尚无判定时为 `null`；在可见范围检查（`readable`）之后计算，看不到的作业仍是 404；utoipa 登记 `ShadowEvalSummariesView`、`ShadowEvalSliceView`，无新路由、无新授权规则 | 46（lane shadow-eval-summaries；openapi json 与生成客户端待编译槽重生成） |
+| §8.24.7 shadow eval 汇总：未计价轮次（用户裁定 2026-12-06 ruling 84） | 真实臂分类器成本为空仍按 0 计入花费；每片、作业汇总与每个 leg 的 `verdicts` 加 `unpriced_turns`（判定轮次中 `real_classifier_cost IS NULL` 的数量），utoipa `ShadowEvalSliceView.unpriced_turns`、`ShadowEvalSummariesView.unpriced_turns` | 46（lane shadow-eval-summaries，ruling 84 commit） |
+| §8.24.7 shadow eval 读取：`last_error`、目标显示名 | 旧实现有，本节读取契约未规定 | 不在计划内：设计未覆盖，报告中列出，等设计方补写 |
 | §8.24.8 | provider 预算路由、tag 路由、请求优先级、子调用计费 | 5、5b、47、47b、48（准入维度在 P2 与 P6 Task 30） |
 | §8.5 | 语义缓存与对象存储后端、逐次授权、保留期规则 | 36、37 |
 | §8.11.6、§8.11.7 | 策略与 prompt、agent 与平台功能资源 | 7、11、13、17 至 19、28、32 |
@@ -1418,6 +1447,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | 27 至 31（含 30b） | §8.23.7、A.3.3.1 D-S1 |
 | 32 | §8.23.9 |
 | 33、34 | §8.23.8 |
+| 34b | §8.23.8 "chat 请求的 vector store pre-call 检索"（用户裁定 2026-12-06 ruling 89）、§8.18.8、A.3.1 vector_store_pre_call_hook 行 |
 | 35 | §8.23.10 (1) |
 | 36、37 | §8.5、A.3.4 |
 | 38 至 43 | §8.24.1 至 §8.24.6 |
@@ -1438,6 +1468,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 - 正向：设计 §8.23、§8.24 及上表其余行均有任务或 lane 承接；§8.23.7.1（用户裁定 2026-12-05，存储的 agent 定义）按小节逐条登记到 lane agent-definitions 的提交；全局与其他阶段的小节逐节列为"不在计划内"并写明归属。
 - 反向：lane agent-definitions 的每个提交都能追溯到 §8.23.7.1 的条目（数据模型、授权、可见范围 SSOT、写入、计费、调用解析、错误路径、审计、呈现），没有超范围的改动；实现期裁定（收窄放在领域函数而非 `list_visible` SQL、A2A 走文本契约、整段流、省略 owner_org 时取 team 所在组织）已回写设计 §8.23.7.1。2026-12-05 跟进项（`require_approval = "always"` 核实与 A2A 501、定义调用的 spend 归因、管理面路由层用例、控制台替换用例、agent analytics 拆分）各有对应行与用例，设计回写带 `[用户裁定 2026-12-05：…]` 标记。
 - 不匹配项：无未处理项。原有任务的结论见下节"核对范围与结论"。
+- 裁定 89（2026-12-06，lane vector-precall）：正向，设计 §8.23.8 新增的 pre-call 条目（触发、解析与错误路径、可见范围、计费、注入、上限、不放宽上游、偏差）逐行对应 Task 34b，响应回写 `search_results` 按 ruling 99 豁免并记"不在计划内"（DESIGN-GAP 已关闭），store 数上限沿用 `query_context_max_chunks`（ruling 99）；反向，Task 34b 的每个改动文件都追溯到该条目或 A.3.1 行，`query.rs` 的改动只是共用 helper 的可见性与抽出 `fence`，无超范围改动。
 
 ## 核对范围与结论
 
@@ -1557,3 +1588,51 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：Redis L2 写缓冲（2026-12-06，用户裁定 ruling 70）
+
+### Task 57: redis batch 写缓冲（附录 A.3.4 `redis batch（L2 写缓冲）`，§8.5）
+
+**Files:**
+- Modify: `crates/infra-redis/src/cache.rs`（`WriteBatch`、缓冲、按 team 的 pipeline 写出、间隔与停机写出、fence 检查的读、删除先设 fence）
+- Create: `crates/infra-redis/src/lua/cache_put_fenced.lua`、`crates/infra-redis/src/lua/cache_fenced.lua`（现有 lua 目录内的两个脚本）
+- Modify: `crates/infra-redis/src/cache_admin.rs`（`with_write_fence`：清空与删除先设 fence）、`crates/infra-redis/src/client.rs`（`eval_pipeline`、`response_timeout`）、`crates/infra-redis/src/script.rs`（保留源码供 pipeline 的 `EVAL`）、`crates/infra-redis/src/keys.rs`（fence 键）、`crates/infra-redis/src/lib.rs`
+- Modify: `crates/server/src/config.rs`（`[cache.redis_batch]` 与校验）、`crates/server/src/p9_wiring.rs`（L2 装配、`TeamFlush`/`KeyDelete` 丢弃本地缓冲、`write_flusher`）、`crates/server/src/startup.rs`（写出任务挂在后台停止令牌上）、`crates/server/src/ops_wiring.rs`（缓存管理带 fence）、`config/litellm.example.toml`
+- Test: `tests/test_suite/suite/infra_cache/redis.rs`、`tests/test_suite/suite/server/config.rs`
+
+- [x] **Step 1: 测试**：`infra_cache::redis::a_batched_cache_honours_the_store_contract`、`a_full_buffer_is_written_at_once_and_a_partial_one_waits`、`the_interval_and_the_shutdown_write_the_buffer_and_later_writes_go_straight_through`、`a_get_sees_the_buffered_write_over_an_older_stored_entry`、`a_spent_buffered_write_is_neither_returned_nor_written`、`a_namespace_flush_keeps_every_instances_buffered_writes_of_the_team_out`、`a_deleted_key_is_not_brought_back_by_another_instances_buffered_write`、`a_fence_outlives_the_longest_wait_of_a_buffered_write`；`server::config::redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2`（真实 Redis rig 与 check-config）。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- infra_cache::redis server::config::redis_batch_section`。
+- [x] **Step 4: 回写**：设计附录 A.3.4 拆行（`共 12 项`），状态段后追加 [用户裁定 2026-12-06：ruling 70]，§8.5 追加一条。
+
+### 设计 ↔ 计划对照表（ruling 70 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| 附录 A.3.4 `redis batch（L2 写缓冲）` 行 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：按条数、间隔、停机以 pipeline 写出 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：引导配置 `[cache.redis_batch]`，越界拒绝不夹取 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：读正确性（缓冲条目经 fence 检查后返回） | Task 57 | P9，ruling 70 |
+| §8.5 清空与删除的失效语义不减弱（fence 先于删除，本地缓冲丢弃） | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 `redis（含 cluster、节点隔离）` 行 | 不在计划内：cluster 与节点隔离不在 ruling 70 范围 | 维持原状态 |
+
+### 双向审查结论（ruling 70）
+
+**核对范围**：设计附录 A.3.4 两行与 ruling 70 段、§8.5 的 ruling 70 条目；本节 Task 57。
+
+**正向**：ruling 70 的每条要求（三种写出触发、配置与校验、读正确性、清空与删除丢弃缓冲且失效语义不减弱、缓冲非计费状态、真实 Redis 用例、拆行）在 Task 57 都有实现与用例。**反向**：Task 57 的每个改动文件都追溯到上表各行，无超范围项。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane billing-controls）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [用户裁定 2026-12-06：ruling 94]（来源审计 P1-2 / D6）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.23.6 profile 价格必填 | `POST`（登记与派生）与 `PUT /admin/v1/sandbox-profiles` 的 `price_per_second`、`price_per_session` 必填，缺失或 null 时 400 指名字段；显式 0 允许 | Task 20 补丁：`crates/api-http/src/admin/sandbox.rs`（`price_of`、请求体 schema `required`） |
+| §8.23.6 领域模型 | `SandboxPrice` 两字段改为必有 `Decimal`，删除 `per_*_or_zero`；`DeriveRequest.price` 必填；`from_override_entry` 缺字段返回 `None` | Task 20 补丁：`crates/domain/src/sandbox/profile.rs` |
+| §8.23.6 存量隐式 0 | 列为 NULL 的存量行读作 0 并标 `price_unstated`（WARN 日志 `sandbox_profile_price_unstated`、管理视图 `price_unstated`），带价格的 PUT 清除 | Task 20 补丁：`crates/infra-postgres/src/sandbox_profiles.rs`、`crates/ports/src/platform.rs`（`StoredSandboxProfile.price_unstated`）、`SandboxProfileView` |
+| §8.23.6 验收 | 缺价拒绝、显式 0 可见地以 0 计费、有价 profile 正常计费、存量标记与清除 | `http_identity::admin_sandbox::a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_zero_is_free`、`app::sandbox::profiles::{an_explicit_zero_price_is_published_at_zero_so_usage_is_metered, a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced}`、`app::sandbox::billing::{an_explicit_zero_price_settles_zero_cost_but_records_the_metered_units, each_turn_settles_actual_seconds_with_an_incrementing_part_index}`、`domain::sandbox_profile::{an_explicit_zero_price_prices_to_zero_and_is_metered, a_price_survives_its_override_entry}` |
+
+**双向审查结论**：正向，ruling 94 的每一项（必填、0 允许、存量区分与标记、测试）都有改动或用例；反向，提交 `fix(sandbox): a profile's price is required ...` 的每处改动都追溯到上表；terraform `sandbox_profile` 两个价格属性改为 required 是同一裁定在客户端的对应，属范围内。不匹配项：无。派生必须写明价格（不再继承父价）是对"创建时必填"的字面执行，已回写设计 §8.23.6。

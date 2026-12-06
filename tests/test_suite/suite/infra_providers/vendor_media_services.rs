@@ -789,13 +789,18 @@ async fn an_image_service_whose_model_has_no_catalog_price_is_refused_at_admissi
             &frozen(FrozenBody::Media(MediaBody::ImageGeneration(request))),
             &price(),
         );
+        let refusal = bound.err();
         assert_eq!(
-            bound.err(),
+            refusal,
             Some(Unboundable {
                 unit: "cost",
                 reason: "price_missing"
             }),
             "{id}"
+        );
+        assert!(
+            refusal.is_some_and(|refusal| refusal.refused_under_every_scope()),
+            "{id}: refused at admission with or without a hard budget (user ruling 2026-12-06)"
         );
     }
 }

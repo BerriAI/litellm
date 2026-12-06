@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
+use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource};
-use litellm_domain::ids::{CredentialId, EventId, GrantId, OrgId, SearchToolId};
+use litellm_domain::ids::{CredentialId, EventId, GrantId, OrgId, SearchToolId, TeamId};
 use litellm_domain::platform::search::{
     DEFAULT_MAX_FALLBACKS, FallbacksInvalid, ParamsInvalid, SearchToolAllowance,
     check_fallback_list, valid_name, valid_provider, validate_params,
@@ -65,6 +66,30 @@ impl From<SearchRepoError> for SearchToolError {
                 tracing::error!(event = "search_tool_store_failed", %detail);
                 SearchToolError::Unavailable
             }
+        }
+    }
+}
+
+/// What a caller needs to name a search tool in a request, and nothing more: no credential, no
+/// settings, no fallbacks ([用户裁定 2026-12-06：ruling 86], design §8.23.26).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallableSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    /// The tool's public description (`search_tool_info`); it never names a secret.
+    pub info: Map<String, Value>,
+}
+
+impl CallableSearchTool {
+    fn of(tool: StoredSearchTool) -> CallableSearchTool {
+        CallableSearchTool {
+            id: tool.id,
+            owner_org: tool.owner_org,
+            name: tool.name,
+            provider: tool.provider,
+            info: tool.info,
         }
     }
 }
@@ -260,6 +285,45 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         Ok(visible.into_values().collect())
     }
 
+    /// The tools the caller can see, each with the fields needed to call it only
+    /// ([用户裁定 2026-12-06：ruling 86]): the rows of its visible scope (`visible_scope`, the same
+    /// rules `authorize` applies), so a team member lists what its team's organization owns or has
+    /// been granted, and nothing of another team or organization. A caller that reads no search
+    /// tool is `Forbidden`.
+    pub async fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> Result<Vec<CallableSearchTool>, SearchToolError> {
+        let (orgs, teams) = match visible_scope(&actor.subject, AdminResource::SearchTools) {
+            VisibleScope::Platform => {
+                let all = self.repo.list_all().await?;
+                return Ok(all.into_iter().map(CallableSearchTool::of).collect());
+            }
+            VisibleScope::Orgs(orgs) => (orgs, BTreeSet::new()),
+            VisibleScope::Teams(teams) => (BTreeSet::new(), teams),
+            VisibleScope::Scoped { orgs, teams, .. } => (orgs, teams),
+            VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
+                return Err(SearchToolError::Forbidden);
+            }
+        };
+        if orgs.is_empty() && teams.is_empty() {
+            return Err(SearchToolError::Forbidden);
+        }
+        let mut visible = BTreeMap::new();
+        for org in orgs {
+            for tool in self.repo.list_visible(org_scope(org)).await? {
+                visible.insert(tool.id, tool);
+            }
+        }
+        if !teams.is_empty() {
+            let teams: Vec<TeamId> = teams.into_iter().collect();
+            for tool in self.repo.list_visible_to_teams(&teams).await? {
+                visible.insert(tool.id, tool);
+            }
+        }
+        Ok(visible.into_values().map(CallableSearchTool::of).collect())
+    }
+
     pub async fn update(
         &self,
         actor: &Actor,
@@ -381,6 +445,11 @@ pub trait SearchToolFlows: Send + Sync + 'static {
         actor: &Actor,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchToolError>> + Send;
 
+    fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Vec<CallableSearchTool>, SearchToolError>> + Send;
+
     fn update(
         &self,
         actor: &Actor,
@@ -442,6 +511,13 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchToolFlows for Search
         actor: &Actor,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchToolError>> + Send {
         SearchToolService::list(self, actor)
+    }
+
+    fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Vec<CallableSearchTool>, SearchToolError>> + Send {
+        SearchToolService::list_callable(self, actor)
     }
 
     fn update(

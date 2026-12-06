@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::admission::models::{
-    Discover, ModelGroupKind, Resolution, UnknownModelPolicy, WildcardPolicy,
-};
+use litellm_domain::admission::models::{Discover, ModelGroupKind, Resolution, WildcardPolicy};
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::price::{Price, When};
@@ -183,17 +181,18 @@ impl<D: DiscoveryRepo> Models<D> {
             .group()
             .and_then(|group| group_row(&snapshot, p, group))
             .ok_or(AppError::ModelNotFound)?;
-        let settings = group.settings.as_ref().ok_or(AppError::ModelNotFound)?;
+        if group.settings.is_none() {
+            return Err(AppError::ModelNotFound);
+        }
         let captured = match resolution {
             Resolution::Resolved(resolved) => resolved.captured,
             Resolution::Unavailable(_) | Resolution::NotFound => None,
         };
         let deployments = group_deployments(&snapshot, p, group.id);
-        if let Some(model) = &captured {
-            let policy = settings.wildcard.clone().unwrap_or_default();
-            if !servable(&snapshot, &policy, &deployments, model) {
-                return Err(AppError::ModelNotFound);
-            }
+        if let Some(model) = &captured
+            && !servable(&snapshot, &deployments, model)
+        {
+            return Err(AppError::ModelNotFound);
         }
         let view = View {
             snapshot: &snapshot,
@@ -353,22 +352,16 @@ fn model_info(entry: &CatalogEntry) -> ModelInfo {
     }
 }
 
-/// Whether a request for `model` through a wildcard group would be served: `catalog_only` serves
-/// a model only when the catalog prices it on one of the group's deployments (§8.4.2.2).
-fn servable(
-    snapshot: &Snapshot,
-    policy: &WildcardPolicy,
-    deployments: &[DeploymentRow],
-    model: &str,
-) -> bool {
-    policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-        || deployments.iter().any(|deployment| {
-            prices_capture(
-                snapshot.catalog_for(deployment.owner_org),
-                deployment,
-                model,
-            )
-        })
+/// Whether a request for `model` through a wildcard group would be served: only when the catalog
+/// prices it on one of the group's deployments (§8.4.2.2, user ruling 2026-12-06).
+fn servable(snapshot: &Snapshot, deployments: &[DeploymentRow], model: &str) -> bool {
+    deployments.iter().any(|deployment| {
+        prices_capture(
+            snapshot.catalog_for(deployment.owner_org),
+            deployment,
+            model,
+        )
+    })
 }
 
 /// The `{capture}` of `template` that yields `upstream`; `None` when it does not fit or the
@@ -402,7 +395,8 @@ fn catalog_captures(catalog: &CatalogDocument, deployment: &DeploymentRow) -> BT
 }
 
 /// The ids a wildcard group serves (§8.4.2.4): `discover` picks the catalog, the provider's own
-/// list, or both; `allow`/`deny` filter them, and under `catalog_only` so does the catalog.
+/// list, or both; `allow`/`deny` filter them, and so does the catalog: a model it does not price
+/// is never listed (user ruling 2026-12-06).
 fn expand_wildcard(
     view: &View<'_>,
     pattern: &str,
@@ -428,12 +422,11 @@ fn expand_wildcard(
                 .into_iter()
                 .flatten()
                 .filter(|model| {
-                    policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-                        || prices_capture(
-                            view.snapshot.catalog_for(deployment.owner_org),
-                            deployment,
-                            model,
-                        )
+                    prices_capture(
+                        view.snapshot.catalog_for(deployment.owner_org),
+                        deployment,
+                        model,
+                    )
                 })
                 .cloned();
             listed

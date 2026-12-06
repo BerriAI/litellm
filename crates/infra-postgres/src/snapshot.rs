@@ -49,6 +49,7 @@ use crate::ids::{from_uuid, to_uuid};
 use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
 use crate::policies::fetch_policies;
+use crate::pool_auth::PgCredential;
 use crate::pools::PgPools;
 use crate::revision;
 
@@ -57,6 +58,8 @@ use crate::revision;
 pub struct PgSnapshotSource {
     pool: PgPool,
     listen_url: SecretValue,
+    /// How the `LISTEN` connection authenticates: as the pools do.
+    credential: PgCredential,
     application_name: String,
     metrics: Arc<dyn PlatformMetrics>,
 }
@@ -79,6 +82,7 @@ impl PgSnapshotSource {
         PgSnapshotSource {
             pool: pools.admin().clone(),
             listen_url,
+            credential: pools.credential().clone(),
             application_name,
             metrics: Arc::new(NoopPlatformMetrics),
         }
@@ -107,6 +111,7 @@ impl SnapshotSource for PgSnapshotSource {
     async fn subscribe(&self) -> Result<PgConfigSubscription, SnapshotError> {
         PgConfigSubscription::connect(
             &self.listen_url,
+            &self.credential,
             &self.application_name,
             self.pool.clone(),
             Arc::clone(&self.metrics),

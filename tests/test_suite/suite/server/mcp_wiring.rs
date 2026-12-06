@@ -1,9 +1,22 @@
 //! The `[mcp]` section of the bootstrap configuration (plan P7 Task 40, design §8.10.5): offline
-//! checks through `check-config` and the effective values the server logs at startup.
+//! checks through `check-config` and the effective values the server logs at startup. Also the
+//! OAuth relay of server drafts as the running binary wires it (design §8.10.15, user rulings 59
+//! and 85): a spawned gateway whose authorization server signs with a key from a test-only file
+//! secret, a draft created through the management API, and a fake upstream authorization server.
 
+use std::time::Duration;
+
+use http::Method;
+use http::header::SET_COOKIE;
+use litellm_test_suite::http_fixture::{LocalHttp, LocalReply};
+use litellm_test_suite::oauth_fixture::{FakeOAuthConfig, FakeOAuthServer};
+use litellm_test_suite::server::{ServerProcess, free_port};
+use serde_json::{Value, json};
 use serial_test::serial;
+use url::Url;
 
 use super::config::check_config;
+use super::p6_wiring::{ADMIN_EMAIL, MASTER, with_master_key};
 use super::{Fixture, STARTUP, set};
 
 fn mcp_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
@@ -153,11 +166,11 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
     let keys = |kids: [&str; 2]| {
         toml::Value::Array(vec![
             table(&format!(
-                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_ONE\"",
+                "kid = \"{}\"\nsecret_ref = \"secret://file/run/secrets/oauth_key_one\"",
                 kids[0]
             )),
             table(&format!(
-                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_TWO\"",
+                "kid = \"{}\"\nsecret_ref = \"secret://file/run/secrets/oauth_key_two\"",
                 kids[1]
             )),
         ])
@@ -202,7 +215,9 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
             "oauth.idjag_apps",
             toml::Value::Array(vec![
                 table("client_id = \"public-app\""),
-                table("client_id = \"secret-app\"\nsecret_ref = \"secret://env/OAUTH_APP_SECRET\""),
+                table(
+                    "client_id = \"secret-app\"\nsecret_ref = \"secret://file/run/secrets/oauth_app_secret\"",
+                ),
             ]),
         ),
     ] {
@@ -411,4 +426,395 @@ async fn jobs_are_registered_and_elected_on_every_role() {
         }
         pool.close().await;
     }
+}
+
+const RIG_ADMIN_PASSWORD: &str = "initial-admin-password";
+const SIGNING_KID: &str = "gateway-rig-signing-key";
+const CSRF_COOKIE: &str = "litellm_csrf";
+const DRAFT_RETURN: &str = "/ui/mcp-servers";
+const RIG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How a [`AuthorizationRig`] gateway is configured.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RigSetup {
+    /// `oauth.signing_keys` names a key: the gateway is an OAuth authorization server. Without it
+    /// every authorization server route answers 503. `server.public_base_url` is always the
+    /// address the gateway listens on (plain-http session cookies need a loopback base).
+    pub(crate) authorization_server: bool,
+    /// `console.enabled`: the gateway serves its console (and the draft callback page) under `/ui`.
+    pub(crate) console: bool,
+}
+
+/// A running gateway with a bootstrapped platform administrator signed in through the local
+/// password login, and a fake upstream OAuth authorization server (the vendor boundary) a draft
+/// names. `server` is declared before `fx` so that the process is killed before its database is
+/// dropped.
+pub(crate) struct AuthorizationRig {
+    _server: ServerProcess,
+    _fx: Fixture,
+    origin: Url,
+    upstream: FakeOAuthServer,
+    http: LocalHttp,
+    cookies: Vec<(String, String)>,
+}
+
+impl AuthorizationRig {
+    pub(crate) async fn start(case: &str, setup: RigSetup) -> AuthorizationRig {
+        let fx = Fixture::new(case);
+        let port = free_port().unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let mut config = with_master_key(&fx);
+        set(
+            &mut config,
+            "server.listen",
+            format!("127.0.0.1:{port}").into(),
+        );
+        set(&mut config, "server.public_base_url", origin.clone().into());
+        set(&mut config, "session.secure", toml::Value::Boolean(false));
+        set(&mut config, "console.enabled", setup.console.into());
+        if setup.authorization_server {
+            set(
+                &mut config,
+                "oauth.signing_keys",
+                fx.oauth_signing_keys(SIGNING_KID),
+            );
+        }
+        let server = fx.spawn(case, &config, &[]);
+        server.wait_ready(STARTUP).await.unwrap();
+        let mut rig = AuthorizationRig {
+            _server: server,
+            _fx: fx,
+            origin: Url::parse(&origin).unwrap(),
+            upstream: FakeOAuthServer::start(FakeOAuthConfig::default())
+                .await
+                .unwrap(),
+            http: LocalHttp::new(RIG_TIMEOUT).unwrap(),
+            cookies: Vec::new(),
+        };
+        let (status, admin) = rig
+            .send(
+                Method::POST,
+                "/admin/v1/bootstrap",
+                &rig.bearer(MASTER),
+                &json!({"email": ADMIN_EMAIL, "password": RIG_ADMIN_PASSWORD}),
+            )
+            .await;
+        assert_eq!(status, 201, "{admin}");
+        rig.sign_in().await;
+        rig
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.origin.as_str().trim_end_matches('/'))
+    }
+
+    /// One request with a fresh idempotency key (and the JSON content type for a non-null body).
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> LocalReply {
+        let key = ulid::Ulid::new().to_string();
+        let mut all: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        all.push(("idempotency-key", key.as_str()));
+        let text = if body.is_null() {
+            String::new()
+        } else {
+            all.push(("content-type", "application/json"));
+            body.to_string()
+        };
+        self.http
+            .send(method, &self.url(path), &all, text)
+            .await
+            .unwrap()
+    }
+
+    /// One request; the reply's status and JSON body (`Null` when it has none).
+    pub(crate) async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> (u16, Value) {
+        let reply = self.send_raw(method, path, headers, body).await;
+        (
+            reply.status,
+            serde_json::from_slice(&reply.body).unwrap_or(Value::Null),
+        )
+    }
+
+    pub(crate) fn bearer(&self, token: &str) -> Vec<(String, String)> {
+        vec![("authorization".to_owned(), format!("Bearer {token}"))]
+    }
+
+    /// The headers of the signed-in administrator's browser: its cookies and the CSRF token the
+    /// gateway set, echoed as a page does.
+    pub(crate) fn session(&self) -> Vec<(String, String)> {
+        let jar = self
+            .cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = vec![("cookie".to_owned(), jar)];
+        if let Some((_, csrf)) = self.cookies.iter().find(|(name, _)| name == CSRF_COOKIE) {
+            headers.push(("x-csrf-token".to_owned(), csrf.clone()));
+        }
+        headers
+    }
+
+    async fn sign_in(&mut self) {
+        let reply = self
+            .send_raw(
+                Method::POST,
+                "/auth/v1/local/login",
+                &[],
+                &json!({"email": ADMIN_EMAIL, "password": RIG_ADMIN_PASSWORD}),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "sign in: {}", reply.text());
+        for header in reply.headers.get_all(SET_COOKIE) {
+            let pair = header.to_str().unwrap().split(';').next().unwrap();
+            let (name, value) = pair.split_once('=').unwrap();
+            self.cookies.retain(|(n, _)| n != name);
+            self.cookies.push((name.to_owned(), value.to_owned()));
+        }
+        assert!(
+            self.cookies.iter().any(|(name, _)| name == CSRF_COOKIE),
+            "the gateway set no CSRF cookie"
+        );
+    }
+
+    /// Signs the administrator out; the headers its browser held are kept for a replay.
+    pub(crate) async fn sign_out(&self) -> Vec<(String, String)> {
+        let held = self.session();
+        let (status, reply) = self
+            .send(Method::POST, "/auth/v1/logout", &held, &Value::Null)
+            .await;
+        assert!((200..300).contains(&status), "sign out: {status} {reply}");
+        held
+    }
+
+    /// A platform draft whose server is the fake upstream, created by the signed-in administrator
+    /// through the management API (design §8.10.15); its id.
+    pub(crate) async fn draft(&self) -> String {
+        let url = self.upstream.base().unwrap().join("mcp").unwrap();
+        let (status, created) = self
+            .send(
+                Method::POST,
+                "/admin/v1/mcp-server-drafts",
+                &self.session(),
+                &json!({
+                    "owner_org": null,
+                    "name": "rig_draft",
+                    "transport": "http",
+                    "url": url.as_str(),
+                    "auth": {"kind": "oauth_delegate", "dcr_bridge": false},
+                }),
+            )
+            .await;
+        assert_eq!(status, 201, "{created}");
+        created["id"].as_str().unwrap().to_owned()
+    }
+
+    /// The draft's upstream client registration (`oauth/register`) with `headers`.
+    pub(crate) async fn register(&self, draft: &str, headers: &[(String, String)]) -> (u16, Value) {
+        self.send(
+            Method::POST,
+            &format!("/admin/v1/mcp-server-drafts/{draft}/oauth/register"),
+            headers,
+            &json!({}),
+        )
+        .await
+    }
+
+    /// The draft's upstream authorization (`oauth/authorize`) with `headers`.
+    pub(crate) async fn authorize(
+        &self,
+        draft: &str,
+        headers: &[(String, String)],
+    ) -> (u16, Value) {
+        self.send(
+            Method::POST,
+            &format!("/admin/v1/mcp-server-drafts/{draft}/oauth/authorize"),
+            headers,
+            &json!({"return_to": DRAFT_RETURN}),
+        )
+        .await
+    }
+
+    /// Every request the fake upstream received: metadata, registrations, authorizations, tokens.
+    pub(crate) fn upstream_contacts(&self) -> usize {
+        self.upstream.metadata_requests()
+            + self.upstream.registrations().len()
+            + self.upstream.authorizations().len()
+            + self.upstream.token_requests()
+    }
+
+    /// The gateway's JWK Set route (an authorization server route): status and body.
+    pub(crate) async fn jwks(&self) -> (u16, Value) {
+        self.send(Method::GET, "/.well-known/jwks.json", &[], &Value::Null)
+            .await
+    }
+}
+
+fn error_code(reply: &Value) -> &str {
+    reply["error"]["code"].as_str().unwrap_or_default()
+}
+
+/// The authorization server of a rig gateway is on and publishes the key it read from the file.
+async fn assert_signing_key_published(rig: &AuthorizationRig) {
+    let (status, jwks) = rig.jwks().await;
+    assert_eq!(status, 200, "{jwks}");
+    let kids: Vec<&str> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|key| key["kid"].as_str())
+        .collect();
+    assert!(kids.contains(&SIGNING_KID), "{jwks}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn without_a_served_console_the_draft_relay_refuses_before_the_upstream() {
+    let rig = AuthorizationRig::start(
+        "server_draft_relay_no_console",
+        RigSetup {
+            authorization_server: true,
+            console: false,
+        },
+    )
+    .await;
+    assert_signing_key_published(&rig).await;
+    let draft = rig.draft().await;
+
+    let (status, reply) = rig.register(&draft, &rig.session()).await;
+    assert_eq!(status, 503, "{reply}");
+    assert_eq!(
+        error_code(&reply),
+        "console_callback_unavailable",
+        "{reply}"
+    );
+    let (status, reply) = rig.authorize(&draft, &rig.session()).await;
+    assert_eq!(status, 503, "{reply}");
+    assert_eq!(
+        error_code(&reply),
+        "console_callback_unavailable",
+        "{reply}"
+    );
+    assert_eq!(
+        rig.upstream_contacts(),
+        0,
+        "refused before anything is asked of the upstream, and never at the gateway's /callback"
+    );
+}
+
+/// The positive control of the console rule: with the console served the draft flow passes the
+/// console check and goes on to the upstream, where the outbound policy of the relay (public
+/// addresses only) refuses the loopback fake before a byte is sent. That the redirect the upstream
+/// then gets is the configured console page is pinned in-process
+/// (`http_mcp::admin_servers::draft_oauth::forwarded_host_headers_never_change_the_console_callback_a_draft_flow_sends`).
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_served_console_lets_a_draft_flow_past_the_console_check_to_the_egress_policy() {
+    let rig = AuthorizationRig::start(
+        "server_draft_relay_console",
+        RigSetup {
+            authorization_server: true,
+            console: true,
+        },
+    )
+    .await;
+    assert_signing_key_published(&rig).await;
+    let draft = rig.draft().await;
+
+    let (status, reply) = rig.register(&draft, &rig.session()).await;
+    assert_eq!(status, 422, "{reply}");
+    assert_eq!(error_code(&reply), "destination_refused", "{reply}");
+    let (status, reply) = rig.authorize(&draft, &rig.session()).await;
+    assert_eq!(status, 422, "{reply}");
+    assert_eq!(error_code(&reply), "destination_refused", "{reply}");
+    assert_eq!(rig.upstream_contacts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn without_an_authorization_server_the_draft_relay_is_not_served() {
+    let rig = AuthorizationRig::start(
+        "server_draft_relay_no_oauth",
+        RigSetup {
+            authorization_server: false,
+            console: true,
+        },
+    )
+    .await;
+    let (status, jwks) = rig.jwks().await;
+    assert_eq!(status, 503, "the authorization server is off: {jwks}");
+    let draft = rig.draft().await;
+
+    let (status, reply) = rig.register(&draft, &rig.session()).await;
+    assert_eq!(status, 404, "{reply}");
+    let (status, reply) = rig.authorize(&draft, &rig.session()).await;
+    assert_eq!(status, 404, "{reply}");
+    assert_eq!(rig.upstream_contacts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_draft_relay_request_without_the_creators_live_credential_is_refused() {
+    let rig = AuthorizationRig::start(
+        "server_draft_relay_credentials",
+        RigSetup {
+            authorization_server: true,
+            console: true,
+        },
+    )
+    .await;
+    let draft = rig.draft().await;
+    let unknown = ulid::Ulid::new().to_string();
+    let not_a_key = "sk-gateway-rig-not-a-key-0000000000000000";
+
+    for (name, headers, expected) in [
+        ("no credential", Vec::new(), 401),
+        ("an unknown bearer", rig.bearer(not_a_key), 401),
+        (
+            "the master key, which names no user",
+            rig.bearer(MASTER),
+            403,
+        ),
+    ] {
+        let (status, reply) = rig.register(&draft, &headers).await;
+        assert_eq!(status, expected, "register, {name}: {reply}");
+        let (status, reply) = rig.authorize(&draft, &headers).await;
+        assert_eq!(status, expected, "authorize, {name}: {reply}");
+    }
+    let (status, reply) = rig.authorize(&unknown, &rig.session()).await;
+    assert_eq!(status, 404, "an unknown draft: {reply}");
+
+    let discarded = rig.draft().await;
+    let (status, reply) = rig
+        .send(
+            Method::DELETE,
+            &format!("/admin/v1/mcp-server-drafts/{discarded}"),
+            &rig.session(),
+            &Value::Null,
+        )
+        .await;
+    assert!((200..300).contains(&status), "discard: {status} {reply}");
+    let (status, reply) = rig.authorize(&discarded, &rig.session()).await;
+    assert_eq!(status, 404, "a discarded draft: {reply}");
+
+    let signed_out = rig.sign_out().await;
+    let (status, reply) = rig.register(&draft, &signed_out).await;
+    assert_eq!(status, 401, "a signed-out session: {reply}");
+    let (status, reply) = rig.authorize(&draft, &signed_out).await;
+    assert_eq!(status, 401, "a signed-out session: {reply}");
+    assert_eq!(rig.upstream_contacts(), 0);
 }

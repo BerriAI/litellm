@@ -320,14 +320,17 @@ pub struct ProviderEntry {
     pub aliases: Vec<String>,
 }
 
-/// What the management API knows of the adapters: which provider a name stands for and how many
-/// embedding inputs one call takes.
+/// What the management API knows of the adapters: which provider a name stands for, how many
+/// embedding inputs one call takes and whether it serves video jobs.
 pub trait ProviderDirectory: Send + Sync {
     /// The provider id `name` is, or is an alias of; `None` for a name no adapter answers to.
     fn canonical(&self, name: &str) -> Option<String>;
 
     /// The most embedding inputs the adapter takes in one call to `deployment`.
     fn adapter_max_batch(&self, deployment: &DeploymentRow) -> Option<u32>;
+
+    /// Whether the adapter of `deployment` serves video jobs.
+    fn serves_video(&self, deployment: &DeploymentRow) -> bool;
 
     /// Every provider with its aliases, ordered by id.
     fn providers(&self) -> Vec<ProviderEntry>;

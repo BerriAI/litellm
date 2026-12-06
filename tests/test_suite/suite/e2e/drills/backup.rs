@@ -80,7 +80,7 @@ async fn schema_hashes(pool: &PgPool) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
-    let test = "e2e::drills::dump_restore_into_a_fresh_database_preserves_the_ledger";
+    let test = &litellm_test_suite::test_id!();
     if !require_binary(test, &pg_tool("pg_dump"), "--version")
         || !require_binary(test, &pg_tool("pg_restore"), "--version")
     {
@@ -216,7 +216,7 @@ async fn kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_led
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn a_team_data_key_in_plaintext_is_in_no_table_and_no_log() {
-    let test = "e2e::drills::a_team_data_key_in_plaintext_is_in_no_table_and_no_log";
+    let test = &litellm_test_suite::test_id!();
     if !require_binary(test, &pg_tool("pg_dump"), "--version") {
         return;
     }

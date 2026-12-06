@@ -52,6 +52,9 @@ pub fn failure(error: TenancyError) -> AdminFailure {
             kind: format!("{kind:?}"),
             count,
         },
+        TenancyError::ResourceBindings { count, kinds } => {
+            AdminFailure::ResourceBindings { count, kinds }
+        }
         // A stale `If-Match` and a name already taken are both 409; the repositories word a stale
         // version as "... version ...".
         TenancyError::Conflict(reason) if reason.contains("version") => {

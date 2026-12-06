@@ -489,6 +489,33 @@ async fn partitions_are_created_three_partitions_ahead() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn start_up_unfenced_ensure_records_its_statements_and_lock_hold_on_its_span() {
+    bounded(async {
+        let cap = SpanCapture::install();
+        let l = Ledger::open("jobs_p2_partitions_unfenced", 2).await;
+        let repo = PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT, Arc::new(UlidGen));
+        repo.ensure_unfenced(PartitionedTable::SpendEvents, DEFAULT_AHEAD_MONTHS)
+            .await
+            .unwrap();
+        assert_eq!(
+            attached(&l, PartitionedTable::SpendEvents).await,
+            partitions_ahead(PartitionedTable::SpendEvents)
+        );
+        // BEGIN + lock_timeout + the partition function; nothing after the locking call.
+        assert_eq!(
+            statement_counts(&cap, "partitions.ensure_unfenced_txn"),
+            vec![counted(3, 0)]
+        );
+        for span in cap.closed("partitions.ensure_unfenced_txn") {
+            assert!(span.contains_key("db.lock_held_us"), "{span:?}");
+        }
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn default_partition_rows_are_reported() {
     bounded(async {
         let logs = LogBuf::default();

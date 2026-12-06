@@ -7,6 +7,12 @@ export interface Grant {
   scope: { type: 'platform' } | { type: 'org' | 'team' | 'project'; id: string };
 }
 
+/** `nav_visibility` and `page_access` of `ui-settings` as they bind one caller. */
+export interface Navigation {
+  nav_visibility: string[];
+  page_access: string[];
+}
+
 export interface Me {
   caller: 'session' | 'key' | 'master_key' | 'external';
   user_id: string | null;
@@ -15,6 +21,10 @@ export interface Me {
   permissions?: string[];
   /** Licensed feature ids; absent means none are known. */
   features?: Record<string, boolean>;
+  /** The page lists that bind this caller (`ui-settings`, user rulings 82 and 83): the pages the
+   * navigation lists and the pages the console opens; an empty list sets no limit. `null` (could not
+   * be read) or absent: no page opens. */
+  navigation?: Navigation | null;
 }
 
 export interface UiConfig {

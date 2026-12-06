@@ -1,12 +1,12 @@
-//! Request direction of B7–B10, one or more cases per row of each §7.5.3 lossy-field table.
+//! Request direction of B7–B9, one or more cases per row of each §7.5.3 lossy-field table.
 //! Response rows (B7 `choices[].text`, B8 `thoughtSignature`/`usageMetadata`, B9 outputs) belong
 //! to the response direction (Task 40).
 
 use litellm_app::bridge::{
-    BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b7, b8, b9, b10,
+    BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b7, b8, b9,
 };
 use litellm_domain::router::policy::UnsupportedPolicy::{self, Drop, Reject};
-use litellm_protocol::{a2a, completions, generate_content as gc, interactions};
+use litellm_protocol::{completions, generate_content as gc, interactions};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -59,12 +59,6 @@ fn inter(extra: Value) -> interactions::Request {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     parse(body)
-}
-
-fn a2a_msg(parts: Value) -> a2a::MessageSendParams {
-    parse(
-        json!({"message": {"kind": "message", "role": "user", "messageId": "m1", "parts": parts}}),
-    )
 }
 
 // ---- B7 -------------------------------------------------------------------------------------
@@ -755,127 +749,6 @@ fn b9_function_calls_and_results_keep_their_ids() {
     assert_eq!(msgs["messages"][2]["content"][0]["tool_use_id"], json!(id));
 }
 
-// ---- B10 ------------------------------------------------------------------------------------
-
-#[test]
-fn b10_text_parts_and_identity_fields_are_mapped() {
-    let src: a2a::MessageSendParams = parse(json!({"message": {
-        "kind": "message", "role": "user", "messageId": "m1", "contextId": "ctx-1", "taskId": "t-1",
-        "parts": [{"kind": "text", "text": "hello"}]
-    }, "configuration": {"blocking": true, "historyLength": 3}}));
-    let table = EffortTable::default();
-    let cx = cx(&table, caps(), Reject);
-    let (chat, report) = b10::to_chat(&src, &[], false, &cx).unwrap();
-    assert_eq!(
-        to_json(&chat)["messages"],
-        json!([{"role": "user", "content": "hello"}])
-    );
-    for field in [
-        "message.contextId",
-        "message.taskId",
-        "configuration.blocking",
-        "configuration.historyLength",
-    ] {
-        assert!(has(&report, field, Fidelity::Mapped), "{field}: {report:?}");
-    }
-    assert!(report.lossless());
-    let (msgs, _) = b10::to_messages(&src, &[], false, &cx).unwrap();
-    assert_eq!(to_json(&msgs)["max_tokens"], json!(8192));
-}
-
-#[test]
-fn b10_data_part_lossy_json_text() {
-    let src = a2a_msg(
-        json!([{"kind": "text", "text": "use this"}, {"kind": "data", "data": {"k": [1, 2]}}]),
-    );
-    let table = EffortTable::default();
-    let (chat, report) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
-    assert_eq!(
-        to_json(&chat)["messages"][0]["content"],
-        json!([{"type": "text", "text": "use this"}, {"type": "text", "text": r#"{"k":[1,2]}"#}])
-    );
-    assert!(has(&report, "message.parts.data", Fidelity::Lossy));
-    assert!(!report.lossless());
-}
-
-#[test]
-fn b10_file_parts_become_image_or_pdf_blocks() {
-    let src = a2a_msg(json!([
-        {"kind": "file", "file": {"bytes": "UERG", "mimeType": "application/pdf", "name": "a.pdf"}},
-        {"kind": "file", "file": {"uri": "https://example.com/c.png", "mimeType": "image/png"}}
-    ]));
-    let table = EffortTable::default();
-    let both = ModelCaps {
-        file_input: true,
-        image_url_source: true,
-        ..caps()
-    };
-    let (msgs, report) = b10::to_messages(&src, &[], false, &cx(&table, both, Reject)).unwrap();
-    assert_eq!(
-        to_json(&msgs)["messages"][0]["content"],
-        json!([
-            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "UERG"}, "title": "a.pdf"},
-            {"type": "image", "source": {"type": "url", "url": "https://example.com/c.png"}}
-        ])
-    );
-    assert!(has(&report, "message.parts.file", Fidelity::Mapped));
-    let (resp, _) = b10::to_responses(&src, &[], false, &cx(&table, both, Reject)).unwrap();
-    assert_eq!(
-        to_json(&resp)["input"][0]["content"][0],
-        json!({"type": "input_file", "file_data": "data:application/pdf;base64,UERG", "filename": "a.pdf"})
-    );
-    let audio =
-        a2a_msg(json!([{"kind": "file", "file": {"bytes": "AAAA", "mimeType": "audio/wav"}}]));
-    assert_r5(
-        |p| b10::to_chat(&audio, &[], false, &cx(&table, both, p)),
-        "message.parts.file",
-        "/messages/0",
-    );
-}
-
-#[test]
-fn b10_push_notification_unsupported() {
-    let src: a2a::MessageSendParams = parse(json!({
-        "message": {"kind": "message", "role": "user", "messageId": "m1", "parts": [{"kind": "text", "text": "hi"}]},
-        "configuration": {"pushNotificationConfig": {"url": "https://client.example/hook"}}
-    }));
-    let table = EffortTable::default();
-    assert_r5(
-        |p| b10::to_chat(&src, &[], false, &cx(&table, caps(), p)),
-        "configuration.pushNotificationConfig",
-        "/configuration",
-    );
-}
-
-#[test]
-fn b10_message_stream_streams_the_target() {
-    let src = a2a_msg(json!([{"kind": "text", "text": "hi"}]));
-    let table = EffortTable::default();
-    let (resp, report) = b10::to_responses(&src, &[], true, &cx(&table, caps(), Reject)).unwrap();
-    assert_eq!(to_json(&resp)["stream"], json!(true));
-    assert!(has(&report, "message_stream", Fidelity::Mapped));
-    let (chat, _) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
-    assert_eq!(to_json(&chat).get("stream"), None);
-}
-
-#[test]
-fn b10_part_without_kind_is_text_like_the_reference() {
-    let src = a2a_msg(json!([{"text": "no kind"}, {"kind": "", "text": "empty kind"}]));
-    let table = EffortTable::default();
-    let (chat, report) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
-    assert_eq!(
-        to_json(&chat)["messages"][0]["content"],
-        json!([{"type": "text", "text": "no kind"}, {"type": "text", "text": "empty kind"}])
-    );
-    assert!(report.lossless());
-    let unknown = a2a_msg(json!([{"kind": "text", "text": "hi"}, {"kind": "video", "uri": "x"}]));
-    assert_r5(
-        |p| b10::to_chat(&unknown, &[], false, &cx(&table, caps(), p)),
-        "message.parts.video",
-        "/messages/0/content/1",
-    );
-}
-
 fn obj(field: &str, value: Value) -> Value {
     Value::Object([(field.to_owned(), value)].into_iter().collect())
 }
@@ -1109,80 +982,6 @@ fn unforwarded_fields_are_lossy_not_mapped() {
         assert!(
             !has(&report, field, Fidelity::Mapped),
             "{field}: {report:?}"
-        );
-    }
-}
-
-fn history() -> Vec<a2a::Message> {
-    parse(json!([
-        {"kind": "message", "role": "user", "messageId": "h1", "parts": [{"kind": "text", "text": "first question"}]},
-        {"kind": "message", "role": "agent", "messageId": "h2", "parts": [{"kind": "text", "text": "first answer"}]}
-    ]))
-}
-
-#[test]
-fn b10_history_precedes_the_new_message() {
-    let src = a2a_msg(json!([{"kind": "text", "text": "follow up"}]));
-    let table = EffortTable::default();
-    let cx = cx(&table, caps(), Reject);
-    let history = history();
-    let (chat, _) = b10::to_chat(&src, &history, false, &cx).unwrap();
-    assert_eq!(
-        to_json(&chat)["messages"],
-        json!([
-            {"role": "user", "content": "first question"},
-            {"role": "assistant", "content": "first answer"},
-            {"role": "user", "content": "follow up"}
-        ])
-    );
-    let (msgs, _) = b10::to_messages(&src, &history, false, &cx).unwrap();
-    assert_eq!(
-        to_json(&msgs)["messages"],
-        json!([
-            {"role": "user", "content": [{"type": "text", "text": "first question"}]},
-            {"role": "assistant", "content": [{"type": "text", "text": "first answer"}]},
-            {"role": "user", "content": [{"type": "text", "text": "follow up"}]}
-        ])
-    );
-    let (resp, _) = b10::to_responses(&src, &history, false, &cx).unwrap();
-    assert_eq!(
-        to_json(&resp)["input"].as_array().map(|items| items
-            .iter()
-            .map(|item| item["role"].clone())
-            .collect::<Vec<_>>()),
-        Some(vec![json!("user"), json!("assistant"), json!("user")])
-    );
-}
-
-#[test]
-fn b10_history_is_read_under_the_same_rules() {
-    let src = a2a_msg(json!([{"kind": "text", "text": "follow up"}]));
-    let table = EffortTable::default();
-    let bad: Vec<a2a::Message> = parse(json!([
-        {"kind": "message", "role": "system", "messageId": "h1", "parts": [{"kind": "text", "text": "x"}]}
-    ]));
-    assert_eq!(
-        b10::to_chat(&src, &bad, false, &cx(&table, caps(), Reject)).err(),
-        Some(BridgeError::Malformed {
-            field: "message.role".to_owned()
-        })
-    );
-}
-
-#[test]
-fn b10_kindless_part_with_non_string_text_is_malformed() {
-    let table = EffortTable::default();
-    let cx = cx(&table, caps(), Reject);
-    for (part, field) in [
-        (json!({"text": ["a"]}), "message.parts.text"),
-        (json!({"kind": "", "text": 5}), "message.parts.text"),
-    ] {
-        assert_eq!(
-            b10::to_chat(&a2a_msg(json!([part])), &[], false, &cx).err(),
-            Some(BridgeError::Malformed {
-                field: field.to_owned()
-            }),
-            "{field}"
         );
     }
 }

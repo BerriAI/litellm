@@ -141,8 +141,9 @@ fn profile_json(stored: &StoredSandboxProfile) -> Value {
             .iter()
             .map(|harness| harness.as_str().to_owned())
             .collect(),
-        price_per_second: decimal_text(profile.price.per_second),
-        price_per_session: decimal_text(profile.price.per_session),
+        price_per_second: profile.price.per_second.normalize().to_string(),
+        price_per_session: profile.price.per_session.normalize().to_string(),
+        price_unstated: stored.price_unstated,
         created_at: stored.created_at.to_string(),
         updated_at: stored.updated_at.to_string(),
         version: stored.version,
@@ -213,13 +214,22 @@ fn backend_of(text: &str) -> Result<Backend, AdminError> {
         })
 }
 
+/// Both prices of a profile, each required (ruling 94): a missing or null price is refused naming
+/// the field, and a free profile states 0.
 fn price_of(
     per_second: Option<Value>,
     per_session: Option<Value>,
 ) -> Result<SandboxPrice, AdminError> {
+    let required = |value: Option<Value>, field: &str| {
+        decimal_of(value, field)?.ok_or_else(|| {
+            AdminError::bad_request(&format!(
+                "`{field}` is required; state 0 for a free profile"
+            ))
+        })
+    };
     Ok(SandboxPrice {
-        per_second: decimal_of(per_second, "price_per_second")?,
-        per_session: decimal_of(per_session, "price_per_session")?,
+        per_second: required(per_second, "price_per_second")?,
+        per_session: required(per_session, "price_per_session")?,
     })
 }
 
@@ -257,12 +267,13 @@ pub(crate) struct CreateProfileBody {
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Option<Vec<String>>,
-    /// A decimal, as a number or a string.
+    /// Required: a decimal, as a number or a string; 0 for a free profile.
     #[serde(default)]
-    #[schema(value_type = Option<String>)]
+    #[schema(value_type = String, required = true)]
     price_per_second: Option<Value>,
+    /// Required: a decimal, as a number or a string; 0 for a free profile.
     #[serde(default)]
-    #[schema(value_type = Option<String>)]
+    #[schema(value_type = String, required = true)]
     price_per_session: Option<Value>,
 }
 
@@ -290,12 +301,13 @@ pub(crate) struct PutProfileBody {
     egress_policy: Option<Value>,
     #[serde(default)]
     allowed_harnesses: Vec<String>,
-    /// A decimal, as a number or a string.
+    /// Required: a decimal, as a number or a string; 0 for a free profile.
     #[serde(default)]
-    #[schema(value_type = Option<String>)]
+    #[schema(value_type = String, required = true)]
     price_per_second: Option<Value>,
+    /// Required: a decimal, as a number or a string; 0 for a free profile.
     #[serde(default)]
-    #[schema(value_type = Option<String>)]
+    #[schema(value_type = String, required = true)]
     price_per_session: Option<Value>,
 }
 
@@ -341,7 +353,6 @@ async fn derive_profile<Au: AdminAuthority, S: SandboxProfileFlows>(
     let owner_org = body
         .owner_org_id
         .ok_or_else(|| AdminError::bad_request("`owner_org_id` is required"))?;
-    let touches_price = body.price_per_second.is_some() || body.price_per_session.is_some();
     let request = DeriveRequest {
         image: image_of(body.image)?,
         cpu: decimal_of(body.cpu, "cpu")?,
@@ -352,7 +363,7 @@ async fn derive_profile<Au: AdminAuthority, S: SandboxProfileFlows>(
         max_turn_seconds: body.max_turn_seconds,
         egress: egress_of(body.egress_policy)?,
         allowed_harnesses: harnesses_of(body.allowed_harnesses)?,
-        price: touches_price.then_some(price),
+        price,
     };
     Ok(st
         .service
@@ -681,8 +692,10 @@ pub struct SandboxProfileView {
     #[schema(value_type = SandboxEgressPolicy)]
     pub egress_policy: Value,
     pub allowed_harnesses: Vec<String>,
-    pub price_per_second: Option<String>,
-    pub price_per_session: Option<String>,
+    pub price_per_second: String,
+    pub price_per_session: String,
+    /// The profile was written before prices were required and bills 0 until it is repriced.
+    pub price_unstated: bool,
     pub created_at: String,
     pub updated_at: String,
     pub version: u64,

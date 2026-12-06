@@ -541,6 +541,17 @@ async fn check_config_bounds_the_guardrail_keys() {
         &toml::to_string(&valid).unwrap(),
     );
     assert_eq!(code, Some(0), "{stderr}");
+    // User ruling 2026-12-06 (ruling 73): both ends of the range are accepted as written.
+    for edge in [1, 4096] {
+        let text = with(
+            &fx,
+            "guardrails.output_chars_per_token",
+            toml::Value::Integer(edge),
+        );
+        let (code, stderr) =
+            check_config(&format!("server_config_guardrails_chars_{edge}"), &text);
+        assert_eq!(code, Some(0), "output_chars_per_token={edge}: {stderr}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -844,6 +855,77 @@ async fn object_cache_section_validates_bucket_region_and_credentials() {
     ];
     for (name, edit, key) in refused {
         let (code, stderr) = cache_config(&format!("server_cache_object_{name}"), edit);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(stderr.contains(key), "{name}: {stderr}");
+    }
+}
+
+/// `[cache.redis_batch]` (appendix A.3.4 redis batch, ruling 70): the defaults load, and a flush
+/// size or interval out of range, or the section beside an object store L2, is refused rather
+/// than clamped.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2() {
+    let (code, stderr) = cache_config("server_cache_redis_batch_defaults", |c| {
+        set(
+            c,
+            "cache.redis_batch",
+            toml::Value::Table(toml::Table::new()),
+        );
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = cache_config("server_cache_redis_batch_bounds", |c| {
+        set(c, "cache.redis_batch.flush_size", toml::Value::Integer(1));
+        set_text(c, "cache.redis_batch.flush_interval", "60s");
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+
+    type RefusedConfig = (&'static str, Box<dyn Fn(&mut toml::Table)>, &'static str);
+    let refused: Vec<RefusedConfig> = vec![
+        (
+            "size_zero",
+            Box::new(|c| set(c, "cache.redis_batch.flush_size", toml::Value::Integer(0))),
+            "cache.redis_batch.flush_size",
+        ),
+        (
+            "size_over_the_cap",
+            Box::new(|c| {
+                set(
+                    c,
+                    "cache.redis_batch.flush_size",
+                    toml::Value::Integer(10_001),
+                )
+            }),
+            "cache.redis_batch.flush_size",
+        ),
+        (
+            "interval_zero",
+            Box::new(|c| set_text(c, "cache.redis_batch.flush_interval", "0s")),
+            "cache.redis_batch.flush_interval",
+        ),
+        (
+            "interval_over_the_cap",
+            Box::new(|c| set_text(c, "cache.redis_batch.flush_interval", "61s")),
+            "cache.redis_batch.flush_interval",
+        ),
+        (
+            "beside_an_object_l2",
+            Box::new(|c| {
+                set_text(c, "cache.object.backend", "s3");
+                set_text(
+                    c,
+                    "cache.object.endpoint",
+                    "https://s3.eu-west-1.amazonaws.com/",
+                );
+                set_text(c, "cache.object.bucket", "litellm-cache");
+                set_text(c, "cache.object.region", "eu-west-1");
+                set(c, "cache.redis_batch.flush_size", toml::Value::Integer(10));
+            }),
+            "cache.redis_batch",
+        ),
+    ];
+    for (name, edit, key) in refused {
+        let (code, stderr) = cache_config(&format!("server_cache_redis_batch_{name}"), edit);
         assert_eq!(code, Some(2), "{name}: {stderr}");
         assert!(stderr.contains(key), "{name}: {stderr}");
     }
@@ -1184,4 +1266,72 @@ async fn check_config_accepts_only_supervised_task_names_for_the_fault_hook() {
     let (code, stderr) = case("unknown", "no_such_loop");
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("server.fault_end_task"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn lease_ttl_above_the_reconciliation_sla_is_refused_and_equal_to_it_is_accepted() {
+    let fx = Fixture::new("server_config_lease_ttl_cap");
+    let case = |name: &str, lease_ttl: &str, sla: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "billing.lease_ttl",
+            toml::Value::String(lease_ttl.to_owned()),
+        );
+        set(
+            &mut config,
+            "billing.retention.reconciliation_sla",
+            toml::Value::String(sla.to_owned()),
+        );
+        check_config(
+            &format!("server_config_lease_ttl_cap_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    let (code, stderr) = case("equal", "3d", "3d");
+    assert_eq!(code, Some(0), "{stderr}");
+    for (name, lease_ttl, sla) in [("above", "4d", "3d"), ("huge", "1000000years", "30d")] {
+        let (code, stderr) = case(name, lease_ttl, sla);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(stderr.contains("billing.lease_ttl"), "{name}: {stderr}");
+        assert!(
+            stderr.contains("lease_ttl_above_reconciliation_sla"),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains(lease_ttl), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn reconciliation_sla_above_1200_months_is_refused_and_1200_months_is_accepted() {
+    let fx = Fixture::new("server_config_reconciliation_sla_cap");
+    let case = |name: &str, sla: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "billing.retention.reconciliation_sla",
+            toml::Value::String(sla.to_owned()),
+        );
+        check_config(
+            &format!("server_config_reconciliation_sla_cap_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    let (code, stderr) = case("max", "1200months");
+    assert_eq!(code, Some(0), "{stderr}");
+    for (name, sla) in [("above", "1201months"), ("huge", "1000000years")] {
+        let (code, stderr) = case(name, sla);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(
+            stderr.contains("billing.retention.reconciliation_sla"),
+            "{name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("must be at most 1200 months"),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains(sla), "{name}: {stderr}");
+    }
 }

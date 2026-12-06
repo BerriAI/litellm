@@ -22,5 +22,5 @@ rows = [
   ["DELETE", "/credentials/{credential_name:path}", "route", "DELETE /admin/v1/credentials/{id}"],
   ["POST", "/credentials/migrate-encryption", "not_applicable", "KEK rotation is system/kek (design 8.13), not a per-request migration"],
   ["GET", "/credentials/migrate-encryption/check", "not_applicable", "KEK rotation is system/kek (design 8.13), not a per-request migration"],
-  ["GET", "/credentials/{credential_name:path}/jwks", "other_phase", "P6 identity resources"],
+  ["GET", "/credentials/{credential_name:path}/jwks", "not_applicable", "ruling 91: covered by the P6 identity JWKS (/.well-known/jwks.json, design 8.10.9 E-JWT-3)"],
 ]

@@ -7,14 +7,12 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::pkcs8::EncodePrivateKey as _;
 use http::Method;
 use litellm_cli::oauth::{self, CliAuthDiscovery, DeviceStart};
 use litellm_cli::store::{CredentialStore as _, FileStore, StoredCredentials};
 use litellm_client::{Client, ClientBuilder};
 use litellm_test_suite::http_fixture::{LocalHttp, LocalReply};
 use litellm_test_suite::server::{ServerProcess, free_port};
-use rand::RngCore as _;
 use reqwest::header::SET_COOKIE;
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -25,7 +23,6 @@ use crate::server::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
 use crate::server::{Fixture, STARTUP, set};
 
 const ADMIN_PASSWORD: &str = "initial-admin-password";
-const SIGNING_KEY_ENV: &str = "OAUTH_SIGNING_KEY";
 const FLOW_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A running gateway with a bootstrapped administrator. `server` is declared before `fx` so that
@@ -65,28 +62,12 @@ impl Gateway {
         );
         set(&mut config, "server.public_base_url", origin.clone().into());
         set(&mut config, "session.secure", toml::Value::Boolean(false));
-        let mut entry = toml::Table::new();
-        entry.insert("kid".to_owned(), "cli-login-test".into());
-        entry.insert(
-            "secret_ref".to_owned(),
-            format!("secret://env/{SIGNING_KEY_ENV}").into(),
-        );
         set(
             &mut config,
             "oauth.signing_keys",
-            toml::Value::Array(vec![toml::Value::Table(entry)]),
+            fx.oauth_signing_keys("cli-login-test"),
         );
-        let mut seed = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut seed);
-        let pem = ed25519_dalek::SigningKey::from_bytes(&seed)
-            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .unwrap()
-            .to_string();
-        let mut env = fx.env();
-        env.push((SIGNING_KEY_ENV, pem));
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let server =
-            ServerProcess::spawn(case, &toml::to_string(&config).unwrap(), &[], &env).unwrap();
+        let server = fx.spawn(case, &config, &[]);
         server.wait_ready(STARTUP).await.unwrap();
         let base = Url::parse(&origin).unwrap();
         Gateway { server, fx, base }

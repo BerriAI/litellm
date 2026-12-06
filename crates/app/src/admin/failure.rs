@@ -39,6 +39,10 @@ pub enum AdminFailure {
     /// 409 `cascade_conflict`: the delete would orphan `count` rows of `kind`.
     #[error("{count} dependent {kind} rows exist")]
     CascadeConflict { kind: String, count: u64 },
+    /// 409 `cascade_conflict`: an organization delete refused while `count` provider copies of
+    /// the resource `kinds` sit on the deployments it would remove (user ruling 79).
+    #[error("{count} provider copies of managed resources remain")]
+    ResourceBindings { count: u64, kinds: Vec<String> },
     /// 422 `validation_failed` with `details.fields`.
     #[error("the request is not valid")]
     Validation { fields: Vec<FieldError> },

@@ -54,7 +54,7 @@ pub(crate) fn classify(path: &str) -> (Surface, &'static str) {
         "embeddings"
     } else if p.ends_with("/completions") {
         "completions"
-    } else if p.starts_with("/v1beta/models") {
+    } else if p.starts_with("/v1beta/models") || p.starts_with("/models/") {
         "gemini"
     } else if p.contains("/realtime") {
         "realtime"

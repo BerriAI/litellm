@@ -129,6 +129,7 @@
 - **PTU 计提的统计族（P2 计划 E-T24-1，[设计方决定]；已决定，P3 计划 D6）**：引入 `EndpointFamily::Provisioned`（持久化名 `provisioned`），PTU 固定成本计提改用它，不再计入 chat 用量；已回写设计 §6.4、§8.16。
 - **P2 转来的准入接线（执行期回写，P2 计划 E-T21-1、E-T21-2、E-T21-4、E-T21-5、E-T21-6、E-T23-2）**：
   - `[ratelimit] fail_open`（网关级，默认 false）随请求路径接线，连同 `LocalLimiter` 所需的存活实例数来源（E-T23-2 修订 E-T21-2 的"23b 接线"）；
+  - **[用户裁定 2026-12-06：ruling 77]** 客户端 `max_tokens` 超过模型容量改为 400 拒绝并写明上限，不再收紧；下一句为历史记录。
   - 发往上游的 `max_tokens` 一律用收紧后的输出上界（P3 计划 D7，E-T21-5），parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异，附录 A.3.3.1 增 D-T5 行；
   - 请求头 `x-litellm-priority` 解析后填入 `CallPlan.requested_class`，只能降级（E-T21-4）；
   - `AdmissionFailure` 到 HTTP 的映射：`code()` 是错误码唯一来源，503 类别取 `unavailable()`，`invalid_plan` 映射 500 并记 ERROR；429 的 `retry-after`/`reset_at` 与 `x-ratelimit-*` 头的写出；附录 A.3.3.1 的 D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 在本阶段验收后改记"已验收"（E-T21-1）；
@@ -147,7 +148,7 @@
 - **依赖**：P3（核心退出后，不依赖录制的任务即可开工，见入口）。
 - **执行期回写（P4 核心退出，控制方，2026-11-09）** **[设计方决定]**：P4 代码任务 1 至 28 已提交，任务 29 收尾。**核心退出**成立的范围：四种管道形态、Responses 状态与读写、background 与恢复、托管资源、作业框架与各作业族、passthrough 与其 WebSocket、服务端装配与关停、官方 SDK 的网关侧错误契约、`/utils/*` 三行已验收。**P4 退出（原义）未成立**：依赖真实上游字节的行与用例按 E-LIVE-1 保持"实现中"，缺变量时 skip 并写入 `skipped.tsv`；G3 完整混合负载脚本已写、本机无 `k6` 与 G3 环境未运行，不出结论。欠账清单见 `docs/superpowers/live-acceptance-register.md` 第 8 至 16 节。未做并待用户裁定：provider 内置 passthrough 通配路由、DEK crypto-shred 延迟任务、`FileCopier`。`gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除。WebSocket 子协议密钥认证已按用户 2026-11-09 的裁定实现（所有 WebSocket 路由，头部优先）。设计回写见设计 §8.18.10，ADR 见 `adr_037_p4_endpoint_families.md`。
 
-- **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
+- **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（没有默认值，视频类 deployment 未声明时在配置校验处拒绝，**[用户裁定 2026-12-06：ruling 76]**，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
 ### P5 Provider 家族全量
 

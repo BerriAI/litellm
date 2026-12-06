@@ -152,11 +152,8 @@ impl Gateways {
                 toml::Value::Array(urls.into_iter().map(toml::Value::from).collect()),
             );
         }
-        let env = fx.env();
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let group =
-            ServerGroup::start(case, members, &toml::to_string(&config).unwrap(), &[], &env)
-                .unwrap();
+        let group = ServerGroup::start(case, members, &toml::to_string(&config).unwrap(), &[], &[])
+            .unwrap();
         group.wait_all_ready(STARTUP).await.unwrap();
         Gateways {
             group,

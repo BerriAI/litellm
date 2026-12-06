@@ -5,16 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_app::admin::failure::AdminFailure;
 use litellm_app::admin::models::{DeploymentPatch, GroupPatch, ProbeTarget};
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::ids::ModelGroupId;
-use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, FailedJobBilling};
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_test_suite::http_fixture::HttpFixture;
 use rust_decimal::Decimal;
 use serde_json::json;
 use ulid::Ulid;
 
-use super::model_rig::{Rig, deployment_draft, group_draft, url};
+use super::model_rig::{Rig, VIDEO_MODEL, deployment_draft, group_draft, url};
 
 fn paths(failure: &AdminFailure) -> Vec<String> {
     match failure {
@@ -1082,4 +1083,64 @@ async fn a_stored_routing_policy_that_no_longer_validates_blocks_group_edits_wit
     assert!(
         matches!(&failure, AdminFailure::Validation { fields } if fields[0].reason.contains("lar1 thresholds"))
     );
+}
+
+/// A video deployment must declare `failed_job_billing` (user ruling 76): an exact deployment of a
+/// model priced for video seconds, and a wildcard deployment whose adapter serves video jobs. A
+/// wildcard deployment of an adapter without video, and a declared one, are accepted.
+#[tokio::test]
+async fn video_deployment_without_failed_job_billing_is_validation_error() {
+    let rig = Rig::new("models_video_billing", false).await;
+    let declared = DeploymentParams {
+        failed_job_billing: Some(FailedJobBilling::Charged),
+        ..DeploymentParams::default()
+    };
+    let exact = rig.group(&rig.root, None, "video").await;
+    let mut draft = deployment_draft(exact.id, "https://api.example.com");
+    draft.upstream_model = VIDEO_MODEL.to_owned();
+    assert_eq!(
+        paths(
+            &rig.models
+                .create_deployment(&rig.root, draft.clone())
+                .await
+                .unwrap_err()
+        ),
+        ["params.failed_job_billing"]
+    );
+    draft.params = declared.clone();
+    rig.models
+        .create_deployment(&rig.root, draft)
+        .await
+        .unwrap();
+
+    let mut wildcard_group = group_draft(None, "openai/*");
+    wildcard_group.kind = ModelGroupKind::Wildcard;
+    wildcard_group.wildcard = Some(WildcardPolicy::default());
+    let wildcard = rig
+        .models
+        .create_group(&rig.root, wildcard_group)
+        .await
+        .unwrap();
+    let mut draft = deployment_draft(wildcard.id, "https://api.example.com");
+    draft.upstream_model = "{capture}".to_owned();
+    assert_eq!(
+        paths(
+            &rig.models
+                .create_deployment(&rig.root, draft.clone())
+                .await
+                .unwrap_err()
+        ),
+        ["params.failed_job_billing"]
+    );
+    let mut without_video = draft.clone();
+    without_video.provider = "ollama".to_owned();
+    rig.models
+        .create_deployment(&rig.root, without_video)
+        .await
+        .unwrap();
+    draft.params = declared;
+    rig.models
+        .create_deployment(&rig.root, draft)
+        .await
+        .unwrap();
 }

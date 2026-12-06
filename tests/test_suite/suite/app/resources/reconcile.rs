@@ -3,8 +3,10 @@ use std::time::Duration;
 use litellm_app::resources::{Deleters, ResourcesConfig};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::UserId;
+use litellm_domain::managed::ManagedId;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
-use litellm_ports::resources::ResourceRepo;
+use litellm_ports::provider::ProviderResourceRef;
+use litellm_ports::resources::{LostCopyEnd, ResourceRepo};
 use ulid::Ulid;
 
 use super::{LEAK, World, service_of, world, world_with};
@@ -687,6 +689,180 @@ async fn a_resource_of_a_kind_without_a_deleter_is_orphaned_with_an_alert_after_
             "a deleter that appears later deletes the orphan: {report:?}"
         );
         assert_eq!(w.row(&id).await.state, ResourceState::Deleted);
+        w.close().await;
+    })
+    .await;
+}
+
+/// A lost copy of a new resource of `w`'s owner on the world's first deployment, due now.
+async fn lost_copy(w: &World, provider: &str) -> (ManagedId, sqlx::types::Uuid) {
+    let owner = w.owner().await;
+    let made = w.create(&owner, MinBindings::All, "lc").await.unwrap();
+    let row = w.row(&made.record.id).await;
+    let onto = {
+        let snapshot = w.rig.svc.snapshot.load();
+        litellm_app::router::group_deployments(&snapshot, &owner, w.group)
+            .into_iter()
+            .find(|d| d.id == w.deployments[0])
+            .expect("the world's deployment is visible")
+    };
+    w.svc
+        .record_lost_copy(&row, &onto, &ProviderResourceRef::new(provider), "it failed")
+        .await
+        .unwrap();
+    let id = sqlx::query_scalar!(
+        "SELECT id FROM lost_provider_copies WHERE resource_id = $1",
+        row.id.as_str()
+    )
+    .fetch_one(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    make_due(w, id).await;
+    (row.id, id)
+}
+
+async fn make_due(w: &World, id: sqlx::types::Uuid) {
+    sqlx::query!(
+        "UPDATE lost_provider_copies SET next_attempt_at = now() - interval '1 minute' WHERE id = $1",
+        id
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+struct LostState {
+    state: String,
+    attempts: i32,
+    due_later: bool,
+    last_error: Option<String>,
+}
+
+async fn lost_state(w: &World, id: sqlx::types::Uuid) -> LostState {
+    let r = sqlx::query!(
+        r#"SELECT state, attempts, next_attempt_at > now() AS "due_later!", last_error
+             FROM lost_provider_copies WHERE id = $1"#,
+        id
+    )
+    .fetch_one(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    LostState {
+        state: r.state,
+        attempts: r.attempts,
+        due_later: r.due_later,
+        last_error: r.last_error,
+    }
+}
+
+async fn lost_audits(w: &World, resource: &ManagedId) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log
+            WHERE action = 'managed_resource.lost_copy_deleted' AND target_id = $1"#,
+        resource.as_str()
+    )
+    .fetch_one(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_copy_is_deleted_on_retry_once_with_one_audit_row() {
+    bounded(async {
+        let w = world("res_lost_copy_deleted", 1).await;
+        let (resource, id) = lost_copy(&w, "lost-1").await;
+        let recorded = lost_state(&w, id).await;
+        assert_eq!((recorded.state.as_str(), recorded.attempts), ("pending", 1));
+
+        let report = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!(report.lost_deleted, 1, "{report:?}");
+        assert!(w.kind.deleted().contains(&(w.deployments[0], "lost-1".to_owned())));
+        assert_eq!(lost_state(&w, id).await.state, "deleted");
+        assert_eq!(lost_audits(&w, &resource).await, 1);
+
+        make_due(&w, id).await;
+        let again = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!(again.lost_deleted, 0, "{again:?}");
+        let tries = w
+            .kind
+            .deleted()
+            .iter()
+            .filter(|(_, provider)| provider == "lost-1")
+            .count();
+        assert_eq!(tries, 1, "a deleted lost copy is not tried again");
+        assert_eq!(lost_audits(&w, &resource).await, 1);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_alert() {
+    bounded(async {
+        let w = world("res_lost_copy_exhausted", 1).await;
+        w.kind.fail_delete_on(w.deployments[0]);
+        let (resource, id) = lost_copy(&w, "lost-2").await;
+
+        let report = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!((report.lost_deleted, report.lost_exhausted), (0, 0), "{report:?}");
+        let retried = lost_state(&w, id).await;
+        assert_eq!((retried.state.as_str(), retried.attempts), ("pending", 2));
+        assert!(retried.due_later, "the next attempt waits for the backoff");
+        let message = retried.last_error.expect("the failure is recorded");
+        assert!(!message.contains(LEAK), "{message}");
+
+        sqlx::query!(
+            "UPDATE lost_provider_copies SET created_at = now() - interval '8 days' WHERE id = $1",
+            id
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        make_due(&w, id).await;
+        let (logs, _guard) = capture_logs();
+        let report = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!(report.lost_exhausted, 1, "{report:?}");
+        assert_eq!(lost_state(&w, id).await.state, "exhausted");
+        assert!(logs.text().contains("lost_provider_copy_exhausted"), "the alert is logged");
+        assert_eq!(lost_audits(&w, &resource).await, 0);
+
+        make_due(&w, id).await;
+        w.kind.heal_delete_on(w.deployments[0]);
+        let after = w.svc.reconcile_pass().await.unwrap();
+        assert_eq!(after.lost_deleted, 0, "an exhausted copy is not retried: {after:?}");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_copy_attempt_is_claimed_once_and_a_superseded_attempt_cannot_end_it() {
+    bounded(async {
+        let w = world("res_lost_copy_claim", 1).await;
+        let (_, id) = lost_copy(&w, "lost-3").await;
+        let repo = &w.rig.resources_repo;
+        let lost = litellm_infra_postgres::ids::from_uuid(id);
+
+        let first = repo.claim_lost_copy(lost, 1).await.unwrap();
+        assert_eq!(first, Some(2));
+        assert_eq!(repo.claim_lost_copy(lost, 1).await.unwrap(), None);
+        let newer = repo.claim_lost_copy(lost, 2).await.unwrap();
+        assert_eq!(newer, Some(3));
+
+        assert!(!repo
+            .finish_lost_copy(lost, 2, &LostCopyEnd::Deleted)
+            .await
+            .unwrap());
+        assert_eq!(lost_state(&w, id).await.state, "pending");
+        assert!(repo
+            .finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
+            .await
+            .unwrap());
+        assert!(!repo
+            .finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
+            .await
+            .unwrap());
+        assert_eq!(lost_state(&w, id).await.state, "deleted");
         w.close().await;
     })
     .await;

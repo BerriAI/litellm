@@ -14,6 +14,6 @@ rows = [
   ["POST", "/v2/key/info", "route", "GET /admin/v1/keys/{id}"],
   ["GET", "/key/list", "route", "GET /admin/v1/keys"],
   ["GET", "/key/aliases", "route", "GET /admin/v1/keys"],
-  ["POST", "/key/health", "other_phase", "P8 health checks of keys' guardrail and logging callbacks"],
+  ["POST", "/key/health", "not_applicable", "ruling 91: covered by the health checks of design 8.26 (8.26.6)"],
   ["POST", "/key/service-account/generate", "route", "POST /admin/v1/keys"],
 ]

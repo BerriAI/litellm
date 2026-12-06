@@ -19,16 +19,18 @@ use super::{Fixture, STARTUP, set, str_field};
 use crate::infra_telemetry::listener::{bearer, certificate, tls_get};
 
 const TOKEN: &str = "metrics-bearer-token-0123456789";
-const TOKEN_ENV: &str = "LITELLM_METRICS_TOKEN";
-const CERT_ENV: &str = "LITELLM_METRICS_CERT";
-const KEY_ENV: &str = "LITELLM_METRICS_KEY";
+/// The fixture's secret files of the metrics listener's token and TLS material.
+const TOKEN_SECRET: &str = "metrics_token";
+const CERT_SECRET: &str = "metrics_cert";
+const KEY_SECRET: &str = "metrics_key";
 
 fn text(value: &str) -> toml::Value {
     toml::Value::String(value.to_owned())
 }
 
-fn reference(var: &str) -> toml::Value {
-    text(&format!("secret://env/{var}"))
+/// The `secret://file/` reference of the fixture's secret file `name`.
+fn reference(fx: &Fixture, name: &str) -> toml::Value {
+    text(&fx.secret_ref(name))
 }
 
 /// A configuration whose metrics port is open beyond the loopback on a free port.
@@ -52,16 +54,18 @@ fn check(case: &str, config: &toml::Table) -> (Option<i32>, String) {
     )
 }
 
+/// Writes each `(name, value)` of `secrets` as the fixture's secret file `name`, then starts a
+/// server.
 fn spawn_with(
     fx: &Fixture,
     case: &str,
     config: &toml::Table,
-    extra_env: &[(&str, &str)],
+    secrets: &[(&str, &str)],
 ) -> ServerProcess {
-    let mut env: Vec<(&str, String)> = fx.env();
-    env.extend(extra_env.iter().map(|(k, v)| (*k, (*v).to_owned())));
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap()
+    for (name, value) in secrets {
+        fx.secret_file(name, value);
+    }
+    fx.spawn(case, config, &[])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -101,7 +105,7 @@ async fn non_loopback_with_token_but_no_tls_exits_2_unless_plaintext_is_acknowle
     set(
         &mut config,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     let (code, stderr) = check("metrics_port_tls_rule_refused", &config);
     assert_eq!(code, Some(2), "{stderr}");
@@ -114,7 +118,7 @@ async fn non_loopback_with_token_but_no_tls_exits_2_unless_plaintext_is_acknowle
     set(
         &mut acknowledged,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     set(
         &mut acknowledged,
@@ -130,17 +134,17 @@ async fn non_loopback_with_token_but_no_tls_exits_2_unless_plaintext_is_acknowle
     set(
         &mut secured,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     set(
         &mut secured,
         "telemetry.metrics.tls_cert_ref",
-        reference(CERT_ENV),
+        reference(&fx, CERT_SECRET),
     );
     set(
         &mut secured,
         "telemetry.metrics.tls_key_ref",
-        reference(KEY_ENV),
+        reference(&fx, KEY_SECRET),
     );
     assert_eq!(check("metrics_port_tls_rule_tls", &secured).0, Some(0));
 
@@ -148,7 +152,7 @@ async fn non_loopback_with_token_but_no_tls_exits_2_unless_plaintext_is_acknowle
     set(
         &mut half,
         "telemetry.metrics.tls_cert_ref",
-        reference(CERT_ENV),
+        reference(&fx, CERT_SECRET),
     );
     let (code, stderr) = check("metrics_port_tls_rule_half", &half);
     assert_eq!(code, Some(2), "{stderr}");
@@ -174,7 +178,7 @@ async fn acknowledged_plaintext_port_warns_and_serves_only_with_the_token() {
     set(
         &mut config,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     set(
         &mut config,
@@ -185,7 +189,7 @@ async fn acknowledged_plaintext_port_warns_and_serves_only_with_the_token() {
         &fx,
         "metrics_port_plaintext",
         &config,
-        &[(TOKEN_ENV, TOKEN)],
+        &[(TOKEN_SECRET, TOKEN)],
     );
     server.wait_ready(STARTUP).await.unwrap();
     let warned = server
@@ -218,13 +222,13 @@ async fn a_short_resolved_token_exits_2_without_echoing_it() {
     set(
         &mut config,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     let mut server = spawn_with(
         &fx,
         "metrics_port_short_token",
         &config,
-        &[(TOKEN_ENV, "short-secret")],
+        &[(TOKEN_SECRET, "short-secret")],
     );
     let status = server.wait_exit(STARTUP).await.unwrap();
     assert_eq!(status.code(), Some(2), "{}", server.output_text());
@@ -247,20 +251,20 @@ async fn unusable_tls_material_exits_2_without_echoing_it() {
     set(
         &mut config,
         "telemetry.metrics.tls_cert_ref",
-        reference(CERT_ENV),
+        reference(&fx, CERT_SECRET),
     );
     set(
         &mut config,
         "telemetry.metrics.tls_key_ref",
-        reference(KEY_ENV),
+        reference(&fx, KEY_SECRET),
     );
     let mut server = spawn_with(
         &fx,
         "metrics_port_bad_tls",
         &config,
         &[
-            (CERT_ENV, "garbage-certificate-text"),
-            (KEY_ENV, "garbage-key-text"),
+            (CERT_SECRET, "garbage-certificate-text"),
+            (KEY_SECRET, "garbage-key-text"),
         ],
     );
     let status = server.wait_exit(STARTUP).await.unwrap();
@@ -287,26 +291,26 @@ async fn tls_port_built_from_references_serves_https_with_that_certificate() {
     set(
         &mut config,
         "telemetry.metrics.bearer_token_ref",
-        reference(TOKEN_ENV),
+        reference(&fx, TOKEN_SECRET),
     );
     set(
         &mut config,
         "telemetry.metrics.tls_cert_ref",
-        reference(CERT_ENV),
+        reference(&fx, CERT_SECRET),
     );
     set(
         &mut config,
         "telemetry.metrics.tls_key_ref",
-        reference(KEY_ENV),
+        reference(&fx, KEY_SECRET),
     );
     let server = spawn_with(
         &fx,
         "metrics_port_tls",
         &config,
         &[
-            (TOKEN_ENV, TOKEN),
-            (CERT_ENV, issued.cert.expose()),
-            (KEY_ENV, issued.key.expose()),
+            (TOKEN_SECRET, TOKEN),
+            (CERT_SECRET, issued.cert.expose()),
+            (KEY_SECRET, issued.key.expose()),
         ],
     );
     server.wait_ready(STARTUP).await.unwrap();

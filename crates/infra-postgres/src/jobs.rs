@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::ids::{to_uuid, ts_from_micros};
+use crate::pool_auth::PgCredential;
 use crate::pools::PgPools;
 
 /// Period of the `SELECT 1` probe on the lock session; a probe slower than this counts as lost.
@@ -112,11 +113,15 @@ impl PgJobLock {
         let options = PgConnectOptions::from_str(listen_url.expose())
             .map_err(db)?
             .application_name(&application_name);
-        let session = Session::open(&options).await.map_err(db)?;
+        let credential = pools.credential().clone();
+        let session = Session::open(&credential.options(options.clone()).await.map_err(db)?)
+            .await
+            .map_err(db)?;
         let (lost_tx, lost_rx) = watch::channel(false);
         let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
         let actor = Actor {
             options,
+            credential,
             application_name: application_name.clone(),
             session: Some(session),
             lost: lost_tx,
@@ -376,6 +381,8 @@ enum Event {
 
 struct Actor {
     options: PgConnectOptions,
+    /// How a reopened session authenticates (an RDS IAM token is issued anew for each).
+    credential: PgCredential,
     application_name: String,
     session: Option<Session>,
     lost: watch::Sender<bool>,
@@ -452,7 +459,12 @@ impl Actor {
 
     async fn lock(&mut self, key: i64) -> Result<bool, JobError> {
         if self.session.is_none() {
-            let session = Session::open(&self.options).await.map_err(db)?;
+            let options = self
+                .credential
+                .options(self.options.clone())
+                .await
+                .map_err(db)?;
+            let session = Session::open(&options).await.map_err(db)?;
             self.session = Some(session);
             self.lost.send_replace(false);
             tracing::info!(application_name = %self.application_name, "job lock session reopened");

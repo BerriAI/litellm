@@ -149,6 +149,7 @@ fn config_failure(error: ConfigError) -> AdminFailure {
         }
         ConfigError::CredentialNotOwned => field("credential_id", &error.to_string()),
         ConfigError::Cost(_) => field("cost_per_request", &error.to_string()),
+        ConfigError::ReportedCostUncapped => field("max_cost_per_request", &error.to_string()),
         ConfigError::HeaderName => field("allowed_headers", &error.to_string()),
         ConfigError::UsageParser(_) => field("usage_parser", &error.to_string()),
         ConfigError::PathTaken => field("path", &error.to_string()),

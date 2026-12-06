@@ -374,15 +374,14 @@ async fn sigterm_during_startup_stops_the_remaining_steps() {
     drop(silent);
 }
 
-/// Starts the server with exactly `env` and waits for it to give up: exit code, the
+/// Starts the server with an empty environment and waits for it to give up: exit code, the
 /// `startup_failed` line and the whole output.
 async fn failed_startup(
     case: &str,
     config: &toml::Table,
-    env: &[(&str, &str)],
 ) -> (Option<i32>, serde_json::Value, String) {
     let mut server =
-        ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], env).unwrap();
+        ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &[]).unwrap();
     let status = server.wait_exit(STARTUP).await.unwrap();
     let failed = server
         .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
@@ -395,12 +394,6 @@ async fn failed_startup(
 #[serial(pg_heavy)]
 async fn startup_failures_map_to_exit_codes() {
     let fx = Fixture::new("server_exit_codes");
-    let pg_url = fx.pg_url();
-    let kek = fx.kek.clone();
-    let env = [
-        ("LITELLM_PG_URL", pg_url.as_str()),
-        ("LITELLM_KEK_K1", kek.as_str()),
-    ];
     let closed = format!(
         "postgres://litellm@127.0.0.1:{}/closed",
         free_port().unwrap()
@@ -433,25 +426,32 @@ async fn startup_failures_map_to_exit_codes() {
         "secrets.azure.tenant_id",
         toml::Value::String("tenant".to_owned()),
     );
+    // The env backend is the subject here: a reference whose variable is unset.
     let mut missing_var = fx.config();
     set(
         &mut missing_var,
         "postgres.url",
         toml::Value::String("secret://env/LITELLM_NO_SUCH_URL".to_owned()),
     );
-    // Valid base64, but 16 bytes instead of 32.
-    let short_kek = "AAAAAAAAAAAAAAAAAAAAAA==";
-    let short_kek_env = [
-        ("LITELLM_PG_URL", pg_url.as_str()),
-        ("LITELLM_KEK_K1", short_kek),
-    ];
-    // (case, config, environment, exit code, step, error_kind)
-    type Env<'a> = &'a [(&'a str, &'a str)];
-    let cases: [(&str, &toml::Table, Env<'_>, i32, &str, &str); 5] = [
+    // Valid base64, but 16 bytes instead of 32, in a KEK file of its own.
+    let mut short_kek = fx.config();
+    let mut kek = toml::Table::new();
+    kek.insert("id".to_owned(), "k1".into());
+    kek.insert(
+        "source".to_owned(),
+        fx.secret_file("kek_short", "AAAAAAAAAAAAAAAAAAAAAA==")
+            .into(),
+    );
+    set(
+        &mut short_kek,
+        "kek",
+        toml::Value::Array(vec![toml::Value::Table(kek)]),
+    );
+    // (case, config, exit code, step, error_kind)
+    let cases: [(&str, &toml::Table, i32, &str, &str); 5] = [
         (
             "config",
             &unknown_key,
-            &env,
             2,
             "bootstrap_config",
             "config_invalid",
@@ -459,7 +459,6 @@ async fn startup_failures_map_to_exit_codes() {
         (
             "secrets_config",
             &partial_azure,
-            &env,
             2,
             "secrets_kek",
             "secrets_config_invalid",
@@ -467,7 +466,6 @@ async fn startup_failures_map_to_exit_codes() {
         (
             "pg_unreachable",
             &unreachable,
-            &env,
             4,
             "postgres",
             "postgres_unreachable",
@@ -475,23 +473,20 @@ async fn startup_failures_map_to_exit_codes() {
         (
             "missing_var",
             &missing_var,
-            &env,
             4,
             "secrets_kek",
             "secret_resolve_failed",
         ),
         (
             "kek_length",
-            &fx.config(),
-            &short_kek_env,
+            &short_kek,
             4,
             "secrets_kek",
             "kek_load_failed",
         ),
     ];
-    for (name, config, env, code, step, kind) in cases {
-        let (status, failed, output) =
-            failed_startup(&format!("server_exit_{name}"), config, env).await;
+    for (name, config, code, step, kind) in cases {
+        let (status, failed, output) = failed_startup(&format!("server_exit_{name}"), config).await;
         assert_eq!(status, Some(code), "{name}: {output}");
         assert_eq!(str_field(&failed, "step"), Some(step), "{name}: {failed}");
         assert_eq!(
@@ -508,40 +503,31 @@ async fn startup_failures_map_to_exit_codes() {
 #[serial(pg_heavy)]
 async fn malformed_resolved_connection_urls_exit_2() {
     let fx = Fixture::new("server_resolved_urls");
-    let kek = fx.kek.clone();
+    let bad_pg = fx.secret_file(
+        "pg_url_malformed",
+        &format!("pg-host:5432/litellm?password={}", fx.pg_password),
+    );
+    let bad_redis = fx.secret_file(
+        "redis_url_malformed",
+        &format!("cache:6379?password={}", fx.pg_password),
+    );
+    let mut pg_by_ref = fx.config();
+    for key in ["postgres.url", "postgres.listen_url"] {
+        set(&mut pg_by_ref, key, toml::Value::String(bad_pg.clone()));
+    }
     let mut redis_by_ref = fx.config();
     set(
         &mut redis_by_ref,
         "redis.url",
-        toml::Value::String("secret://env/LITELLM_REDIS_URL".to_owned()),
+        toml::Value::String(bad_redis),
     );
-    let bad_pg = format!("pg-host:5432/litellm?password={}", fx.pg_password);
-    let bad_redis = format!("cache:6379?password={}", fx.pg_password);
-    let pg_url = fx.pg_url();
     let cases = [
-        (
-            "postgres",
-            fx.config(),
-            vec![
-                ("LITELLM_PG_URL", bad_pg.as_str()),
-                ("LITELLM_KEK_K1", kek.as_str()),
-            ],
-            "postgres.url",
-        ),
-        (
-            "redis",
-            redis_by_ref,
-            vec![
-                ("LITELLM_PG_URL", pg_url.as_str()),
-                ("LITELLM_KEK_K1", kek.as_str()),
-                ("LITELLM_REDIS_URL", bad_redis.as_str()),
-            ],
-            "redis.url",
-        ),
+        ("postgres", pg_by_ref, "postgres.url"),
+        ("redis", redis_by_ref, "redis.url"),
     ];
-    for (name, config, env, key) in cases {
+    for (name, config, key) in cases {
         let (status, failed, output) =
-            failed_startup(&format!("server_resolved_url_{name}"), &config, &env).await;
+            failed_startup(&format!("server_resolved_url_{name}"), &config).await;
         assert_eq!(status, Some(2), "{name}: {output}");
         assert_eq!(str_field(&failed, "step"), Some("secrets_kek"), "{failed}");
         assert_eq!(

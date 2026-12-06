@@ -1125,3 +1125,39 @@ async fn plugin_credential_belongs_to_the_plugins_owner_and_create_is_idempotent
 fn cloud_provider_passthrough_rows_are_served_or_waived_with_a_reason() {
     super::admin_parity::check(&["g11-provider-passthrough"]);
 }
+
+/// A usage parser that settles on the upstream's reported cost is the administrator's exception to
+/// ruling 23 and is always capped (user ruling 78): without `max_cost_per_request` it is refused on
+/// create and on patch, with one it is accepted, and a parser that reads only tokens needs none.
+#[tokio::test]
+async fn cost_usage_parser_without_max_cost_is_refused() {
+    let rig = AdminRig::new("pt_cost_uncapped").await;
+    let admin = platform(&rig).await;
+    let uri = "/admin/v1/passthrough-endpoints";
+    let mut uncapped = endpoint(None, "/vendor/reported", UPSTREAM);
+    uncapped["usage_parser"] = json!({"cost": "$.cost"});
+    let (status, refused) = post(&rig, &admin, uri, "c1", &uncapped).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "max_cost_per_request");
+
+    let mut capped = uncapped.clone();
+    capped["max_cost_per_request"] = json!("1");
+    let (status, made) = post(&rig, &admin, uri, "c2", &capped).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let endpoint_uri = format!("{uri}/{}", made["id"].as_str().unwrap());
+    let (status, body) = patch(
+        &rig,
+        &admin,
+        &endpoint_uri,
+        Some("\"1\""),
+        &json!({"max_cost_per_request": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&body), "max_cost_per_request");
+
+    let mut tokens = endpoint(None, "/vendor/tokens", UPSTREAM);
+    tokens["usage_parser"] = json!({"input_tokens": "$.usage.in"});
+    let (status, _) = post(&rig, &admin, uri, "c3", &tokens).await;
+    assert_eq!(status, StatusCode::CREATED);
+}

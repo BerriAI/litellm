@@ -147,10 +147,6 @@ export async function expectPanel(
 ): Promise<void> {
   const button = (action: string) => within(scope).queryAllByRole('button', { name: say(`actions.${action}`) });
   switch (panel.kind) {
-    case 'unavailable':
-      expect(within(scope).getAllByText(say('kit.unavailable')).length).toBeGreaterThan(0);
-      for (const route of panel.routes) expect(within(scope).getAllByText(route).length).toBeGreaterThan(0);
-      return;
     case 'note':
       expect(within(scope).getAllByText(say(panel.text)).length).toBeGreaterThan(0);
       return;

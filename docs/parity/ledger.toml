@@ -85,7 +85,6 @@ fresh = "hours72"
 [[evidence]]
 id = "g04-01"
 rows = [
-  "A2-g04:POST /models/{model_name:path}:generateContent",
   "A2-g04:POST /v1beta/models/{model_name:path}:generateContent",
 ]
 tests = [
@@ -927,7 +926,7 @@ rows = [
 ]
 tests = [
   "client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query",
-  "e2e::replay_all::generate_content_and_a2a_clients_take_the_model_from_the_recorded_request",
+  "e2e::replay_all::generate_content_clients_take_the_model_from_the_recorded_request",
 ]
 kind = "local"
 fresh = "hours72"
@@ -1435,7 +1434,7 @@ rows = [
   "A3.3.1:D-T5",
 ]
 tests = [
-  "app::inference::pipeline::chat_max_tokens_above_capacity_is_tightened",
+  "app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named",
 ]
 kind = "local"
 fresh = "hours72"
@@ -3531,7 +3530,7 @@ rows = [
 tests = [
   "client::terraform::go_unit_tests_pass",
   "client::terraform::provider_never_logs_or_prints",
-  "client::terraform::acceptance_against_a_containerized_gateway",
+  "client::terraform::acceptance_against_a_real_gateway",
 ]
 kind = "local"
 fresh = "hours72"
@@ -7428,6 +7427,48 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
+id = "a3-1-53"
+rows = [
+  "A3.1:humanloop",
+]
+tests = [
+  "app::prompts::sources::a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters",
+]
+kind = "local"
+fresh = "hours72"
+note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed)"
+
+[[evidence]]
+id = "a3-1-54"
+rows = [
+  "A3.1:smtp_email",
+]
+tests = [
+  "infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id",
+  "infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap",
+  "app::alerting::invitation::link_goes_only_to_the_invited_address",
+  "app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none",
+]
+kind = "local"
+fresh = "hours72"
+note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed); the license gate is evidence a3-1-54-license (ruling 74, email_events)"
+
+[[evidence]]
+id = "a3-1-54-license"
+rows = [
+  "A3.1:smtp_email",
+]
+tests = [
+  "app::alerting::key_mail::the_smtp_event_mail_is_sent_only_while_the_license_grants_email_events",
+  "app::alerting::key_mail::an_smtp_event_mail_without_a_license_gate_is_not_sent",
+  "app::alerting::invitation::the_invitation_mail_is_sent_only_while_the_license_grants_email_events",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "[用户裁定 2026-12-06：ruling 74] SMTP event mail is gated by email_events: licensed sends, unlicensed sends nothing with reason email_events_unlicensed, a license lapsing mid-run stops the next mail; written, not yet run"
+
+[[evidence]]
 id = "a3-2-01"
 rows = [
   "A3.2:aporia",
@@ -9398,6 +9439,19 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
+id = "a3-8-26"
+rows = [
+  "A3.8:key_rotated",
+]
+tests = [
+  "app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none",
+  "infra_alerting::gated::the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none",
+]
+kind = "local"
+fresh = "hours72"
+note = "both tests passed in the full release-fast run at e4bbc59ed1 (12919 passed)"
+
+[[evidence]]
 id = "a3-9-03"
 rows = [
   "A3.9:策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments）",
@@ -10603,3 +10657,53 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g04-05"
+rows = [
+  "A2-g04:POST /models/{model_name:path}:generateContent",
+  "A2-g04:POST /models/{model_name:path}:countTokens",
+  "A2-g04:POST /models/{model_name:path}:streamGenerateContent",
+]
+tests = [
+  "api_http::gemini_routes::unprefixed_model_routes_serve_the_three_methods_under_the_same_rules",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 91 (2026-12-06): the unprefixed routes are served by the same handler as /v1beta/models/{*spec}"
+
+[[evidence]]
+id = "g07-06"
+rows = [
+  "A2-g07:POST [/v1]/vector_stores/{vector_store_id}/files/{file_id}",
+  "A2-g07:GET [/v1]/vector_stores/{vector_store_id}/files/{file_id}/content",
+]
+tests = [
+  "api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404",
+  "app::resources::vector_stores::updating_a_file_and_reading_its_content_use_both_provider_ids_and_answer_gateway_ids",
+  "infra_providers::openai_resources::vector_store_file_update_sends_only_visible_string_attributes_and_content_is_read_below_the_file",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 91 (2026-12-06): vector store file update and content per the reference's OpenAI vector store files config"
+
+[[evidence]]
+id = "a3-10-20"
+rows = [
+  "A3.10:DB 健康看门狗、Prisma IAM token 刷新循环",
+]
+tests = [
+  "infra_postgres::pools::rds_iam_pools_open_each_connection_with_the_current_token_and_keep_open_ones_across_a_refresh",
+  "infra_postgres::pools::a_token_that_cannot_be_issued_refuses_the_connection_and_never_falls_back_to_a_password",
+  "infra_postgres::pools::a_failed_refresh_keeps_the_previous_token_and_is_reported_then_retried",
+  "infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh",
+  "infra_postgres::pools::rds_iam_urls_carry_no_password_and_ask_for_tls",
+  "infra_postgres::pools::rebuilding_a_pool_replaces_idle_connections_and_keeps_one_in_use_until_it_returns",
+  "infra_postgres::pools::the_watchdog_rebuilds_every_pool_whose_probe_fails_once_per_cooldown",
+  "infra_postgres::pools::a_primary_pool_whose_sessions_turn_read_only_is_rebuilt_with_a_doubling_backoff",
+  "infra_cloud_auth::rds::rds_token_issuer_signs_now_and_reports_the_fifteen_minute_expiry",
+  "server::p3_wiring::rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 92 (2026-12-06): the token source is faked at the AWS boundary over the real PG rig; real RDS is the live case infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token"

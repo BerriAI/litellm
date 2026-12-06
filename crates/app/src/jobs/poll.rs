@@ -29,7 +29,7 @@ use litellm_ports::billing::{
     BillingError, ReservationReason, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::provider::{CancelAck, UpstreamError};
+use litellm_ports::provider::{CancelAck, UpstreamError, within_request};
 use litellm_ports::resources::NewResource;
 use litellm_ports::tenancy::AuditActorKind;
 use rust_decimal::Decimal;
@@ -155,8 +155,10 @@ impl AsyncJobPoller {
         PassReport { claimed }
     }
 
+    /// Every provider call of the poll (poll, cancel, finalize) runs within the request that
+    /// submitted the job, so a recording names the polls after their submit.
     async fn poll_one(&self, claim: ClaimedJob) {
-        if let Err(error) = self.drive(&claim).await {
+        if let Err(error) = within_request(claim.request, self.drive(&claim)).await {
             tracing::error!(event = "job_poll_failed", job = %claim.row.job,
                 kind = claim.row.kind.name(), %error);
         }
@@ -783,6 +785,18 @@ impl AsyncJobPoller {
                 item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
             }
             None => {}
+        }
+        // User ruling 2026-12-06: a job reserved at zero (admitted on a placeholder bound for a
+        // reason other than a missing price) whose settlement would be at its reservation would be
+        // billed 0. It is left unsettled, as a job whose price version cannot be had is, never
+        // settled at 0.
+        let at_reservation = !item.cost.is_complete() || item.settle_at_reservation.is_some();
+        if at_reservation && claim.facts.reserved == Money::ZERO {
+            tracing::error!(event = "job_unpriced_on_zero_reservation", job = %claim.row.job,
+                operation = %claim.row.operation);
+            return Err(BillingError::InvalidBatch(
+                "a job reserved at zero cannot settle at its reservation",
+            ));
         }
         Ok(item)
     }

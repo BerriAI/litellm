@@ -305,3 +305,9 @@ pub(crate) fn batch_input_aad(id: &ManagedId) -> Vec<u8> {
 pub(crate) fn binding_aad(id: &ManagedId, deployment: DeploymentId) -> Vec<u8> {
     format!("{id}:{deployment}").into_bytes()
 }
+
+/// The data the provider id of a lost copy is sealed to: distinct from a binding's, so neither
+/// ciphertext opens as the other.
+pub(crate) fn lost_copy_aad(id: &ManagedId, deployment: DeploymentId) -> Vec<u8> {
+    format!("{id}:{deployment}:lost-copy").into_bytes()
+}

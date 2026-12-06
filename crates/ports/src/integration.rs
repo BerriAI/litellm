@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_domain::admin::VisibleScope;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, EventId, InstanceId, IntegrationId, OrgId, TeamId,
 };
@@ -519,13 +520,44 @@ pub enum PolicyRef {
     Key(ApiKeyId),
 }
 
-/// The rows a list may touch, derived from the caller's grants. It only narrows the query,
-/// every returned row is still authorized one by one.
+/// The rows a list may touch, taken from the caller's [`VisibleScope`] (the single visible-scope
+/// rule, `litellm_domain::admin::visible_scope`) with [`Visibility::of`]. It narrows the query to
+/// exactly the rows the caller may read; every returned row is still authorized one by one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Visibility {
     pub platform: bool,
     pub orgs: Vec<OrgId>,
     pub teams: Vec<TeamId>,
+}
+
+impl Visibility {
+    /// The query narrowing of `scope`. Integration, export, consent and guardrail rows belong to
+    /// the gateway, an organization or a team, never to a project or a user, so project and
+    /// own-object reach adds nothing (fail closed) and `Nothing` reaches no row.
+    pub fn of(scope: VisibleScope) -> Visibility {
+        match scope {
+            VisibleScope::Platform => Visibility {
+                platform: true,
+                ..Visibility::default()
+            },
+            VisibleScope::Orgs(orgs) => Visibility {
+                orgs: orgs.into_iter().collect(),
+                ..Visibility::default()
+            },
+            VisibleScope::Teams(teams) => Visibility {
+                teams: teams.into_iter().collect(),
+                ..Visibility::default()
+            },
+            VisibleScope::Scoped { orgs, teams, .. } => Visibility {
+                platform: false,
+                orgs: orgs.into_iter().collect(),
+                teams: teams.into_iter().collect(),
+            },
+            VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
+                Visibility::default()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,7 +636,8 @@ pub trait IntegrationAdminRepo: Send + Sync {
         r: ScopeRef,
     ) -> BoxFuture<'_, Result<Option<IntegrationScope>, RepoError>>;
 
-    /// Up to `limit` destinations after `after`, by id, within `visible`.
+    /// Up to `limit` destinations after `after`, by id, within `visible`. The internal consumer
+    /// (`IntegrationKind::Internal`) is never part of a page, so a page is short only at the end.
     fn page<'a>(
         &'a self,
         visible: &'a Visibility,

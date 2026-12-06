@@ -19,7 +19,9 @@ use http::{HeaderMap, HeaderValue, header};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::jobs::batches::{BatchesConfig, BatchesEndpoint, BatchesService};
-use litellm_app::resources::files::{FileUpload, FilesConfig, FilesEndpoint, FilesService};
+use litellm_app::resources::files::{
+    ByteUpload, FileUpload, FilesConfig, FilesEndpoint, FilesService,
+};
 use litellm_app::resources::{
     BindingTarget, Deleters, ManagedResourceService, ResourceEndpoint, ResourcesConfig,
 };
@@ -40,13 +42,15 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::{Finish, ResourceRepo};
 use litellm_protocol::{Nullable, batches, files};
+use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_test_suite::stubs::StubBound;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::json;
 use ulid::Ulid;
 
 use super::{Kind, MODEL, World, world};
-use crate::app::inference::rig::{STUB, STUB_EMBED, STUB_RESPONSES, closed_base};
+use crate::app::admission::e2e::Setup;
+use crate::app::inference::rig::{Rig, STUB, STUB_EMBED, STUB_RESPONSES, closed_base};
 use crate::support::bounded;
 
 const OTHER_PROVIDER: &str = STUB;
@@ -102,6 +106,7 @@ pub(super) struct UploadFiles {
     pub(super) stored: Mutex<Vec<Stored>>,
     pub(super) refuse_create: Mutex<BTreeSet<DeploymentId>>,
     pub(super) refuse_content: Mutex<BTreeSet<DeploymentId>>,
+    pub(super) refuse_delete: Mutex<BTreeSet<DeploymentId>>,
     pub(super) deleted: Mutex<Vec<(DeploymentId, String)>>,
     pub(super) contents: Mutex<BTreeMap<String, Vec<u8>>>,
     pub(super) reads: Mutex<Vec<(DeploymentId, String)>>,
@@ -126,6 +131,7 @@ impl UploadFiles {
             stored: Mutex::new(Vec::new()),
             refuse_create: Mutex::new(BTreeSet::new()),
             refuse_content: Mutex::new(BTreeSet::new()),
+            refuse_delete: Mutex::new(BTreeSet::new()),
             deleted: Mutex::new(Vec::new()),
             contents: Mutex::new(BTreeMap::new()),
             reads: Mutex::new(Vec::new()),
@@ -251,6 +257,9 @@ impl FilesProvider for UploadFiles {
     ) -> ProviderFuture<'a, DeleteOutcome> {
         Box::pin(async move {
             locked(&self.deleted).push((d.row.id, file.expose().to_owned()));
+            if locked(&self.refuse_delete).contains(&d.row.id) {
+                return Err(connection_lost());
+            }
             Ok(DeleteOutcome::Deleted)
         })
     }
@@ -1715,6 +1724,80 @@ async fn a_file_list_limit_of_zero_or_above_ten_thousand_is_a_bad_request_not_cl
             "no limit is the cap"
         );
         f.close().await;
+    })
+    .await;
+}
+
+/// Ruling 48: the files of an xAI deployment are listed from the gateway's own rows. The upstream
+/// `GET /v1/files` lists every tenant's files of the shared xAI account, so the gateway never calls
+/// it: the fake upstream answers only the upload, and any other request would show in its log.
+#[tokio::test]
+async fn xai_files_are_listed_from_gateway_rows_and_the_upstream_list_is_never_called() {
+    bounded(async {
+        let upstream = RecordingServer::start().await.unwrap();
+        upstream.queue(Reply::json(
+            200,
+            &json!({
+                "id": "file_xai_1", "object": "file", "bytes": 3, "created_at": 1_700_000_000,
+                "filename": "notes.txt", "purpose": "assistants"
+            }),
+        ));
+        let mut rig = Rig::open_full("files_xai_list", Setup::default(), false, Vec::new()).await;
+        let group = rig
+            .group("xai-files", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        let base = url::Url::parse(&format!("{}/v1", upstream.base_url())).unwrap();
+        rig.deployment(group, "xai", base, "grok-4").await;
+        rig.publish().await;
+        let endpoint = Arc::new(FilesEndpoint::new(
+            Arc::clone(&rig.svc.providers),
+            Arc::clone(&rig.svc.credentials),
+            Timeouts::default(),
+            Duration::from_secs(60),
+        ));
+        let resources: Arc<ManagedResourceService> = Arc::new(super::service_of(
+            &rig,
+            Deleters::default().with(Arc::clone(&endpoint)),
+            ResourcesConfig::default(),
+        ));
+        let files = FilesService::new(
+            resources,
+            endpoint,
+            Arc::new(MultipartUploadParser),
+            rig.svc.snapshot.clone(),
+            Arc::clone(&rig.svc.clock),
+            FilesConfig::default(),
+        );
+        let owner = crate::app::responses::principal(&rig, &rig.stack.key.secret).await;
+        let stored = files
+            .upload_bytes(ByteUpload {
+                principal: Arc::clone(&owner),
+                filename: "notes.txt".to_owned(),
+                content_type: Some("text/plain".to_owned()),
+                body: pieces(b"hi\n".to_vec()),
+                purpose: "assistants".to_owned(),
+                groups: vec![group],
+                declared_length: Some(3),
+                team_cap: None,
+            })
+            .await
+            .unwrap();
+        for purpose in [None, Some("assistants")] {
+            let listed = files.list(&owner, None, Some(100), purpose).await.unwrap();
+            let ids: Vec<&str> = listed.data.iter().map(|file| file.id.as_str()).collect();
+            assert_eq!(ids, [stored.id.as_str()], "purpose {purpose:?}");
+        }
+        let seen: Vec<(String, String)> = upstream
+            .requests()
+            .into_iter()
+            .map(|sent| (sent.method, sent.path))
+            .collect();
+        assert_eq!(
+            seen,
+            [("POST".to_owned(), "/v1/files".to_owned())],
+            "only the upload reaches xAI"
+        );
+        rig.close().await;
     })
     .await;
 }

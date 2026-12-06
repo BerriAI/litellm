@@ -629,7 +629,7 @@ async fn grpc_protocol_is_refused_at_check_config() {
         set(
             c,
             "telemetry.otlp.headers.x-token",
-            text("secret://env/COLLECTOR_TOKEN"),
+            text("secret://file/run/secrets/collector_token"),
         );
     });
     assert_eq!(code, Some(0), "{stderr}");
@@ -1092,19 +1092,10 @@ async fn a_failing_sentry_endpoint_is_counted_and_does_not_report_itself() {
     );
 }
 
-async fn spawn_with_env(
-    fx: &Fixture,
-    case: &str,
-    config: &toml::Table,
-    extra: &[(&str, &str)],
-) -> ServerProcess {
-    let mut env = fx.env();
-    env.extend(extra.iter().map(|(key, value)| (*key, (*value).to_owned())));
-    let env: Vec<(&str, &str)> = env
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap()
+/// A server whose environment is exactly `env`: the legacy variables a test hands it, never a
+/// secret or a configuration value (those are the fixture's files).
+fn spawn_with_env(case: &str, config: &toml::Table, env: &[(&str, &str)]) -> ServerProcess {
+    ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], env).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1112,7 +1103,6 @@ async fn spawn_with_env(
 async fn legacy_otel_variables_are_reported_by_name_and_never_by_value() {
     let fx = Fixture::new("platform_otel_legacy");
     let server = spawn_with_env(
-        &fx,
         "platform_otel_legacy",
         &fx.config(),
         &[
@@ -1123,8 +1113,7 @@ async fn legacy_otel_variables_are_reported_by_name_and_never_by_value() {
             ("OTEL_HEADERS", "Authorization=Bearer LEGACY-CANARY-3"),
             ("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true"),
         ],
-    )
-    .await;
+    );
     server
         .wait_for_log(|line| is_step(line, "ready"), STARTUP)
         .await
@@ -1171,18 +1160,9 @@ async fn a_resolved_sentry_dsn_that_is_unusable_exits_2_without_echoing_it() {
     set(
         &mut config,
         "telemetry.sentry.dsn",
-        text("secret://env/LITELLM_TEST_SENTRY_DSN"),
+        text(&fx.secret_file("sentry_dsn", "https://DSN-CANARY-9@/not-a-project")),
     );
-    let mut server = spawn_with_env(
-        &fx,
-        "platform_otel_dsn_ref",
-        &config,
-        &[(
-            "LITELLM_TEST_SENTRY_DSN",
-            "https://DSN-CANARY-9@/not-a-project",
-        )],
-    )
-    .await;
+    let mut server = fx.spawn("platform_otel_dsn_ref", &config, &[]);
     let status = server.wait_exit(STARTUP).await.unwrap();
     assert_eq!(status.code(), Some(2), "{}", server.output_text());
     let failed = server
@@ -1205,7 +1185,7 @@ async fn an_empty_dsn_starts_no_exporter() {
     set(&mut config, "telemetry.sentry.dsn", text(""));
     let (code, stderr) = check("platform_otel_empty_dsn_check", &config);
     assert_eq!(code, Some(0), "{stderr}");
-    let server = spawn_with_env(&fx, "platform_otel_empty_dsn", &config, &[]).await;
+    let server = fx.spawn("platform_otel_empty_dsn", &config, &[]);
     server
         .wait_for_log(|line| is_step(line, "ready"), STARTUP)
         .await

@@ -1,9 +1,13 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-/** Where the settings are kept: this browser only, never sent to the gateway (user ruling
- * 2026-12-04, the reference keeps them in the modal's state only). */
-export const STORAGE_KEY = 'litellm.console.guardrails.evaluation_settings';
+/** Where the settings are kept: this browser only, never sent to the gateway, one entry per signed-in
+ * user (user ruling 4, 2026-12-04: per-user browser storage; the reference keeps them in the modal's
+ * state only). Two people sharing a browser never read each other's settings. */
+export const STORAGE_PREFIX = 'litellm.console.guardrails.evaluation_settings';
+
+/** The storage entry of `owner`: the caller's user id, or its caller kind when it has none. */
+export const storageKey = (owner: string): string => `${STORAGE_PREFIX}.${owner}`;
 
 /** The defaults of the reference `EvaluationSettingsModal` (a713ed6bab). */
 export const DEFAULT_PROMPT = `Evaluate whether this guardrail's decision was correct.
@@ -40,9 +44,9 @@ function field(stored: Record<string, unknown>, name: keyof EvaluationSettingsVa
 
 /** The stored settings; a field that is missing or not a string, unreadable storage or a document
  * that is not JSON gives the defaults. */
-export function readSettings(): EvaluationSettingsValue {
+export function readSettings(owner: string): EvaluationSettingsValue {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey(owner));
     if (raw === null) return DEFAULTS;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return DEFAULTS;
@@ -53,10 +57,10 @@ export function readSettings(): EvaluationSettingsValue {
   }
 }
 
-/** Keeps `value` in this browser; false when the browser refuses (private window, quota). */
-export function writeSettings(value: EvaluationSettingsValue): boolean {
+/** Keeps `value` in this browser for `owner`; false when the browser refuses (private window, quota). */
+export function writeSettings(owner: string, value: EvaluationSettingsValue): boolean {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+    window.localStorage.setItem(storageKey(owner), JSON.stringify(value));
     return true;
   } catch {
     return false;
@@ -64,16 +68,16 @@ export function writeSettings(value: EvaluationSettingsValue): boolean {
 }
 
 /** The guardrail evaluation settings form: the judge prompt, the response schema and the judge
- * model, kept in this browser only. */
-export function EvaluationSettings() {
+ * model, kept in this browser only, under `owner`. */
+export function EvaluationSettings({ owner }: { owner: string }) {
   const { t } = useTranslation();
-  const [value, setValue] = useState<EvaluationSettingsValue>(readSettings);
+  const [value, setValue] = useState<EvaluationSettingsValue>(() => readSettings(owner));
   const [saved, setSaved] = useState<'done' | 'refused' | undefined>(undefined);
   const change = (name: keyof EvaluationSettingsValue) => (next: string) => {
     setValue((current) => ({ ...current, [name]: next }));
     setSaved(undefined);
   };
-  const save = () => setSaved(writeSettings(value) ? 'done' : 'refused');
+  const save = () => setSaved(writeSettings(owner, value) ? 'done' : 'refused');
   const resetPrompt = () => change('prompt')(DEFAULT_PROMPT);
   return (
     <form

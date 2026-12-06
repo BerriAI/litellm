@@ -13,9 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use litellm_domain::authz::{
-    Action, AdminResource, Decision, DenyReason, RoleScope, Target, authorize,
-};
+use litellm_domain::admin::visible_scope;
+use litellm_domain::authz::{Action, AdminResource, Decision, DenyReason, Target, authorize};
 use litellm_domain::guardrails::cel_cost::{CelLimits, check_program};
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, GuardrailStatus, OnFail};
@@ -329,19 +328,10 @@ pub(super) fn platform_wide(actor: &Actor) -> bool {
     ) == Decision::Allow
 }
 
+/// The rows of the caller's visible scope (the single rule of `visible_scope`, which `readable`
+/// agrees with): a platform reader, or the organizations whose guardrails the caller reads.
 pub(super) fn visibility(actor: &Actor) -> Visibility {
-    actor
-        .subject
-        .grants
-        .iter()
-        .fold(Visibility::default(), |mut visible, grant| {
-            match grant.scope {
-                RoleScope::Platform => visible.platform = true,
-                RoleScope::Org(org) => visible.orgs.push(org),
-                RoleScope::Team(_) | RoleScope::Project(_) => {}
-            }
-            visible
-        })
+    Visibility::of(visible_scope(&actor.subject, AdminResource::Guardrails))
 }
 
 /// The page size of a list: `PAGE_DEFAULT` when none is given, a size outside 1 to `PAGE_MAX`

@@ -14,6 +14,8 @@ Status: Accepted **[设计方决定]**
 
 **协议不匹配时走 `app::bridge` 的显式桥接器。** 七个对话类协议之间共 18 个桥接器（B1 至 B10），每个是一对纯函数（请求方向、响应与流方向）加有损字段表。桥接器对每个源字段给出 `Exact`、`Mapped`、`Lossy`、`Unsupported` 之一，`Unsupported` 按 deployment 的 `unsupported_params` 处理（`reject` 返回 400 并给出字段名，`drop` 丢弃并写 `x-litellm-dropped-params`），`Lossy` 照常转换并写 trace 与 `litellm_bridge_lossy_total{bridge, field}`（R5）。provider 适配器不含任何跨协议桥接代码，桥接器放在 app 是因为它需要 domain 的 `Usage` 归一化与有损字段记录。必然导致上游 400 的映射一律在请求方向修正，不留给上游报错（E-T12-1）
 
+**[用户裁定 2026-12-06：ruling 72]** B10 a2a↔chat 桥接已删除，现为 15 个桥接器（B1 至 B9）。a2a 不是桥接源协议，A2A 请求只进入 `AgentCaller`，a2a→chat 由设计 §8.23.7.1 的文本契约实现（设计 §7.5.2 矩阵后条目）。
+
 **测试拆成两半（D18）。** 请求方向（客户端请求到目标请求、有损报告、R5 的 reject 与 drop）用本项目编写的客户端请求在 Part A 测试。响应与流方向只能用真实上游录制测试（设计 §7.5.5），归 Part B 的 Task 40。这不是降低要求，而是把"真实录制"约束放在它能约束的东西上，即上游字节
 
 ## Alternatives Considered

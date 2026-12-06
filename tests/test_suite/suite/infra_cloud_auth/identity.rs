@@ -4,11 +4,14 @@ use bytes::Bytes;
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
+use litellm_infra_cloud_auth::azure::AzureCloud;
 use litellm_infra_http::{HttpClients, HttpConfig, PoolKey, TlsProfile, UrlPolicy};
 use litellm_test_suite::live;
 use litellm_util::secret::SecretValue;
 
 use super::{SUITE_ACCESS_KEY, SUITE_SECRET_KEY, suite_time};
+
+const PUBLIC: AzureCloud = AzureCloud::Public;
 
 fn keys(access_key: &str, secret: &str) -> AwsAuthConfig {
     AwsAuthConfig {
@@ -160,22 +163,25 @@ fn an_azure_service_principal_is_shared_until_any_part_of_it_changes() {
     let secret = SecretValue::new("s3cret-value");
     let tenant = "contoso.onmicrosoft.com";
     let first = identities
-        .azure_client_secret(tenant, "client-1", &secret)
+        .azure_client_secret(tenant, "client-1", &secret, PUBLIC)
         .unwrap();
     let again = identities
-        .azure_client_secret(tenant, "client-1", &secret)
+        .azure_client_secret(tenant, "client-1", &secret, PUBLIC)
         .unwrap();
     assert!(Arc::ptr_eq(&first, &again));
     let other_client = identities
-        .azure_client_secret(tenant, "client-2", &secret)
+        .azure_client_secret(tenant, "client-2", &secret, PUBLIC)
         .unwrap();
     let other_tenant = identities
-        .azure_client_secret("fabrikam.onmicrosoft.com", "client-1", &secret)
+        .azure_client_secret("fabrikam.onmicrosoft.com", "client-1", &secret, PUBLIC)
         .unwrap();
     let rotated = identities
-        .azure_client_secret(tenant, "client-1", &SecretValue::new("rotated"))
+        .azure_client_secret(tenant, "client-1", &SecretValue::new("rotated"), PUBLIC)
         .unwrap();
-    for other in [&other_client, &other_tenant, &rotated] {
+    let other_cloud = identities
+        .azure_client_secret(tenant, "client-1", &secret, AzureCloud::UsGovernment)
+        .unwrap();
+    for other in [&other_client, &other_tenant, &rotated, &other_cloud] {
         assert!(!Arc::ptr_eq(&first, other));
     }
 }
@@ -184,7 +190,12 @@ fn an_azure_service_principal_is_shared_until_any_part_of_it_changes() {
 fn an_invalid_azure_principal_is_an_error_without_the_secret() {
     let identities = CloudIdentities::new();
     let err = identities
-        .azure_client_secret("bad/tenant", "client-1", &SecretValue::new("s3cret-value"))
+        .azure_client_secret(
+            "bad/tenant",
+            "client-1",
+            &SecretValue::new("s3cret-value"),
+            PUBLIC,
+        )
         .err()
         .unwrap();
     assert!(matches!(err, CloudAuthError::Credentials(_)), "{err:?}");
@@ -270,6 +281,7 @@ async fn an_azure_principal_identity_fetches_a_cognitive_services_token() {
             &env["LITELLM_TEST_AZURE_TENANT_ID"],
             &env["LITELLM_TEST_AZURE_CLIENT_ID"],
             &SecretValue::new(env["LITELLM_TEST_AZURE_CLIENT_SECRET"].clone()),
+            PUBLIC,
         )
         .unwrap();
     let token = auth

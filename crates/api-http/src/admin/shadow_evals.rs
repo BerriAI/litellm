@@ -73,6 +73,60 @@ pub struct ShadowEvalLegView {
     pub stopped_at: Option<String>,
     pub funnel: ShadowEvalFunnelView,
     pub outcomes: ShadowEvalOutcomesView,
+    /// This target's own verdicts (`group` is the target id); on the read of one job only, `null`
+    /// in a list and while the leg has no judged attempt.
+    pub verdicts: Option<ShadowEvalSliceView>,
+}
+
+/// The judged attempts of one slice of a job (error attempts left out).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ShadowEvalSliceView {
+    /// The tier (`UNCLASSIFIED` when the real turn was not classified), the model that served the
+    /// real arm, the router group id (`unknown` when not recorded), or the target id.
+    pub group: String,
+    pub turns: u64,
+    /// Share of judged turns the real arm won, in percent with one decimal.
+    pub real_win_rate_pct: f64,
+    pub shadow_win_rate_pct: f64,
+    pub tie_rate_pct: f64,
+    /// Mean of the recorded judge confidences, three decimals.
+    pub avg_judge_confidence: f64,
+    /// What the real arm cost on the turns the response cache did not serve: the call plus the
+    /// classifier cost that was reported.
+    #[schema(value_type = String)]
+    pub real_spend: String,
+    /// What the shadow arm cost on the same turns, the judge left out.
+    #[schema(value_type = String)]
+    pub shadow_spend: String,
+    /// Judged turns the response cache served; left out of both spends.
+    pub cache_hit_turns: u64,
+    /// Judged turns whose real-arm classifier cost was not recorded; `real_spend` counts that cost
+    /// as nothing on them.
+    pub unpriced_turns: u64,
+}
+
+/// A job's verdicts, computed at read time from its judged attempts.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ShadowEvalSummariesView {
+    pub by_tier: Vec<ShadowEvalSliceView>,
+    /// By the model that served the real arm.
+    pub by_model: Vec<ShadowEvalSliceView>,
+    /// By router arm; every arm of a job is judged on the same sampled turns.
+    pub by_router: Vec<ShadowEvalSliceView>,
+    pub judged: u64,
+    /// Judged turns whose real-arm classifier cost was not recorded.
+    pub unpriced_turns: u64,
+    pub errors: u64,
+    #[schema(value_type = String)]
+    pub judge_cost: String,
+    pub overall_shadow_win_rate_pct: f64,
+    pub overall_tie_rate_pct: f64,
+    #[schema(value_type = String)]
+    pub sampled_real_spend: String,
+    #[schema(value_type = String)]
+    pub sampled_shadow_spend: String,
+    /// The funnel summed over the legs.
+    pub funnel: ShadowEvalFunnelView,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -90,6 +144,8 @@ pub struct ShadowEvalView {
     pub created_at: String,
     pub active: bool,
     pub legs: Vec<ShadowEvalLegView>,
+    /// On the read of one job only; `null` in a list and while nothing was judged.
+    pub summaries: Option<ShadowEvalSummariesView>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

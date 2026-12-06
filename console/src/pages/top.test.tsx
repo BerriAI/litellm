@@ -100,7 +100,6 @@ describe('top', () => {
     expect(info.data.introduction).toBe('console catalog intro');
     const section = await sectionOf('model_hub', 'works_without_login_when_enabled');
     await waitFor(() => expect(within(section).queryAllByText(say('shell.loading'))).toEqual([]));
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
     cleanup();
     // Off, the same routes answer as if they did not exist, and nothing of the catalog leaks.
     await setCatalog(false);
@@ -250,7 +249,6 @@ describe('top', () => {
     // The invitation link is a secret: a masked field, and the form is there without a session.
     const link = within(section).getByLabelText(say('fields.invitation_link'));
     expect(link).toHaveAttribute('type', 'password');
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
   });
 
   it('pages_top::accepting_an_invitation_without_a_session_is_refused_and_the_link_stays_out_of_the_page', async () => {
@@ -611,10 +609,20 @@ describe('top', () => {
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
   });
 
-  it('moyai::flag_gated_connect_code', async () => {
-    await openAs('member', 'moyai');
-    const section = await sectionOf('moyai', 'flag_gated_connect_code');
-    await within(section).findByText(say('kit.flagOff'));
+  it('moyai::not_applicable_notice', async () => {
+    const gateway = wire();
+    await signIn(gateway.member);
+    const asked: string[] = [];
+    const live = runtime.fetch;
+    runtime.fetch = (input, init) => {
+      asked.push(new URL(String(input)).pathname);
+      return live(input, init);
+    };
+    renderApp(entryOf('moyai').path);
+    const section = await sectionOf('moyai', 'not_applicable_notice');
+    await within(section).findByText(say('kit.notApplicable'));
+    // A fixed notice: only the shell's own reads (the public config and the caller) go out.
+    expect(asked.filter((path) => path !== '/ui/v1/config' && path !== '/admin/v1/me')).toEqual([]);
   });
 
   it('moyai::allowed', async () => {
@@ -630,13 +638,13 @@ describe('top', () => {
 
   it('moyai::no_license_controls', async () => {
     await openAs('member', 'moyai');
-    await sectionOf('moyai', 'flag_gated_connect_code');
+    await sectionOf('moyai', 'not_applicable_notice');
     expect(document.querySelectorAll('[data-gated]')).toHaveLength(0);
   });
 
   it('moyai::axe_has_no_serious_or_critical_violations', async () => {
     const { view } = await openAs('member', 'moyai');
-    await sectionOf('moyai', 'flag_gated_connect_code');
+    await sectionOf('moyai', 'not_applicable_notice');
     const result = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
   });

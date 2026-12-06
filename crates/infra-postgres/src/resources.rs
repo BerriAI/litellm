@@ -11,8 +11,8 @@ use litellm_domain::managed::ManagedId;
 use litellm_domain::responses::Owner;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_ports::resources::{
-    BindingRow, Finish, MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow,
-    ResourceStoreError,
+    BindingRow, Finish, LostCopyEnd, LostCopyRow, MetadataPatch, NewBinding, NewLostCopy,
+    NewResource, ResourceRepo, ResourceRow, ResourceStoreError,
 };
 use litellm_ports::responses::SealedBytes;
 use serde_json::Value;
@@ -1009,6 +1009,159 @@ impl ResourceRepo for PgResourceRepo {
             .await
             .map_err(db)?;
             unsigned(held)
+        })
+    }
+
+    fn put_lost_copy(&self, copy: NewLostCopy) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
+        Box::pin(async move {
+            sqlx::query!(
+                "INSERT INTO lost_provider_copies
+                   (id, resource_id, kind, team_id, owner_org, deployment_id, provider,
+                    provider_object_enc, last_error, next_attempt_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                         timestamptz 'epoch' + $10::bigint * interval '1 microsecond')",
+                ulid_uuid(copy.id),
+                copy.resource.as_str(),
+                copy.kind,
+                ulid_uuid(copy.team.ulid()),
+                copy.credential_owner.map(|org| ulid_uuid(org.ulid())),
+                ulid_uuid(copy.deployment.ulid()),
+                copy.provider,
+                copy.provider_ref.as_slice(),
+                copy.last_error,
+                ts_to_micros(copy.next_attempt_at)
+            )
+            .execute(&self.pool)
+            .await
+            .map(drop)
+            .map_err(db)
+        })
+    }
+
+    fn due_lost_copies(
+        &self,
+        now: Timestamp,
+        max: u32,
+    ) -> BoxFuture<'_, Result<Vec<LostCopyRow>, ResourceStoreError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT c.id, c.resource_id, c.kind, c.team_id, t.org_id, c.deployment_id,
+                          c.provider_object_enc, c.attempts,
+                          (extract(epoch from c.created_at) * 1000000)::bigint AS "created_us!"
+                     FROM lost_provider_copies c
+                     JOIN teams t ON t.id = c.team_id
+                    WHERE c.state = 'pending'
+                      AND c.next_attempt_at
+                          <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                    ORDER BY c.next_attempt_at
+                    LIMIT $2"#,
+                ts_to_micros(now),
+                limit(max)
+            )
+            .fetch_all(&self.jobs)
+            .await
+            .map_err(db)?;
+            rows.into_iter()
+                .map(|r| {
+                    Ok(LostCopyRow {
+                        id: from_uuid(r.id),
+                        resource: ManagedId::parse(&r.resource_id)
+                            .map_err(|_| corrupt("resource_id"))?,
+                        kind: r.kind,
+                        team: TeamId::new(from_uuid(r.team_id)),
+                        org: OrgId::new(from_uuid(r.org_id)),
+                        deployment: DeploymentId::new(from_uuid(r.deployment_id)),
+                        provider_ref: SealedBytes::new(r.provider_object_enc),
+                        attempts: u32::try_from(r.attempts).map_err(|_| corrupt("attempts"))?,
+                        created_at: ts(r.created_us)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn claim_lost_copy(
+        &self,
+        id: Ulid,
+        seen: u32,
+    ) -> BoxFuture<'_, Result<Option<u32>, ResourceStoreError>> {
+        Box::pin(async move {
+            let seen = i32::try_from(seen).map_err(|_| corrupt("attempts"))?;
+            sqlx::query_scalar!(
+                "UPDATE lost_provider_copies SET attempts = attempts + 1, updated_at = now()
+                  WHERE id = $1 AND state = 'pending' AND attempts = $2
+              RETURNING attempts",
+                ulid_uuid(id),
+                seen
+            )
+            .fetch_optional(&self.jobs)
+            .await
+            .map_err(db)?
+            .map(|n| u32::try_from(n).map_err(|_| corrupt("attempts")))
+            .transpose()
+        })
+    }
+
+    fn finish_lost_copy<'a>(
+        &'a self,
+        id: Ulid,
+        claimed: u32,
+        end: &'a LostCopyEnd,
+    ) -> BoxFuture<'a, Result<bool, ResourceStoreError>> {
+        Box::pin(async move {
+            let claimed = i32::try_from(claimed).map_err(|_| corrupt("attempts"))?;
+            let (state, next, error) = match end {
+                LostCopyEnd::Deleted => ("deleted", None, None),
+                LostCopyEnd::Retry {
+                    next_attempt_at,
+                    error,
+                } => (
+                    "pending",
+                    Some(ts_to_micros(*next_attempt_at)),
+                    Some(error.as_str()),
+                ),
+                LostCopyEnd::Exhausted { error } => ("exhausted", None, Some(error.as_str())),
+            };
+            let mut tx = self.jobs.begin().await.map_err(db)?;
+            let ended = sqlx::query!(
+                r#"UPDATE lost_provider_copies c
+                      SET state = $3, last_error = $5, updated_at = now(),
+                          next_attempt_at = COALESCE(
+                              timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                              c.next_attempt_at)
+                     FROM teams t
+                    WHERE c.id = $1 AND c.attempts = $2 AND c.state = 'pending'
+                      AND t.id = c.team_id
+                RETURNING c.resource_id, c.deployment_id, t.org_id"#,
+                ulid_uuid(id),
+                claimed,
+                state,
+                next,
+                error
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            let Some(ended) = ended else {
+                return Ok(false);
+            };
+            if matches!(end, LostCopyEnd::Deleted) {
+                sqlx::query!(
+                    "INSERT INTO audit_log
+                       (id, actor_kind, actor_id, action, target_kind, target_id, org_id, details)
+                     VALUES (gen_random_uuid(), 'system', 'managed_resource_reconcile',
+                             'managed_resource.lost_copy_deleted', 'managed_resource', $1, $2,
+                             jsonb_build_object('deployment', $3::text))",
+                    ended.resource_id,
+                    ended.org_id,
+                    DeploymentId::new(from_uuid(ended.deployment_id)).to_string()
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            }
+            tx.commit().await.map_err(db)?;
+            Ok(true)
         })
     }
 }
