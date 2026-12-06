@@ -26,8 +26,10 @@ impl SpendLogQueue {
 
     /// Adds `rows` at the head (a replay of rows the database refused) or the tail, then drops
     /// the oldest rows until the queue fits `max_bytes`, always keeping the newest row. A dropped
-    /// row that carries a charge comes back at the head as its accounting-only row, so the
-    /// request is still charged. Returns how many rows were dropped.
+    /// row that carries a charge leaves its accounting-only row in its place, so the request is
+    /// still charged. An accounting-only row is passed over rather than dropped: it cannot shrink,
+    /// and dropping and re-keeping every one of them on each enqueue made a queue held over budget
+    /// cost O(kept charges) per request. Returns how many rows were dropped.
     pub fn enqueue(&self, rows: Vec<QueuedSpendLog>, at_head: bool, max_bytes: usize) -> usize {
         let mut state = self.state();
         state.bytes += rows.iter().map(QueuedSpendLog::bytes).sum::<usize>();
@@ -39,18 +41,27 @@ impl SpendLogQueue {
             state.rows.extend(rows);
         }
         let mut dropped = 0;
-        let mut rescued = Vec::new();
-        while state.bytes > max_bytes && state.rows.len() > 1 {
-            let Some(oldest) = state.rows.pop_front() else {
-                break;
-            };
-            state.bytes -= oldest.bytes();
+        let mut index = 0;
+        while state.bytes > max_bytes && index + 1 < state.rows.len() {
+            let oldest = &state.rows[index];
+            if oldest.row().is_none() && oldest.charge().is_some() {
+                index += 1;
+                continue;
+            }
+            let freed = oldest.bytes();
+            let charge = oldest.accounting_only();
             dropped += 1;
-            rescued.extend(oldest.accounting_only());
-        }
-        for charge in rescued.into_iter().rev() {
-            state.bytes += charge.bytes();
-            state.rows.push_front(charge);
+            state.bytes -= freed;
+            match charge {
+                Some(charge) => {
+                    state.bytes += charge.bytes();
+                    state.rows[index] = charge;
+                    index += 1;
+                }
+                None => {
+                    state.rows.remove(index);
+                }
+            }
         }
         drop(state);
         if dropped > 0 {
@@ -164,6 +175,27 @@ mod tests {
                 .iter()
                 .map(|(id, logged)| ((*id).to_owned(), *logged))
                 .collect::<Vec<_>>()
+        );
+        assert_eq!(queue.bytes(), 0);
+    }
+
+    #[rstest]
+    fn a_kept_charge_is_not_dropped_again() {
+        let queue = SpendLogQueue::default();
+        let budget = 3 * row("r00", true).bytes();
+        let dropped: Vec<usize> = (0..12)
+            .map(|i| queue.enqueue(vec![row(&format!("r{i:02}"), true)], false, budget))
+            .collect();
+
+        assert_eq!(&dropped[..3], &[0, 0, 0]);
+        assert!(
+            dropped[3..].iter().all(|&n| (1..=2).contains(&n)),
+            "each enqueue past the budget drops one log, not every kept charge again: {dropped:?}"
+        );
+        let kept = queue.dequeue(100);
+        assert_eq!(
+            kept.iter().map(|row| row.request_id()).collect::<Vec<_>>(),
+            (0..12).map(|i| format!("r{i:02}")).collect::<Vec<_>>()
         );
         assert_eq!(queue.bytes(), 0);
     }
