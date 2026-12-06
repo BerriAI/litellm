@@ -97,7 +97,8 @@ impl Quote<'_> {
     }
 
     /// A missing text price or a catalog zero at the base band borrows the image token price.
-    /// A registered zero inherited by a scheduled token tier is an explicit text price.
+    /// A scheduled text rate applies in its own band and later bands without a text rate.
+    /// Keep the registered zero that replaced it wherever that text rate applied.
     fn text_output(&self) -> Option<Rate> {
         const IMAGE: Meter = Meter::Output(OutputUnit::Token(TokenKind::Image));
         if let Some(rate) = self.off_peak(|rates| rates.output) {
@@ -109,10 +110,8 @@ impl Quote<'_> {
                     || rate.get() != 0.0
                     || self
                         .prices
-                        .tier_text_output()
-                        .iter()
-                        .rfind(|(band, _)| self.reaches(**band))
-                        .is_some_and(|(_, inherits)| *inherits) =>
+                        .registered_text_output_from()
+                        .is_some_and(|band| self.reaches(band)) =>
             {
                 Some(Rate::own(rate))
             }

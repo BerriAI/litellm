@@ -97,6 +97,14 @@ impl RustPrices {
         json_from_py(value).is_ok_and(|written| UnitPrice::deserialize(&written).is_ok())
     }
 
+    #[staticmethod]
+    fn token_tiers_price_input(tiers: &Bound<'_, PyAny>) -> bool {
+        json_from_py(tiers).is_ok_and(|written| {
+            let fields = Fields::from_iter([("tiered_pricing".to_owned(), written)]);
+            EntryWire::read(&fields).token_tiers_price_input()
+        })
+    }
+
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {

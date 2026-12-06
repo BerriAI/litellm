@@ -4473,15 +4473,10 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
 
 
 def _scheduled_token_tier_overrides(
-    tier: Mapping[str, object], flat_prices: Mapping[str, object]
+    tier: Mapping[str, object],
+    flat_prices: Mapping[str, object],
+    input_rates: Mapping[str, object],
 ) -> Mapping[str, object]:
-    # Materialize input only where the catalog tier prices it, so an output-only ladder stays inactive.
-    input_price: Final = flat_prices.get("input_cost_per_token")
-    input_rates: Final = (
-        {"input_cost_per_token": input_price}
-        if input_price is not None and RustPrices.is_unit_price(tier.get("input_cost_per_token"))
-        else {}
-    )
     # Billing inherits the registered row's text output rather than falling back to image output
     # when the override replaced a tier's billable text rate.
     registered_output: Final = "output_cost_per_token" in flat_prices and RustPrices.is_unit_price(
@@ -4501,16 +4496,24 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
+            tiers: Final = _RATE_TIERS.validate_python(table)
+            input_price: Final = flat_prices.get("input_cost_per_token")
+            # Once the ladder prices input, every prompt band must keep the registered input rate.
+            input_rates: Final = (
+                {"input_cost_per_token": input_price}
+                if preserve_scheduled_precedence and input_price is not None and RustPrices.token_tiers_price_input(tiers)
+                else {}
+            )
             return [
                 {
                     **_without_overridden_rates(tier, overridden_fields),
                     **(
-                        _scheduled_token_tier_overrides(tier, flat_prices)
+                        _scheduled_token_tier_overrides(tier, flat_prices, input_rates)
                         if preserve_scheduled_precedence and "range" in tier
                         else flat_prices
                     ),
                 }
-                for tier in _RATE_TIERS.validate_python(table)
+                for tier in tiers
             ]
         if name == "off_peak_pricing":
             rates: Final = _RATE_TABLE.validate_python(table)

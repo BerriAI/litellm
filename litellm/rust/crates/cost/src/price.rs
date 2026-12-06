@@ -63,7 +63,7 @@ pub struct Prices {
     rates: BTreeMap<Price, UnitPrice>,
     off_peak: Option<OffPeak>,
     billing: Billing,
-    tier_text_output: BTreeMap<Band, bool>,
+    registered_text_output_from: Option<Band>,
 }
 
 /// Row attributes pricing reads, lowered by model-catalog from the row and its provider
@@ -199,20 +199,20 @@ impl Prices {
             rates,
             off_peak,
             billing,
-            tier_text_output: BTreeMap::new(),
+            registered_text_output_from: None,
         }
     }
 
-    /// For a scheduled token ladder, whether each tier inherits explicit registered text output.
-    pub fn with_tier_text_output(self, tier_text_output: BTreeMap<Band, bool>) -> Self {
+    /// The first scheduled prompt band whose text price was replaced by a registered rate.
+    pub fn with_registered_text_output_from(self, band: Option<Band>) -> Self {
         Self {
-            tier_text_output,
+            registered_text_output_from: band,
             ..self
         }
     }
 
-    pub(crate) fn tier_text_output(&self) -> &BTreeMap<Band, bool> {
-        &self.tier_text_output
+    pub(crate) fn registered_text_output_from(&self) -> Option<Band> {
+        self.registered_text_output_from
     }
 
     pub fn get(&self, price: &Price) -> Option<UnitPrice> {

@@ -434,7 +434,10 @@ def test_registered_flat_input_does_not_activate_an_output_only_tier(
                 **_scheduled_row(
                     {
                         "effective_at": _SWITCH.isoformat(),
-                        "tiered_pricing": [{"range": [0, 100], "output_cost_per_token": 6.0, **tier_rates}],
+                        "tiered_pricing": [
+                            {"range": [0, 100], "output_cost_per_token": 6.0, **tier_rates},
+                            {"range": "invalid", "input_cost_per_token": 4.0},
+                        ],
                     }
                 ),
                 "output_cost_per_token": 2.0,
@@ -451,22 +454,61 @@ def test_registered_flat_input_does_not_activate_an_output_only_tier(
     assert billed == (7.0, 2.0)
 
 
+@pytest.mark.parametrize(
+    "lower_input",
+    [
+        pytest.param({}, id="no-input"),
+        pytest.param({"input_cost_per_token": False}, id="invalid-input"),
+    ],
+)
+@pytest.mark.parametrize("prompt_tokens", [2, 3], ids=["at-boundary", "above-boundary"])
+def test_registered_flat_input_applies_below_the_first_priced_tier(
+    lower_input: Mapping[str, object], prompt_tokens: int
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row(
+                {
+                    "effective_at": _SWITCH.isoformat(),
+                    "tiered_pricing": [
+                        {"range": [0, 2], **lower_input},
+                        {"range": [2, 100], "input_cost_per_token": "0"},
+                    ],
+                }
+            ),
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(_MODEL, Usage(prompt_tokens=prompt_tokens), "openai", current_time=_SWITCH)
+
+    assert billed == (7.0 * prompt_tokens, 0.0)
+
+
 @pytest.mark.parametrize(("service_tier", "expected_reasoning"), [(None, 4.0), ("priority", 5.0)])
 @pytest.mark.parametrize(
-    ("lower_output", "upper_output", "prompt_tokens", "expected_input", "expected_text"),
+    ("lower_output", "middle_output", "upper_output", "prompt_tokens", "expected_input", "expected_text"),
     [
-        pytest.param({}, {"output_cost_per_token": 2.0}, 2, 2.0, 9.0, id="output-only-in-upper-tier-at-boundary"),
-        pytest.param({}, {"output_cost_per_token": 2.0}, 3, 12.0, 0.0, id="upper-tier-prices-output"),
-        pytest.param({"output_cost_per_token": "0"}, {}, 2, 2.0, 0.0, id="lower-tier-prices-output-at-zero"),
-        pytest.param({"output_cost_per_token": "0"}, {}, 3, 12.0, 9.0, id="output-only-in-lower-tier"),
-        pytest.param({}, {}, 3, 12.0, 9.0, id="input-only-tiers"),
-        pytest.param({}, {"output_cost_per_token": False}, 3, 12.0, 9.0, id="invalid-tier-output"),
+        pytest.param({}, {"output_cost_per_token": 2.0}, {}, 2, 2.0, 9.0, id="higher-tier-starts-after-boundary"),
+        pytest.param({}, {"output_cost_per_token": 2.0}, {}, 3, 12.0, 0.0, id="middle-tier-prices-output"),
+        pytest.param({"output_cost_per_token": "0"}, {}, {}, 2, 2.0, 0.0, id="lower-tier-prices-output-at-zero"),
+        pytest.param({"output_cost_per_token": 3.0}, {}, {}, 3, 12.0, 0.0, id="inherits-output-from-lower-tier"),
+        pytest.param({}, {"output_cost_per_token": 0.0}, {}, 5, 30.0, 0.0, id="inherits-zero-from-middle-tier"),
+        pytest.param(
+            {}, {"output_cost_per_token": 2.0}, {"output_cost_per_token": False}, 5, 30.0, 0.0,
+            id="invalid-upper-tier-output-keeps-inherited-rate",
+        ),
+        pytest.param({}, {}, {}, 5, 30.0, 9.0, id="input-only-tiers"),
+        pytest.param({}, {"output_cost_per_token": False}, {}, 3, 12.0, 9.0, id="invalid-tier-output"),
     ],
 )
 def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_output(
     service_tier: str | None,
     expected_reasoning: float,
     lower_output: Mapping[str, object],
+    middle_output: Mapping[str, object],
     upper_output: Mapping[str, object],
     prompt_tokens: int,
     expected_input: float,
@@ -481,7 +523,8 @@ def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_outpu
                         "effective_at": _SWITCH.isoformat(),
                         "tiered_pricing": [
                             {"range": [0, 2], "input_cost_per_token": 1.0, **lower_output},
-                            {"range": [2, 100], "input_cost_per_token": 4.0, **upper_output},
+                            {"range": [2, 4], "input_cost_per_token": 4.0, **middle_output},
+                            {"range": [4, 100], "input_cost_per_token": 6.0, **upper_output},
                         ],
                     }
                 ),
