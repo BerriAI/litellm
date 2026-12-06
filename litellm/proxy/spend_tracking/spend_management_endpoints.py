@@ -3321,6 +3321,11 @@ def _hydrate_spend_log_metadata(rows: Sequence[Mapping[str, object]]) -> None:
                 row["metadata"] = {}
 
 
+_ROW_START_TIME_COLUMN: Final = "start_time_utc"
+_ROW_START_TIME_SQL_FORMAT: Final = 'YYYY-MM-DD"T"HH24:MI:SS'
+_ROW_START_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%S"
+
+
 def _cold_storage_object_key_from_metadata(
     metadata: object,
 ) -> str | None:
@@ -3478,21 +3483,31 @@ async def ui_view_request_response_for_request_id(
         )
     )
     stored_request_id: Final = _stored_request_id(spend_log_row, request_id)
+    row_has_no_stored_bodies: Final = _row_has_no_stored_bodies(spend_log_row)
+    row_start_time: Final = _row_start_time(spend_log_row)
 
-    for custom_logger in custom_loggers:
+    for custom_logger in sorted(custom_loggers, key=lambda reader: reader.reads_only_rows_without_stored_bodies):
+        if custom_logger.reads_only_rows_without_stored_bodies and not row_has_no_stored_bodies:
+            continue
         payload = await custom_logger.get_request_response_payload(
             request_id=stored_request_id,
-            start_time_utc=window.start,
+            start_time_utc=row_start_time if custom_logger.reads_only_rows_without_stored_bodies else window.start,
             end_time_utc=window.end,
         )
         if payload is not None:
-            if not caller_is_admin and prisma_client is not None:
+            if (
+                not caller_is_admin
+                and prisma_client is not None
+                and not _row_vouches_for_payload(custom_logger.reads_only_rows_without_stored_bodies, payload)
+            ):
                 await _assert_user_owns_cold_storage_payload(
                     prisma_client=prisma_client,
                     user_api_key_dict=user_api_key_dict,
                     payload=cast(Mapping[str, object], payload),  # cast-ok: custom-logger payload is untyped
                     request_id=request_id,
                 )
+            if custom_logger.reads_only_rows_without_stored_bodies:
+                return _row_bodies_from_logger_payload(payload, spend_log_row)
             return payload
 
     if spend_log_row is None:
@@ -5190,7 +5205,8 @@ def _spend_log_payload_query(
     scope_sql: Final = f" AND {scope_clause}" if scope_clause else ""
     return (
         f"""
-            SELECT request_id, messages, response, proxy_server_request, metadata, "user", team_id
+            SELECT request_id, messages, response, proxy_server_request, metadata, "user", team_id,
+                to_char("startTime", '{_ROW_START_TIME_SQL_FORMAT}') AS {_ROW_START_TIME_COLUMN}
             FROM "LiteLLM_SpendLogs"
             WHERE {id_filter}{scope_sql}
             LIMIT 1
@@ -5248,6 +5264,41 @@ async def _resolve_spend_log_payload_row(
     return rows[0]
 
 
+def _row_start_time(row: Mapping[str, object] | None) -> datetime | None:
+    stored: Final = None if row is None else row.get(_ROW_START_TIME_COLUMN)
+    if not isinstance(stored, str):
+        return None
+    return datetime.strptime(stored, _ROW_START_TIME_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def _row_has_no_stored_bodies(row: Mapping[str, object] | None) -> bool:
+    """True for a resolved row whose request and response are neither in Postgres nor in a cold storage object it names"""
+    return (
+        row is not None
+        and not any(
+            _spend_log_field_has_content(row.get(field)) for field in ("messages", "response", "proxy_server_request")
+        )
+        and _cold_storage_object_key_from_metadata(row.get("metadata")) is None
+    )
+
+
+def _row_bodies_from_logger_payload(
+    payload: Mapping[str, object], row: Mapping[str, object] | None
+) -> Mapping[str, object]:
+    """
+    The three fields the Logs page reads for a row, with the request and response taken from `payload`
+
+    The page shows `proxy_server_request` in place of `messages` whenever it is not empty, and an empty object
+    counts as not empty there, so a row without a stored request body gets null
+    """
+    stored_request: Final = None if row is None else row.get("proxy_server_request")
+    return {
+        "messages": payload.get("messages"),
+        "response": payload.get("response"),
+        "proxy_server_request": stored_request if _spend_log_field_has_content(stored_request) else None,
+    }
+
+
 def _stored_request_id(row: Mapping[str, object] | None, lookup_id: str) -> str:
     stored: Final = None if row is None else row.get("request_id")
     return stored if isinstance(stored, str) else lookup_id
@@ -5291,6 +5342,11 @@ def _cold_storage_payload_owner(payload: Mapping[str, object]) -> tuple[str | No
         user if isinstance(user, str) else None,
         team_id if isinstance(team_id, str) else None,
     )
+
+
+def _row_vouches_for_payload(reader_is_row_scoped: bool, payload: Mapping[str, object]) -> bool:
+    """A row-scoped reader's file that records no owner belongs to the row the caller was already authorized for"""
+    return reader_is_row_scoped and _cold_storage_payload_owner(payload) == (None, None)
 
 
 async def _assert_user_owns_cold_storage_payload(
