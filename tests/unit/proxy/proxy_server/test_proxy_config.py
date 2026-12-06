@@ -44,6 +44,8 @@ from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.fips import enforce_fips_mode
 from litellm.proxy.config_resolvers.settings_store import SettingsStore
+from litellm.proxy.guardrails.guardrail_helpers import loaded_guardrail_names
+from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
 from litellm.proxy.proxy_server import (
     ProxyConfig,
@@ -3113,7 +3115,13 @@ async def test_load_config_yaml_deny_by_default_is_boolean(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "setting", ["vector_store_deny_by_default", "search_tool_deny_by_default", "claude_code_marketplace_auth_required"]
+    "setting",
+    [
+        "vector_store_deny_by_default",
+        "search_tool_deny_by_default",
+        "claude_code_marketplace_auth_required",
+        "fail_startup_on_invalid_guardrail",
+    ],
 )
 @pytest.mark.parametrize("yaml_value", ["", "enabled"], ids=["null", "string"])
 async def test_load_config_rejects_non_boolean_deny_by_default(
@@ -3127,6 +3135,98 @@ async def test_load_config_rejects_non_boolean_deny_by_default(
 
     with pytest.raises(ValidationError, match=setting):
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+_PANW_GUARDRAIL_WITHOUT_API_KEY_YAML: Final = (
+    "model_list: []\n"
+    "guardrails:\n"
+    "  - guardrail_name: panw-airs\n"
+    "    litellm_params:\n"
+    "      guardrail: panw_prisma_airs\n"
+    "      mode: pre_call\n"
+    "      api_key: os.environ/PANW_PRISMA_AIRS_API_KEY\n"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting_value", ["true", "os.environ/STRICT_GUARDRAIL_STARTUP"], ids=["yaml_bool", "env_reference"]
+)
+async def test_load_config_refuses_to_start_when_a_configured_guardrail_fails_to_initialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting_value: str
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(
+        _PANW_GUARDRAIL_WITHOUT_API_KEY_YAML
+        + f"general_settings:\n  fail_startup_on_invalid_guardrail: {setting_value}\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+    monkeypatch.setenv("STRICT_GUARDRAIL_STARTUP", "true")
+
+    with pytest.raises(GuardrailInitializationError, match="'panw-airs'") as refused:
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    cause: Final = refused.value.__cause__
+    assert isinstance(cause, ValueError), f"the guardrail's own error must be chained, got {cause!r}"
+    assert str(cause) in str(refused.value), "the startup error must say why the guardrail failed"
+
+
+@pytest.mark.asyncio
+async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wrong_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(
+        "model_list: []\n"
+        "guardrails:\n"
+        "  - guardrail_name: topic-check\n"
+        "    litellm_params:\n"
+        "      guardrail: decision_model\n"
+        "      mode: pre_call\n"
+        "      decision_model: decision-model\n"
+        "      checks:\n"
+        "        - name: off-topic\n"
+        "          instructions: Flag requests that are not about billing.\n"
+        "      streaming_end_of_stream_only: 'yes'\n"
+        "general_settings:\n"
+        "  fail_startup_on_invalid_guardrail: true\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    with pytest.raises(GuardrailInitializationError, match="'topic-check'") as refused:
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert isinstance(refused.value.__cause__, TypeError), f"got {refused.value.__cause__!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "general_settings_yaml",
+    [
+        "",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: false\n",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: 'false'\n",
+    ],
+    ids=["unset", "false", "quoted_false"],
+)
+async def test_load_config_starts_without_a_guardrail_that_fails_to_initialize_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, general_settings_yaml: str
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(_PANW_GUARDRAIL_WITHOUT_API_KEY_YAML + general_settings_yaml)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert "panw-airs" not in loaded_guardrail_names()
 
 
 @pytest.mark.asyncio
