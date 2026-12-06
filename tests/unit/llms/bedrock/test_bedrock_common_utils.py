@@ -8,6 +8,7 @@ from litellm.llms.bedrock.common_utils import(
     BedrockModelInfo,
     bedrock_converse_resolves_tool_schema_defs,
     bedrock_native_output_is_opt_in,
+    bedrock_refuses_logit_bias,
     deployment_model_info,
     extract_model_name_from_bedrock_arn,
     get_bedrock_base_model,
@@ -2207,3 +2208,24 @@ def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
     model: str, model_cost: dict[str, dict[str, object]], expected: bool
 ) -> None:
     assert invoke_takes_openai_chat_body(model, model_cost.get) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "chat_completions/us.mistral.mistral-large-9",
+            {"mistral.mistral-large-9": {"supports_logit_bias": False}},
+            True,
+        ),
+        ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
+        ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),
+    ],
+)
+def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert bedrock_refuses_logit_bias(model, model_cost.get) is expected

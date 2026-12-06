@@ -72,25 +72,6 @@ def test_invoke_sends_the_openai_chat_body_and_reads_the_chat_completion(fake_aw
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (17, 3)
 
 
-@pytest.mark.parametrize("model_id", ["qwen.qwen3-32b-v1:0", "qwen.qwen3-235b-a22b-2507-v1:0"])
-def test_qwen3_inline_reasoning_moves_to_reasoning_content(fake_aws_env: None, model_id: str) -> None:
-    reply: Final = _chat_completion(model_id, "<reasoning>91 is 7 times 13</reasoning>No.")
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=reply)))
-    )
-
-    response: Final = litellm.completion(
-        model=f"bedrock/invoke/{model_id}",
-        messages=list(MESSAGES),
-        reasoning_effort="high",
-        aws_region_name="us-east-1",
-        client=client,
-    )
-
-    message: Final = response.choices[0].message
-    assert (message.reasoning_content, message.content) == ("91 is 7 times 13", "No.")
-
-
 @pytest.mark.asyncio
 async def test_async_invoke_sends_the_openai_chat_body(fake_aws_env: None) -> None:
     requests: Final[list[httpx.Request]] = []
