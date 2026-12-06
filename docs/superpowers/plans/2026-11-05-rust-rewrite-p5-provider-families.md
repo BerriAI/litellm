@@ -1289,7 +1289,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.5.2 矩阵可达性：B6（responses） | responses 经 messages deployment | bridges-wiring 2026-12-05（9ea3bd63e9） |
 | §7.5.2 矩阵可达性：B7b、B7c（completions） | completions 经 messages / responses deployment，数组 prompt 仍逐条拆分 | bridges-wiring 2026-12-05（54cc49da8d） |
 | §7.5.2 矩阵可达性：B9a–c（interactions，`background=false`） | interactions 经 chat / messages / responses deployment，入口闸门先于桥接 | bridges-wiring 2026-12-05（f46a6c4475） |
-| §7.5.2 矩阵可达性：B10a–c（a2a） | 不在计划内：A2A 只进 `AgentCaller`，无以模型组为后端的 agent，DESIGN-GAP 待用户裁定 | 无 |
+| §7.5.2 矩阵可达性：B10a–c（a2a） | ruling 72: deleted。[用户裁定 2026-12-06：ruling 72] B10 a2a↔chat 桥接删除，a2a 不是桥接源协议，A2A 只进 `AgentCaller`，a2a→chat 由 §8.23.7.1 文本契约实现（归 P9） | 已删除（7380fa29aa0） |
 | §6.4 `training_cost_per_token` | 覆盖价 | 5（键解析），P4 Task 19（端点），S3、S5（azure、vertex 的 ft） |
 | §6.4 目录字段到计量单位映射（余项） | 价格目录价格键的覆盖 | 2、5 |
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |
@@ -1795,3 +1795,18 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### 双向审查结论（ruling 71 补行）
 
 **核对范围**：本节三行与设计 §6.4、§8.18.10 E-T14b-1、§8.18.5.3 的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 72，docs-writeback lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §7.5.2 矩阵后 ruling 72 条目：B10 a2a↔chat 桥接删除，`Bridge::between(A2a, _)` 为 `None`，`select_target` 对 a2a 源只在 deployment 原生支持 a2a 时返回 | 本计划 §7.5.2 矩阵可达性 B10a–c 行改为"ruling 72: deleted"；删除提交 7380fa29aa0（`crates/app/src/bridge/b10.rs` 及全部调用方） | 已删除 |
+| §7.5.2 末段"共 15 个桥接器"与 §7.5.4 B10 条目（已删除，无有损字段表） | 同上；ADR-024 l.7、13、15、38 补 ruling 72 指引 | 已回写 |
+| §11 桥接矩阵验收行"15 个桥接器的有损字段表" | 不在本计划内新增任务：B1 至 B9 的录制用例沿用 Task 40 与 bridges-wiring 各行；B10 无用例可写 | 不在计划内（已删除，无验收对象） |
+| §8.23.7.1 文本契约：a2a→chat 的唯一实现 | 不在计划内：归 P9（`AgentCaller` 与以模型组为后端的 agent） | 不在计划内 |
+
+### 双向审查结论（ruling 72 补行）
+
+**核对范围**：设计 §7.5.2 矩阵后 ruling 72 条目与末段桥接器计数、§7.5.4 B10 条目、§11 桥接矩阵验收行、§8.23.7.1 首段的 ruling 72 引用；本计划 §7.5.2 矩阵可达性 B10a–c 行。
+
+**正向**：ruling 72 的删除、计数与验收口径各有一行；a2a→chat 的实现写明归 P9。**反向**：本节无新增任务，只关闭原"DESIGN-GAP 待用户裁定"的 B10a–c 行，无超范围项。**不匹配清单**：无。测试文件 `suite/app/bridge/b7_b10.rs`、`recorded_b6_b10.rs` 的改名（只含 B6、B7 用例）由 price-missing-ssot lane 在其分支完成（`b7_b9.rs`、`recorded_b6_b9.rs`），本 lane 不改测试。
