@@ -546,6 +546,78 @@ fn every_gate_is_present_and_missing_ones_have_no_verdict() {
 }
 
 #[test]
+fn a_verdict_missing_a_gate_or_with_no_gates_does_not_pass() {
+    let complete = evaluate(&inputs(three(all_gates_passing))).unwrap();
+    assert!(
+        complete.gate_set_problems().is_empty(),
+        "{:?}",
+        complete.gates
+    );
+    assert!(complete.all_pass());
+    let mut missing = complete.clone();
+    missing.gates.retain(|gate| gate.gate != "g7");
+    assert!(
+        missing
+            .gates
+            .iter()
+            .all(|gate| gate.conclusion == Conclusion::Pass)
+    );
+    assert!(!missing.all_pass());
+    assert_eq!(missing.gate_set_problems(), ["missing gate `g7`"]);
+    let mut empty = complete;
+    empty.gates.clear();
+    assert!(!empty.all_pass());
+    assert_eq!(empty.gate_set_problems().len(), 12);
+}
+
+#[test]
+fn a_verdict_with_a_duplicate_or_unknown_gate_does_not_pass() {
+    let complete = evaluate(&inputs(three(all_gates_passing))).unwrap();
+    let mut duplicate = complete.clone();
+    duplicate.gates.push(complete.gates[0].clone());
+    assert!(!duplicate.all_pass());
+    assert_eq!(duplicate.gate_set_problems(), ["duplicate gate `g1`"]);
+    let mut unknown = complete.clone();
+    let mut extra = complete.gates[0].clone();
+    extra.gate = "g10".to_owned();
+    unknown.gates.push(extra);
+    assert!(!unknown.all_pass());
+    assert_eq!(unknown.gate_set_problems(), ["unknown gate `g10`"]);
+}
+
+#[test]
+fn the_bench_stage_refuses_an_incomplete_verdict_in_cutover_and_reports_it_in_rc() {
+    use ::xtask::parity::gate::Profile;
+    use ::xtask::release::{Context, Stage, bench_verdicts_stage};
+
+    let root = dist_dir("bench_stage_incomplete_verdict").unwrap();
+    let dir = root.join("docs/bench/results/2026-12-06");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut verdict = evaluate(&inputs(three(all_gates_passing))).unwrap();
+    assert!(verdict.attestation.is_some());
+    verdict.gates.retain(|gate| gate.gate != "g9");
+    std::fs::write(dir.join("verdict.toml"), verdict.to_toml().unwrap()).unwrap();
+    for (profile, ok) in [(Profile::Cutover, false), (Profile::Rc, true)] {
+        let ctx = Context {
+            root: root.clone(),
+            profile,
+            out: std::path::PathBuf::from("dist/release"),
+            runs: Vec::new(),
+            rc_report: None,
+            images: Vec::new(),
+        };
+        let outcome = bench_verdicts_stage(&ctx, "HEAD");
+        assert_eq!(outcome.stage, Stage::BenchVerdicts);
+        assert_eq!(outcome.ok, ok, "{profile:?}");
+        assert!(
+            outcome.detail.contains("missing gate `g9`"),
+            "{}",
+            outcome.detail
+        );
+    }
+}
+
+#[test]
 fn all_gates_passing_in_three_runs_passes_everything() {
     let verdict = evaluate(&inputs(three(all_gates_passing))).unwrap();
     assert!(verdict.all_pass(), "{:?}", verdict.gates);
@@ -806,7 +878,6 @@ mod host_probe {
 
     #[test]
     fn rss_sampler_reads_vmrss_of_a_real_child_process() {
-        const TEST: &str = "gates::host_probe::rss_sampler_reads_vmrss_of_a_real_child_process";
         let missing: &[&str] = if cfg!(target_os = "linux") {
             &[]
         } else {
@@ -814,7 +885,7 @@ mod host_probe {
         };
         let run = live::evaluate(
             live::mode().unwrap(),
-            TEST,
+            &litellm_test_suite::test_id!(),
             missing,
             live::skip_log().unwrap(),
         )

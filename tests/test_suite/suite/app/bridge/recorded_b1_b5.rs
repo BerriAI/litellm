@@ -1691,20 +1691,19 @@ fn bridge_lossy_counter_counts_response_losses() {
 /// array of stream events) and `expect.json` (`{"output": ..., "lossy": [[field, fidelity]]}`)
 /// from `fixtures/replay/bridges/<bridge>/<row>/` and compares. Without the sample the case
 /// skips in `local` mode and fails in `release` and `record` mode (E-LIVE-1).
-fn recorded(bridge: &str, row: &str) {
+fn recorded(test: &str, bridge: &str, row: &str) {
     use litellm_test_suite::live;
-    let name = format!("bridge::recorded::{bridge}_{row}");
     let dir = litellm_test_suite::workspace_root().join(format!(
         "tests/test_suite/fixtures/replay/bridges/{bridge}/{row}"
     ));
     let sample = dir.join("upstream.json");
-    let label = format!("sample bridges/{bridge}/{row}");
+    let label = format!("recorded sample: replay/bridges/{bridge}/{row}");
     let missing: Vec<&str> = [label.as_str()]
         .into_iter()
         .filter(|_| !sample.is_file())
         .collect();
     let mode = live::mode().unwrap();
-    if !live::evaluate(mode, &name, &missing, live::skip_log().unwrap()).unwrap() {
+    if !live::evaluate(mode, test, &missing, live::skip_log().unwrap()).unwrap() {
         return;
     }
     let read = |file: &str| -> Value {
@@ -1716,7 +1715,7 @@ fn recorded(bridge: &str, row: &str) {
         "stream" => recorded_stream(bridge, upstream),
         _ => recorded_response(bridge, upstream),
     };
-    assert_eq!(output, expect["output"], "{name}");
+    assert_eq!(output, expect["output"], "{test}");
     let want: Vec<(String, String)> = expect["lossy"]
         .as_array()
         .cloned()
@@ -1734,7 +1733,7 @@ fn recorded(bridge: &str, row: &str) {
         .iter()
         .map(|(f, fid)| (f.clone(), format!("{fid:?}").to_lowercase()))
         .collect();
-    assert_eq!(got, want, "{name}");
+    assert_eq!(got, want, "{test}");
 }
 
 fn strip_time(mut value: Value) -> Value {
@@ -1802,7 +1801,7 @@ fn recorded_response(bridge: &str, upstream: Value) -> (Value, LossyReport) {
 mod recorded_b1 {
     use super::recorded;
     macro_rules! row {
-        ($($row:ident),+) => { $( #[test] fn $row() { recorded("b1", stringify!($row)); } )+ };
+        ($($row:ident),+) => { $( #[test] fn $row() { recorded(&litellm_test_suite::test_id!(), "b1", stringify!($row)); } )+ };
     }
     row!(
         response_thinking,
@@ -1816,7 +1815,7 @@ mod recorded_b1 {
 mod recorded_b2 {
     use super::recorded;
     macro_rules! row {
-        ($($row:ident),+) => { $( #[test] fn $row() { recorded("b2", stringify!($row)); } )+ };
+        ($($row:ident),+) => { $( #[test] fn $row() { recorded(&litellm_test_suite::test_id!(), "b2", stringify!($row)); } )+ };
     }
     row!(
         response_reasoning_item,
@@ -1829,7 +1828,7 @@ mod recorded_b2 {
 mod recorded_b3 {
     use super::recorded;
     macro_rules! row {
-        ($($row:ident),+) => { $( #[test] fn $row() { recorded("b3", stringify!($row)); } )+ };
+        ($($row:ident),+) => { $( #[test] fn $row() { recorded(&litellm_test_suite::test_id!(), "b3", stringify!($row)); } )+ };
     }
     row!(
         response_reasoning_content,
@@ -1842,7 +1841,7 @@ mod recorded_b3 {
 mod recorded_b4 {
     use super::recorded;
     macro_rules! row {
-        ($($row:ident),+) => { $( #[test] fn $row() { recorded("b4", stringify!($row)); } )+ };
+        ($($row:ident),+) => { $( #[test] fn $row() { recorded(&litellm_test_suite::test_id!(), "b4", stringify!($row)); } )+ };
     }
     row!(
         response_reasoning,
@@ -1856,7 +1855,7 @@ mod recorded_b4 {
 mod recorded_b5 {
     use super::recorded;
     macro_rules! row {
-        ($($row:ident),+) => { $( #[test] fn $row() { recorded("b5", stringify!($row)); } )+ };
+        ($($row:ident),+) => { $( #[test] fn $row() { recorded(&litellm_test_suite::test_id!(), "b5", stringify!($row)); } )+ };
     }
     row!(response_items, response_finish_reason, usage_cache, stream);
 }

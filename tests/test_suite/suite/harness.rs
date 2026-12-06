@@ -119,6 +119,31 @@ fn live_gate_skips_with_reason_in_local_mode_and_fails_in_release() {
 }
 
 #[test]
+fn test_id_is_the_libtest_id_of_the_test_it_expands_in() {
+    assert_eq!(
+        litellm_test_suite::test_id!(),
+        "harness::test_id_is_the_libtest_id_of_the_test_it_expands_in"
+    );
+}
+
+#[tokio::test]
+async fn test_id_in_an_async_test_drops_the_closure_segments() {
+    assert_eq!(
+        litellm_test_suite::test_id!(),
+        "harness::test_id_in_an_async_test_drops_the_closure_segments"
+    );
+}
+
+#[test]
+fn test_id_of_drops_the_crate_closures_and_the_marker_function() {
+    assert_eq!(
+        live::test_id_of("test_suite::a::b::case::{{closure}}::here"),
+        "a::b::case"
+    );
+    assert_eq!(live::test_id_of("test_suite::a::case::here"), "a::case");
+}
+
+#[test]
 fn skip_log_is_truncated_once_per_process() {
     let path = live::skip_log().unwrap();
     assert!(path.ends_with("dist/test_suite/skipped.tsv"));

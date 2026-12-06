@@ -120,3 +120,30 @@ pub fn require(
     };
     Ok(ok.then_some(found))
 }
+
+/// The libtest id of the test it expands in: the module path below the test crate root and the
+/// function name (`infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot`), which is the
+/// id of a `skipped.tsv` row and of `docs/parity/live_debts.toml`. It is derived, never typed, so a
+/// skip row cannot name another id than the test that wrote it. Expand it in the test function
+/// itself (an async test body counts), not in a helper that several tests share.
+#[macro_export]
+macro_rules! test_id {
+    () => {{
+        fn here() {}
+        $crate::live::test_id_of(::std::any::type_name_of_val(&here))
+    }};
+}
+
+/// The libtest id from the type name of the `here` function that `test_id!` declares in a test:
+/// drops the crate name, the `{{closure}}` segments of an async body and the trailing `here`.
+pub fn test_id_of(type_name: &str) -> String {
+    let segments: Vec<&str> = type_name
+        .split("::")
+        .skip(1)
+        .filter(|segment| *segment != "{{closure}}")
+        .collect();
+    segments
+        .split_last()
+        .map(|(_, path)| path.join("::"))
+        .unwrap_or_default()
+}

@@ -454,13 +454,7 @@ async fn connects_to_pinned_pod_with_service_host() {
         let mode = live::mode().unwrap();
         let skip_log = live::skip_log().unwrap();
         assert!(
-            !live::evaluate(
-                mode,
-                "connects_to_pinned_pod_with_service_host",
-                &missing,
-                skip_log
-            )
-            .unwrap()
+            !live::evaluate(mode, &litellm_test_suite::test_id!(), &missing, skip_log).unwrap()
         );
         return;
     };

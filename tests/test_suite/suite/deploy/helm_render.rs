@@ -92,7 +92,7 @@ fn kubeconform(manifest: &str) -> Output {
 #[test]
 fn render_default_and_every_mode_validates_with_kubeconform() {
     if !require_live(
-        "deploy::helm::render_default_and_every_mode_validates_with_kubeconform",
+        &litellm_test_suite::test_id!(),
         &["helm", "kubeconform"],
         false,
     ) {
@@ -211,11 +211,7 @@ fn assert_pod_spec_meets_baseline(owner: &str, pod: &Value) {
 
 #[test]
 fn rendered_pod_spec_meets_the_baseline() {
-    if !require_live(
-        "deploy::helm::rendered_pod_spec_meets_the_baseline",
-        &["helm"],
-        false,
-    ) {
+    if !require_live(&litellm_test_suite::test_id!(), &["helm"], false) {
         return;
     }
     let docs = documents(&rendered(&helm_template(&["--set", "role=split"], None)));
@@ -243,11 +239,7 @@ fn rendered_pod_spec_meets_the_baseline() {
 
 #[test]
 fn template_fails_when_termination_grace_is_below_worst_case() {
-    if !require_live(
-        "deploy::helm::template_fails_when_termination_grace_is_below_worst_case",
-        &["helm"],
-        false,
-    ) {
+    if !require_live(&litellm_test_suite::test_id!(), &["helm"], false) {
         return;
     }
     let out = helm_template(&["--set", "terminationGracePeriodSeconds=90"], None);
@@ -266,11 +258,7 @@ fn template_fails_when_termination_grace_is_below_worst_case() {
 
 #[test]
 fn template_fails_without_image_digest() {
-    if !require_live(
-        "deploy::helm::template_fails_without_image_digest",
-        &["helm"],
-        false,
-    ) {
+    if !require_live(&litellm_test_suite::test_id!(), &["helm"], false) {
         return;
     }
     let out = helm_template(&["--set", "image.digest="], None);
@@ -287,11 +275,7 @@ fn template_fails_without_image_digest() {
 
 #[test]
 fn rendered_prometheus_rule_carries_the_slo_groups_and_is_off_by_default() {
-    if !require_live(
-        "deploy::helm::rendered_prometheus_rule_carries_the_slo_groups_and_is_off_by_default",
-        &["helm"],
-        false,
-    ) {
+    if !require_live(&litellm_test_suite::test_id!(), &["helm"], false) {
         return;
     }
     let kinds = |args: &[&str]| -> Vec<Value> {

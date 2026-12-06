@@ -52,7 +52,7 @@ fn schema_hash_of(binary: &std::path::Path) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn binary_swap_within_one_schema_version_keeps_the_ledger_consistent() {
-    let test = "e2e::drills::binary_swap_within_one_schema_version_keeps_the_ledger_consistent";
+    let test = &litellm_test_suite::test_id!();
     let Some(vars) = require(test, &[PREVIOUS_BIN]).unwrap() else {
         return;
     };

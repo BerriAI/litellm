@@ -9,7 +9,7 @@ use super::pages_common::run_batch;
 #[serial(pg_heavy)]
 async fn integration_pages_vitest_suite_passes_against_a_real_gateway() {
     run_batch(
-        "console_pages::integrations",
+        &litellm_test_suite::test_id!(),
         "src/pages/integrations.test.tsx",
         &[
             "logging-and-alerts",

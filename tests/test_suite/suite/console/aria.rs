@@ -43,7 +43,7 @@ async fn invitation_audit_rows(pool: &PgPool) -> i64 {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn aria_vitest_suite_passes_against_a_real_gateway() {
-    if !ensure_installed("console_pages::aria").unwrap() {
+    if !ensure_installed(&litellm_test_suite::test_id!()).unwrap() {
         return;
     }
     let fx = Fixture::new("console_aria");
