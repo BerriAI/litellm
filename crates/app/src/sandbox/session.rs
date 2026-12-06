@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::scopes::PrincipalFacts;
-use litellm_domain::authz::{KeyScope, Role, RoleScope};
+use litellm_domain::authz::{KeyScope, RoleGrant};
 use litellm_domain::ids::{
     ApiKeyId, EventId, HarnessSessionId, MembershipId, ModelGroupId, OrgId, SandboxProfileId,
+    ServiceAccountId,
 };
+use litellm_domain::responses::{Access, Owner, Viewer, owns_or_administers};
 use litellm_domain::sandbox::harness::{Harness, PrecheckError, SessionRequest, precheck};
 use litellm_domain::sandbox::profile::{EgressPolicy, EgressRule, SandboxProfile};
 use litellm_domain::sandbox::session::{
@@ -43,7 +45,7 @@ use super::billing::{
 use crate::admin::keys::render_issued;
 use crate::auth::Principal;
 use crate::jobs::{Job, Schedule};
-use crate::platform::{holds_role, principal_id};
+use crate::platform::principal_id;
 
 const REAPER: JobName = JobName("harness_reaper");
 const REAPER_PERIOD: Duration = Duration::from_secs(60);
@@ -185,7 +187,7 @@ pub struct SessionService<S, P, R, G, C, K, L> {
 }
 
 /// Who asks, as the session rules need to know them: the key the session runs under, its owner and
-/// team, and whether the caller may see every session of the team.
+/// team, and the roles that decide who else may see a session (§8.15 ownership rule).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCaller {
     pub org: litellm_domain::ids::OrgId,
@@ -193,8 +195,9 @@ pub struct SessionCaller {
     pub project: Option<litellm_domain::ids::ProjectId>,
     pub user: Option<litellm_domain::ids::UserId>,
     pub key: Option<ApiKeyId>,
+    pub service_account: Option<ServiceAccountId>,
     pub identity: String,
-    pub team_admin: bool,
+    pub grants: Vec<RoleGrant>,
     pub membership: Option<MembershipId>,
     pub facts: PrincipalFacts,
 }
@@ -207,12 +210,9 @@ impl SessionCaller {
             project: principal.project,
             user: principal.user,
             key: principal.key,
+            service_account: principal.service_account,
             identity: principal_id(principal).unwrap_or_default(),
-            team_admin: holds_role(
-                &principal.subject,
-                Role::TeamAdmin,
-                RoleScope::Team(principal.team),
-            ),
+            grants: principal.subject.grants.clone(),
             membership: principal.membership,
             facts: principal.facts.clone(),
         }
@@ -281,11 +281,26 @@ where
         }
     }
 
+    /// The ownership rule every stored resource shares (§8.15, `owns_or_administers`): same team,
+    /// and the creator or an administrator of that team, its organization or the platform. The
+    /// creator is the user or service account the stored `owner_principal` names; a session a
+    /// bare key created is visible to administrators only.
     fn visible(&self, principal: &SessionCaller, session: &StoredHarnessSession) -> bool {
-        if session.org != principal.org || session.team != principal.team {
-            return false;
-        }
-        session.owner_principal == principal.identity || principal.team_admin
+        let viewer = Viewer {
+            org: principal.org,
+            team: principal.team,
+            user: principal.user,
+            service_account: principal.service_account,
+            grants: principal.grants.clone(),
+        };
+        let creator = |prefix: &str| session.owner_principal.strip_prefix(prefix);
+        let owner = Owner {
+            org: session.org,
+            team: session.team,
+            user: creator("user:").and_then(|id| id.parse().ok()),
+            service_account: creator("service_account:").and_then(|id| id.parse().ok()),
+        };
+        owns_or_administers(&viewer, &owner) == Access::Granted
     }
 
     async fn visible_session(
