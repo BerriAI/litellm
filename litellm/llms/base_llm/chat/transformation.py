@@ -469,6 +469,7 @@ class BaseConfig(ABC):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         if sync_stream:
             return self.get_model_response_iterator(

@@ -5107,6 +5107,7 @@ async def add_guardrails_from_policy_engine(
 _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     (
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.BEDROCK.value,
         LlmProviders.BEDROCK_MANTLE.value,
         LlmProviders.VERTEX_AI.value,

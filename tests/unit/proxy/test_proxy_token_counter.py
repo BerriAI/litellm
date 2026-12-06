@@ -6065,6 +6065,56 @@ class _CountTokensPeer:
         return httpx.Response(self._status_code, json=dict(self._reply), request=request)
 
 
+@pytest.mark.asyncio
+async def test_a_claude_on_google_cloud_count_is_googles_count_for_the_deployments_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as anthropic_endpoints
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ANTHROPIC_API_KEY>")
+    google: Final = _CountTokensPeer({"input_tokens": 17})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-gcp",
+                "litellm_params": {
+                    "model": "anthropic_google_cloud/claude-opus-5-5",
+                    "api_key": "<GOOGLE_ACCESS_TOKEN>",
+                    "vertex_project": "claude-project",
+                    "workspace_id": "wrkspc_01TEST",
+                },
+            }
+        ]
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.headers = {}
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            anthropic_endpoints,
+            "read_request_body",
+            AsyncMock(return_value={"model": "claude-gcp", "messages": [{"role": "user", "content": "Hello"}]}),
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(google)),
+        ),
+    ):
+        response: Final = await anthropic_count_tokens(mock_request, Response(), MagicMock())
+
+    assert response == {"input_tokens": 17, "litellm_count_source": "provider"}
+    (sent,) = google.requests
+    assert str(sent.url) == (
+        "https://claude.googleapis.com/v1/projects/claude-project/locations/global/workspaces/wrkspc_01TEST"
+        "/invoke/v1/messages/count_tokens"
+    )
+    assert sent.headers["authorization"] == "Bearer <GOOGLE_ACCESS_TOKEN>"
+    assert "x-api-key" not in sent.headers
+
+
 class _BedrockInvokeModel(BaseModel):
     model_config = ConfigDict(frozen=True)
     body: str

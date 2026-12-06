@@ -144,6 +144,7 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: "Logging | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         iterator: Final = _GoMessagesResponseIterator(
             streaming_response=streaming_response,
@@ -243,6 +244,7 @@ class OpenCodeGoGeminiChatConfig(_GoReportedCostMixin, GoogleAIStudioGeminiConfi
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: "Logging | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
 

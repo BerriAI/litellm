@@ -4809,6 +4809,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"

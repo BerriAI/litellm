@@ -11,6 +11,7 @@ import pytest
 import respx
 
 import litellm
+from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE
 
 
 def test_acount_tokens_routes_to_openai():
@@ -226,3 +227,26 @@ def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transp
         "model": "mistral-large-4",
         "input": [{"role": "user", "content": "Hello Mistral!"}],
     }
+
+
+def test_acount_tokens_counts_claude_on_google_cloud_on_the_workspace_count_endpoint(
+    httpx_transport_clients, monkeypatch
+):
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_PROJECT", PROJECT)
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", WORKSPACE)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post(f"{MESSAGES_URL}/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 381})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="anthropic_google_cloud/claude-opus-5-5",
+                messages=[{"role": "user", "content": "Hello Claude!"}],
+                api_key=GOOGLE_TOKEN,
+            )
+        )
+
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 381, "anthropic_api")
+    assert route.calls.last.request.headers["authorization"] == f"Bearer {GOOGLE_TOKEN}"
+    assert json.loads(route.calls.last.request.content)["messages"] == [{"role": "user", "content": "Hello Claude!"}]

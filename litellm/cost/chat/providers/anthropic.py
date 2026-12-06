@@ -51,30 +51,39 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
 
 
 def cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None = None, model_info: "ModelInfo | None" = None
+    model: str,
+    usage: "Usage",
+    service_tier: str | None = None,
+    model_info: "ModelInfo | None" = None,
+    custom_llm_provider: str = "anthropic",
 ) -> tuple[float, float]:
     """
     Prompt and completion cost of ``usage`` on an Anthropic model, with the speed and geo uplifts its row carries.
 
-    ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at and
-    ``model_info`` the deployment's effective prices when they override the public rates.
+    ``model`` is the model name without provider prefix, ``service_tier`` the tier the response was served at,
+    ``model_info`` the deployment's effective prices when they override the public rates and
+    ``custom_llm_provider`` the first-party Claude API provider whose cost map rows price the call.
     """
     priced: Final = price_model(
-        model=model, provider="anthropic", usage=usage, service_tier=service_tier, row=model_info
+        model=model, provider=custom_llm_provider, usage=usage, service_tier=service_tier, row=model_info
     )
     if priced is not None:
         return priced
-    return _python_cost_per_token(model, usage, service_tier, model_info)
+    return _python_cost_per_token(model, usage, service_tier, model_info, custom_llm_provider)
 
 
 def _python_cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None, model_info: "ModelInfo | None"
+    model: str,
+    usage: "Usage",
+    service_tier: str | None,
+    model_info: "ModelInfo | None",
+    custom_llm_provider: str,
 ) -> tuple[float, float]:
     """Main's pricing, for a call the Rust core leaves to Python."""
     prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
-        custom_llm_provider="anthropic",
+        custom_llm_provider=custom_llm_provider,
         service_tier=service_tier,
         model_info=model_info,
     )
@@ -82,7 +91,7 @@ def _python_cost_per_token(
         effective_info: Final = (
             model_info
             if model_info is not None
-            else litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+            else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
         )
         geo: Final = get_provider_specific_geo_multiplier(model_info=effective_info, usage=usage)
         speed: Final = get_provider_specific_speed_multiplier(model_info=effective_info, usage=usage)

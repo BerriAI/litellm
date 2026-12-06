@@ -29,6 +29,7 @@ from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
@@ -194,11 +195,15 @@ def cost_per_token(
         )
         if per_second is not None:
             return per_second
-        if custom_llm_provider == "anthropic":
+        if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             from litellm.cost.chat.providers.anthropic import cost_per_token as anthropic_cost_per_token
 
             return anthropic_cost_per_token(
-                model=model, usage=usage_block, service_tier=service_tier, model_info=requested_model_info_override
+                model=model,
+                usage=usage_block,
+                service_tier=service_tier,
+                model_info=requested_model_info_override,
+                custom_llm_provider=custom_llm_provider,
             )
         return generic_cost_per_token(
             model=model,
@@ -373,10 +378,12 @@ def cost_per_token(
                 service_tier=service_tier,
                 vertex_location=vertex_location,
             )
-    elif custom_llm_provider == "anthropic":
+    elif custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         from litellm.cost.chat.providers.anthropic import cost_per_token as anthropic_cost_per_token
 
-        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+        return anthropic_cost_per_token(
+            model=model, usage=usage_block, service_tier=service_tier, custom_llm_provider=custom_llm_provider
+        )
     elif custom_llm_provider == "bedrock":
         resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
         if resolved_bedrock_info is not None:
