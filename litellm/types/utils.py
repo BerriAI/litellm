@@ -3971,12 +3971,12 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
-    input_cost: float  # Cost of raw (non-cached) input tokens only
-    cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
-    cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
+    input_cost: float  # Total input/prompt token cost (includes cache_read_cost and cache_creation_cost if applicable)
+    cache_read_cost: float  # Cost of cache-read tokens (discounted rate; subset of input_cost)
+    cache_creation_cost: float  # Cost of cache-write tokens (premium rate; subset of input_cost)
     output_cost: float  # Cost of output/completion tokens (includes reasoning if applicable)
     reasoning_cost: float  # Cost of reasoning tokens (subset of output_cost)
-    total_cost: ReadOnly[float]  # Total cost (input + output + tool usage + guardrail)
+    total_cost: ReadOnly[float]  # Total cost (input_cost + output_cost + tool_usage_cost + guardrail_cost; cache costs are already included in input_cost)
     tool_usage_cost: float  # Cost of usage of built-in tools
     guardrail_cost: ReadOnly[float]  # Cost counted in spend; report-only (guardrail_cost_in_spend=False) is excluded
     additional_costs: dict[str, float]  # Free-form additional costs (e.g., {"azure_model_router_flat_cost": 0.00014})
