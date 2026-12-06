@@ -3463,12 +3463,16 @@ def _rate_table_with_flat_prices(
     try:
         if name == "tiered_pricing":
             tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
-            base_rates: Final = {rate: price for rate, price in tier_rates.items() if rate in overridden_fields}
             exact_output: Final = {rate: price for rate, price in tier_rates.items() if rate not in overridden_fields}
             return [
                 {
                     **_without_overridden_rates(tier, overridden_fields),
-                    **base_rates,
+                    **{
+                        rate: price
+                        for rate, price in tier_rates.items()
+                        if rate in overridden_fields
+                        and (rate != "input_cost_per_token" or scheduled_rates is None or rate in tier)
+                    },
                     **({"_registered_output_by_tier": exact_output} if exact_output else {}),
                 }
                 for tier in _RATE_TIERS.validate_python(table)
@@ -3482,6 +3486,7 @@ def _rate_table_with_flat_prices(
             from litellm.litellm_core_utils.llm_cost_calc.utils import (
                 SERVICE_TIER_COST_KEY_SUFFIXES,
                 parse_off_peak_rate,
+                parse_registered_schedule_rate,
             )
 
             overrides: Final = itertools.chain.from_iterable(
@@ -3497,17 +3502,17 @@ def _rate_table_with_flat_prices(
                 suffix.removeprefix("_"): price
                 for suffix in SERVICE_TIER_COST_KEY_SUFFIXES
                 if "output_cost_per_reasoning_token" in active
-                and (price := parse_off_peak_rate(scheduled_rates.get("output_cost_per_reasoning_token" + suffix)))
+                and (
+                    price := parse_registered_schedule_rate(
+                        scheduled_rates.get("output_cost_per_reasoning_token" + suffix)
+                    )
+                )
                 is not None
             }
             return {
                 **kept,
                 **active,
-                **(
-                    {"_registered_reasoning_by_tier": service_rates}
-                    if "output_cost_per_reasoning_token" in active
-                    else {}
-                ),
+                **({"_registered_reasoning_by_tier": service_rates} if active else {}),
             }
     except ValidationError:
         return table

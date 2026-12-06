@@ -661,6 +661,7 @@ def cost_per_token(
             custom_llm_provider=custom_llm_provider or "",
             service_tier=service_tier,
             data_residency=data_residency,
+            vertex_location=vertex_location,
             model_info=requested_model_info_override,
         )
 

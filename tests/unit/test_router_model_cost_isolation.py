@@ -107,15 +107,17 @@ def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(
 
 
 @pytest.mark.parametrize(
-    ("request_rates", "usage", "expected"),
+    ("provider", "request_options", "usage", "expected"),
     [
-        ({}, litellm.Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3), 17.0),
+        ("openai", {}, litellm.Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3), 17.0),
         (
+            "openai",
             {"api_base": "https://eu.api.openai.com/v1"},
             litellm.Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3),
             21.25,
         ),
         (
+            "openai",
             {"output_cost_per_reasoning_token_priority": 20.0},
             litellm.Usage(
                 prompt_tokens=1, completion_tokens=2, total_tokens=3, completion_tokens_details={"reasoning_tokens": 1}
@@ -123,33 +125,44 @@ def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(
             29.0,
         ),
         (
+            "openai",
             {"input_cost_per_token": "1.0", "output_cost_per_token": "8.0"},
             litellm.Usage(
                 prompt_tokens=10, completion_tokens=2, total_tokens=12, prompt_tokens_details={"cached_tokens": 8}
             ),
             20.0,
         ),
+        (
+            "vertex_ai",
+            {"vertex_location": "us-east5"},
+            litellm.Usage(
+                prompt_tokens=10, completion_tokens=2, total_tokens=12, prompt_tokens_details={"cached_tokens": 8}
+            ),
+            22.0,
+        ),
     ],
-    ids=["flat-output", "eu-flat-output", "explicit-reasoning", "numeric-string-with-cache"],
+    ids=["flat-output", "eu-flat-output", "explicit-reasoning", "numeric-string-with-cache", "vertex-regional-output"],
 )
 def test_sdk_request_output_overrides_registered_priority_after_rollover(
     monkeypatch: pytest.MonkeyPatch,
     schedule_epoch: Mock,
-    request_rates: Mapping[str, object],
+    provider: str,
+    request_options: Mapping[str, object],
     usage: litellm.Usage,
     expected: float,
 ) -> None:
-    model: Final = "openai/scheduled-sdk-output"
+    model: Final = f"{provider}/scheduled-sdk-output"
     monkeypatch.setattr(
         litellm,
         "model_cost",
         {
             model: {
-                "litellm_provider": "openai",
+                "litellm_provider": provider,
                 "mode": "chat",
                 "input_cost_per_token": 1.0,
                 "output_cost_per_token": 2.0,
                 "regional_processing_uplift_multiplier_eu": 1.25,
+                "regional_endpoint_uplift_multiplier": 1.1,
                 "tiered_pricing": [
                     {"range": [0, 100], "input_cost_per_token": 1.0, "cache_read_input_token_cost": 0.25}
                 ],
@@ -173,12 +186,12 @@ def test_sdk_request_output_overrides_registered_priority_after_rollover(
         model=model,
         messages=[{"role": "user", "content": "Hi"}],
         mock_response=litellm.ModelResponse(
-            model=model.removeprefix("openai/"),
+            model=model.removeprefix(f"{provider}/"),
             usage=usage,
             service_tier="priority",
         ),
         service_tier="priority",
-        **{"input_cost_per_token": 1.0, "output_cost_per_token": 8.0, **request_rates},
+        **{"input_cost_per_token": 1.0, "output_cost_per_token": 8.0, **request_options},
     )
 
     assert response._hidden_params["response_cost"] == expected
@@ -229,7 +242,7 @@ def test_catalog_schedule_tiers_keep_registered_flat_prices(
         },
     )
     if registration:
-        litellm.register_model({model: dict(registration)})
+        litellm.register_model({model: dict(registration)}, persist_across_reloads=False)
     before: Final = litellm.cost_per_token(model, 1, 1, custom_llm_provider="openai")
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     after: Final = litellm.cost_per_token(model, 1, 1, custom_llm_provider="openai")
@@ -587,7 +600,7 @@ def test_scheduled_tables_keep_registered_reasoning_prices(
 
 
 @pytest.mark.parametrize("cost_key", ["output_cost_per_token_priority", "output_cost_per_reasoning_token_priority"])
-@pytest.mark.parametrize("unusable_rate", [True, "garbage", {"rate": 3.0}])
+@pytest.mark.parametrize("unusable_rate", [True, "garbage", {"rate": 3.0}, "nan", "inf", -3.0])
 def test_scheduled_tier_ignores_unusable_registered_service_rate(
     monkeypatch: pytest.MonkeyPatch,
     schedule_epoch: Mock,
@@ -726,6 +739,86 @@ def test_scheduled_input_only_tier_preserves_budget_reservation(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("scheduled_rates", "expected"),
+    [
+        ({"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 3.0),
+        ({"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_token": 4.0}}, 17.0),
+    ],
+    ids=["zero-tier-output", "active-window-output"],
+)
+def test_budget_resolves_scheduled_output_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    scheduled_rates: Mapping[str, object],
+    expected: float,
+) -> None:
+    model: Final = "openai/scheduled-output-budget"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [{"effective_at": "2028-01-01T01:00:00Z", **scheduled_rates}],
+            },
+        },
+    )
+    litellm.register_model(
+        {model: {"output_cost_per_token": 8.0, "output_cost_per_token_priority": 0.0}},
+        persist_across_reloads=False,
+    )
+    alias: Final = "scheduled-output-budget"
+    router: Final = Router(model_list=[{"model_name": alias, "litellm_params": {"model": model}}])
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
+        billed: Final = litellm.cost_per_token(model, 1, 2, custom_llm_provider="openai", service_tier="priority")
+        estimate: Final = estimate_request_max_cost(
+            request_body={"model": model, "max_completion_tokens": 2, "service_tier": "priority"},
+            route="/chat/completions",
+            llm_router=None,
+            input_token_counts={model: 1},
+        )
+        routed_estimate: Final = estimate_request_max_cost(
+            request_body={"model": alias, "max_completion_tokens": 2, "service_tier": "priority"},
+            route="/chat/completions",
+            llm_router=router,
+            input_token_counts={alias: 1},
+        )
+    assert (sum(billed), estimate, routed_estimate) == (expected, expected, expected)
+
+
+def test_registered_input_does_not_activate_output_only_scheduled_tier(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+) -> None:
+    model: Final = "openai/output-only-scheduled-tier"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "tiered_pricing": [{"range": [0, 100], "output_cost_per_token": 6.0}],
+                    },
+                ],
+            },
+        },
+    )
+    litellm.register_model({model: {"input_cost_per_token": 7.0}}, persist_across_reloads=False)
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    assert litellm.cost_per_token(model, 1, 1, custom_llm_provider="openai") == (7.0, 2.0)
 
 
 def test_off_peak_budget_estimates_keep_deployment_rates_together(
