@@ -398,6 +398,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    replay_claude_code_runs=keeps_assistant_block_order,
                     keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
@@ -415,6 +416,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
+                    replay_claude_code_runs=keeps_assistant_block_order,
                     keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
