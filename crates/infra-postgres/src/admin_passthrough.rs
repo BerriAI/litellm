@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
-use crate::passthrough::{bytes_of, corrupt, db, methods_of, write_error};
+use crate::passthrough::{bytes_of, corrupt, db, methods_of, stated_cost, write_error};
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -41,7 +41,7 @@ struct Raw {
     target: String,
     inject_credential_id: Option<Uuid>,
     auth: String,
-    cost_per_request: Decimal,
+    cost_per_request: Option<Decimal>,
     max_cost_per_request: Option<Decimal>,
     usage_parser: Option<serde_json::Value>,
     body_limit_bytes: Option<i64>,
@@ -54,8 +54,10 @@ struct Raw {
 
 impl Raw {
     fn into_row(self) -> Result<EndpointRow, PassthroughStoreError> {
+        let id = PassthroughEndpointId::new(from_uuid(self.id));
+        let (cost_per_request, price_unstated) = stated_cost(id, self.cost_per_request);
         Ok(EndpointRow {
-            id: PassthroughEndpointId::new(from_uuid(self.id)),
+            id,
             version: u64::try_from(self.version).map_err(|_| corrupt("version"))?,
             draft: EndpointDraft {
                 org: self.org_id.map(|o| OrgId::new(from_uuid(o))),
@@ -65,7 +67,7 @@ impl Raw {
                     .inject_credential_id
                     .map(|c| CredentialId::new(from_uuid(c))),
                 auth: EndpointAuth::parse(&self.auth).ok_or_else(|| corrupt("auth"))?,
-                cost_per_request: self.cost_per_request,
+                cost_per_request,
                 max_cost_per_request: self.max_cost_per_request,
                 usage_parser: self.usage_parser,
                 body_limit_bytes: self
@@ -77,6 +79,7 @@ impl Raw {
                 include_subpath: self.include_subpath,
                 allowed_headers: self.allowed_headers,
             },
+            price_unstated,
         })
     }
 }
@@ -285,6 +288,7 @@ impl PassthroughAdminRepo for PgPassthroughAdminRepo {
             id,
             version: u64::try_from(version).map_err(|_| corrupt("version"))?,
             draft: d.clone(),
+            price_unstated: false,
         })
     }
 
@@ -345,6 +349,7 @@ impl PassthroughAdminRepo for PgPassthroughAdminRepo {
             id,
             version: u64::try_from(version).map_err(|_| corrupt("version"))?,
             draft: d.clone(),
+            price_unstated: false,
         })
     }
 

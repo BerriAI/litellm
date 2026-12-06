@@ -8,6 +8,7 @@ use litellm_domain::passthrough::route::HttpMethod;
 use litellm_ports::passthrough::{
     EndpointAuth, EndpointDraft, EndpointRow, PassthroughRepo, PassthroughStoreError,
 };
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -55,6 +56,22 @@ pub(crate) fn methods_of(names: &[String]) -> Result<Vec<HttpMethod>, Passthroug
         .collect()
 }
 
+/// The price of the stored endpoint `id` and whether it is unstated: a NULL `cost_per_request` was
+/// written before the price was required (ruling 107) and served at 0, so it reads 0 and says so.
+pub(crate) fn stated_cost(id: PassthroughEndpointId, cost: Option<Decimal>) -> (Decimal, bool) {
+    match cost {
+        Some(cost) => (cost, false),
+        None => {
+            tracing::warn!(
+                event = "passthrough_endpoint_price_unstated",
+                endpoint = %id,
+                "the passthrough endpoint was written without cost_per_request and bills 0; set an explicit price"
+            );
+            (Decimal::ZERO, true)
+        }
+    }
+}
+
 pub(crate) fn bytes_of(limit: Option<u64>) -> Result<Option<i64>, PassthroughStoreError> {
     limit
         .map(|n| i64::try_from(n).map_err(|_| corrupt("body_limit_bytes")))
@@ -98,8 +115,10 @@ impl PassthroughRepo for PgPassthroughRepo {
             .map_err(db)?;
             raw.into_iter()
                 .map(|r| {
+                    let id = PassthroughEndpointId::new(from_uuid(r.id));
+                    let (cost_per_request, price_unstated) = stated_cost(id, r.cost_per_request);
                     Ok(EndpointRow {
-                        id: PassthroughEndpointId::new(from_uuid(r.id)),
+                        id,
                         version: u64::try_from(r.version).map_err(|_| corrupt("version"))?,
                         draft: EndpointDraft {
                             org: r.org_id.map(|o| OrgId::new(from_uuid(o))),
@@ -109,7 +128,7 @@ impl PassthroughRepo for PgPassthroughRepo {
                                 .inject_credential_id
                                 .map(|c| CredentialId::new(from_uuid(c))),
                             auth: EndpointAuth::parse(&r.auth).ok_or_else(|| corrupt("auth"))?,
-                            cost_per_request: r.cost_per_request,
+                            cost_per_request,
                             max_cost_per_request: r.max_cost_per_request,
                             usage_parser: r.usage_parser,
                             body_limit_bytes: r
@@ -121,6 +140,7 @@ impl PassthroughRepo for PgPassthroughRepo {
                             include_subpath: r.include_subpath,
                             allowed_headers: r.allowed_headers,
                         },
+                        price_unstated,
                     })
                 })
                 .collect()
@@ -212,6 +232,7 @@ impl PassthroughRepo for PgPassthroughRepo {
                 id,
                 version: u64::try_from(version).map_err(|_| corrupt("version"))?,
                 draft: d.clone(),
+                price_unstated: false,
             })
         })
     }

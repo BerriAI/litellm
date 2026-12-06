@@ -426,6 +426,7 @@
   "fields.auth": "Auth",
   "fields.cost_per_request": "Cost per request",
   "fields.max_cost_per_request": "Max cost per request",
+  "fields.price_unstated": "Price not stated (reprice)",
   "fields.methods": "Methods (comma separated)",
   "fields.allowed_headers": "Allowed headers (comma separated)",
   "fields.body_limit_bytes": "Body limit bytes",

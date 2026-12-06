@@ -172,7 +172,7 @@ const NEW_TABLES: &[(&str, &[ColumnSpec])] = &[
             ("target", false),
             ("inject_credential_id", true),
             ("auth", false),
-            ("cost_per_request", false),
+            ("cost_per_request", true),
             ("max_cost_per_request", true),
             ("usage_parser", true),
             ("body_limit_bytes", true),

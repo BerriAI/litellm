@@ -161,8 +161,10 @@ fn field_path(body: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// A create body stating the price every endpoint must state (ruling 107): free unless a test sets
+/// another.
 fn endpoint(org: Option<OrgId>, path: &str, target: &str) -> Value {
-    let mut body = json!({"path": path, "target": target});
+    let mut body = json!({"path": path, "target": target, "cost_per_request": "0"});
     if let Some(org) = org {
         body["org_id"] = json!(org.to_string());
     }
@@ -1181,4 +1183,102 @@ async fn usage_parser_without_positive_max_cost_is_refused_on_create_and_patch()
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field_path(&body), "max_cost_per_request");
+}
+
+/// Ruling 107: `cost_per_request` is stated on create. Without it the create is refused on that
+/// field and nothing is written; an explicit 0 is a free endpoint, also for `auth = none`, and is
+/// shown as a stated price.
+#[tokio::test]
+async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free() {
+    let rig = AdminRig::new("pt_price_required").await;
+    let admin = platform(&rig).await;
+    let uri = "/admin/v1/passthrough-endpoints";
+    let mut unstated = endpoint(None, "/vendor/unpriced", UPSTREAM);
+    unstated.as_object_mut().unwrap().remove("cost_per_request");
+    let (status, refused) = post(&rig, &admin, uri, "p1", &unstated).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    let mut null_price = unstated.clone();
+    null_price["cost_per_request"] = Value::Null;
+    let (status, refused) = post(&rig, &admin, uri, "p2", &null_price).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    let written = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM passthrough_endpoints WHERE path = '/vendor/unpriced'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "a refused create writes nothing");
+
+    let free_body = endpoint(None, "/vendor/free", UPSTREAM);
+    let (status, free) = post(&rig, &admin, uri, "p3", &free_body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(free["cost_per_request"], "0");
+    assert_eq!(free["price_unstated"], false);
+
+    let mut open = endpoint(None, "/public/free", UPSTREAM);
+    open["auth"] = json!("none");
+    open.as_object_mut().unwrap().remove("cost_per_request");
+    let (status, refused) = post(&rig, &admin, uri, "p4", &open).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    open["cost_per_request"] = json!("0");
+    let (status, _) = post(&rig, &admin, uri, "p5", &open).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// Ruling 107: a stored endpoint whose price was never stated (a NULL `cost_per_request`) reads as
+/// 0 with `price_unstated`, a patch that does not state the price is refused on that field, and a
+/// patch that states one, even 0, clears the flag.
+#[tokio::test]
+async fn stored_endpoint_without_a_price_reads_unstated_until_a_patch_states_one() {
+    let rig = AdminRig::new("pt_price_unstated").await;
+    let admin = platform(&rig).await;
+    let uri = "/admin/v1/passthrough-endpoints";
+    let legacy_body = endpoint(None, "/vendor/legacy", UPSTREAM);
+    let (status, made) = post(&rig, &admin, uri, "u1", &legacy_body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = made["id"].as_str().unwrap().to_owned();
+    sqlx::query!(
+        "UPDATE passthrough_endpoints SET cost_per_request = NULL WHERE id = $1",
+        to_uuid(id.parse::<Ulid>().unwrap())
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let endpoint_uri = format!("{uri}/{id}");
+
+    let (status, legacy, _) = get(&rig, &admin, &endpoint_uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["cost_per_request"], "0");
+    assert_eq!(legacy["price_unstated"], true);
+    let (status, listed, _) = get(&rig, &admin, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["items"][0]["price_unstated"], true);
+
+    let (status, refused) = patch(
+        &rig,
+        &admin,
+        &endpoint_uri,
+        Some("\"1\""),
+        &json!({"allow_streaming": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+
+    let (status, repriced) = patch(
+        &rig,
+        &admin,
+        &endpoint_uri,
+        Some("\"1\""),
+        &json!({"cost_per_request": "0"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repriced["price_unstated"], false);
+    let (_, now, _) = get(&rig, &admin, &endpoint_uri).await;
+    assert_eq!(now["price_unstated"], false);
+    assert_eq!(now["cost_per_request"], "0");
 }
