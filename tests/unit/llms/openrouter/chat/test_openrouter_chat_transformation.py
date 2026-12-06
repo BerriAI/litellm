@@ -1345,3 +1345,63 @@ def test_mid_stream_error_chunk_keeps_the_provider_fields() -> None:
     relayed: Final = relayed_provider_specific_fields(mapped.value)
     assert relayed is not None
     assert relayed["metadata"] == {"provider_name": "kept"}
+
+
+@respx.mock
+@pytest.mark.parametrize("replay", [lambda message: message, lambda message: message.model_dump()])
+def test_openrouter_replays_reasoning_details_on_the_assistant_message(replay) -> None:
+    reasoning_details: Final = [
+        {
+            "type": "reasoning.text",
+            "text": "need the weather tool",
+            "signature": "sig-1",
+            "format": "anthropic-claude-v1",
+            "index": 0,
+        },
+        {"type": "reasoning.encrypted", "data": "enc-1", "format": "anthropic-claude-v1", "index": 1},
+    ]
+    route: Final = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "gen-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "anthropic/claude-sonnet-4",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning_details": reasoning_details,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Oslo"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            },
+        )
+    )
+    history: Final = [{"role": "user", "content": "weather in Oslo?"}]
+    first: Final = litellm.completion(model="openrouter/anthropic/claude-sonnet-4", messages=history, api_key="test")
+
+    litellm.completion(
+        model="openrouter/anthropic/claude-sonnet-4",
+        messages=[
+            *history,
+            replay(first.choices[0].message),
+            {"role": "tool", "tool_call_id": "call_1", "content": "4C"},
+        ],
+        api_key="test",
+    )
+
+    replayed: Final = json.loads(route.calls[1].request.content)["messages"][1]
+    assert replayed["reasoning_details"] == reasoning_details

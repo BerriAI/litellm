@@ -57,6 +57,26 @@ def _non_streaming_error(response: Mapping[str, object], headers: httpx.Headers)
     )
 
 
+def _reasoning_details_to_replay(message: Mapping[str, object]) -> object | None:
+    provider_specific_fields: Final = message.get("provider_specific_fields")
+    if (
+        message.get("role") != "assistant"
+        or "reasoning_details" in message
+        or not isinstance(provider_specific_fields, Mapping)
+    ):
+        return None
+    return _JSON_OBJECT.validate_python(provider_specific_fields).get("reasoning_details")
+
+
+def _replay_reasoning_details(message: AllMessageValues) -> AllMessageValues:
+    reasoning_details: Final = _reasoning_details_to_replay(message)
+    if reasoning_details is None:
+        return message
+    return cast(  # cast-ok: same assistant message with one more key OpenRouter reads
+        AllMessageValues, {**message, "reasoning_details": reasoning_details}
+    )
+
+
 class CacheControlSupportedModels(str, Enum):
     """Models that support cache_control in content blocks."""
 
@@ -183,6 +203,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
+        messages = [_replay_reasoning_details(message) for message in messages]
         if self._supports_cache_control_in_content(model):
             messages = self._move_cache_control_to_content(messages)
 
