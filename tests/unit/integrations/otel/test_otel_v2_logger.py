@@ -1235,6 +1235,65 @@ def test_mcp_span_with_propagated_context_nests_under_this_messages_transport():
     assert [link.context.span_id for link in span.links] == [0x2222222222222222]
 
 
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parents_under_meta_traceparent_when_enabled(monkeypatch, make_payload, span_name):
+    """When ``mcp_meta_traceparent_parent`` is enabled and ``params._meta.traceparent``
+    is valid, the MCP span parents under the remote traceparent and links the transport span."""
+    monkeypatch.setenv("LITELLM_OTEL_MCP_META_TRACEPARENT_PARENT", "true")
+    logger, exporter = _logger()
+    transport = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(transport)
+    token = set_mcp_message_trace_carrier({"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"})
+    try:
+        asyncio.run(logger.async_log_success_event({"standard_logging_object": make_payload()}, None, None, None))
+    finally:
+        reset_mcp_message_trace_carrier(token)
+    transport.end()
+    span = next(s for s in exporter.get_finished_spans() if s.name == span_name)
+    assert span.parent is not None
+    assert span.parent.span_id == 0x2222222222222222
+    assert span.context.trace_id == 0x11111111111111111111111111111111
+    assert [link.context.span_id for link in span.links] == [transport.get_span_context().span_id]
+
+
+def test_mcp_span_malformed_traceparent_falls_back_when_parent_enabled(monkeypatch):
+    """Even with ``mcp_meta_traceparent_parent`` enabled, a malformed traceparent falls
+    back to nesting under the gateway transport span."""
+    monkeypatch.setenv("LITELLM_OTEL_MCP_META_TRACEPARENT_PARENT", "true")
+    logger, exporter = _logger()
+    transport = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(transport)
+    token = set_mcp_message_trace_carrier({"traceparent": "not-valid"})
+    try:
+        asyncio.run(logger.async_log_success_event({"standard_logging_object": _mcp_payload()}, None, None, None))
+    finally:
+        reset_mcp_message_trace_carrier(token)
+    transport.end()
+    span = next(s for s in exporter.get_finished_spans() if s.name == "tools/call get_weather")
+    assert span.parent is not None
+    assert span.parent.span_id == transport.get_span_context().span_id
+    assert span.links == ()
+
+
+def test_mcp_tool_call_sets_session_id_and_conversation_id():
+    """MCP tool calls with a session ID stamp ``session.id`` and ``gen_ai.conversation.id``."""
+    logger, exporter = _logger()
+    asyncio.run(logger.async_log_success_event({"standard_logging_object": _mcp_payload()}, None, None, None))
+    span = next(s for s in exporter.get_finished_spans() if s.name == "tools/call get_weather")
+    assert span.attributes["mcp.session.id"] == "sess-abc123"
+    assert span.attributes["session.id"] == "sess-abc123"
+    assert span.attributes["gen_ai.conversation.id"] == "sess-abc123"
+
+
+def test_mcp_meta_session_id_key_config(monkeypatch):
+    """``get_mcp_meta_session_id_key`` reads the configured key from env or callback_settings."""
+    from litellm.integrations.otel.model.config import get_mcp_meta_session_id_key
+
+    assert get_mcp_meta_session_id_key() is None
+    monkeypatch.setenv("LITELLM_OTEL_MCP_META_SESSION_ID_KEY", "opencode.session_id")
+    assert get_mcp_meta_session_id_key() == "opencode.session_id"
+
+
 def test_pre_call_idempotent_keeps_first_span():
     """A retried call may re-enter ``pre_call`` with the same call id; the first
     span (with the true start time) is kept, not replaced."""

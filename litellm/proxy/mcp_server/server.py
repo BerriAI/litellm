@@ -329,6 +329,25 @@ def _mcp_meta_trace_carrier(req_ctx: object) -> dict[str, str] | None:
     return carrier or None
 
 
+def _mcp_meta_session_id(req_ctx: object) -> str | None:
+    """Read the caller's session ID from ``params._meta`` using the configured
+    key when ``mcp_meta_session_id_key`` is set, or ``None``."""
+    try:
+        from litellm.integrations.otel.model.config import get_mcp_meta_session_id_key
+
+        key: Final = get_mcp_meta_session_id_key()
+    except ImportError:
+        return None
+    if not key:
+        return None
+    meta: Final = getattr(req_ctx, "meta", None)
+    extra: Final = meta if isinstance(meta, Mapping) else getattr(meta, "model_extra", None)
+    if not isinstance(extra, Mapping):
+        return None
+    value: Final = extra.get(key)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _otel_set_mcp_trace_carrier(carrier: dict[str, str] | None) -> object:
     """Stash ``carrier`` for the otel_v2 MCP span and return a reset token, or
     ``None`` when otel_v2 is unavailable. Lazily imported so opentelemetry stays an
@@ -949,6 +968,10 @@ if MCP_AVAILABLE:
             cleanup.callback(active_mcp_request_ctx_var.reset, active_mcp_request_ctx_var.set(ctx))
             cleanup.callback(active_mcp_session_var.reset, active_mcp_session_var.set(ctx.session))
             if trace:
+                cleanup.callback(
+                    operations.reset_mcp_message_session_id,
+                    operations.set_mcp_message_session_id(_mcp_meta_session_id(ctx)),
+                )
                 cleanup.callback(
                     _otel_reset_mcp_trace_carrier, _otel_set_mcp_trace_carrier(_mcp_meta_trace_carrier(ctx))
                 )

@@ -29,6 +29,8 @@ from litellm.types.utils import (
 OTEL_V2_ENV: Final = "LITELLM_OTEL_V2"
 EMIT_BACKGROUND_SERVICE_SPANS_ENV: Final = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS"
 DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
+MCP_META_TRACEPARENT_PARENT_ENV: Final = "LITELLM_OTEL_MCP_META_TRACEPARENT_PARENT"
+MCP_META_SESSION_ID_KEY_ENV: Final = "LITELLM_OTEL_MCP_META_SESSION_ID_KEY"
 _BOOLEAN_SETTING: Final = TypeAdapter(bool)
 
 
@@ -46,6 +48,40 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     return parse_background_service_spans_setting(
         otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
     )
+
+
+def _otel_callback_settings() -> Mapping[str, object] | None:
+    import litellm
+
+    callback_settings: Final = getattr(litellm, "callback_settings", None)
+    if not isinstance(callback_settings, Mapping):
+        return None
+    return as_str_mapping(callback_settings.get("otel"))
+
+
+def is_mcp_meta_traceparent_parent_enabled() -> bool:
+    import os
+
+    otel_settings: Final = _otel_callback_settings()
+    if otel_settings is not None:
+        raw = otel_settings.get("mcp_meta_traceparent_parent", otel_settings.get(MCP_META_TRACEPARENT_PARENT_ENV))
+        parsed: Final = parse_background_service_spans_setting(raw)
+        if parsed is not None:
+            return parsed
+    env_val: Final = os.environ.get(MCP_META_TRACEPARENT_PARENT_ENV)
+    return bool(parse_background_service_spans_setting(env_val)) if env_val is not None else False
+
+
+def get_mcp_meta_session_id_key() -> str | None:
+    import os
+
+    otel_settings: Final = _otel_callback_settings()
+    if otel_settings is not None:
+        raw = otel_settings.get("mcp_meta_session_id_key", otel_settings.get(MCP_META_SESSION_ID_KEY_ENV))
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    env_val: Final = os.environ.get(MCP_META_SESSION_ID_KEY_ENV)
+    return env_val.strip() if isinstance(env_val, str) and env_val.strip() else None
 
 
 class ExporterOwner(str, Enum):
@@ -244,6 +280,16 @@ class OpenTelemetryV2Config(BaseSettings):
         description=(
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
         ),
+    )
+    mcp_meta_traceparent_parent: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("mcp_meta_traceparent_parent", MCP_META_TRACEPARENT_PARENT_ENV),
+        description="Parent MCP spans under a valid W3C params._meta.traceparent instead of linking it.",
+    )
+    mcp_meta_session_id_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("mcp_meta_session_id_key", MCP_META_SESSION_ID_KEY_ENV),
+        description="Key inside MCP params._meta to read session ID from when no HTTP session header is sent.",
     )
     langfuse_span_scope: OtelSpanScope = Field(
         default="full",

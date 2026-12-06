@@ -9457,6 +9457,22 @@ class TestMCPMetaTraceCarrier:
         ).meta
         assert _mcp_meta_trace_carrier(SimpleNamespace(meta=only_progress)) is None
 
+    def test_extracts_meta_session_id_when_configured(self, monkeypatch: pytest.MonkeyPatch):
+        from types import SimpleNamespace
+
+        from mcp.types import CallToolRequestParams
+
+        from litellm.proxy.mcp_server.server import _mcp_meta_session_id
+
+        meta = CallToolRequestParams.model_validate(
+            {"name": "t", "_meta": {"opencode.session_id": "sess-opencode-demo-001"}},
+            by_name=False,
+        ).meta
+        assert _mcp_meta_session_id(SimpleNamespace(meta=meta)) is None
+
+        monkeypatch.setenv("LITELLM_OTEL_MCP_META_SESSION_ID_KEY", "opencode.session_id")
+        assert _mcp_meta_session_id(SimpleNamespace(meta=meta)) == "sess-opencode-demo-001"
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initialized_excluded", [False, True])
