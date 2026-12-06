@@ -405,6 +405,35 @@ def test_mistral_invoke_body_follows_the_cost_map_flags_of_a_model_the_code_neve
     assert set(json.loads(route.calls[0].request.content)) == {body_key, "max_tokens"}
 
 
+@pytest.mark.respx(assert_all_called=True)
+def test_mistral_invoke_keeps_the_prompt_body_when_a_custom_cost_map_predates_the_body_flags(
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id: Final = "mistral.mistral-7b-instruct-v0:2"
+    unflagged_row: Final = {
+        key: value
+        for key, value in litellm.model_cost[model_id].items()
+        if key not in ("supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt")
+    }
+    monkeypatch.setitem(litellm.model_cost, model_id, unflagged_row)
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model_id.replace(':', '%3A')}/invoke"
+    ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "Sunny.", "stop_reason": "stop"}]}))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "Weather?"}],
+        max_tokens=10,
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert set(json.loads(route.calls[0].request.content)) == {"prompt", "max_tokens"}
+
+
 _PIXTRAL_INVOKE_URL: Final = (
     "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.mistral.pixtral-large-2502-v1%3A0/invoke"
 )
