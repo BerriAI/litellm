@@ -1916,8 +1916,17 @@ def test_transform_request_warns_when_it_drops_signed_reasoning_it_cannot_read(
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
-@pytest.mark.parametrize("model", ["us.openai.gpt-6-luna", "us.xai.grok-4.6"])
-def test_transform_request_drops_a_thinking_block_whose_signature_is_not_a_string(model: str, drop_params: bool):
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("us.openai.gpt-6-luna", {}),
+        ("us.xai.grok-4.6", {}),
+        (_APPLICATION_PROFILE_ARN, {"bedrock_converse_reasoning_signer": "xai"}),
+    ],
+)
+def test_transform_request_drops_a_thinking_block_whose_signature_is_not_a_string(
+    model: str, model_info: dict[str, str], drop_params: bool
+):
     messages: Final = [
         {"role": "user", "content": "hi"},
         {
@@ -1929,7 +1938,10 @@ def test_transform_request_drops_a_thinking_block_whose_signature_is_not_a_strin
     ]
 
     request: Final = AmazonConverseConfig()._transform_request(
-        model=model, messages=messages, optional_params={}, litellm_params={"drop_params": drop_params}
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={"drop_params": drop_params, "model_info": model_info},
     )
 
     assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}

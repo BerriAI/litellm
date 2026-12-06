@@ -5374,7 +5374,7 @@ class BedrockConverseMessagesProcessor:
                     signature, reasoning_target=reasoning_target, drop_signed=drop_signed
                 )
             case {"signature": signature} if signature:
-                return not drop_signed
+                return not (drop_signed or isinstance(reasoning_target, BedrockConverseReasoningSigner))
             case _:
                 return True
 
