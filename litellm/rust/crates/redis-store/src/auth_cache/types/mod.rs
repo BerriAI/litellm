@@ -18,7 +18,7 @@ mod user;
 pub(super) use self::record::decode;
 pub use self::{
     bag::{Bag, Dict, Ints, Lists},
-    budget::{BudgetEntry, BudgetFullEntry},
+    budget::{BudgetEntry, BudgetFullEntry, EndUserBudgetEntry},
     budget_limit::BudgetLimitEntry,
     budget_scope::{BudgetScopeEntry, ScopeMatchEntry},
     end_user::{EndUserEntry, ModelRegion, RestrictedEndUsers},

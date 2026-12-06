@@ -729,6 +729,7 @@ from litellm.proxy.db.connection_budget import (
     with_configured_connection_budget,
 )
 from litellm.proxy.db.create_views import SupportsRawQueries
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
     SPEND_LOG_RETENTION_JOB,
@@ -740,6 +741,8 @@ from litellm.proxy.db.exception_handler import (
     db_write_never_sent,
     db_write_refused,
 )
+from litellm.proxy.db.fleet_budget_spend import FleetBudgetWriter
+from litellm.proxy.db.fleet_budget_spend import read_replica_budget_spend as query_replica_budget_spend
 from litellm.proxy.db.gateway_request_tracking import (
     GatewayRequestAccumulator,
     GatewayRequestRedisBuffer,
@@ -3671,7 +3674,70 @@ def _raise_budget_unverifiable(counter_key: str) -> NoReturn:
     )
 
 
+async def read_replica_budget_spend(
+    client: PrismaClient | None,
+    counter_key: str,
+    *,
+    window_entity_type: str | None = None,
+    window_entity_id: str | None = None,
+    window_start: datetime | None = None,
+) -> float:
+    if not isinstance(client, PrismaClient):
+        return 0.0
+
+    async def lookup() -> float:
+        async with db_lookup_gate.current():
+            return await query_replica_budget_spend(
+                cast(FleetBudgetWriter, client.writer_db),  # cast-ok: the wrapper delegates Prisma methods
+                counter_key,
+                postgres_sqlstate=PrismaDBExceptionHandler.postgres_sqlstate,
+                window_entity_type=window_entity_type,
+                window_entity_id=window_entity_id,
+                window_start=window_start,
+            )
+
+    return await bounded_db_lookup(lookup(), name="fleet_budget_spend")
+
+
 async def get_current_spend(
+    counter_key: str,
+    fallback_spend: float,
+    max_budget: float | None = None,
+    window_entity_type: str | None = None,
+    window_entity_id: str | None = None,
+    window_duration: str | None = None,
+    window_start: datetime | None = None,
+    fallback_authoritative: bool = False,
+    *,
+    require_authoritative_window: bool = False,
+    recheck_recorded_spend: bool = False,
+    replica_window_start: datetime | None = None,
+) -> float:
+    local_spend: Final = await _get_local_spend(
+        counter_key,
+        fallback_spend,
+        max_budget,
+        window_entity_type,
+        window_entity_id,
+        window_duration,
+        window_start,
+        fallback_authoritative,
+        require_authoritative_window=require_authoritative_window,
+        recheck_recorded_spend=recheck_recorded_spend,
+    )
+    if max_budget is None:
+        return local_spend
+    remote_spend: Final = await read_replica_budget_spend(
+        prisma_client,
+        counter_key,
+        window_entity_type=window_entity_type,
+        window_entity_id=window_entity_id,
+        window_start=window_start or replica_window_start,
+    )
+    return local_spend + remote_spend
+
+
+async def _get_local_spend(
     counter_key: str,
     fallback_spend: float,
     max_budget: float | None = None,
