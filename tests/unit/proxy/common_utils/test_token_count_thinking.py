@@ -80,6 +80,39 @@ def test_a_native_responses_count_reads_thinking_from_the_body_the_host_receives
     assert thinks(ResponsesCount(request=request_body, native=True), deployment) is expected
 
 
+@pytest.mark.parametrize(
+    ("request_body", "declared_levels", "expected"),
+    [
+        ({"reasoning": {"effort": "none"}}, ["high"], True),
+        ({"reasoning_effort": "none"}, ["high"], True),
+        ({"reasoning": {"effort": "none", "summary": "auto"}}, ["high"], True),
+        ({"reasoning": {"effort": "none"}}, ["none", "high"], False),
+        ({"reasoning": {"effort": "none"}}, None, False),
+    ],
+)
+def test_a_native_responses_count_reads_the_reasoning_level_the_deployment_lets_through(
+    request_body: Mapping[str, object],
+    declared_levels: list[str] | None,
+    expected: bool,
+) -> None:
+    deployment: Final = CountedDeployment(
+        model="accounts/fireworks/models/deepseek-v4p1-flash-1017",
+        custom_llm_provider="fireworks_ai",
+        params={},
+        model_info=None if declared_levels is None else {"reasoning_effort_levels": declared_levels},
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=(),
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+    assert thinks(ResponsesCount(request=request_body, native=True), deployment) is expected
+
+
 _REASONING_OBJECT_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(
     {"reasoning.effort", "reasoning.enabled"}
 )

@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     reasoning_effort_needs_allowing,
     resolve_chat_reasoning,
+    resolve_deployment_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -235,7 +236,16 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
         if (value := _last_set((deployment.params, request), name)) is not None
     }
     effort: Final = switches.get("reasoning_effort")
-    reasoning: Final = switches.get("reasoning", None if effort is None else {"effort": effort})
+    requested: Final = switches.get("reasoning", None if effort is None else {"effort": effort})
+    reasoning: Final = resolve_deployment_reasoning_effort(
+        _requested_effort(requested),
+        model=deployment.model,
+        custom_llm_provider=deployment.custom_llm_provider,
+        deployment_model_info=deployment.model_info,
+        model_group=deployment.model_group,
+        drop_params=deployment.drop_params,
+        remap_logger=_DiscardedLogs(),
+    ).value
     sent: Final = (("reasoning", reasoning), ("extra_body", switches.get("extra_body")))
     return {name: value for name, value in sent if value is not None}
 
