@@ -39,6 +39,7 @@ pub use litellm_ports::identity::{
     JwtKeyMappingPatch, JwtKeyMappingRow, MappingRow, ProviderDraft, ProviderPatch, ProviderRow,
 };
 use litellm_ports::license::LicenseRepo;
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -48,6 +49,7 @@ use crate::admin::tenancy::audit_entry;
 use crate::license::{
     Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError, LicenseHandle,
 };
+use crate::platform::admin_reach;
 
 /// `idempotency_keys.key` length bounds (DDL CHECK).
 const IDEMPOTENCY_KEY_MAX: usize = 255;
@@ -302,13 +304,26 @@ where
         Ok(self.repo.delete_provider(&self.audit(actor), id).await?)
     }
 
-    /// The providers of `owner` (every scope for `None`) the actor may read.
+    /// The providers of `owner` (every scope for `None`) the actor may read. The visible scope
+    /// (`admin_reach`) decides what is read: every provider for a platform reader, the providers
+    /// of each organization it reads otherwise, one owner-scoped query each; the per-row check
+    /// stays as defence.
     pub async fn list(
         &self,
         actor: &Actor,
         owner: Option<OrgId>,
     ) -> Result<Vec<ProviderRow>, IdentityError> {
-        let rows = self.repo.list_providers(owner).await?;
+        let rows = match admin_reach(actor, AdminResource::IdentityProviders) {
+            Some(AdminReach::All) => self.repo.list_providers(owner).await?,
+            Some(AdminReach::Orgs(orgs)) => {
+                let mut rows = Vec::new();
+                for org in orgs.into_iter().filter(|org| owner.is_none_or(|o| o == *org)) {
+                    rows.extend(self.repo.list_providers(Some(org)).await?);
+                }
+                rows
+            }
+            None => Vec::new(),
+        };
         Ok(rows
             .into_iter()
             .filter(|row| {
