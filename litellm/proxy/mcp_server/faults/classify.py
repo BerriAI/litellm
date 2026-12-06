@@ -71,14 +71,17 @@ def _classify_oauth_error_code(
     error_uri: str | None,
     credential_source: CredentialSource,
     log_context: str,
+    grant_type: str | None = None,
 ) -> UpstreamOAuthFault:
     """Blame assignment for a contract-conformant OAuth error code, shared by the token and DCR
     classifiers. Codes by which the upstream blames itself keep that blame; ``invalid_target`` is a
     gateway configuration gap (the RFC 8707 resource indicator this server sends, or fails to send)
     no matter whose credentials were presented; credential-indicting codes follow the credential
-    source; everything else, including codes we do not recognize, is the caller's to act on. The
-    upstream's HTTP status is deliberately never consulted: status derives from this classification
-    at render time, which is what keeps status and code from contradicting each other."""
+    source, except ``unauthorized_client`` on a refresh grant, which some IdPs send for a dead refresh
+    token and which the caller fixes by re-authorizing, so it relays as ``invalid_grant``; everything
+    else, including codes we do not recognize, is the caller's to act on. The upstream's HTTP status
+    is deliberately never consulted: status derives from this classification at render time, which
+    is what keeps status and code from contradicting each other."""
     if code == "server_error" or code == "temporarily_unavailable":
         return UpstreamReportedFault(code=code)
     if code in GATEWAY_CAPABILITY_CODES:
@@ -92,6 +95,15 @@ def _classify_oauth_error_code(
             log_context,
         )
         return GatewayRejected(code=code)
+    if credential_source == "gateway_stored" and grant_type == "refresh_token" and code == "unauthorized_client":
+        verbose_logger.info(
+            "MCP server %s: upstream rejected a refresh with unauthorized_client (%s); returning "
+            "invalid_grant so the client re-authorizes. If authorization_code exchanges also fail, "
+            "check that the server's client_id is allowed the refresh_token grant",
+            log_context,
+            description or "<no description>",
+        )
+        return CallerRejected(code="invalid_grant", description=description, error_uri=error_uri)
     if credential_source == "gateway_stored" and code in GATEWAY_CREDENTIAL_CODES:
         verbose_logger.warning(
             "MCP server %s: upstream authorization server rejected the gateway's configured client "
@@ -108,6 +120,7 @@ def classify_upstream_token_rejection(
     response: httpx.Response,
     credential_source: CredentialSource,
     log_context: str,
+    grant_type: str | None = None,
 ) -> UpstreamOAuthFault:
     """Classify a token-endpoint rejection into exactly one fault: a body with an RFC 6749 §5.2
     ``error`` field goes through blame assignment (:func:`_classify_oauth_error_code`); anything
@@ -124,6 +137,7 @@ def classify_upstream_token_rejection(
         error_uri=_bounded_field(fields.get("error_uri")),
         credential_source=credential_source,
         log_context=log_context,
+        grant_type=grant_type,
     )
 
 
