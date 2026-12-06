@@ -9952,6 +9952,43 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_in_the_reg
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "aws_region_name"),
+    (
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", None),
+        ("bedrock/mantle/anthropic.claude-haiku-4-5", "us-west-2"),
+    ),
+)
+async def test_bedrock_native_count_tokens_signs_a_mantle_count_for_the_region_of_the_host_it_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+    aws_region_name: str | None,
+) -> None:
+    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws/v1")
+    respx_mock.post(host="bedrock-mantle.eu-west-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}, aws_region_name=aws_region_name
+            ),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert len(respx_mock.calls) == 1
+    assert "/eu-west-1/bedrock/aws4_request" in respx_mock.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b"))
 async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_on_the_runtime_count_path(
     monkeypatch: pytest.MonkeyPatch,

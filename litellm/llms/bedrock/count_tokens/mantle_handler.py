@@ -14,6 +14,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensRequestError, aws_credentials_error
 from litellm.llms.bedrock.count_tokens.transformation import count_tokens_messages_problem
+from litellm.llms.bedrock_mantle.common_utils import mantle_url_region
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 
 MANTLE_COUNT_TOKENS_SUFFIX: Final = "/count_tokens"
@@ -79,6 +80,10 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 self.get_aws_region_name, optional_params=litellm_params, model=resolved_model, model_id=None
             )
             endpoint_url: Final = await run_aws_signing(self.get_mantle_count_tokens_endpoint, aws_region_name)
+            signing_params: Final = {
+                **litellm_params,
+                "aws_region_name": mantle_url_region(endpoint_url, {"aws_region_name": aws_region_name}),
+            }
             tools: Final = request.get("tools")
             body: Final = self._anthropic_config.transform_request_to_count_tokens(
                 model=resolved_model,
@@ -110,7 +115,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                     "anthropic-version": MANTLE_ANTHROPIC_VERSION,
                     **({"anthropic-beta": ",".join(betas)} if betas else {}),
                 },
-                optional_params=litellm_params,
+                optional_params=signing_params,
                 request_data=body,
                 api_base=endpoint_url,
                 model=resolved_model,
