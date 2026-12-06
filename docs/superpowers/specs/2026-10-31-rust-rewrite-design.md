@@ -4121,7 +4121,7 @@ awaiting_input --deadline_passed---> timed_out             (operation: async_job
 awaiting_input --cancel_requested--> cancelling            (调用 provider cancel；终态后按 run.usage 累计值结算)
 ```
 
-`GET`、`cancel` 沿用现有路由：`awaiting_input` 的作业对客户端显示 `requires_action`，所需的 `required_action` 仍由读取时向 provider 回读，不在网关保存。
+`GET`、`cancel` 沿用现有路由：`awaiting_input` 的作业对客户端显示 `requires_action`，所需的 `required_action` 仍由读取时向 provider 回读，不在网关保存。[协调方按推荐裁定 2026-12-06：ruling 130] `awaiting_input` 与 `running`、`cancelling`、`finalizing` 同属"进行中"，由 `AsyncJobState::in_flight` 一处列出：读取时向 provider 回读，删除一律 409 `ResourceNotReady`（含 interactions 删除，先于向 provider 发出删除），提交 tool outputs 对其余三种进行中状态同样回 `ResourceNotReady`。
 
 **3. 预留额如何带入下一阶段。** 新增 operation 事件 `async_job_continued`：`async_pending --> async_pending`，预留额效果 `Increase`（已有，用于 `accrue`），增量为下一阶段的金额上界（同今天 `AssistantsRunsService::bound` 的算法：该阶段的输入上界加 `max_completion_tokens`）。因此 run 的总预留额是各阶段上界之和，终态结算金额不会超过它。`submit_tool_outputs` 在**调用 provider 之前**完成增量预占，使用与准入相同的硬预算检查（同一锁顺序，§8.2）：增量被硬预算拒绝则返回 402，不发出 provider 请求，作业保持 `awaiting_input`，客户端可稍后重试，超时规则照常计时。增量预占与作业回到 `running`、`poll_generation + 1` 在同一事务。
 

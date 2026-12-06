@@ -222,13 +222,6 @@ async fn read_back<E: JobEndpoint>(
     }
 }
 
-fn running_states(state: AsyncJobState) -> bool {
-    matches!(
-        state,
-        AsyncJobState::Running | AsyncJobState::Cancelling | AsyncJobState::Finalizing
-    )
-}
-
 /// The eval, the data source and the placement of a new eval run, before any money is reserved.
 pub struct EvalRunCreate {
     pub eval: ProviderResourceRef,
@@ -1204,7 +1197,7 @@ impl AssistantsRunsService {
         Self::on_thread(&row, thread_raw)?;
         match row.state {
             AsyncJobState::AwaitingInput => {}
-            state if running_states(state) => return Err(AppError::ResourceNotReady),
+            state if state.in_flight() => return Err(AppError::ResourceNotReady),
             _ => return Err(invalid("the run is not waiting for tool outputs")),
         }
         let run = self.resources.get(run_raw, principal).await?;
@@ -1834,7 +1827,7 @@ impl InteractionsService {
             .jobs
             .opened(JobKind::Interaction, raw, principal)
             .await?;
-        if running_states(row.state) {
+        if row.state.in_flight() {
             return Err(AppError::ResourceNotReady);
         }
         let port = self
