@@ -12915,7 +12915,7 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
     )
-    names: Final = (*available, *(name for name in offered_model_names if name not in available))
+    names: Final = tuple(dict.fromkeys((*available, *offered_model_names)))
     excluded: Final = hidden_names | undiscoverable_model_names(
         names, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
     )
