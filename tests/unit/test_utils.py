@@ -1154,6 +1154,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "supports_tool_search": {"type": "boolean"},
                 "supports_video_input": {"type": "boolean"},
                 "supports_box_questions": {"type": "boolean"},
+                "supports_continuous_language_detection": {"type": "boolean"},
                 "supports_vision": {"type": "boolean"},
                 "supports_web_search": {"type": "boolean"},
                 "supports_bedrock_native_structured_output": {"type": "boolean"},
@@ -1187,9 +1188,11 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                     "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
                 },
                 "supports_adaptive_thinking": {"type": "boolean"},
+                "supports_between_tools_thinking": {"type": "boolean"},
                 "supports_anthropic_thinking_payload": {"type": "boolean"},
                 "supports_legacy_thinking": {"type": "boolean"},
                 "thinking_always_on": {"type": "boolean"},
+                "thinking_on_by_default": {"type": "boolean"},
                 "supports_mid_conversation_system": {"type": "boolean"},
                 "supports_sampling_params": {"type": "boolean"},
                 "supports_search_tools_with_functions": {"type": "boolean"},
@@ -2521,6 +2524,29 @@ def test_reasoning_content_preserved_in_text_completion_wrapper():
     assert choice["reasoning_content"] == "Here's my chain of thought..."
 
 
+def test_text_completion_stream_carries_a_reasoning_details_piece_on_its_frame() -> None:
+    signature_piece: Final = {"type": "reasoning.text", "signature": "sig", "index": 0}
+    chunks: Final = tuple(
+        ModelResponseStream(
+            id="chatcmpl-1",
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=delta)],
+        )
+        for delta in (Delta(content="391"), Delta(reasoning_details=[signature_piece]))
+    )
+
+    frames: Final = tuple(
+        TextCompletionStreamWrapper(completion_stream=iter(chunks), model="test-model", stream_options=None)
+    )
+
+    assert [(frame.choices[0].text, "reasoning_details" in frame.choices[0]) for frame in frames] == [
+        ("391", False),
+        (None, True),
+    ]
+    assert frames[1].choices[0]["reasoning_details"] == [signature_piece]
+
+
 def test_anthropic_claude_4_invoke_chat_provider_config():
     """Test that the Anthropic Claude 4 Invoke chat provider config is correct."""
     from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude3_transformation import (
@@ -3424,6 +3450,72 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
     providers, but not for other providers like Bedrock. This caused OpenAI-specific
     params like prompt_cache_key to be passed to Bedrock, resulting in errors.
     """
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "thinking", "kept_thinking_edit"),
+        [
+            pytest.param(
+                "claude-sonnet-4-5",
+                {"type": "enabled", "budget_tokens": 1024},
+                False,
+                id="dropped-thinking-takes-the-edit",
+            ),
+            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-anyway-keeps-the-edit"),
+            pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
+        ],
+    )
+    def test_deployment_dropped_thinking_drops_the_clear_thinking_edit(
+        self, model: str, thinking: dict[str, object] | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="anthropic",
+            thinking=thinking,
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=2048,
+            additional_drop_params=["thinking"],
+        )
+
+        assert "thinking" not in result
+        assert result["context_management"] == {
+            "edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]
+        }
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("effort", "sent_thinking_type", "kept_thinking_edit"),
+        [
+            pytest.param({"reasoning_effort": "high"}, "enabled", True, id="reasoning-effort-turns-thinking-on"),
+            pytest.param({"reasoning_effort": "none"}, None, False, id="reasoning-effort-none-leaves-thinking-off"),
+            pytest.param({"output_config": {"effort": "high"}}, None, False, id="output-config-effort-adds-no-thinking"),
+        ],
+    )
+    def test_deployment_dropped_thinking_keeps_the_edit_only_when_reasoning_effort_turns_thinking_on(
+        self, effort: dict[str, object], sent_thinking_type: str | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model="claude-sonnet-4-5",
+            custom_llm_provider="anthropic",
+            thinking={"type": "enabled", "budget_tokens": 1024},
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=8192,
+            additional_drop_params=["thinking"],
+            **effort,
+        )
+
+        assert ((result.get("thinking") or {}).get("type"), result["context_management"]) == (
+            sent_thinking_type,
+            {"edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]},
+        )
 
     def test_additional_drop_params_filters_for_bedrock(self):
         """
@@ -7317,7 +7409,9 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 
 def test_get_model_info_gemini(monkeypatch):
     """
-    Tests if ALL gemini models have 'tpm' and 'rpm' in the model info
+    Tests if ALL gemini models have 'tpm' and 'rpm' in the model info.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -7336,7 +7430,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "3.8-flash-lite-tts" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(monkeypatch: pytest.MonkeyPatch) -> None:

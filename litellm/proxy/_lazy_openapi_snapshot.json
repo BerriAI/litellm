@@ -9979,12 +9979,39 @@
           "title": "OpenAIChoiceProbability",
           "type": "object"
         },
+        "OpenAIDecisionCacheWriteTokensDetails": {
+          "additionalProperties": true,
+          "properties": {
+            "ttl_12h_tokens": {
+              "default": 0,
+              "title": "Ttl 12H Tokens",
+              "type": "integer"
+            },
+            "ttl_30m_tokens": {
+              "default": 0,
+              "title": "Ttl 30M Tokens",
+              "type": "integer"
+            }
+          },
+          "title": "OpenAIDecisionCacheWriteTokensDetails",
+          "type": "object"
+        },
         "OpenAIDecisionInputTokensDetails": {
           "properties": {
             "cache_write_tokens": {
               "default": 0,
               "title": "Cache Write Tokens",
               "type": "integer"
+            },
+            "cache_write_tokens_details": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OpenAIDecisionCacheWriteTokensDetails"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "cached_tokens": {
               "default": 0,
@@ -10399,6 +10426,39 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "prompt_cache_breakpoint": {
+                                              "anyOf": [
+                                                {
+                                                  "additionalProperties": true,
+                                                  "properties": {
+                                                    "mode": {
+                                                      "const": "explicit",
+                                                      "title": "Mode",
+                                                      "type": "string"
+                                                    },
+                                                    "ttl": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "string"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ],
+                                                      "title": "Ttl"
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "mode"
+                                                  ],
+                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                  "type": "object"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            },
                                             "text": {
                                               "title": "Text",
                                               "type": "string"
@@ -10433,6 +10493,39 @@
                                             "image_url": {
                                               "title": "Image Url",
                                               "type": "string"
+                                            },
+                                            "prompt_cache_breakpoint": {
+                                              "anyOf": [
+                                                {
+                                                  "additionalProperties": true,
+                                                  "properties": {
+                                                    "mode": {
+                                                      "const": "explicit",
+                                                      "title": "Mode",
+                                                      "type": "string"
+                                                    },
+                                                    "ttl": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "string"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ],
+                                                      "title": "Ttl"
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "mode"
+                                                  ],
+                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                  "type": "object"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
                                             },
                                             "type": {
                                               "const": "input_image",
@@ -10487,8 +10580,12 @@
                                 "title": "Content"
                               },
                               "role": {
-                                "const": "user",
                                 "default": "user",
+                                "enum": [
+                                  "user",
+                                  "developer",
+                                  "system"
+                                ],
                                 "title": "Role",
                                 "type": "string"
                               },
@@ -10508,13 +10605,61 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user messages whose content mixes input_text, input_image and input_json parts",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input_text, input_image and input_json parts.",
                       "title": "Input"
                     },
                     "model": {
                       "description": "A decision model from the proxy model_list",
                       "title": "Model",
                       "type": "string"
+                    },
+                    "prompt_cache_key": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Partitions prompt-cache reuse. Sent to OpenAI and dropped for other providers",
+                      "title": "Prompt Cache Key"
+                    },
+                    "prompt_cache_options": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": true,
+                          "properties": {
+                            "mode": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Mode"
+                            },
+                            "ttl": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Ttl"
+                            }
+                          },
+                          "title": "OpenAIDecisionPromptCacheOptions",
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "questions": {
                       "description": "Predicate, choice and score questions. Answers come back in the same order",
@@ -11441,6 +11586,39 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "prompt_cache_breakpoint": {
+                                              "anyOf": [
+                                                {
+                                                  "additionalProperties": true,
+                                                  "properties": {
+                                                    "mode": {
+                                                      "const": "explicit",
+                                                      "title": "Mode",
+                                                      "type": "string"
+                                                    },
+                                                    "ttl": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "string"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ],
+                                                      "title": "Ttl"
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "mode"
+                                                  ],
+                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                  "type": "object"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            },
                                             "text": {
                                               "title": "Text",
                                               "type": "string"
@@ -11475,6 +11653,39 @@
                                             "image_url": {
                                               "title": "Image Url",
                                               "type": "string"
+                                            },
+                                            "prompt_cache_breakpoint": {
+                                              "anyOf": [
+                                                {
+                                                  "additionalProperties": true,
+                                                  "properties": {
+                                                    "mode": {
+                                                      "const": "explicit",
+                                                      "title": "Mode",
+                                                      "type": "string"
+                                                    },
+                                                    "ttl": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "string"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ],
+                                                      "title": "Ttl"
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "mode"
+                                                  ],
+                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                  "type": "object"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
                                             },
                                             "type": {
                                               "const": "input_image",
@@ -11529,8 +11740,12 @@
                                 "title": "Content"
                               },
                               "role": {
-                                "const": "user",
                                 "default": "user",
+                                "enum": [
+                                  "user",
+                                  "developer",
+                                  "system"
+                                ],
                                 "title": "Role",
                                 "type": "string"
                               },
@@ -11550,13 +11765,61 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user messages whose content mixes input_text, input_image and input_json parts",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input_text, input_image and input_json parts.",
                       "title": "Input"
                     },
                     "model": {
                       "description": "A decision model from the proxy model_list",
                       "title": "Model",
                       "type": "string"
+                    },
+                    "prompt_cache_key": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Partitions prompt-cache reuse. Sent to OpenAI and dropped for other providers",
+                      "title": "Prompt Cache Key"
+                    },
+                    "prompt_cache_options": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": true,
+                          "properties": {
+                            "mode": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Mode"
+                            },
+                            "ttl": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "title": "Ttl"
+                            }
+                          },
+                          "title": "OpenAIDecisionPromptCacheOptions",
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "questions": {
                       "description": "Predicate, choice and score questions. Answers come back in the same order",
