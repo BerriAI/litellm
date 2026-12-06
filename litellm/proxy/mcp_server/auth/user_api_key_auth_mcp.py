@@ -1076,6 +1076,235 @@ class MCPRequestHandler:
                 return False
         return True
 
+    _SCOPE_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+    _JWT_CLAIMS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+    @staticmethod
+    def _lookup_jwt_claim(claims: Mapping[str, object], field: str) -> object:
+        if field in claims:
+            return claims[field]
+        if "." not in field:
+            return None
+        parts: Final = field.split(".", 1)
+        nested: Final = claims.get(parts[0])
+        if not isinstance(nested, Mapping):
+            return None
+        return MCPRequestHandler._lookup_jwt_claim(
+            MCPRequestHandler._JWT_CLAIMS_ADAPTER.validate_python(nested), parts[1]
+        )
+
+    @staticmethod
+    def _extract_jwt_scopes(claims: Mapping[str, object], scopes_jwt_field: str) -> frozenset[str]:
+        field: Final = (scopes_jwt_field or "scp").strip() or "scp"
+        raw: Final = MCPRequestHandler._lookup_jwt_claim(claims, field)
+        if isinstance(raw, str):
+            return frozenset(part for part in raw.split() if part)
+        if isinstance(raw, (list, tuple)):
+            items: Final = MCPRequestHandler._SCOPE_SEQUENCE_ADAPTER.validate_python(raw)
+            return frozenset(item.strip() for item in items if isinstance(item, str) and item.strip())
+        return frozenset()
+
+    @dataclass(frozen=True, slots=True)
+    class _TruePassthroughJwtDenial:
+        status_code: int
+        detail: str | Mapping[str, str]
+        challenge_error: str | None = None
+        challenge_scope: str | None = None
+
+    @staticmethod
+    def _check_required_scopes(
+        server: MCPServer, claims: Mapping[str, object]
+    ) -> "MCPRequestHandler._TruePassthroughJwtDenial | None":
+        required: Final = tuple(scope.strip() for scope in (server.required_scopes or ()) if scope.strip())
+        if not required:
+            return None
+        present: Final = MCPRequestHandler._extract_jwt_scopes(claims, server.scopes_jwt_field)
+        missing: Final = tuple(scope for scope in required if scope not in present)
+        if not missing:
+            return None
+        server_label: Final = server.alias or server.server_name or server.server_id
+        return MCPRequestHandler._TruePassthroughJwtDenial(
+            status_code=403,
+            detail={
+                "error": "insufficient_scope",
+                "error_description": (
+                    f"Token is missing required scope(s) for MCP server '{server_label}': {', '.join(missing)}"
+                ),
+            },
+            challenge_error="insufficient_scope",
+            challenge_scope=" ".join(required),
+        )
+
+    @staticmethod
+    def _resolve_server_accepted_audiences(
+        targets: Sequence[MCPServer],
+    ) -> list[str] | None:  # mutable-ok: passed to Rust verify_jwt audience parameter
+        audiences: Final = list(
+            dict.fromkeys(  # comprehension-ok: deduplicate target audiences in insertion order
+                cleaned
+                for server in targets
+                for raw_aud in (server.accepted_audiences or ())
+                if (cleaned := raw_aud.strip())
+            )
+        )
+        return audiences or None
+
+    @staticmethod
+    def _extract_verified_jwt_audiences(claims: Mapping[str, object]) -> frozenset[str]:
+        raw_aud: Final[object] = claims.get("aud")
+        if isinstance(raw_aud, str):
+            stripped: Final = raw_aud.strip()
+            return frozenset({stripped}) if stripped else frozenset()
+        if isinstance(raw_aud, Sequence) and not isinstance(raw_aud, (str, bytes)):
+            items: Final = MCPRequestHandler._SCOPE_SEQUENCE_ADAPTER.validate_python(raw_aud)
+            return frozenset(item.strip() for item in items if isinstance(item, str) and item.strip())
+        return frozenset()
+
+    @staticmethod
+    def _check_target_audiences(
+        targets: Sequence[MCPServer],
+        claims: Mapping[str, object],
+    ) -> "MCPRequestHandler._TruePassthroughJwtDenial | None":
+        token_audiences: Final = MCPRequestHandler._extract_verified_jwt_audiences(claims)
+        mismatched: Final = next(
+            (
+                server
+                for server in targets
+                if (allowed := tuple(aud.strip() for aud in (server.accepted_audiences or ()) if aud.strip()))
+                and not any(aud in token_audiences for aud in allowed)
+            ),
+            None,
+        )
+        if mismatched is None:
+            return None
+        server_label: Final = mismatched.alias or mismatched.server_name or mismatched.server_id
+        return MCPRequestHandler._TruePassthroughJwtDenial(
+            status_code=401,
+            detail={
+                "error": "invalid_token",
+                "error_description": f"Token audience is not accepted for MCP server '{server_label}'.",
+            },
+            challenge_error="invalid_token",
+        )
+
+    @staticmethod
+    def _true_passthrough_requires_jwt_validation(server: MCPServer) -> bool:
+        return any(aud.strip() for aud in (server.accepted_audiences or ())) or any(
+            scope.strip() for scope in (server.required_scopes or ())
+        )
+
+    @staticmethod
+    def _true_passthrough_challenge_headers(
+        server: MCPServer,
+        *,
+        request: Request | None,
+        challenge_error: str | None = None,
+        challenge_scope: str | None = None,
+    ) -> Mapping[str, str] | None:
+        if request is None:
+            return None
+        candidates: Final = tuple(name for name in (server.alias, server.server_name, server.name) if name)
+        if not candidates:
+            return None
+        req_path: Final = get_route_relative_request_path(request.scope)
+        server_name: Final = next(
+            (
+                name
+                for name in candidates
+                if req_path == f"/mcp/{name}" or req_path.startswith((f"/{name}/mcp", f"/mcp/{name}/"))
+            ),
+            candidates[0],
+        )
+        resource_metadata_url: Final = get_passthrough_resource_metadata_url(request.scope, server_name)
+        parts: Final = (
+            *((f'error="{challenge_error}"',) if challenge_error else ()),
+            *((f'scope="{challenge_scope}"',) if challenge_scope else ()),
+            f'resource_metadata="{resource_metadata_url}"',
+        )
+        return {"WWW-Authenticate": f"Bearer {', '.join(parts)}"}
+
+    @staticmethod
+    async def check_single_true_passthrough_server(
+        server: MCPServer,
+        *,
+        raw_credential: str | None,
+    ) -> "MCPRequestHandler._TruePassthroughJwtDenial | None":
+        if not MCPRequestHandler._true_passthrough_requires_jwt_validation(server):
+            return None
+
+        from litellm.proxy.auth import (
+            core as auth_core,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+        from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+
+        token: Final = _normalize_caller_admission_credential(raw_credential or "")
+        if not token or not proxy_jwt.is_jwt(token):
+            return MCPRequestHandler._TruePassthroughJwtDenial(
+                status_code=401,
+                detail={
+                    "error": "invalid_token",
+                    "error_description": "true_passthrough JWT validation requires a verifiable JWT bearer token.",
+                },
+                challenge_error="invalid_token" if token else None,
+            )
+
+        auth_settings: Final = auth_core.proxy_settings()
+        server_audiences: Final = MCPRequestHandler._resolve_server_accepted_audiences((server,))
+        try:
+            claims: Final = await proxy_jwt.verify(auth_settings, token, audience=server_audiences)
+        except HTTPException as e:
+            if e.status_code >= 500:
+                raise
+            return MCPRequestHandler._TruePassthroughJwtDenial(
+                status_code=e.status_code,
+                detail=e.detail if isinstance(e.detail, str) else str(e.detail),
+                challenge_error="invalid_token",
+            )
+        except ProxyException as e:
+            status_code: Final = int(e.code) if str(e.code).isdigit() else 401
+            if status_code >= 500:
+                raise
+            return MCPRequestHandler._TruePassthroughJwtDenial(
+                status_code=status_code,
+                detail=e.message or f"Authentication Error, {e}",
+                challenge_error="invalid_token",
+            )
+        except Exception as e:  # noqa: BLE001  # RustDenial.Plain raises bare Exception; fail closed 401
+            MCPRequestHandler._raise_503_if_db_unavailable(e)
+            return MCPRequestHandler._TruePassthroughJwtDenial(
+                status_code=401,
+                detail=f"Authentication Error, {e}",
+                challenge_error="invalid_token",
+            )
+
+        audience_denial: Final = MCPRequestHandler._check_target_audiences((server,), claims)
+        if audience_denial is not None:
+            return audience_denial
+        return MCPRequestHandler._check_required_scopes(server, claims)
+
+    @staticmethod
+    async def validate_single_true_passthrough_server(
+        server: MCPServer,
+        *,
+        raw_credential: str | None,
+        request: Request | None = None,
+    ) -> None:
+        denial: Final = await MCPRequestHandler.check_single_true_passthrough_server(
+            server,
+            raw_credential=raw_credential,
+        )
+        if denial is not None:
+            raise HTTPException(
+                status_code=denial.status_code,
+                detail=denial.detail,
+                headers=MCPRequestHandler._true_passthrough_challenge_headers(
+                    server,
+                    request=request,
+                    challenge_error=denial.challenge_error,
+                    challenge_scope=denial.challenge_scope,
+                ),
+            )
+
     @staticmethod
     def _legacy_delegate_targets(
         path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
