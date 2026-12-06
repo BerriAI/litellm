@@ -320,6 +320,13 @@ def test_flat_rate_registered_after_catalog_variant_starts_takes_precedence(
             id="nonnumeric-input",
         ),
         pytest.param(
+            {"input_cost_per_token": 10**309, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (9.0, 4.0),
+            id="overflowing-input",
+        ),
+        pytest.param(
             {"input_cost_per_token": "0", "output_cost_per_token": 4.0},
             {"input_cost_per_token": 7.0},
             (9.0, 10.0),
