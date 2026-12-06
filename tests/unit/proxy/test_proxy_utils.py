@@ -4097,7 +4097,7 @@ async def _eventually(condition: Callable[[], bool]) -> None:
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     class RefusingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
             self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
@@ -4169,7 +4169,7 @@ async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_
 @pytest.mark.asyncio
 async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     class BlockingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
             self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
@@ -4272,7 +4272,7 @@ async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once
 @pytest.mark.asyncio
 async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     from litellm.proxy import proxy_server
 
     success_log_masking: Final = asyncio.Event()
@@ -4335,7 +4335,7 @@ async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_suc
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_its_failure_once_when_the_client_disconnects_before_the_refusal_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     import threading
 
     from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
@@ -4357,8 +4357,12 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
 
     class FailureHookRecorder(CustomLogger):
         async def async_post_call_failure_hook(
-            self, request_data, original_exception, user_api_key_dict, traceback_str=None
-        ):
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
             reservation_settled_before_the_failure_report.append(
                 user_api_key_dict.budget_reservation.get("finalized") is True
             )
