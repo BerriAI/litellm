@@ -125,6 +125,7 @@ struct Tally {
     real_spend: Decimal,
     shadow_spend: Decimal,
     cache_hit_turns: u64,
+    unpriced_turns: u64,
 }
 
 impl Tally {
@@ -138,6 +139,7 @@ impl Tally {
         self.real_spend += cell.real_spend;
         self.shadow_spend += cell.shadow_spend;
         self.cache_hit_turns += cell.cache_hit_turns;
+        self.unpriced_turns += cell.unpriced_turns;
     }
 
     fn slice(&self, group: String) -> Value {
@@ -156,6 +158,7 @@ impl Tally {
             "real_spend": self.real_spend.to_string(),
             "shadow_spend": self.shadow_spend.to_string(),
             "cache_hit_turns": self.cache_hit_turns,
+            "unpriced_turns": self.unpriced_turns,
         })
     }
 }
@@ -215,6 +218,7 @@ fn job_summaries(legs: &[LegRow], cells: &[AttemptCell]) -> Option<Value> {
         "by_model": slices(cells, model),
         "by_router": slices(cells, router),
         "judged": overall.turns,
+        "unpriced_turns": overall.unpriced_turns,
         "errors": legs.iter().map(|leg| leg.outcomes.error).sum::<u64>(),
         "judge_cost": legs
             .iter()

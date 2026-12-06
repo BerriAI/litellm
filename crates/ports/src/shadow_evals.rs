@@ -146,6 +146,9 @@ pub struct AttemptCell {
     /// What the shadow arm cost on the same turns, the judge left out.
     pub shadow_spend: Decimal,
     pub cache_hit_turns: u64,
+    /// Judged turns whose real-arm classifier cost was not recorded: the real spend counts it as
+    /// nothing, so a reader can see how many turns that applies to.
+    pub unpriced_turns: u64,
 }
 
 /// Which jobs a read may return: every one, or only those owned by these organizations (a job of

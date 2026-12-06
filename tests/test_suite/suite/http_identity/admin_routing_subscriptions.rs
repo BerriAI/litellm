@@ -2139,6 +2139,10 @@ async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not()
     assert_eq!(status, StatusCode::OK, "{read}");
     let summaries = &read["summaries"];
     assert_eq!(summaries["judged"], 3, "the error attempt is not judged");
+    assert_eq!(
+        summaries["unpriced_turns"], 2,
+        "the unpriced error attempt is not judged"
+    );
     assert_eq!(summaries["errors"], 1);
     assert_eq!(summaries["judge_cost"], "0.04");
     assert_eq!(summaries["overall_shadow_win_rate_pct"], 33.3);
@@ -2148,6 +2152,10 @@ async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not()
     assert_eq!(tiers.len(), 2, "{summaries}");
     assert_eq!(tiers[0]["group"], "SIMPLE");
     assert_eq!(tiers[0]["turns"], 2);
+    assert_eq!(
+        tiers[0]["unpriced_turns"], 1,
+        "the turn without a classifier cost"
+    );
     assert_eq!(tiers[0]["shadow_win_rate_pct"], 50.0);
     assert_eq!(
         tiers[0]["avg_judge_confidence"], 0.8,
@@ -2156,6 +2164,7 @@ async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not()
     assert_eq!(tiers[0]["real_spend"], "0.32", "classifier cost added once");
     assert_eq!(tiers[1]["group"], "UNCLASSIFIED");
     assert_eq!(tiers[1]["cache_hit_turns"], 1);
+    assert_eq!(tiers[1]["unpriced_turns"], 1);
     assert_eq!(
         tiers[1]["real_spend"], "0",
         "a cache-served turn costs nothing here"
@@ -2165,6 +2174,7 @@ async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not()
     assert_eq!(summaries["by_router"][0]["group"], router.to_string());
     assert_eq!(read["legs"][0]["verdicts"]["group"], team.to_string());
     assert_eq!(read["legs"][0]["verdicts"]["turns"], 3);
+    assert_eq!(read["legs"][0]["verdicts"]["unpriced_turns"], 2);
 
     let (_, list, _) = get(&rig, &admin, SHADOW).await;
     assert!(list["items"][0]["summaries"].is_null(), "{list}");

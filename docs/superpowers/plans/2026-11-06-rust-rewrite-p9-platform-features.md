@@ -1318,7 +1318,8 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.24.7 shadow eval 汇总：分组 | `by_tier`（未分类为 `UNCLASSIFIED`）、`by_model`（真实臂模型）、`by_router`（路由器组 id）、每个 leg 的 `verdicts`；按判定数降序 | 46（lane shadow-eval-summaries，`shadow_evals::job_json`） |
 | §8.24.7 shadow eval 汇总：口径 | 胜率与平局率为判定数的百分比（1 位小数）；置信度只平均已记录值（3 位小数）；缓存命中的轮次不计入两侧花费；真实臂花费加上已上报的分类器成本；作业合计含 errors、judge_cost、各 leg funnel 之和 | 46（lane shadow-eval-summaries） |
 | §8.24.7 shadow eval 汇总：呈现与可见范围 | 只在读取单个作业时返回 `summaries`，列表与尚无判定时为 `null`；在可见范围检查（`readable`）之后计算，看不到的作业仍是 404；utoipa 登记 `ShadowEvalSummariesView`、`ShadowEvalSliceView`，无新路由、无新授权规则 | 46（lane shadow-eval-summaries；openapi json 与生成客户端待编译槽重生成） |
-| §8.24.7 shadow eval 汇总：DESIGN-GAP | 分类器成本未上报（`real_classifier_cost` 为空）时汇总按未计入处理，属于展示口径，不是计费；最近一次错误文本（旧 `last_error`）与目标显示名（旧 `target_alias`、`key_name`）未纳入 | 46（报告中提请用户确认） |
+| §8.24.7 shadow eval 汇总：未计价轮次（用户裁定 2026-12-06 ruling 84） | 真实臂分类器成本为空仍按 0 计入花费；每片、作业汇总与每个 leg 的 `verdicts` 加 `unpriced_turns`（判定轮次中 `real_classifier_cost IS NULL` 的数量），utoipa `ShadowEvalSliceView.unpriced_turns`、`ShadowEvalSummariesView.unpriced_turns` | 46（lane shadow-eval-summaries，ruling 84 commit） |
+| §8.24.7 shadow eval 读取：`last_error`、目标显示名 | 旧实现有，本节读取契约未规定 | 不在计划内：设计未覆盖，报告中列出，等设计方补写 |
 | §8.24.8 | provider 预算路由、tag 路由、请求优先级、子调用计费 | 5、5b、47、47b、48（准入维度在 P2 与 P6 Task 30） |
 | §8.5 | 语义缓存与对象存储后端、逐次授权、保留期规则 | 36、37 |
 | §8.11.6、§8.11.7 | 策略与 prompt、agent 与平台功能资源 | 7、11、13、17 至 19、28、32 |

@@ -1622,13 +1622,13 @@ fn summary_leg(id: u64, team: u64, funnel: LegFunnel, outcomes: LegOutcomes) -> 
 }
 
 /// A cell of `leg`: `(real, shadow, tie)` verdicts, `confidences` recorded with sum
-/// `confidence_sum`, and the spends in cents.
+/// `confidence_sum`, the spends in cents, the cache-served and the unpriced turns.
 fn cell(
     leg: u64,
     (tier, model, router): (Option<&str>, &str, u64),
     (real, shadow, tie): (u64, u64, u64),
     (confidence_sum, confidences): (f64, u64),
-    (real_spend, shadow_spend, cache_hit_turns): (i64, i64, u64),
+    (real_spend, shadow_spend, cache_hit_turns, unpriced_turns): (i64, i64, u64, u64),
 ) -> AttemptCell {
     AttemptCell {
         leg: ShadowEvalJobId::new(u(leg)),
@@ -1644,6 +1644,7 @@ fn cell(
         real_spend: cents(real_spend),
         shadow_spend: cents(shadow_spend),
         cache_hit_turns,
+        unpriced_turns,
     }
 }
 
@@ -1698,16 +1699,16 @@ fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg
             (Some("SIMPLE"), "gpt-a", 50),
             (1, 2, 1),
             (3.0, 4),
-            (40, 16, 0),
+            (40, 16, 0, 3),
         ),
         cell(
             10,
             (Some("COMPLEX"), "gpt-b", 51),
             (2, 0, 0),
             (1.0, 1),
-            (30, 50, 1),
+            (30, 50, 1, 0),
         ),
-        cell(11, (None, "gpt-a", 50), (0, 1, 0), (0.9, 1), (5, 1, 0)),
+        cell(11, (None, "gpt-a", 50), (0, 1, 0), (0.9, 1), (5, 1, 0, 1)),
     ];
 
     let job = litellm_app::router::smart::shadow_evals::job_json(&legs, Some(&cells[..])).unwrap();
@@ -1738,6 +1739,15 @@ fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg
         "only the recorded confidence counts"
     );
     assert_eq!(complex["cache_hit_turns"], 1);
+    assert_eq!(complex["unpriced_turns"], 0);
+    assert_eq!(
+        group_of(&summaries["by_tier"], "SIMPLE")["unpriced_turns"],
+        3
+    );
+    assert_eq!(
+        group_of(&summaries["by_tier"], "UNCLASSIFIED")["unpriced_turns"],
+        1
+    );
     assert_eq!(
         group_of(&summaries["by_tier"], "UNCLASSIFIED")["shadow_win_rate_pct"],
         100.0
@@ -1749,17 +1759,23 @@ fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg
     assert_eq!(gpt_a["shadow_win_rate_pct"], 60.0);
     assert_eq!(gpt_a["avg_judge_confidence"], 0.78);
     assert_eq!(gpt_a["real_spend"], "0.45");
+    assert_eq!(
+        gpt_a["unpriced_turns"], 4,
+        "both legs' unpriced turns on the model"
+    );
     assert_eq!(group_of(&summaries["by_model"], "gpt-b")["turns"], 2);
 
     let router_a = group_of(&summaries["by_router"], &u(50).to_string());
     assert_eq!(router_a["turns"], 5);
     assert_eq!(router_a["shadow_spend"], "0.17");
+    assert_eq!(router_a["unpriced_turns"], 4);
     assert_eq!(
         group_of(&summaries["by_router"], &u(51).to_string())["turns"],
         2
     );
 
     assert_eq!(summaries["judged"], 7);
+    assert_eq!(summaries["unpriced_turns"], 4);
     assert_eq!(
         summaries["errors"], 3,
         "error attempts are counted, not judged"
@@ -1777,7 +1793,9 @@ fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg
     let first = &job["legs"][0]["verdicts"];
     assert_eq!(first["group"], TeamId::new(u(20)).to_string());
     assert_eq!(first["turns"], 6, "only the leg's own cells");
+    assert_eq!(first["unpriced_turns"], 3);
     assert_eq!(job["legs"][1]["verdicts"]["turns"], 1);
+    assert_eq!(job["legs"][1]["verdicts"]["unpriced_turns"], 1);
 }
 
 /// A list shows no summaries and no verdicts; a read before anything was judged shows `null`
@@ -1795,7 +1813,7 @@ fn a_list_and_a_job_with_nothing_judged_show_no_summaries() {
         (Some("SIMPLE"), "gpt-a", 50),
         (1, 0, 0),
         (0.5, 1),
-        (1, 1, 0),
+        (1, 1, 0, 0),
     )];
     let job_json = litellm_app::router::smart::shadow_evals::job_json;
 

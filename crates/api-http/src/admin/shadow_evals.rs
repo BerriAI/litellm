@@ -100,6 +100,9 @@ pub struct ShadowEvalSliceView {
     pub shadow_spend: String,
     /// Judged turns the response cache served; left out of both spends.
     pub cache_hit_turns: u64,
+    /// Judged turns whose real-arm classifier cost was not recorded; `real_spend` counts that cost
+    /// as nothing on them.
+    pub unpriced_turns: u64,
 }
 
 /// A job's verdicts, computed at read time from its judged attempts.
@@ -111,6 +114,8 @@ pub struct ShadowEvalSummariesView {
     /// By router arm; every arm of a job is judged on the same sampled turns.
     pub by_router: Vec<ShadowEvalSliceView>,
     pub judged: u64,
+    /// Judged turns whose real-arm classifier cost was not recorded.
+    pub unpriced_turns: u64,
     pub errors: u64,
     #[schema(value_type = String)]
     pub judge_cost: String,

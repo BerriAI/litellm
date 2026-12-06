@@ -326,7 +326,8 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
                         FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS "real_spend!",
                       COALESCE(sum(a.shadow_cost + COALESCE(a.shadow_classifier_cost, 0))
                         FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS "shadow_spend!",
-                      count(*) FILTER (WHERE a.real_cache_hit) AS "cache_hit_turns!"
+                      count(*) FILTER (WHERE a.real_cache_hit) AS "cache_hit_turns!",
+                      count(*) FILTER (WHERE a.real_classifier_cost IS NULL) AS "unpriced_turns!"
                FROM shadow_eval_attempts a
                JOIN shadow_eval_jobs j ON j.id = a.job_id
                WHERE j.group_id = $1 AND a.outcome <> 'error'
@@ -355,6 +356,7 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
                     real_spend: row.real_spend,
                     shadow_spend: row.shadow_spend,
                     cache_hit_turns: count(row.cache_hit_turns, "cache_hit_turns")?,
+                    unpriced_turns: count(row.unpriced_turns, "unpriced_turns")?,
                 })
             })
             .collect()

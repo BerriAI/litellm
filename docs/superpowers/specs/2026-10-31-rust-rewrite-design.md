@@ -6961,7 +6961,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（已决定�
 **实现回写（2026-12-06，shadow-eval-summaries，P9 Task 46 读取汇总）**
 - `GET /admin/v1/shadow-evals/{id}` 在可见范围检查通过后返回 `summaries`：`by_tier`（tier 为空记 `UNCLASSIFIED`）、`by_model`（真实臂模型，空记 `unknown`）、`by_router`（路由器组 id）以及每个 leg 的 `verdicts`（group 为目标 id），每片含判定数、真实臂胜率、影子臂胜率、平局率（判定数的百分比，1 位小数）、平均 judge 置信度（只计已记录的置信度，3 位小数）、真实臂花费、影子臂花费、缓存命中轮次，按判定数降序；作业合计含判定数、error 数、judge 花费、总体影子胜率与平局率、两侧花费之和、各 leg funnel 之和（对等旧 `ShadowEvalResult`）。error attempt 不计入任何判定片。列表与尚无判定的作业 `summaries` 为 `null`。数据来自 PG 一次分组读取（leg、tier、真实臂模型、路由器臂）。
 - 花费口径对等旧实现：只计 `real_cost` 存在且未命中响应缓存的轮次；真实臂 = `real_cost` + 分类器成本，影子臂 = `shadow_cost`（影子臂分类器成本已含在该臂子调用内，`shadow_classifier_cost` 恒为空）。
-- **[DESIGN-GAP，待用户确认]** `real_classifier_cost` 为空（分类器未上报成本，或该轮没有分类器）时，汇总的真实臂花费按未计入处理。该值只用于展示比较，不是计费；行内无法区分"没有分类器"与"未上报"。旧实现的目标显示名（`target_alias`、`key_name`）与最近一次错误文本（`last_error`）未纳入读取。
+- **[用户裁定 2026-12-06：ruling 84]** `real_classifier_cost` 为空（分类器未上报成本，或该轮没有分类器）时，汇总的真实臂花费仍按 0 计入（COALESCE 0，只用于展示比较，不是计费）；每个片（`by_tier`、`by_model`、`by_router`）、作业汇总与每个 leg 的 `verdicts` 都加 `unpriced_turns`：判定轮次中 `real_classifier_cost IS NULL` 的数量（error attempt 不计）。
+- 旧实现读取中的目标显示名（`target_alias`、`key_name`、user email）与最近一次错误文本（`last_error`）不在本节读取契约内（本节只规定"汇总在读取时从 attempts 计算"与"校验规则逐条对等"），未实现，已在 lane 报告中列出。
 
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。
