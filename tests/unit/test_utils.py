@@ -13650,11 +13650,18 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
 
 
 @pytest.mark.parametrize(
-    ("requested_model", "keeps_signature"),
-    [("gemini-latest", False), ("proxy-o41", False), ("chain", True), ("gemini-chain", True)],
+    ("requested_model", "team_id", "keeps_signature"),
+    [
+        ("gemini-latest", None, False),
+        ("proxy-o41", None, False),
+        ("chain", None, True),
+        ("gemini-chain", None, True),
+        ("gpt-team", "gemini-squad", False),
+        ("gemini-team", "team-a", True),
+    ],
 )
 def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_alias_called(
-    requested_model: str, keeps_signature: bool
+    requested_model: str, team_id: str | None, keeps_signature: bool
 ) -> None:
     sent_bodies: Final[list[object]] = []
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
@@ -13669,6 +13676,16 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
                 "model_name": "gemini-chain",
                 "litellm_params": {"model": "litellm_proxy/flash", "api_base": "https://gateway.example.com/v1"},
             },
+            {
+                "model_name": "model_name_gemini-squad_1",
+                "litellm_params": {"model": "litellm_proxy/gpt-4.1", "api_base": "https://gateway.example.com/v1"},
+                "model_info": {"team_id": "gemini-squad", "team_public_model_name": "gpt-team"},
+            },
+            {
+                "model_name": "model_name_team-a_2",
+                "litellm_params": {"model": "litellm_proxy/flash", "api_base": "https://gateway.example.com/v1"},
+                "model_info": {"team_id": "team-a", "team_public_model_name": "gemini-team"},
+            },
         ],
         model_group_alias={"gemini-latest": "proxy-o41", "chain": "gemini-chain"},
     )
@@ -13681,6 +13698,7 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
             {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
         ],
         client=_recording_openai_client(sent_bodies),
+        metadata={"user_api_key_team_id": team_id},
     )
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
