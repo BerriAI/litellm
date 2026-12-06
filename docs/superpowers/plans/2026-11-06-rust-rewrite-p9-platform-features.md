@@ -1652,3 +1652,19 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.26 生成产物 | `console/openapi/admin.json` 与客户端 ops 由生成命令重建，不手改 | Task 32 补丁（已在合并中重新生成） |
 
 **双向审查结论**：核对范围为设计 §8.23.26 `search-tools` 行的 ruling 86 段与提交 29eb3fe3445。正向，ruling 86 的路由、可见范围、字段收窄、拒绝角色与写操作归属各有一行；反向，该提交的每处改动都追溯到上表，无超范围项。不匹配项：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 125，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [协调方按推荐裁定 2026-12-06：ruling 125]（来源 reaudit-2026-12-06c 附录 A 的 sandbox 违例行 I8、I9、I11）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.23.6 turn `timeout_s`：网关拒绝 | `timeout_s` 大于 profile `max_turn_seconds` 在 turn 开始前 400，不改会话状态、不调 runner、不结算；等于上限照常运行 | Task 25 补丁：`crates/app/src/sandbox/session.rs`（`begin_turn` 新参数与 `profile_of`）、`crates/app/src/sandbox/turns.rs`；用例 `app::sandbox::turns::harness_turn_timeout_above_max_turn_seconds_is_refused_before_the_runner_is_called` |
+| §8.23.6 turn 上限：runner 拒绝 | runner 对 `max_turns` 大于会话上限、`timeout_secs` 大于会话 `max_turn_seconds` 或任一为 0 返回 400 `turn_limits`，不再 `.min` 收紧；未给的值取会话上限 | Task 23 补丁：`crates/sandbox-runner/src/harness/session.rs`、`crates/domain/src/sandbox/harness_wire.rs`（`TURN_LIMITS_REFUSED`）；用例 `sandbox_runner::harness::harness_turn_timeout_above_max_turn_seconds_is_refused_and_starts_no_turn`、`sandbox_runner::harness::harness_turn_max_turns_above_the_session_cap_is_refused_and_starts_no_turn`，`max_turn_seconds_is_enforced` 改为不带 `timeout_s` |
+| §8.23.6 turn 上限：错误映射 | runner 的 `turn_limits` 拒绝在网关答 400（turn 以 0 秒结算，会话回 idle），其他 runner 拒绝仍为 sandbox 不可用 | Task 25 补丁：`turns.rs::turn_error`；用例 `app::sandbox::turns::harness_turn_max_turns_above_the_session_cap_refused_by_the_runner_is_invalid_and_unbilled` |
+| §8.23.6 profile `max_session_seconds` ≤ `harness.session_ttl`：写入期 | 登记、派生、更新超过时 400 `invalid_profile`（`ProfileInvalid::SessionLongerThanTtl`）；`session_ttl` 与会话服务同取 `p9_wiring::harness_session_ttl` | Task 20 补丁：`crates/domain/src/sandbox/profile.rs`（`within_session_ttl`）、`crates/app/src/sandbox/profiles.rs`（`SandboxProfileService::new` 第三参数、`checked`）、`crates/server/src/p9_wiring.rs`、`crates/server/src/startup.rs`；用例 `domain::sandbox_profile::a_profile_session_longer_than_the_session_ttl_is_refused_and_one_at_the_ttl_is_not`、`app::sandbox::profiles::sandbox_profile_max_session_seconds_above_the_session_ttl_is_refused`、`http_identity::admin_sandbox::a_profile_whose_max_session_seconds_is_above_the_session_ttl_is_refused_with_400` |
+| §8.23.6 profile 超 `session_ttl`：建会话 | 已存 profile 超过时建会话 400 并记 ERROR `harness_profile_above_session_ttl`，不预占、不调 runner；删除 `.min(self.cfg.max_ttl)` | Task 21 补丁：`crates/app/src/sandbox/session.rs`（`DEFAULT_SESSION_TTL`）；用例 `app::sandbox::session::a_stored_profile_above_the_session_ttl_starts_no_session_and_reserves_nothing` |
+
+**双向审查结论**：核对范围为设计 §8.23.6 中 ruling 125 的两段回写（turn 端点下的上限条目、profile 字段下的 `session_ttl` 条目）与 lane caps-refuse 的两个 sandbox 提交。正向，ruling 125 中 sandbox 的三项（`timeout_s`、`max_turns`、`max_session_seconds`）各有写入、拒绝与用例行；反向，两个提交的每处改动都追溯到上表，`harness_wire` 常量与 server 的两处接线是同一裁定的最小外围改动。不匹配项：会话 `max_turns` 只存于 runner，所以网关不能先于 runner 拒绝它（设计回写已写明）；处理为 runner 拒绝并由网关答 400，无需 DDL。

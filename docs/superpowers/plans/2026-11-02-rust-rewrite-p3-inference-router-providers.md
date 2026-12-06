@@ -1288,3 +1288,17 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
 
 **双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 125，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [协调方按推荐裁定 2026-12-06：ruling 125]（来源 reaudit-2026-12-06c 附录 A 的 I10、I12）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §7.5.3 B8 `thinkingConfig.thinkingBudget`：拒绝 | 目标为 messages 时客户端写明的预算 ≥ `max_tokens` 以 400 `thinking_budget_above_limit` 拒绝，`param` 为该字段，任何策略下不下调；小于上限照常 Mapped | Task 13 补丁：`crates/app/src/bridge/b7.rs`（`messages_thinking` 带 `max_tokens`）、`crates/app/src/bridge/lossy.rs`（`BridgeError::ThinkingBudgetNotBelowOutputCap`）、`crates/api-http/src/error.rs`（代码与 `param`）；用例 `app::bridge::b7_b9::b8_to_messages_thinking_budget_not_below_max_tokens_is_refused_with_the_limit_named` |
+| §7.5.3 B1、B6 档位预算 | `reasoning_effort` 按档位表换算的预算是服务端取值，仍保持在 `max_tokens` 以下（`sendable_thinking` 注释写明）；原用例 `b1_thinking_budget_stays_below_max_tokens`、`b6_thinking_budget_stays_below_max_tokens` 不变 | Task 12 补丁：`crates/app/src/bridge/b1.rs` 注释；strict-scan `CLAMP_ALLOWLIST` 一行写明理由 |
+| §7.4.3 规则 4：`clamps` 不得指向上限参数 | 输出上限字段与 `n`、`top_logprobs`、`max_tool_calls`、`best_of`、`logprobs`、`dimensions` 上的钳制在加载期以 `SpecError::ClampOnLimit` 拒绝；采样参数仍可钳制；内置 spec 无此类钳制 | Task 11 补丁：`crates/infra-providers-core/src/params.rs`（`ParamShape::is_limit`、`LIMIT_PARAMS`）、`validate.rs`、`spec.rs`；用例 `infra_providers::spec::a_clamp_on_a_limit_parameter_is_refused_at_spec_load`；`cap_config_that_removes_or_raises_it_is_rejected` 改为期待拒绝，`apply_never_drops_or_raises_the_cap` 改名 `apply_never_drops_lowers_or_raises_the_cap` |
+
+**双向审查结论**：核对范围为设计 §7.5.3 B8 表 `thinkingBudget` 行与 §7.4.3 规则 4 的 ruling 125 回写，以及 lane caps-refuse 的 bridge 与 providers 两个提交。正向，两处回写各有实现与用例行，B1/B6 档位预算保留的理由单列一行；反向，两个提交的每处改动都追溯到上表，`api-http/src/error.rs` 是新错误变体的必需映射。不匹配项：裁定原文写"chat→Messages"，但 chat 请求没有客户端写明的 `thinking.budget_tokens`（未知键由 `rec.unknown` 处理），客户端写明的预算只来自 B8，处理为在 B8→messages 拒绝、档位预算保留并在设计回写中写明。
