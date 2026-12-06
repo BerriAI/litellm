@@ -15,7 +15,7 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List
-from unittest.mock import AsyncMock, MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock
 
 import openai
 import pytest
@@ -37,9 +37,8 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
 )
 from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
-from litellm.proxy.utils import ProxyLogging, _failure_fields_to_lift
+from litellm.proxy.utils import PrismaClient, ProxyLogging, _failure_fields_to_lift
 from litellm.router_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, Usage
@@ -774,6 +773,18 @@ async def _mock_provider_stream(endpoint: str) -> tuple[object, LiteLLMLoggingOb
             return prepare_response_for_header_attachment(text), text.source_stream.logging_obj
 
 
+def _cache_hit_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model=_CUT_MODEL,
+        messages=[{"role": "user", "content": _CUT_PROMPT}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="cache-hit",
+        function_id="cache-hit",
+    )
+
+
 def _arm_success_dispatch(logging_obj: LiteLLMLoggingObj, events: list[str]) -> None:
     async def _dispatch_success(*args: object) -> None:
         events.append("success_dispatched")
@@ -913,7 +924,8 @@ async def test_stream_blocked_mid_stream_bills_a_cache_hit_nothing_and_marks_it_
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, cached: bool
 ) -> None:
     events: Final[list[str]] = []
-    provider_stream, logging_obj = await _mock_provider_stream("chat")
+    provider_stream, provider_logging_obj = await _mock_provider_stream("chat")
+    logging_obj: Final = _cache_hit_logging_obj() if cached else provider_logging_obj
     stream: Final = (
         CustomStreamWrapper(
             completion_stream=_raw_provider_stream(),
@@ -953,7 +965,7 @@ async def test_cache_hit_blocked_at_its_finish_frame_counts_the_streamed_text_an
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: Final[list[str]] = []
-    _, logging_obj = await _mock_provider_stream("chat")
+    logging_obj: Final = _cache_hit_logging_obj()
     replay: Final = CustomStreamWrapper(
         completion_stream=convert_to_streaming_response_async(
             {
@@ -1223,6 +1235,13 @@ async def _stream_cut_by_its_provider(shape: str, logging_obj: LiteLLMLoggingObj
             )
 
 
+def _spend_log_database(monkeypatch: pytest.MonkeyPatch, proxy_logging: ProxyLogging) -> PrismaClient:
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", database)
+    return database
+
+
 async def _failure_spend_rows(
     proxy_logging: ProxyLogging,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1239,8 +1258,12 @@ async def _failure_spend_rows(
         logging_obj: Final = _request_logging_obj()
         stream: Final = await _stream_cut_by_its_provider(shape, logging_obj)
         _arm_success_dispatch(logging_obj, [])
-        spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
-        monkeypatch.setattr(litellm, "callbacks", [*guardrails, ProxyDBLogger(spend_writer=lambda: spend_writer)])
+        database: Final = _spend_log_database(monkeypatch, proxy_logging)
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [*guardrails, ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)],
+        )
         request_data: Final[dict[str, object]] = {
             "model": "a",
             "messages": [{"role": "user", "content": _CUT_PROMPT}],
@@ -1258,10 +1281,7 @@ async def _failure_spend_rows(
             request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
         )
 
-    return raised.type, [
-        (call.kwargs["response_cost"], call.kwargs["kwargs"]["combined_usage_object"].total_tokens)
-        for call in spend_writer.update_database.await_args_list
-    ]
+    return raised.type, [(row["spend"], row["total_tokens"]) for row in database.spend_log_transactions]
 
 
 @pytest.mark.asyncio
@@ -1356,15 +1376,6 @@ class _RecordsSuccessSpend(CustomLogger):
         self.rows.append((logged["response_cost"], logged["prompt_tokens"], logged["completion_tokens"]))
 
 
-def _failure_row(update_database_kwargs: Mapping[str, Any]) -> _SpendRow:
-    usage: Final = update_database_kwargs["kwargs"].get("combined_usage_object")
-    return (
-        update_database_kwargs["response_cost"],
-        getattr(usage, "prompt_tokens", 0),
-        getattr(usage, "completion_tokens", 0),
-    )
-
-
 async def _completions_stream_spend(
     proxy_logging: ProxyLogging,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1376,8 +1387,10 @@ async def _completions_stream_spend(
     failure spend rows it writes."""
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     success: Final = _RecordsSuccessSpend()
-    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
-    monkeypatch.setattr(litellm, "callbacks", [guardrail, ProxyDBLogger(spend_writer=lambda: spend_writer)])
+    database: Final = _spend_log_database(monkeypatch, proxy_logging)
+    monkeypatch.setattr(
+        litellm, "callbacks", [guardrail, ProxyDBLogger(spend_writer=lambda: proxy_logging.db_spend_update_writer)]
+    )
     monkeypatch.setattr(litellm, "_async_success_callback", [success])
     logging_obj: Final = LiteLLMLoggingObj(
         model=deployment,
@@ -1420,7 +1433,9 @@ async def _completions_stream_spend(
             )
     await asyncio.gather(*(asyncio.all_tasks() - tasks_before - {asyncio.current_task()}))
 
-    return success.rows, [_failure_row(call.kwargs) for call in spend_writer.update_database.await_args_list]
+    return success.rows, [
+        (row["spend"], row["prompt_tokens"], row["completion_tokens"]) for row in database.spend_log_transactions
+    ]
 
 
 def _full_reply_tokens(model: str) -> int:

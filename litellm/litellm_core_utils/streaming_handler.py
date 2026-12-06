@@ -2612,7 +2612,7 @@ class CustomStreamWrapper:
             partial_response: Final = litellm.stream_chunk_builder(
                 chunks=(
                     [chunk.model_copy(update={"usage": None}) for chunk in streamed]
-                    if self._replays_a_cached_reply
+                    if self.custom_llm_provider == "cached_response"
                     else streamed
                 ),
                 messages=self.messages if isinstance(self.messages, list) else None,
@@ -2628,11 +2628,15 @@ class CustomStreamWrapper:
             if self.model:
                 partial_response.model = self.model
             backfill_missing_cache_usage_fields(usage)
-            if self._replays_a_cached_reply:
-                self.logging_obj.model_call_details["cache_hit"] = True
+            replays_a_cached_reply: Final = self._replays_a_cached_reply
+            if replays_a_cached_reply:
+                self.logging_obj.label_failure_a_cache_hit_unless_a_provider_was_called()
             self.logging_obj.model_call_details["combined_usage_object"] = usage
             self.logging_obj.model_call_details["response_cost"] = (
-                self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+                self.logging_obj.response_cost_calculator(
+                    result=partial_response, cache_hit=True if replays_a_cached_reply else None
+                )
+                or 0.0
             )
         except Exception as recover_error:
             verbose_logger.debug(

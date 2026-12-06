@@ -2543,11 +2543,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
         if spend.cache_hit:
-            self._label_failure_a_cache_hit_unless_a_provider_was_called()
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
 
-    def _label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
+    def label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
         if "api_call_start_time" not in self.model_call_details:
             self.model_call_details["cache_hit"] = True
 
@@ -2624,7 +2624,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if cache_hit is True:
-            self._label_failure_a_cache_hit_unless_a_provider_was_called()
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(
                 usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
