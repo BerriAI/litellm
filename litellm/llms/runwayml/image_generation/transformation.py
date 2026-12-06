@@ -81,8 +81,14 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         Some providers need `model` in `api_base`
         """
-        base_url: Final = api_base or get_secret_str("RUNWAYML_API_BASE") or self.DEFAULT_BASE_URL
-        return join_api_base(base_url, self.IMAGE_GENERATION_ENDPOINT)
+        return join_api_base(self._base_url(api_base), self.IMAGE_GENERATION_ENDPOINT)
+
+    def _base_url(self, api_base: object) -> str:
+        return (
+            (api_base if isinstance(api_base, str) and api_base else None)
+            or get_secret_str("RUNWAYML_API_BASE")
+            or self.DEFAULT_BASE_URL
+        )
 
     def validate_environment(
         self,
@@ -371,7 +377,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         # Poll until task completes
         raw_response = self._poll_task_sync(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._base_url(litellm_params.get("api_base")),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
@@ -432,7 +438,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         # Poll until task completes (async)
         raw_response = await self._poll_task_async(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._base_url(litellm_params.get("api_base")),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )

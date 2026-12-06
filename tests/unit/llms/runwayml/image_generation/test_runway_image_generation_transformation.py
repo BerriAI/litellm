@@ -3,6 +3,9 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
+
+import litellm
 
 from litellm.llms.runwayml.image_generation.transformation import RunwayMLImageGenerationConfig
 from litellm.types.utils import ImageResponse
@@ -85,3 +88,55 @@ async def test_async_non_object_task_body_raises_the_base_error_class():
             litellm_params={},
             encoding=None,
         )
+
+
+@pytest.mark.respx()
+def test_task_polling_uses_the_configured_api_base(respx_mock: respx.MockRouter) -> None:
+    _ = respx_mock.post("https://runway-gateway.example/v1/text_to_image").mock(
+        return_value=httpx.Response(200, json={"id": "task_1"})
+    )
+    poll: Final = respx_mock.get("https://runway-gateway.example/v1/tasks/task_1").mock(
+        return_value=httpx.Response(
+            200, json={"id": "task_1", "status": "SUCCEEDED", "output": ["https://cdn.example/image.png"]}
+        )
+    )
+
+    response: Final = litellm.image_generation(
+        model="runwayml/gen4_image",
+        prompt="a lighthouse",
+        api_key="test-key",
+        api_base="https://runway-gateway.example",
+    )
+
+    assert poll.called
+    assert response.data is not None and response.data[0].url == "https://cdn.example/image.png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx()
+async def test_async_task_polling_uses_the_configured_api_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    poll: Final = respx_mock.get("https://runway-gateway.example/v1/tasks/task_1").mock(
+        return_value=httpx.Response(
+            200, json={"id": "task_1", "status": "SUCCEEDED", "output": ["https://cdn.example/image.png"]}
+        )
+    )
+    created: Final = httpx.Response(
+        200, json={"id": "task_1"}, request=httpx.Request("POST", "https://runway-gateway.example/v1/text_to_image")
+    )
+
+    image_response: Final = await RunwayMLImageGenerationConfig().async_transform_image_generation_response(
+        model="gen4_image",
+        raw_response=created,
+        model_response=ImageResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={"api_base": "https://runway-gateway.example"},
+        encoding=None,
+    )
+
+    assert poll.called
+    assert image_response.data is not None and image_response.data[0].url == "https://cdn.example/image.png"
