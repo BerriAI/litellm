@@ -637,6 +637,48 @@ async fn unbounded_window_is_refused_under_a_hard_budget() {
     .await;
 }
 
+/// User rulings 2026-12-05 (39, 42) and 2026-12-06: a window whose answered usage cannot be priced
+/// (its input token counts overflow) settles at its reservation through the one reservation path,
+/// never at 0 and never left to lease recovery.
+#[tokio::test]
+async fn a_window_whose_usage_cannot_be_priced_settles_at_its_reservation() {
+    bounded(async {
+        let w = open("rt_unpriceable").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(json!({
+            "total_tokens": u64::MAX, "input_tokens": u64::MAX, "output_tokens": 1,
+            "input_token_details": {"text_tokens": u64::MAX, "audio_tokens": 1},
+            "output_token_details": {"text_tokens": 1, "audio_tokens": 0},
+        })));
+        let rows = w
+            .until(run.request, "window 0 settled", |r| {
+                r.first().is_some_and(|row| row.state == "settled")
+            })
+            .await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert!(reserved > Decimal::ZERO, "the window reserved its bound");
+        assert_eq!(
+            rows[0].amount,
+            Some(reserved),
+            "settled at the reservation, never at 0"
+        );
+        assert_eq!(
+            rows[0]
+                .evidence
+                .as_ref()
+                .map(|evidence| evidence["settled_by"].clone()),
+            Some(json!("unreadable_usage_reserved"))
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn connect_failure_settles_the_armed_window_as_not_invoked() {
     bounded(async {

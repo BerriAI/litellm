@@ -44,7 +44,7 @@ use super::vector_stores::{
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
-use crate::billing::{Pricing, settle_item_for_end};
+use crate::billing::{Pricing, settle_item_at_reservation, settle_item_for_end};
 use crate::error::{AppError, bounded_count};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
@@ -371,6 +371,9 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             explicit_cache: false,
             price_version: price,
         };
+        // A store whose deployment has no price for its search queries is refused by admission
+        // under every scope (`price_missing`, user ruling 2026-12-06): the zero bound is only the
+        // placeholder a hard budget judges for any other reason.
         let (bound, unboundable) = match price_upper_bound(&prices, &adjustments, &usage, &ctx) {
             Ok(bound) => (bound, None),
             Err(reason) => (zero_bound(price), Some(reason)),
@@ -601,18 +604,31 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
                     price_version: price,
                 },
             };
-            let detail = UsageDetail::Service {
+            let detail = |usage: Usage| UsageDetail::Service {
                 family: EndpointFamily::VectorStoreSearch,
                 target: TargetRef::VectorStore(store),
                 deployment: Some(deployment.id),
                 provider: deployment.provider.clone(),
                 usage,
             };
-            settle_item_for_end(admitted.id, end, detail, &pricing)
-                .map_err(|error| {
-                    tracing::error!(event = "vector_store_search_unpriceable", %error);
-                })
-                .ok()
+            // Usage that cannot be priced settles at the reservation, never at 0 and never left
+            // to lease recovery (user rulings 2026-12-05).
+            Some(
+                settle_item_for_end(admitted.id, end, detail(usage), &pricing).unwrap_or_else(
+                    |error| {
+                        tracing::warn!(
+                            event = "vector_store_search_settled_at_reservation",
+                            %error
+                        );
+                        settle_item_at_reservation(
+                            admitted.id,
+                            detail(Usage::estimated()),
+                            &pricing,
+                            None,
+                        )
+                    },
+                ),
+            )
         });
         if let Err(error) = settle_with_retries(
             &*svc.admission,
