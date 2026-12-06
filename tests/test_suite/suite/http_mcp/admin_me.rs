@@ -304,6 +304,26 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn list_visible(
+        &self,
+        reach: &litellm_ports::platform::AdminReach,
+        org: Option<OrgId>,
+    ) -> Result<Vec<McpServerRow>, ServerRepoError> {
+        let reached = |owner: Option<OrgId>| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
+        Ok(self
+            .0
+            .iter()
+            .filter(|row| reached(row.def.owner_org))
+            .filter(|row| org.is_none_or(|org| row.def.owner_org == Some(org)))
+            .cloned()
+            .collect())
+    }
+
     async fn credential(
         &self,
         _: litellm_domain::ids::CredentialId,

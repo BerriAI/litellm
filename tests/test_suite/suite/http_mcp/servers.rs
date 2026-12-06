@@ -1114,3 +1114,140 @@ fn unstated_update(w: &World, url: &str) -> Value {
         .remove("default_cost_per_query");
     body
 }
+
+fn listed_ids(listed: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+async fn created_server(w: &World, actor: &str, name: &str, org: Option<OrgId>) -> String {
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            actor,
+            &[],
+            Some(server(name, org, "https://mcp.example.org/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    created["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_lists_its_org_servers_without_org_id_and_never_another_orgs() {
+    let w = world("http_mcp_servers_visible_scope").await;
+    created_server(&w, "platform", "global_one", None).await;
+    let mine = created_server(&w, &w.org_admin(w.org_a), "org_a_one", Some(w.org_a)).await;
+    let theirs = created_server(&w, &w.org_admin(w.org_b), "org_b_one", Some(w.org_b)).await;
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-servers", &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed_ids(&listed),
+        [mine.clone()],
+        "org A lists its own servers without naming them, not the global or org B's"
+    );
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{theirs}"),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "org B's server is 404 on get");
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_b),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "naming org B never widens");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_viewer_list_includes_org_rows_like_get() {
+    let w = world("http_mcp_servers_platform_list").await;
+    let global = created_server(&w, "platform", "global_one", None).await;
+    let mine = created_server(&w, &w.org_admin(w.org_a), "org_a_one", Some(w.org_a)).await;
+    let theirs = created_server(&w, &w.org_admin(w.org_b), "org_b_one", Some(w.org_b)).await;
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-servers", "platform-viewer", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut all = vec![global, mine.clone(), theirs];
+    all.sort();
+    assert_eq!(listed_ids(&listed), all, "ruling 81: global and every org's rows");
+    for id in &all {
+        let (status, _) = w
+            .call(
+                "GET",
+                &format!("/admin/v1/mcp-servers/{id}"),
+                "platform-viewer",
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+    }
+    let (status, narrowed) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_a),
+            "platform-viewer",
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_ids(&narrowed), [mine], "org_id narrows inside the scope");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_lists_its_toolsets_without_org_id_and_another_orgs_toolset_is_404() {
+    let w = world("http_mcp_toolsets_visible_scope").await;
+    let mut ids = Vec::new();
+    for org in [w.org_a, w.org_b] {
+        let (status, created) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-toolsets",
+                &w.org_admin(org),
+                &[],
+                Some(json!({"owner_org": org.to_string(), "name": "set", "tools": {}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        ids.push(created["id"].as_str().unwrap().to_owned());
+    }
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-toolsets", &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed_ids(&listed), [ids[0].clone()]);
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-toolsets/{}", ids[1]),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    w.close().await;
+}

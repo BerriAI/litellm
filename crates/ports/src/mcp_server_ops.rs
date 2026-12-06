@@ -271,9 +271,12 @@ pub trait OpenApiSpecRepo: Send + Sync {
         id: McpOpenapiSpecId,
     ) -> impl Future<Output = Result<Option<StoredOpenApiSpec>, OpenApiSpecRepoError>> + Send;
 
+    /// The specs of an administrator's visible scope (`reach`, from `visible_scope`), narrowed to
+    /// the organization `org` when one is named.
     fn list(
         &self,
-        owner: Option<OrgId>,
+        reach: &crate::platform::AdminReach,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<StoredOpenApiSpec>, OpenApiSpecRepoError>> + Send;
 
     /// Replaces the content when the stored version is `expected_version`.

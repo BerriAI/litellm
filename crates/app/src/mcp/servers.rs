@@ -22,13 +22,14 @@ use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 pub use litellm_ports::mcp::{LinkedClientChange, LinkedClientWrite, ServerCredentialRefs};
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyState};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
 
 use super::server_credentials::{SecretFailure, ServerSecrets, signing_jwk};
 use crate::admin::tenancy::audit_entry;
 pub use crate::agents::service::{CredentialEdit, IdempotencyRequest};
-use crate::platform::{acting_user, allowed};
+use crate::platform::{acting_user, admin_reach, allowed};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServerAdminError {
@@ -221,11 +222,12 @@ impl ServerSettingsPatch {
 }
 
 pub trait ServerFlows: Send + Sync + 'static {
-    /// The servers of one owner scope (`None` is the global scope).
+    /// The servers of the caller's visible scope (ruling 81: a platform reader sees the global and
+    /// every organization's servers), narrowed to the organization `org` when one is named.
     fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<McpServerRow>, ServerAdminError>> + Send;
 
     fn get(
@@ -425,6 +427,20 @@ pub(crate) fn check(
     }
 }
 
+/// The visible scope a management list of MCP rows of `resource` reads (`admin_reach`, the
+/// visible-scope SSOT), with `org` as a narrowing filter inside it. Naming an organization the
+/// caller cannot read, or reading no organization at all, is `None`: the list is refused.
+pub(crate) fn admin_list_reach(
+    actor: &Actor,
+    resource: AdminResource,
+    org: Option<OrgId>,
+) -> Option<AdminReach> {
+    if org.is_some_and(|org| !allowed(actor, Action::Read(resource), Some(org))) {
+        return None;
+    }
+    admin_reach(actor, resource)
+}
+
 /// What the write path looked up about the credentials and the linked client of a server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ReferencedFacts {
@@ -470,10 +486,11 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
     async fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> Result<Vec<McpServerRow>, ServerAdminError> {
-        check(actor, Action::Read(AdminResource::McpServers), owner)?;
-        Ok(self.repo.list(owner).await?)
+        let reach = admin_list_reach(actor, AdminResource::McpServers, org)
+            .ok_or(ServerAdminError::Forbidden)?;
+        Ok(self.repo.list_visible(&reach, org).await?)
     }
 
     async fn get(&self, actor: &Actor, id: McpServerId) -> Result<McpServerRow, ServerAdminError> {
