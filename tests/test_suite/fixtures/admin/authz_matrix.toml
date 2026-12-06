@@ -942,11 +942,11 @@ rows = [
   ["viewer", "own_team", "GatedConfigs", "read", "deny"],
   ["billing_admin", "platform", "GatedConfigs", "read", "deny"],
 
-  # MCP openapi specs, toolsets, grants, submissions and permissions (design 8.10.7, 8.10.23: manage
+  # MCP openapi specs, toolsets, grants and permissions (design 8.10.7, 8.10.23: manage
   # capabilities, platform_admin for global rows, org_admin for its organization's; Target org = the
   # row's owner_org). McpPermissions: a key subject's rows take the key's Target, the others the
-  # subject's org, team or project (app::mcp::permissions). McpSubmissions is checked by no use case
-  # today: submitting is McpSubmit and reviewing McpReviewSubmission
+  # subject's org, team or project (app::mcp::permissions). Submissions have no resource: submitting
+  # is McpSubmit and reviewing McpReviewSubmission (ruling 137)
   ["platform_admin", "platform", "McpOpenapiSpecs", "write", "allow"],
   ["platform_admin", "other_org", "McpOpenapiSpecs", "write", "allow"],
   ["platform_viewer", "platform", "McpOpenapiSpecs", "read", "allow"],
@@ -989,18 +989,6 @@ rows = [
   ["member", "own_object", "McpGrants", "write", "deny"],
   ["viewer", "own_team", "McpGrants", "read", "deny"],
   ["billing_admin", "platform", "McpGrants", "read", "deny"],
-  ["platform_admin", "platform", "McpSubmissions", "write", "allow"],
-  ["platform_viewer", "platform", "McpSubmissions", "read", "allow"],
-  ["platform_viewer", "platform", "McpSubmissions", "write", "deny"],
-  ["org_admin", "own_org", "McpSubmissions", "read", "allow"],
-  ["org_admin", "own_org", "McpSubmissions", "write", "allow"],
-  ["org_admin", "other_org", "McpSubmissions", "write", "deny"],
-  ["org_admin", "platform", "McpSubmissions", "write", "deny"],
-  ["team_admin", "own_team", "McpSubmissions", "read", "deny"],
-  ["team_admin", "own_team", "McpSubmissions", "write", "deny"],
-  ["member", "own_object", "McpSubmissions", "write", "deny"],
-  ["viewer", "own_team", "McpSubmissions", "read", "deny"],
-  ["billing_admin", "platform", "McpSubmissions", "read", "deny"],
   ["platform_admin", "platform", "McpPermissions", "write", "allow"],
   ["platform_admin", "other_org", "McpPermissions", "write", "allow"],
   ["platform_viewer", "platform", "McpPermissions", "read", "allow"],

@@ -1046,7 +1046,6 @@ fn openapi_spec_manage_follows_server_ownership() {
         R::McpGrants,
         R::McpPermissions,
         R::McpToolPrices,
-        R::McpSubmissions,
     ] {
         assert_eq!(
             roles_at(Action::Write(r), At::OwnOrg),
