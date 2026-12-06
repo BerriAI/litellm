@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Any, Final, cast
@@ -19,6 +19,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
     encrypted_reasoning_signature,
@@ -28,10 +29,12 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.pass_through.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
+from litellm.llms.anthropic.pass_through.adapters.streaming_iterator import AnthropicStreamWrapper
 from litellm.llms.anthropic.pass_through.adapters.transformation import (
     AnthropicAdapter,
     LiteLLMAnthropicMessagesAdapter,
@@ -51,6 +54,7 @@ from litellm.types.llms.openai import ChatCompletionAssistantToolCall
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Choices,
+    CompletionTokensDetailsWrapper,
     Delta,
     Function,
     Message,
@@ -59,7 +63,7 @@ from litellm.types.utils import (
     StreamingChoices,
     Usage,
 )
-from litellm.utils import remove_additional_properties, remove_strict_from_schema
+from litellm.utils import ModelResponseListIterator, remove_additional_properties, remove_strict_from_schema
 
 
 def test_translate_openai_response_to_anthropic_empty_choices() -> None:
@@ -3943,6 +3947,75 @@ def test_translate_openai_usage_to_anthropic_cache_tokens_from_dict_details_with
     assert anthropic_usage["cache_creation_input_tokens"] == 20
 
 
+def _target_usage(reasoning_tokens: int | None) -> Usage:
+    return Usage(
+        prompt_tokens=19,
+        completion_tokens=30,
+        total_tokens=49,
+        completion_tokens_details=(
+            None if reasoning_tokens is None else CompletionTokensDetailsWrapper(reasoning_tokens=reasoning_tokens)
+        ),
+    )
+
+
+def _non_streamed_messages_usage(usage: Usage) -> Mapping[str, object]:
+    response: Final = ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="391"))],
+        usage=usage,
+    )
+    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response=response)["usage"]
+
+
+def _streamed_messages_usage(usage: Usage) -> Mapping[str, object]:
+    logging_obj: Final = Logging(
+        model="gpt-5.5",
+        messages=[{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="streamed-thinking-tokens",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="gpt-5.5", custom_llm_provider="openai"
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="391"))]),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+                ModelResponseStream(choices=[], usage=usage),
+            ]
+        ),
+        model="gpt-5.5",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+        stream_options={"include_usage": True},
+    )
+    events: Final = AnthropicStreamWrapper(completion_stream=chat_stream, model="gpt-5.5")
+    return next(event["usage"] for event in events if event.get("type") == "message_delta")
+
+
+@pytest.mark.parametrize("messages_usage", [_non_streamed_messages_usage, _streamed_messages_usage])
+@pytest.mark.parametrize(
+    ("reasoning_tokens", "expected_details"),
+    [
+        pytest.param(25, {"thinking_tokens": 25}, id="reasoned"),
+        pytest.param(0, {"thinking_tokens": 0}, id="reported-zero"),
+        pytest.param(None, {"thinking_tokens": 0}, id="not-reported"),
+    ],
+)
+def test_messages_usage_always_reports_thinking_tokens_with_zero_when_the_target_reported_none(
+    messages_usage: Callable[[Usage], Mapping[str, object]],
+    reasoning_tokens: int | None,
+    expected_details: dict[str, int],
+) -> None:
+    usage: Final = messages_usage(_target_usage(reasoning_tokens))
+
+    assert usage["output_tokens"] == 30
+    assert usage.get("output_tokens_details") == expected_details
+
+
 def test_translate_openai_usage_to_anthropic_ignores_fractional_cache_tokens():
     usage = Usage(
         prompt_tokens=120,
@@ -6686,6 +6759,112 @@ def test_unsigned_thinking_is_still_replayed_to_an_open_model_through_the_chat_a
     turns: Final = _sent_assistant_turns("deepseek/deepseek-v4-pro", {"custom_llm_provider": "deepseek"})
 
     assert [turn.get("reasoning_content") for turn in turns] == ["open model plan", "call ls"]
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "model", "custom_llm_provider", "expected_parallel_tool_calls"),
+    [
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gpt-5.4", "openai", False),
+        ({"type": "any", "disable_parallel_tool_use": True}, "gpt-5.4", "openai", False),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "openai/gpt-oss-120b", "groq", False),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gpt-oss-120b", "cerebras", False),
+        ({"type": "auto", "disable_parallel_tool_use": False}, "gpt-5.4", "openai", None),
+        ({"type": "auto"}, "gpt-5.4", "openai", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "command-a-03-2025", "cohere_chat", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gemini-3.5-flash", "gemini", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gemini-3.5-flash", "vertex_ai", None),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "gpt-5.4", None, None),
+    ],
+    ids=[
+        "openai-auto-disabled",
+        "openai-any-disabled",
+        "groq-auto-disabled",
+        "cerebras-auto-disabled",
+        "openai-auto-enabled",
+        "openai-auto-omitted",
+        "cohere-declares-no-parallel-tool-calls-dropped",
+        "gemini-ignores-parallel-tool-calls-false-dropped",
+        "vertex-gemini-ignores-parallel-tool-calls-false-dropped",
+        "no-provider-stays-behind",
+    ],
+)
+def test_translate_anthropic_to_openai_disable_parallel_tool_use_sets_parallel_tool_calls(
+    tool_choice: dict[str, object],
+    model: str,
+    custom_llm_provider: str | None,
+    expected_parallel_tool_calls: bool | None,
+) -> None:
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+
+    request: Final = AnthropicMessagesRequest(
+        model=model,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[{"name": "lookup_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice=tool_choice,
+    )
+
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider=custom_llm_provider
+    )
+
+    assert translated.get("parallel_tool_calls") == expected_parallel_tool_calls
+
+
+def _parallel_tool_use_disabled_request(model: str) -> AnthropicMessagesRequest:
+    return AnthropicMessagesRequest(
+        model=model,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "What is the weather in Paris and Rome?"}],
+        tools=[{"name": "lookup_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-3.5-flash", "gemini"), ("gemini-3.5-flash", "vertex_ai"), ("command-a-03-2025", "cohere_chat")],
+)
+def test_disable_parallel_tool_use_without_drop_params_is_a_400_on_a_target_that_cannot_turn_parallel_calls_off(
+    model: str, custom_llm_provider: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            _parallel_tool_use_disabled_request(model), custom_llm_provider=custom_llm_provider, drop_params=False
+        )
+
+    assert raised.value.status_code == 400
+    assert "disable_parallel_tool_use" in raised.value.message
+
+
+def test_disable_parallel_tool_use_without_drop_params_still_turns_parallel_calls_off_where_the_target_can() -> None:
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _parallel_tool_use_disabled_request("openai/gpt-oss-120b"), custom_llm_provider="groq", drop_params=False
+    )
+
+    assert translated.get("parallel_tool_calls") is False
+
+
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+def test_disable_parallel_tool_use_sends_parallel_tool_calls_false_when_the_deployment_allows_the_param(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r".*zai-parallel\.example\.com/.*chat/completions.*").mock(
+        return_value=httpx.Response(200, json=_ACCEPTING_CHAT_REPLY)
+    )
+
+    litellm.anthropic.messages.create(
+        model="zai/glm-5.3",
+        api_base="https://zai-parallel.example.com/api/paas/v4",
+        api_key="fake-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "What is the weather in Paris and Rome?"}],
+        tools=[{"name": "lookup_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        allowed_openai_params=["parallel_tool_calls"],
+    )
+
+    assert json.loads(route.calls.last.request.read())["parallel_tool_calls"] is False
 
 
 def _deferred_tool_request(model: str = "claude-sonnet-5-5") -> AnthropicMessagesRequest:

@@ -35491,6 +35491,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -40073,10 +40074,36 @@ export interface components {
         OutputText: {
             /** Annotations */
             annotations: components["schemas"]["GenericResponseOutputItemContentAnnotation"][] | null;
+            /** Logprobs */
+            logprobs?: components["schemas"]["OutputTextLogprob"][] | null;
             /** Text */
             text: string | null;
             /** Type */
             type: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** OutputTextLogprob */
+        OutputTextLogprob: {
+            /** Bytes */
+            bytes?: number[] | null;
+            /** Logprob */
+            logprob: number;
+            /** Token */
+            token: string;
+            /** Top Logprobs */
+            top_logprobs?: components["schemas"]["OutputTextTopLogprob"][] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** OutputTextTopLogprob */
+        OutputTextTopLogprob: {
+            /** Bytes */
+            bytes?: number[] | null;
+            /** Logprob */
+            logprob?: number | null;
+            /** Token */
+            token?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -44923,6 +44950,17 @@ export interface components {
             x: number;
             /** Y */
             y: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SearchContextCostPerQuery */
+        SearchContextCostPerQuery: {
+            /** Search Context Size High */
+            search_context_size_high?: number;
+            /** Search Context Size Low */
+            search_context_size_low?: number;
+            /** Search Context Size Medium */
+            search_context_size_medium?: number;
         } & {
             [key: string]: unknown;
         };
@@ -50815,6 +50853,7 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            web_search_tool_cost_per_query?: components["schemas"]["SearchContextCostPerQuery"] | null;
         } & {
             [key: string]: unknown;
         };

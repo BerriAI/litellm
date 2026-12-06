@@ -101,6 +101,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     CustomStreamWrapper,
     ModelResponse,
+    catalog_row_with_runtime_registrations,
     is_base64_encoded,
     is_explicitly_disabled_factory,
     supports_factory,
@@ -1575,6 +1576,31 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["include_server_side_tool_invocations"] = True
                 return
 
+    def _drops_logprobs(
+        self,
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Sequence[str],
+        *,
+        streams: bool,
+        deployment_supports_logprobs: bool | None,
+    ) -> bool:
+        if not drops_unsupported_params(drop_params) or {"logprobs", "top_logprobs"} & set(allowed_openai_params):
+            return False
+        if streams:
+            return True
+        if deployment_supports_logprobs is not None:
+            return not deployment_supports_logprobs
+        bare: Final = model.split("/")[-1]
+        rows: Final = (catalog_row_with_runtime_registrations(key) for key in (f"{self._route}/{bare}", bare))
+        row: Final = next((candidate for candidate in rows if candidate is not None), None)
+        if row is None:
+            return not bare.isdigit()
+        return row.get("supports_logprobs") is False
+
+    def ignores_disabled_parallel_tool_calls(self, model: str) -> bool:
+        return True
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops"
 
@@ -1613,6 +1639,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         drop_params: bool,
         *,
         allow_unsupported_n: bool = False,
+        allowed_openai_params: Sequence[str] = (),
+        deployment_supports_logprobs: bool | None = None,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -1623,6 +1651,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
         self._apply_include_server_side_tool_invocations(typed_request_params, optional_params)
+        drops_logprobs: Final = not {"logprobs", "top_logprobs"}.isdisjoint(request_params) and self._drops_logprobs(
+            model,
+            drop_params,
+            allowed_openai_params,
+            streams=typed_request_params.get("stream") is True,
+            deployment_supports_logprobs=deployment_supports_logprobs,
+        )
         candidate_params: Final = _CANDIDATE_COUNT_PARAMS.validate_python(typed_request_params)
         candidate_count: Final = gemini_image_candidate_count(model, candidate_params, drop_params, self._route)
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
@@ -1635,6 +1670,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         pins_fit: Final = self._schema_pins_fit(typed_request_params, model, keeps_search_tools_with_functions)
         gemini_sampling_params_warned: bool = False
         for param, value in request_params.items():
+            if param in ("logprobs", "top_logprobs") and drops_logprobs:
+                continue
+            if param == "top_logprobs" and typed_request_params.get("logprobs") is False:
+                continue
             if param == "temperature":
                 if VertexGeminiConfig._is_gemini_3_or_newer(model):
                     if value is not None and value < 1.0:
@@ -1701,6 +1740,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["responseLogprobs"] = value
             elif param == "top_logprobs":
                 optional_params["logprobs"] = value
+                optional_params["responseLogprobs"] = True  # rebind-ok: this mapping fills optional_params in place
             elif (param == "tools" or param == "functions") and isinstance(value, list) and value:
                 # Pass optional_params so _map_function can add toolConfig if needed
                 mapped_tools = self._function_tools(

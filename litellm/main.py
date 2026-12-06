@@ -1147,7 +1147,10 @@ from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the o
     _resolve_openai_api_base as _resolve_openai_api_base,  # pyright: ignore[reportPrivateUsage]  # noqa: PLC0414  # re-export of moved helper
 )
 from litellm.responses.bridge_check import (  # noqa: E402  # imported at the old definition site, same as its neighbours
+    bridge_allowed_params,
+    bridge_check_request_params,
     bridge_reasoning_effort,
+    extra_body_as_sent,
     serves_only_responses,
 )
 from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the old definition site
@@ -5993,6 +5996,26 @@ def completion(
 
         if dynamic_api_key is not None:
             api_key = dynamic_api_key
+        bridges_on_first_check: Final = responses_api_model_info.get("mode") == "responses"
+        if not bridges_on_first_check:
+            route_request_params: Final = bridge_check_request_params(
+                cast(Mapping[str, object], kwargs)  # cast-ok: kwargs is the untyped request dict
+            )
+            responses_api_model_info, model = responses_api_bridge_check(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                web_search_options=web_search_options,
+                tools=tools,
+                reasoning_effort=bridge_reasoning_effort(
+                    reasoning_effort,
+                    extra_body_as_sent(route_request_params),
+                    custom_llm_provider=custom_llm_provider,
+                    api_base=api_base,
+                ),
+                reasoning_summary=peek_reasoning_summary_aliases(route_request_params),
+                api_base=api_base,
+                base_model=base_model if isinstance(base_model, str) else None,
+            )
         # check if user passed in any of the OpenAI optional params
         may_bridge_to_responses_api: Final = not skip_responses_api_bridge or serves_only_responses(
             model, custom_llm_provider
@@ -6000,9 +6023,12 @@ def completion(
         bridges_to_responses_api: Final = (
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
+        bridge_params: Final = bridge_allowed_params(
+            bridges_to_responses_api=bridges_to_responses_api, custom_llm_provider=custom_llm_provider
+        )
         allowed_openai_params: Final[list[str] | None] = (
-            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), "reasoning_effort"]
-            if bridges_to_responses_api
+            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), *bridge_params]
+            if bridge_params
             else kwargs.get("allowed_openai_params")
         )
         optional_param_args: Final = {
@@ -6228,26 +6254,6 @@ def completion(
                 ),
             )
 
-        ## RESPONSES API BRIDGE LOGIC ## - check if model has 'mode: responses' in litellm.model_cost map
-        # Only run the second bridge check if the first one didn't already
-        # detect responses mode (e.g. via the "responses/" prefix).  The second
-        # check handles cases like gpt-5.4+ with tools+reasoning_effort or
-        # reasoningSummary/reasoning_summary without tools (AI SDK) that the first
-        # (early) check doesn't cover.
-        _reasoning_summary_for_bridge: Final = peek_reasoning_summary_aliases(optional_params)
-        routed_to_responses_without_base_model: Final = responses_api_model_info.get("mode") == "responses"
-        if not routed_to_responses_without_base_model:
-            responses_api_model_info, model = responses_api_bridge_check(
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                web_search_options=web_search_options,
-                tools=tools,
-                reasoning_effort=bridge_reasoning_effort(reasoning_effort, optional_params.get("extra_body")),
-                reasoning_summary=_reasoning_summary_for_bridge,
-                api_base=api_base,
-                base_model=base_model if isinstance(base_model, str) else None,
-            )
-
         # Use base_model (the true underlying model) for Azure model-type
         # detection when the deployment name differs from the model name.
         _azure_detection_model: Final = base_model or model
@@ -6258,7 +6264,7 @@ def completion(
         if responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api:
             from litellm.completion_extras import responses_api_bridge
 
-            if not routed_to_responses_without_base_model:
+            if not bridges_on_first_check:
                 _raise_if_base_model_bridge_would_drop_a_param(
                     optional_params,
                     custom_llm_provider=custom_llm_provider,

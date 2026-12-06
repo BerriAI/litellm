@@ -90,6 +90,7 @@ from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
+    lax_bool,
     normalize_drop_params,
     unbind_budget_reservation_from_callbacks,
 )
@@ -3686,6 +3687,25 @@ def _registration_base(
     return _RegistrationWrite(key=key, entry=dict(fallback.entry))
 
 
+def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
+    """Base-row fields a registration supersedes without naming them."""
+    return (
+        frozenset({"web_search_tool_cost_per_query"})
+        if value.get("search_context_cost_per_query") is not None
+        and value.get("web_search_tool_cost_per_query") is None
+        else frozenset()
+    )
+
+
+def _kept_registration(previous: Mapping[str, object] | None, registration: Mapping[str, object]) -> dict[str, object]:
+    replaced: Final = base_fields_replaced_by(registration)
+    return {
+        name: value
+        for name, value in update_dictionary(dict(previous or {}), registration).items()
+        if name not in replaced
+    }
+
+
 def _registration_write(
     key: str, value: Mapping[str, object], custom_llm_provider: str | None, warning_display_name: str | None
 ) -> _RegistrationWrite:
@@ -3700,7 +3720,10 @@ def _registration_write(
         for name, field_value in base.entry.items()
         if name != "litellm_provider" or field_value is not None
     }
-    return _RegistrationWrite(key=base.key, entry=update_dictionary(existing_model, value))
+    return _RegistrationWrite(
+        key=base.key,
+        entry={**update_dictionary(existing_model, value), **dict.fromkeys(base_fields_replaced_by(value))},
+    )
 
 
 def _registration_attempt(
@@ -3883,8 +3906,8 @@ def register_model(
     if persist_across_reloads:
         _registrations: Final[Mapping[str, Mapping[str, object]]] = loaded_model_cost
         for _registered_key, _registered_value in _registrations.items():
-            _runtime_registered_model_cost[_registered_key] = update_dictionary(
-                dict(_runtime_registered_model_cost.get(_registered_key, {})),
+            _runtime_registered_model_cost[_registered_key] = _kept_registration(
+                _runtime_registered_model_cost.get(_registered_key),
                 _RATE_TABLE.validate_python(_registered_value),
             )
 
@@ -4989,6 +5012,10 @@ def _declared_reasoning_efforts(model_info: Mapping[str, object] | None) -> tupl
     return (declared_reasoning_efforts(model_info) if model_info is not None else None) or ()
 
 
+def _deployment_supports_logprobs(model_info: Mapping[str, object] | None) -> bool | None:
+    return None if model_info is None else lax_bool(model_info.get("supports_logprobs"))
+
+
 def _map_params_with_provider_config(
     provider_config: BaseConfig,
     *,
@@ -5259,6 +5286,8 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
 
     elif custom_llm_provider == "gemini":
@@ -5267,6 +5296,8 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
     elif custom_llm_provider == "vertex_ai_beta" or (custom_llm_provider == "vertex_ai" and "gemini" in model):
         optional_params = litellm.VertexGeminiConfig().map_openai_params(
@@ -5274,6 +5305,8 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
     elif litellm.VertexAIAnthropicConfig.is_supported_model(model=model, custom_llm_provider=custom_llm_provider):
         optional_params = litellm.VertexAIAnthropicConfig().map_openai_params(
@@ -7116,6 +7149,7 @@ def get_model_info_helper(
                 supports_regex_lookaround=_model_info.get("supports_regex_lookaround", None),
                 supports_computer_use=_model_info.get("supports_computer_use", None),
                 search_context_cost_per_query=_model_info.get("search_context_cost_per_query", None),
+                web_search_tool_cost_per_query=_model_info.get("web_search_tool_cost_per_query"),
                 web_search_billing_unit=_model_info.get("web_search_billing_unit", None),
                 search_free_requests=_model_info.get("search_free_requests", None),
                 google_maps_grounding_cost_per_query=_model_info.get("google_maps_grounding_cost_per_query", None),

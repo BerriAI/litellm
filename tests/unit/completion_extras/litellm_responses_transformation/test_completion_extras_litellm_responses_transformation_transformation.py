@@ -5,6 +5,7 @@ import datetime
 import itertools
 import json
 import os
+import queue
 import unittest
 from collections.abc import Mapping, MutableMapping, Sequence
 from types import MappingProxyType
@@ -29,16 +30,15 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     LiteLLMResponsesTransformationHandler,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import StandardBuiltInToolCostTracking
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.stored_system_prompt import awithout_stored_instructions
-from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT
+from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
+from litellm.types.utils import ModelResponse
 
 if TYPE_CHECKING:
     from openai.types.responses import ResponseOutputItem
     from openai.types.responses.response_reasoning_item import ResponseReasoningItem
-
-    from litellm.types.llms.openai import ResponsesAPIResponse
-    from litellm.types.utils import ModelResponse
 
 
 def test_completion_over_responses_maps_anthropic_search_tool_to_openai_tool_search() -> None:
@@ -8083,3 +8083,189 @@ def test_transform_request_forwards_vertex_credentials_only_for_vertex_muse_mode
     assert {key: request.get(key) for key in credentials} == (
         credentials if forwards else dict.fromkeys(credentials)
     )
+
+
+class _LoggedResponseCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: Final = queue.SimpleQueue[object]()
+
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.costs.put(cast(Mapping[str, object], kwargs["standard_logging_object"])["response_cost"])
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.costs.put(cast(Mapping[str, object], kwargs["standard_logging_object"])["response_cost"])
+
+
+def _responses_body_with_searches(model: str, searches: int) -> Mapping[str, object]:
+    search_calls: Final = tuple(
+        {
+            "type": "web_search_call",
+            "id": f"ws_bridged_{index}",
+            "status": "completed",
+            "action": {"type": "search", "query": f"weather {index}"},
+        }
+        for index in range(searches)
+    )
+    return {
+        "id": "resp_bridged_searches",
+        "object": "response",
+        "created_at": 1789788253,
+        "status": "completed",
+        "model": model.rsplit("/", 1)[-1],
+        "output": [
+            *search_calls,
+            {
+                "type": "message",
+                "id": "msg_bridged_searches",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+            },
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+
+
+def _responses_sse(response_body: Mapping[str, object]) -> str:
+    events: Final = (
+        {"type": "response.created", "response": {**response_body, "status": "in_progress", "output": [], "usage": None}},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_bridged_searches",
+            "output_index": len(cast(list[object], response_body["output"])) - 1,
+            "content_index": 0,
+            "delta": "pong",
+        },
+        {"type": "response.completed", "response": response_body},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+async def _served_reply(caller: str, request: Mapping[str, object]) -> object:
+    served: Final = await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+    if not request["stream"]:
+        return served
+    assert isinstance(served, CustomStreamWrapper)
+    chunks: Final = [chunk async for chunk in served] if caller == "acompletion" else list(served)
+    return litellm.stream_chunk_builder(chunks)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize("caller", ["completion", "acompletion"])
+@pytest.mark.parametrize(
+    ("model", "url", "provider_kwargs"),
+    [
+        ("openai/gpt-5.3-codex", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/gpt-5.1-codex",
+            "https://example.invalid/openai/",
+            {"api_base": "https://example.invalid", "api_version": "2025-04-01-preview"},
+        ),
+    ],
+    ids=["openai", "azure"],
+)
+@pytest.mark.asyncio
+async def test_bridged_chat_reply_bills_every_web_search_that_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    stream: bool,
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _LoggedResponseCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    response_body: Final = _responses_body_with_searches(model, searches=3)
+    upstream_reply: Final = (
+        httpx.Response(200, text=_responses_sse(response_body), headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=response_body)
+    )
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "api_key": "test-key",
+        "cache": {"no-cache": True},
+        "stream": stream,
+        **provider_kwargs,
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith=url).mock(return_value=upstream_reply)
+        served: Final = await _served_reply(caller, request)
+        logged_cost: Final = await asyncio.to_thread(recorder.costs.get, timeout=10)
+
+    native_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(response_body), model=model
+    )
+    unsearched_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(_responses_body_with_searches(model, searches=0)),
+        model=model,
+    )
+    per_search_price: Final = StandardBuiltInToolCostTracking.get_default_cost_for_web_search(
+        litellm.get_model_info(model=model)
+    )
+    assert per_search_price > 0
+    assert native_cost - unsearched_cost == pytest.approx(3 * per_search_price)
+    assert isinstance(served, ModelResponse)
+    assert litellm.completion_cost(completion_response=served, model=model) == pytest.approx(native_cost)
+    assert logged_cost == pytest.approx(native_cost)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("search_request", "sent_tool"),
+    [
+        ({"tools": [{"type": "web_search"}]}, "web_search"),
+        ({"web_search_options": {}}, "web_search"),
+        ({"tools": [{"type": "web_search_preview"}]}, "web_search_preview"),
+        ({"tools": [{"type": "web_search_preview_2025_03_11"}]}, "web_search_preview_2025_03_11"),
+    ],
+    ids=["web_search", "web_search_options", "web_search_preview", "web_search_preview_dated"],
+)
+@pytest.mark.asyncio
+async def test_bridged_chat_reply_bills_the_search_tool_it_sent(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, search_request: Mapping[str, object], sent_tool: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _LoggedResponseCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    row: Final = litellm.model_cost["gpt-4.1"]
+    assert row["web_search_tool_cost_per_query"] != row["search_context_cost_per_query"]
+    response_body: Final = {**_responses_body_with_searches("gpt-4.1", searches=1), "tools": [{"type": sent_tool}]}
+    upstream_reply: Final = (
+        httpx.Response(200, text=_responses_sse(response_body), headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=response_body)
+    )
+    request: Final = {
+        "model": "openai/responses/gpt-4.1",
+        "messages": [{"role": "user", "content": "ping"}],
+        "api_key": "test-key",
+        "cache": {"no-cache": True},
+        "stream": stream,
+        **search_request,
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://api.openai.com/v1/responses").mock(
+            return_value=upstream_reply
+        )
+        served: Final = await _served_reply("completion", request)
+        logged_cost: Final = await asyncio.to_thread(recorder.costs.get, timeout=10)
+
+    native_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(response_body), model="openai/gpt-4.1"
+    )
+    sent_tools: Final = json.loads(upstream.calls.last.request.content)["tools"]
+    assert [tool["type"] for tool in sent_tools] == [sent_tool]
+    assert isinstance(served, ModelResponse)
+    assert logged_cost == pytest.approx(native_cost)
+    if not stream:
+        assert litellm.completion_cost(completion_response=served) == pytest.approx(native_cost)

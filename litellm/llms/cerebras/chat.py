@@ -67,6 +67,7 @@ class CerebrasConfig(OpenAIGPTConfig):
             "top_p",
             "tool_choice",
             "tools",
+            "parallel_tool_calls",
             "user",
             "max_retries",
             "extra_headers",

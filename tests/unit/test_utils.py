@@ -866,6 +866,7 @@ def validate_model_cost_values(model_data, exceptions=None):
     # Also check nested cost fields
     nested_cost_fields = [
         "search_context_cost_per_query",
+        "web_search_tool_cost_per_query",
     ]
 
     for model_id, model_info in model_data.items():
@@ -1269,6 +1270,15 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "web_search_billing_unit": {
                     "type": "string",
                     "enum": ["per_prompt", "per_query"],
+                },
+                "web_search_tool_cost_per_query": {
+                    "type": "object",
+                    "properties": {
+                        "search_context_size_low": {"type": "number"},
+                        "search_context_size_medium": {"type": "number"},
+                        "search_context_size_high": {"type": "number"},
+                    },
+                    "additionalProperties": False,
                 },
                 "search_free_requests": {
                     "type": "object",
@@ -7448,6 +7458,120 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         assert info["litellm_provider"] == "azure"
         assert info["input_cost_per_token"] == 1e-07
         assert info["output_cost_per_token"] == 4e-07
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+
+@pytest.mark.parametrize(
+    "registered_prices, billed_web_search_price",
+    [
+        pytest.param({"input_cost_per_token": 2e-06}, 0.01, id="inherits-builtin-web-search-tool-price"),
+        pytest.param(
+            {"search_context_cost_per_query": {"search_context_size_medium": 0.05}},
+            0.05,
+            id="own-search-price-wins",
+        ),
+        pytest.param(
+            {
+                "search_context_cost_per_query": {"search_context_size_medium": 0.05},
+                "web_search_tool_cost_per_query": {"search_context_size_medium": 0.02},
+            },
+            0.02,
+            id="own-web-search-tool-price-wins",
+        ),
+    ],
+)
+def test_register_model_over_a_builtin_row_bills_its_own_web_search_price(
+    monkeypatch: pytest.MonkeyPatch, registered_prices: dict[str, object], billed_web_search_price: float
+) -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import StandardBuiltInToolCostTracking
+    from litellm.types.utils import ServerToolUse, StandardBuiltInToolsParams
+    from litellm.utils import _invalidate_model_cost_lowercase_map
+
+    key: Final = "gpt-register-web-search-price-test"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.model_cost[key] = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 8e-06,
+        "search_context_cost_per_query": {"search_context_size_medium": 0.025},
+        "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01},
+    }
+    try:
+        litellm.register_model({key: registered_prices}, persist_across_reloads=False)
+        usage: Final = Usage(
+            prompt_tokens=10, completion_tokens=5, total_tokens=15, server_tool_use=ServerToolUse(web_search_requests=1)
+        )
+
+        assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=key,
+            response_object=ModelResponse(model=key, usage=usage),
+            usage=usage,
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=StandardBuiltInToolsParams(
+                web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(
+                    {"tools": [{"type": "web_search"}]}
+                )
+            ),
+        ) == pytest.approx(billed_web_search_price)
+    finally:
+        _invalidate_model_cost_lowercase_map()
+
+
+def test_reload_keeps_a_later_search_price_over_an_earlier_web_search_tool_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm import utils as litellm_utils
+    from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import StandardBuiltInToolCostTracking
+    from litellm.types.utils import ServerToolUse, StandardBuiltInToolsParams
+    from litellm.utils import _invalidate_model_cost_lowercase_map, reapply_runtime_model_cost_registrations
+
+    key: Final = "gpt-register-web-search-reload-test"
+    catalog_row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 8e-06,
+        "search_context_cost_per_query": {"search_context_size_medium": 0.025},
+        "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01},
+    }
+    monkeypatch.setattr(litellm_utils, "_runtime_registered_model_cost", {})
+    monkeypatch.setattr(litellm_utils._LiveDeploymentReplay, "callback", None)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, key: dict(catalog_row)})
+    usage: Final = Usage(
+        prompt_tokens=10, completion_tokens=5, total_tokens=15, server_tool_use=ServerToolUse(web_search_requests=1)
+    )
+
+    def billed_web_search() -> float:
+        return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+            model=key,
+            response_object=ModelResponse(model=key, usage=usage),
+            usage=usage,
+            custom_llm_provider="openai",
+            standard_built_in_tools_params=StandardBuiltInToolsParams(
+                web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(
+                    {"tools": [{"type": "web_search"}]}
+                )
+            ),
+        )
+
+    try:
+        litellm.register_model(
+            {
+                key: {
+                    "search_context_cost_per_query": {"search_context_size_medium": 0.05},
+                    "web_search_tool_cost_per_query": {"search_context_size_medium": 0.02},
+                }
+            }
+        )
+        litellm.register_model({key: {"search_context_cost_per_query": {"search_context_size_medium": 0.07}}})
+        before_reload: Final = billed_web_search()
+        monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, key: dict(catalog_row)})
+        _invalidate_model_cost_lowercase_map()
+        reapply_runtime_model_cost_registrations()
+
+        assert (before_reload, billed_web_search()) == pytest.approx((0.07, 0.07))
     finally:
         _invalidate_model_cost_lowercase_map()
 
