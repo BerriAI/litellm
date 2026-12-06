@@ -207,7 +207,7 @@ def message_commentary(message: object) -> str | None:
 
 def write_message_commentary(message: object, text: str) -> None:
     fields: Final = stream_item_field(message, "provider_specific_fields")
-    if isinstance(fields, dict) and fields.get("commentary") != text:
+    if message_commentary(message) != text and isinstance(fields, dict):
         fields["commentary"] = text
 
 

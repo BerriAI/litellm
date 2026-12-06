@@ -1436,7 +1436,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],  # mutable-ok: the hook records masked text and PII tokens in the caller’s request
         call_type: str,
     ) -> dict[str, object]:
         """
@@ -1514,16 +1514,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # No running event loop, we can safely run in this thread
             return run_in_new_loop()
 
-    async def async_logging_hook(self, kwargs: dict, result: object, call_type: str) -> tuple[dict, object]:
+    async def async_logging_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: the logging hook rewrites the caller’s copy of the request
+        result: object,
+        call_type: str,
+    ) -> tuple[dict[str, object], object]:
         """
         Masks the input and output before logging to langfuse, datadog, etc.
         """
         masks_response_only: Final = self._callback_role is not None and self.apply_to_output
         if call_type in ("completion", "acompletion") and not masks_response_only:  # /chat/completions requests
-            messages: Final[list | None] = kwargs.get("messages", None)
-            if messages is None:
+            if kwargs.get("messages") is None:
                 return kwargs, result
-            await self._mask_request_messages(messages, kwargs, False)
+            await self._mask_request_messages(stream_item_items(kwargs, "messages"), kwargs, False)
 
             if (
                 isinstance(result, ModelResponse)

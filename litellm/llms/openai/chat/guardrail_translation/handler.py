@@ -30,7 +30,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -130,18 +130,20 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> dict[str, object]:
         """
         Process input messages by applying guardrails to text content.
         """
-        messages: Final = data.get("messages")
+        messages: Final = self.get_structured_messages(data)
         if messages is None:
             return data
 
-        if any(message.get("role") == "assistant" and message_commentary(message) for message in messages):
+        if any(
+            stream_item_field(message, "role") == "assistant" and message_commentary(message) for message in messages
+        ):
             return await self._guard_replayed_commentary(data, messages, guardrail_to_apply, litellm_logging_obj)
 
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
@@ -171,7 +173,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 include_tool_calls=include_tool_calls,
             )
 
-        structured_messages: Final = self.get_structured_messages(data)
+        structured_messages: Final = messages
         server_tool_call_tasks: Final = tuple(
             _input_server_tool_call_tasks(
                 structured_messages or [],
@@ -212,7 +214,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 inputs["tools"] = tools
             # Include model information if available
             model: Final = data.get("model")
-            if model:
+            if isinstance(model, str) and model:
                 inputs["model"] = model
 
             original_structured_messages: Final = inputs.get("structured_messages")
@@ -230,7 +232,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if guardrailed_tools is not None:
                 data["tools"] = (
                     merge_returned_tools_into_request_tools(
-                        request_tools=tools,
+                        request_tools=as_object_list(data.get("tools")),
                         returned_tools=guardrailed_tools,
                         tool_name=openai_tool_name,
                     )
@@ -312,7 +314,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     async def _guard_replayed_commentary(
         self,
-        data: dict[str, object],
+        data: dict[str, object],  # mutable-ok: guardrail hooks update the caller's request in place
         messages: Sequence[Mapping[str, object]],
         guardrail: "CustomGuardrail",
         logging_obj: "LiteLLMLoggingObj | None",
@@ -321,8 +323,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         rows: Final = tuple(chain.from_iterable(_guardrail_rows(message) for message in messages))
         projected: Final = {**data, "messages": [row for row, _ in rows]}
         guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
-        returned: Final = guarded.get("messages")
-        if not isinstance(returned, list) or len(returned) != len(rows):
+        returned: Final = as_object_list(guarded.get("messages"))
+        if returned is None or len(returned) != len(rows):
             raise unappliable_request_rewrite(guardrail.guardrail_name)
 
         def restore(index: int) -> Mapping[str, object]:
@@ -333,7 +335,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 return row
             note: Final = as_str_mapping(returned[index - 1])
             commentary: Final = note.get("content") if note else None
-            if not isinstance(commentary, str) or row.get("role") != "assistant":
+            if (
+                not isinstance(commentary, str)
+                or not note
+                or note.get("role") != "assistant"
+                or row.get("role") != "assistant"
+            ):
                 raise unappliable_request_rewrite(guardrail.guardrail_name)
             fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
             return {**row, "provider_specific_fields": {**fields, "commentary": commentary}}
@@ -444,7 +451,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     async def _apply_guardrail_responses_to_input_texts(
         self,
-        messages: list[dict[str, object]],
+        messages: Sequence[Mapping[str, object]],
         responses: list[str],
         task_mappings: list[tuple[int, int | None]],
     ) -> None:
@@ -465,7 +472,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
-                messages[msg_idx]["content"] = guardrail_response
+                message = messages[msg_idx]
+                if isinstance(message, dict):
+                    message["content"] = guardrail_response
 
             elif isinstance(content, list) and content_idx_optional is not None:
                 # Replace specific text item in list content
@@ -941,7 +950,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         sink.mutated_text_per_choice = {
             idx: returned_texts[i] for i, idx in enumerate(indices) if i < len(returned_texts)
         }
-        sink.commentary_per_choice = dict(zip(commentary_indices, returned_texts[len(indices) :]))
+        sink.commentary_per_choice = dict(  # rebind-ok: the streaming hook reads rewrites from this output parameter
+            zip(commentary_indices, returned_texts[len(indices) :])
+        )
         sink.holdback_per_choice = {
             indices[i]: coerce_stream_holdback_value(holdback[i]) for i in range(len(indices)) if i < len(holdback)
         }

@@ -41,7 +41,7 @@ class StreamTransformSink:
 
     mutated_text_per_choice: dict[int, str] = field(default_factory=dict)
     holdback_per_choice: dict[int, int] = field(default_factory=dict)
-    commentary_per_choice: Mapping[int, str] = field(default_factory=dict)
+    commentary_per_choice: Mapping[int, str] = field(default_factory=dict[int, str])
 
 
 @dataclass(frozen=True, slots=True)
