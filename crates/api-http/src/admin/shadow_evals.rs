@@ -67,6 +67,9 @@ pub struct ShadowEvalLegView {
     /// `key`, `team` or `user`.
     pub target_type: String,
     pub target_id: String,
+    /// A key's name, a team's name or a user's email; on the read of one job only, `null` in a
+    /// list and when the target is deleted or has none.
+    pub target_name: Option<String>,
     #[schema(value_type = Option<String>)]
     pub max_budget: Option<String>,
     pub ends_at: String,
@@ -146,6 +149,10 @@ pub struct ShadowEvalView {
     pub legs: Vec<ShadowEvalLegView>,
     /// On the read of one job only; `null` in a list and while nothing was judged.
     pub summaries: Option<ShadowEvalSummariesView>,
+    /// The text of the most recent error attempt: an error code or message the gateway wrote
+    /// itself, never an upstream body. On the read of one job only; `null` in a list and when no
+    /// attempt failed.
+    pub last_error: Option<String>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

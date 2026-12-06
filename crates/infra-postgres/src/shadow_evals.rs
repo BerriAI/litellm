@@ -362,6 +362,43 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
             .collect()
     }
 
+    async fn last_error(&self, group_id: Ulid) -> Result<Option<String>, ShadowEvalStoreError> {
+        let latest = sqlx::query_scalar!(
+            r#"SELECT a.error FROM shadow_eval_attempts a
+               JOIN shadow_eval_jobs j ON j.id = a.job_id
+               WHERE j.group_id = $1 AND a.outcome = 'error'
+               ORDER BY a.created_at DESC, a.id DESC LIMIT 1"#,
+            to_uuid(group_id),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(latest.flatten())
+    }
+
+    async fn target_names(
+        &self,
+        group_id: Ulid,
+    ) -> Result<Vec<(ShadowEvalJobId, String)>, ShadowEvalStoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT j.id AS "id!", COALESCE(k.name, t.name, u.email) AS "name!"
+               FROM shadow_eval_jobs j
+               LEFT JOIN api_keys k ON j.target_type = 'key' AND k.id = j.target_id AND k.deleted_at IS NULL
+               LEFT JOIN teams t ON j.target_type = 'team' AND t.id = j.target_id AND t.deleted_at IS NULL
+               LEFT JOIN users u ON j.target_type = 'user' AND u.id = j.target_id AND u.deleted_at IS NULL
+               WHERE j.group_id = $1 AND COALESCE(k.name, t.name, u.email) IS NOT NULL
+               ORDER BY j.id"#,
+            to_uuid(group_id),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (ShadowEvalJobId::new(from_uuid(row.id)), row.name))
+            .collect())
+    }
+
     async fn stop(
         &self,
         audit: &AuditEntry,
