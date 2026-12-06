@@ -1122,7 +1122,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 )
 
     @staticmethod
-    def _supports_prompt_cache_key(
+    def supports_prompt_cache_key(
         prompt_cache_key: str, model: str | None, custom_llm_provider: str | None, api_base: str | None
     ) -> bool:
         if not model or not custom_llm_provider:
@@ -1160,7 +1160,7 @@ class LiteLLMAnthropicMessagesAdapter:
         resolve the provider through a lookup that runs an OAuth device flow for two of them, and
         this runs inside a logging callback as well as on the request path.
 
-        Unlike ``_supports_prompt_cache_key`` this does not exclude a provider that proxies an
+        Unlike ``supports_prompt_cache_key`` this does not exclude a provider that proxies an
         unknown backend, because that provider declares this param and forwards it to a proxy
         that resolves the real target itself, where a derived cache key has no such guarantee.
         """
@@ -1185,7 +1185,7 @@ class LiteLLMAnthropicMessagesAdapter:
             if metadata and "user_id" in metadata:
                 new_kwargs["user"] = metadata["user_id"]
                 prompt_cache_key: Final = prompt_cache_key_from_user_id(metadata["user_id"])
-                if prompt_cache_key is not None and self._supports_prompt_cache_key(
+                if prompt_cache_key is not None and self.supports_prompt_cache_key(
                     prompt_cache_key, anthropic_message_request.get("model"), custom_llm_provider, api_base
                 ):
                     new_kwargs["prompt_cache_key"] = prompt_cache_key

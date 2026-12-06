@@ -58,6 +58,7 @@ from litellm.llms.anthropic.messages.safeguards import (
 )
 from litellm.llms.anthropic.messages.utils import (
     KNOWN_REASONING_EFFORTS,
+    MESSAGES_PROMPT_CACHE_KEY_HINT,
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ProxySubCallLoggingKwargs,
@@ -954,6 +955,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
+            | {MESSAGES_PROMPT_CACHE_KEY_HINT}
             | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
             | (
                 {"reasoning_effort"}
@@ -984,8 +986,17 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             del completion_kwargs["reasoning_effort"]
 
         explicit_prompt_cache_key: Final = extra_kwargs.get("prompt_cache_key")
+        cache_key_hint: Final = extra_kwargs.get(MESSAGES_PROMPT_CACHE_KEY_HINT)
         if explicit_prompt_cache_key is not None:
             completion_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
+        elif (
+            "prompt_cache_key" not in completion_kwargs
+            and isinstance(cache_key_hint, str)
+            and LiteLLMAnthropicMessagesAdapter.supports_prompt_cache_key(
+                cache_key_hint, model, target_provider, api_base if isinstance(api_base, str) else None
+            )
+        ):
+            completion_kwargs["prompt_cache_key"] = cache_key_hint
 
         # Normalize reasoning_effort based on model capabilities
         # (e.g. "max" → "xhigh"/"high", "minimal" → "low" if unsupported)

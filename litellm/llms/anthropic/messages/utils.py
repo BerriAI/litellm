@@ -213,6 +213,9 @@ class _ClaudeCodeUserId(LiteLLMBaseModel):
     session_id: str
 
 
+MESSAGES_PROMPT_CACHE_KEY_HINT: Final = "_litellm_messages_prompt_cache_key_hint"
+
+
 def prompt_cache_key_from_user_id(user_id: object) -> str | None:
     """The per-session key Claude Code carries inside ``metadata.user_id``, or nothing.
 
