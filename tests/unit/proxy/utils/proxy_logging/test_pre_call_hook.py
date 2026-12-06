@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +14,7 @@ from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -1086,11 +1088,7 @@ def one_word_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _request_logging(messages: list[dict[str, object]]):
-    from datetime import datetime
-
-    from litellm.litellm_core_utils.litellm_logging import Logging
-
+def _request_logging(messages: list[dict[str, object]]) -> Logging:
     return Logging(
         model="anthropic/claude-sonnet-5-5",
         messages=list(messages),
@@ -1123,7 +1121,13 @@ async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_ind
 
 
 class _MaskingGuardrail(CustomGuardrail):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> dict:
         return {**data, "messages": [{**message, "content": "[MASKED]"} for message in data["messages"]]}
 
 
