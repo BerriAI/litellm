@@ -79,12 +79,20 @@ def _differs(row: Mapping[str, object], key: str, value: object) -> bool:
     previous: Final = row.get(key)
     if previous != value:
         return True
-    if key != "off_peak_pricing" or not isinstance(previous, Mapping) or not isinstance(value, Mapping):
-        return False
-    # Dict equality treats booleans like 0 and 1, but off-peak billing rejects booleans.
-    before: Final = cast(Mapping[object, object], previous)  # cast-ok: mapping checked above
-    after: Final = cast(Mapping[object, object], value)  # cast-ok: mapping checked above
-    return any(isinstance(before.get(field), bool) != isinstance(rate, bool) for field, rate in after.items())
+    return key in ("off_peak_pricing", "tiered_pricing") and _has_boolean_change(previous, value)
+
+
+def _has_boolean_change(before: object, after: object) -> bool:
+    # Container equality treats booleans like 0 and 1, but pricing parsers can distinguish them.
+    if isinstance(before, Mapping) and isinstance(after, Mapping):
+        old_rates: Final = cast(Mapping[object, object], before)  # cast-ok: mapping checked above
+        new_rates: Final = cast(Mapping[object, object], after)  # cast-ok: mapping checked above
+        return any(_has_boolean_change(old_rates.get(key), value) for key, value in new_rates.items())
+    if isinstance(before, list) and isinstance(after, list):
+        old_tiers: Final = cast(list[object], before)  # cast-ok: list checked above
+        new_tiers: Final = cast(list[object], after)  # cast-ok: list checked above
+        return any(_has_boolean_change(old, new) for old, new in zip(old_tiers, new_tiers))
+    return isinstance(before, bool) != isinstance(after, bool)
 
 
 class ScheduledPrices:

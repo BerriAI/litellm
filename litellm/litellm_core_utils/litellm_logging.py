@@ -652,6 +652,7 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_price_entry: ModelInfo | None = None
+    scheduled_sdk_price_entry: ModelInfo | None = None
     a2a_agent_id: str | None = None
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
@@ -2167,7 +2168,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "call_type": self.call_type,
                 "optional_params": self.optional_params,
                 "custom_pricing": custom_pricing,
-                "requested_model_info_override": self.a2a_agent_price_entry,
+                "requested_model_info_override": self.a2a_agent_price_entry or self.scheduled_sdk_price_entry,
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
                 "prompt": prompt,
@@ -7403,7 +7404,7 @@ def get_standard_logging_object_payload(
             init_response_obj=init_response_obj,
             api_base=litellm_params.get("api_base"),
             router_model_id=logging_obj.get_router_model_id(),
-            custom_model_info=logging_obj.a2a_agent_price_entry,
+            custom_model_info=logging_obj.a2a_agent_price_entry or logging_obj.scheduled_sdk_price_entry,
             call_type=call_type if isinstance(call_type, str) else None,
             requested_model=logging_obj.model,
         )

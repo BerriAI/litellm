@@ -3494,15 +3494,20 @@ def _rate_table_with_flat_prices(
                 if parse_off_peak_rate(rates.get(rate)) is not None
             }
             service_rates: Final = {
-                suffix.removeprefix("_"): scheduled_rates[exact_rate]
+                suffix.removeprefix("_"): price
                 for suffix in SERVICE_TIER_COST_KEY_SUFFIXES
                 if "output_cost_per_reasoning_token" in active
-                and (exact_rate := "output_cost_per_reasoning_token" + suffix) in scheduled_rates
+                and (price := parse_off_peak_rate(scheduled_rates.get("output_cost_per_reasoning_token" + suffix)))
+                is not None
             }
             return {
                 **kept,
                 **active,
-                **({"_registered_reasoning_by_tier": service_rates} if service_rates else {}),
+                **(
+                    {"_registered_reasoning_by_tier": service_rates}
+                    if "output_cost_per_reasoning_token" in active
+                    else {}
+                ),
             }
     except ValidationError:
         return table

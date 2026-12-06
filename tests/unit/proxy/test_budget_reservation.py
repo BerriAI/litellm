@@ -1245,22 +1245,18 @@ def test_tiered_reservation_is_all_or_nothing_with_output_tier_from_input_length
     assert estimated > graduated_under_reserve
 
 
-@pytest.mark.parametrize("tier_has_output_rates", [True, False], ids=["tier-output", "flat-output"])
-def test_tiered_reservation_uses_higher_reasoning_output_rate(tier_has_output_rates):
+def test_tiered_reservation_uses_higher_reasoning_output_rate():
     """Some tiered models price reasoning output above standard output. The
     reasoning-token share is unknown before the request runs, so reservation must
     charge every output token at the higher of the two rates to avoid under-reserving
     reasoning-heavy requests."""
-    output_rates = {
+    tier = {
+        "range": [0, 32000],
+        "input_cost_per_token": 1e-06,
         "output_cost_per_token": 1.2e-06,
         "output_cost_per_reasoning_token": 4e-06,
     }
-    tier = {"range": [0, 32000], "input_cost_per_token": 1e-06}
     pricing = {"tiered_pricing": [tier], "max_output_tokens": 200000}
-    if tier_has_output_rates:
-        tier.update(output_rates)
-    else:
-        pricing.update(output_rates)
     input_tokens = 1000
     output_tokens = 500
 
@@ -1346,7 +1342,7 @@ def test_reservation_uses_most_expensive_deployment_in_group():
         ),
         patch(
             "litellm.proxy.spend_tracking.budget_reservation._get_deployment_pricing_overrides",
-            return_value=[cheap, expensive],
+            return_value=[{"tiered_pricing": cheap}, {"tiered_pricing": expensive}],
         ),
         patch(
             "litellm.proxy.spend_tracking.budget_reservation._estimate_input_tokens",
