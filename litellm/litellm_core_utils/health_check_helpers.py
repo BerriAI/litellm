@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.llms.base_llm.ocr.transformation import DocumentType
 from litellm.rust_bridge import runtime
@@ -21,6 +21,32 @@ if TYPE_CHECKING:
     from litellm.types.utils import ImageResponse
 
 _ImageAnswer = TypeVar("_ImageAnswer")
+
+
+class _TripoProbeParams(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    api_base: str
+    api_key: str
+
+
+_MODEL_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _tripo_probe_params(model_params: Mapping[str, object]) -> _TripoProbeParams:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.secret_managers.main import UnresolvableSecretReference, resolve_local_oidc_reference
+
+    credential_name: Final = model_params.get("litellm_credential_name")
+    stored: Final = (
+        CredentialAccessor.get_credential_values(credential_name) if isinstance(credential_name, str) else {}
+    )
+    params: Final = _TripoProbeParams.model_validate({**model_params, **stored})
+    match resolve_local_oidc_reference(params.api_key):
+        case UnresolvableSecretReference(kind=kind, reason=reason):
+            raise ValueError(f"Tripo api_key {kind} secret reference could not be resolved: {reason}")
+        case str() as api_key:
+            return params.model_copy(update={"api_key": api_key})
 
 
 # Minimal image for health checks - base64 encoded 512x512 blue circle on a white background PNG
@@ -294,6 +320,26 @@ class HealthCheckHelpers:
             raise
 
     @staticmethod
+    async def _tripo_health_check(deployment: _TripoProbeParams) -> Mapping[str, object]:
+        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.types.llms.custom_http import httpxSpecialProvider
+        from litellm.types.passthrough_endpoints.tripo import TripoResponse
+
+        response: Final = await get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint).get(
+            f"{deployment.api_base.rstrip('/')}/account/balance",
+            headers={"Authorization": f"Bearer {deployment.api_key}"},
+        )
+        response.raise_for_status()
+        reply: Final = TripoResponse.model_validate_json(response.content)
+        if reply.code != 0:
+            raise ValueError(f"Tripo answered the balance probe with code {reply.code}")
+        return {}
+
+    @staticmethod
+    async def _unsupported_3d_generation_health_check(custom_llm_provider: str) -> Mapping[str, object]:
+        raise ValueError(f"No health check exists for 3d_generation models from {custom_llm_provider}")
+
+    @staticmethod
     def get_mode_handlers(
         model: str,
         custom_llm_provider: str,
@@ -318,6 +364,7 @@ class HealthCheckHelpers:
             "ocr",
             "decisions",
             "extraction",
+            "3d_generation",
         ],
         Callable[[], Awaitable[object]],
     ]:
@@ -383,6 +430,11 @@ class HealthCheckHelpers:
                     image=get_image_file_for_health_check(),
                     prompt=IMAGE_EDIT_HEALTH_CHECK_PROMPT,
                 ),
+            ),
+            "3d_generation": lambda: (
+                HealthCheckHelpers._tripo_health_check(_tripo_probe_params(_MODEL_PARAMS.validate_python(model_params)))
+                if custom_llm_provider == "tripo"
+                else HealthCheckHelpers._unsupported_3d_generation_health_check(custom_llm_provider)
             ),
             "video_generation": lambda: litellm.avideo_generation(
                 **_filter_model_params(model_params=model_params),

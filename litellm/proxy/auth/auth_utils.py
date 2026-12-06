@@ -51,10 +51,12 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_inference_model,
     safe_get_request_parsed_body,
 )
+from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
+from litellm.types.passthrough_endpoints.tripo import tripo_region_from_route
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
     Deployment,
@@ -2937,6 +2939,11 @@ def get_model_from_request(
         return None
     if route in LiteLLMRoutes.compliance_check_routes.value:
         return None
+    tripo_region: Final = tripo_region_from_route(route)
+    if tripo_region is not None:
+        return PassthroughEndpointRouter(llm_router_getter=lambda: llm_router).get_proxy_wide_model_name(
+            "tripo", tripo_region
+        )
 
     handler_request_data: Final = _MODEL_REQUEST_DATA.validate_python(request_data)
     handler_path_params: Final = read_request_path_params(request) if request is not None else path_params

@@ -61,6 +61,7 @@ from litellm.constants import (
     GUARDRAIL_SCANNED_MESSAGES_CACHE_TTL_SECONDS,
     LOGS_GUARDRAIL_INFORMATION_MARKER,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    SERVER_NON_STREAMING_CLASSIFICATION_MARKER,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
 )
@@ -217,11 +218,17 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
 
 
+_SERVER_STREAMING_CLASSIFICATIONS: Final = (
+    SERVER_STREAMING_CLASSIFICATION_MARKER,
+    SERVER_NON_STREAMING_CLASSIFICATION_MARKER,
+)
+
+
 def without_server_streaming_classification(data: Mapping[str, object]) -> dict[str, object]:
     return {
         key: value
         for key, value in data.items()
-        if key != SERVER_STREAMING_CLASSIFICATION_KEY or value != SERVER_STREAMING_CLASSIFICATION_MARKER
+        if key != SERVER_STREAMING_CLASSIFICATION_KEY or value not in _SERVER_STREAMING_CLASSIFICATIONS
     }
 
 
@@ -229,14 +236,20 @@ def guardrail_request_data_with_streaming(
     data: Mapping[str, object],
     *,
     is_streaming: bool,
+    body_stream_ignored: bool = False,
 ) -> dict[str, object]:
     data_without_server_classification: Final = without_server_streaming_classification(data)
-    if not is_streaming:
-        return data_without_server_classification
-    return {
-        **data_without_server_classification,
-        SERVER_STREAMING_CLASSIFICATION_KEY: SERVER_STREAMING_CLASSIFICATION_MARKER,
-    }
+    if is_streaming:
+        return {
+            **data_without_server_classification,
+            SERVER_STREAMING_CLASSIFICATION_KEY: SERVER_STREAMING_CLASSIFICATION_MARKER,
+        }
+    if body_stream_ignored:
+        return {
+            **data_without_server_classification,
+            SERVER_STREAMING_CLASSIFICATION_KEY: SERVER_NON_STREAMING_CLASSIFICATION_MARKER,
+        }
+    return data_without_server_classification
 
 
 _GUARDRAIL_ENTRY_WITH_SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -284,10 +297,11 @@ def _request_is_streaming(data: object, event_type: GuardrailEventHooks | None =
         return True
     if not isinstance(data, Mapping):
         return False
-    return (
-        data.get("stream") is True
-        or data.get(SERVER_STREAMING_CLASSIFICATION_KEY) is SERVER_STREAMING_CLASSIFICATION_MARKER
-    )
+    request: Final = cast(Mapping[object, object], data)  # cast-ok: isinstance only proves a Mapping
+    classification: Final = request.get(SERVER_STREAMING_CLASSIFICATION_KEY)
+    if classification is SERVER_NON_STREAMING_CLASSIFICATION_MARKER:
+        return False
+    return request.get("stream") is True or classification is SERVER_STREAMING_CLASSIFICATION_MARKER
 
 
 def _str_collection(value: object) -> frozenset[str]:

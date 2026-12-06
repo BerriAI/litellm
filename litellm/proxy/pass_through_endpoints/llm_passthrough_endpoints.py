@@ -173,6 +173,12 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.common_utils.tripo_error_payload import (
+    TRIPO_ACCOUNT_NEEDS_ADMIN,
+    TRIPO_INVALID_PATH,
+    tripo_error_response,
+    tripo_proxy_misconfigured,
+)
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -193,6 +199,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
     create_websocket_passthrough_route,
+    pass_through_request,
     refuse_websocket,
     truncated_close_reason,
     websocket_passthrough_request,
@@ -230,6 +237,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
 )
+from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
@@ -886,6 +894,116 @@ async def fal_ai_proxy_route(
         is_streaming_request=False,
     )
     return await endpoint_func(request, fastapi_response, user_api_key_dict)
+
+
+def get_passthrough_endpoint_router() -> PassthroughEndpointRouter:
+    return passthrough_endpoint_router
+
+
+_TRIPO_PATH: Final = re.compile(r"v3(?:/[A-Za-z0-9._~-]+)+")
+
+
+def _valid_tripo_path(endpoint: str) -> bool:
+    return _TRIPO_PATH.fullmatch(endpoint) is not None and frozenset(endpoint.split("/")).isdisjoint((".", ".."))
+
+
+def _tripo_account_path(endpoint: str) -> bool:
+    return endpoint.split("/")[1].lower() == "account"
+
+
+@router.api_route(
+    "/tripo/{endpoint:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    tags=["Tripo Pass-through", "pass-through"],
+    description="Forward native Tripo API requests and bill completed task creation calls.",
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {"schema": {"type": "object", "additionalProperties": True}},
+                "multipart/form-data": {"schema": {"type": "object", "additionalProperties": True}},
+            }
+        }
+    },
+    responses={
+        200: {
+            "description": "Native Tripo response",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True}}},
+        }
+    },
+)
+@router.api_route(
+    "/cn.tripo/{endpoint:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    tags=["Tripo China Pass-through", "pass-through"],
+    description="Forward native Tripo API requests and bill completed task creation calls.",
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {"schema": {"type": "object", "additionalProperties": True}},
+                "multipart/form-data": {"schema": {"type": "object", "additionalProperties": True}},
+            }
+        }
+    },
+    responses={
+        200: {
+            "description": "Native Tripo response",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True}}},
+        }
+    },
+)
+async def tripo_proxy_route(
+    endpoint: str,
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    credentials_router: Annotated[PassthroughEndpointRouter, Depends(get_passthrough_endpoint_router)],
+) -> Response:
+    """Forward native Tripo API requests and bill completed task creation calls."""
+    route: Final = normalize_route_for_root_path(request.url.path) or request.url.path
+    region: Final = "cn" if route.startswith("/cn.tripo/") else "global"
+    credentials: Final = credentials_router.get_credentials_with_api_base("tripo", region)
+    if credentials is None or credentials.api_base is None:
+        return tripo_error_response(tripo_proxy_misconfigured(f"No Tripo deployment configured for {region}"))
+    if not credentials.model_name:
+        return tripo_error_response(
+            tripo_proxy_misconfigured("Tripo deployment must have a model_name for access checks")
+        )
+    await can_key_call_resolved_model(
+        model=credentials.model_name,
+        llm_model_list=_proxy_model_list(),
+        valid_token=user_api_key_dict,
+        llm_router=credentials_router.llm_router_getter(),
+    )
+    base: Final = httpx.URL(credentials.api_base)
+    if base.path.rstrip("/") != "/v3" or base.query or base.fragment:
+        return tripo_error_response(
+            tripo_proxy_misconfigured("Tripo deployment api_base must end in /v3 without a query or fragment")
+        )
+    if not _valid_tripo_path(endpoint):
+        return tripo_error_response(TRIPO_INVALID_PATH)
+    if _tripo_account_path(endpoint) and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        return tripo_error_response(TRIPO_ACCOUNT_NEEDS_ADMIN)
+    target: Final = base.copy_with(path=f"/v3/{endpoint.removeprefix('v3/')}")
+    authorization: Final = f"Bearer {credentials.api_key}"
+    content_type: Final = request.headers.get("content-type")
+    content_headers: Final = (
+        {"Content-Type": content_type}
+        if content_type and not HttpPassThroughEndpointHelpers.is_multipart(request)
+        else {}
+    )
+    return await pass_through_request(
+        request=request,
+        target=str(target),
+        custom_headers={"Authorization": authorization, **content_headers},
+        user_api_key_dict=user_api_key_dict,
+        custom_llm_provider="tripo",
+        stream=False,
+        body_controls_stream=False,
+        logged_model=TRIPO_COST_MAP_KEY,
+        upstream_headers_filter=lambda headers: {
+            **{key: value for key, value in headers.items() if key.lower() != "authorization"},
+            "Authorization": authorization,
+        },
+    )
 
 
 @router.api_route(
@@ -2748,9 +2866,9 @@ def _is_bedrock_agent_runtime_route(endpoint: str) -> bool:
 
 
 def _is_bedrock_agent_runtime_passthrough_disabled() -> bool:
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    setting: Final = general_settings.get("disable_bedrock_agent_runtime_passthrough")
+    setting: Final = general_settings_view().get("disable_bedrock_agent_runtime_passthrough")
     if isinstance(setting, str):
         return str_to_bool(setting) is True
     return setting is True
@@ -3551,11 +3669,12 @@ _MAPPED_ROUTE_CALLER_KEY_HEADER: Final = "litellm_user_api_key"
 
 def _operator_configured_caller_key_header_names() -> tuple[str, ...]:
     """Operator-configured header names ``user_api_key_auth`` reads the caller's key from."""
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    custom_key_header: Final = general_settings.get("litellm_key_header_name")
+    settings: Final = general_settings_view()
+    custom_key_header: Final = settings.get("litellm_key_header_name")
     override: Final = (custom_key_header.lower(),) if isinstance(custom_key_header, str) else ()
-    pass_through_endpoints: Final = general_settings.get("pass_through_endpoints")
+    pass_through_endpoints: Final = settings.get("pass_through_endpoints")
     endpoints: Final = pass_through_endpoints if isinstance(pass_through_endpoints, list) else ()
     pass_through: Final = tuple(
         dict.fromkeys(

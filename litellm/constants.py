@@ -48,9 +48,11 @@ USAGE_ONLY_SETTLEMENT_KEY: Final = "litellm_usage_only_settlement"
 
 class ServerStreamingClassification(str, Enum):
     MARKER = "litellm-server-streaming"
+    NON_STREAMING_MARKER = "litellm-server-non-streaming"
 
 
 SERVER_STREAMING_CLASSIFICATION_MARKER: Final = ServerStreamingClassification.MARKER
+SERVER_NON_STREAMING_CLASSIFICATION_MARKER: Final = ServerStreamingClassification.NON_STREAMING_MARKER
 DEFER_PYDANTIC_BUILD: Final = os.getenv("DEFER_PYDANTIC_BUILD", "true") in ("true", "1", "on")
 DEFAULT_HEALTH_CHECK_PROMPT: Final = str(os.getenv("DEFAULT_HEALTH_CHECK_PROMPT", "test from litellm"))
 KUBERNETES_POD_DISCOVERY_REFRESH_INTERVAL_SECONDS: Final = get_env_float(

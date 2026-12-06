@@ -91,7 +91,7 @@ locals {
     "/anthropic/*", "/azure/*", "/azure_ai/*", "/azure_speech/*", "/aws/*", "/bedrock/*", "/comprehendmedical*", "/transcribe*",
     "/cohere/*", "/gemini/*", "/google/*",
     "/vertex_ai/*", "/vertex-ai/*",
-    "/assemblyai/*", "/eu.assemblyai/*",
+    "/assemblyai/*", "/eu.assemblyai/*", "/tripo/*", "/cn.tripo/*",
     "/langfuse/*", "/vllm/*",
     "/mistral/*", "/groq/*", "/voyage/*", "/cursor/*", "/milvus/*",
     "/openai_passthrough/*",

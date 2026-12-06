@@ -1375,6 +1375,50 @@ async def test_compliance_check_of_a_log_ignores_the_logged_model_for_model_acce
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix,deployment,other_region", [("tripo", "tripo-global", "tripo-cn"), ("cn.tripo", "tripo-cn", "tripo-global")]
+)
+async def test_tripo_key_access_is_checked_against_the_routed_deployment_not_the_tripo_model_version(
+    prefix: str, deployment: str, other_region: str
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "tripo/task",
+                    "custom_llm_provider": "tripo",
+                    "api_key": f"{name}-key",
+                    "api_base": api_base,
+                    "use_in_pass_through": True,
+                },
+            }
+            for name, api_base in (
+                ("tripo-global", "https://openapi.tripo3d.ai/v3"),
+                ("tripo-cn", "https://openapi.tripo3d.com/v3"),
+            )
+        ]
+    )
+
+    async def enforce(key_models: list[str]) -> None:
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(api_key="hashed", models=key_models),
+            request_data={"model": "v3.1-20260211", "prompt": "a small red cube"},
+            route=f"/{prefix}/v3/generation/text-to-model",
+            request=None,
+            llm_model_list=router.registry().deployments(),
+            llm_router=router,
+        )
+
+    await enforce([deployment])
+    for denied_models in (["v3.1-20260211"], [other_region]):
+        with pytest.raises(ProxyException):
+            await enforce(denied_models)
+
+
 @pytest.mark.parametrize(
     "provider,model",
     [

@@ -31,6 +31,7 @@ from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import (
     LIST_BATCHES_SUPPORTED_PROVIDERS,
     AdminApiKeySecretReference,
+    CredentialItem,
     TextChoices,
     TextCompletionResponse,
     Usage,
@@ -2285,3 +2286,98 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "healthy"),
+    [(200, 0, True), (401, 1002, False), (200, 1002, False)],
+)
+async def test_ahealth_check_probes_a_tripo_deployment_with_its_key(status: int, code: int, healthy: bool) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": code, "data": {"balance": 10}}, status=status)
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "tripo-key", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert ("error" not in result) is healthy, result
+        assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
+        assert server.requests[0].headers["authorization"] == "Bearer tripo-key"
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_probes_a_tripo_deployment_with_its_named_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": 0, "data": {"balance": 10}}, status=200)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name="tripo-credential",
+                    credential_values={"api_key": "stored-tripo-key", "api_base": f"{server.base_url}/v3"},
+                    credential_info={},
+                )
+            ],
+        )
+        result: Final = await ahealth_check({"model": "tripo/task", "litellm_credential_name": "tripo-credential"})
+
+        assert "error" not in result, result
+        assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
+        assert server.requests[0].headers["authorization"] == "Bearer stored-tripo-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_in_credential", [False, True])
+async def test_ahealth_check_probes_tripo_with_the_secret_an_oidc_reference_points_to(
+    stored_in_credential: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QA_TRIPO_OIDC_KEY", "resolved-tripo-key")
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": 0, "data": {"balance": 10}}, status=200)
+        values: Final = {"api_key": "oidc/env/QA_TRIPO_OIDC_KEY", "api_base": f"{server.base_url}/v3"}
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [CredentialItem(credential_name="tripo-credential", credential_values=values, credential_info={})],
+        )
+        deployment: Final = (
+            {"model": "tripo/task", "litellm_credential_name": "tripo-credential"}
+            if stored_in_credential
+            else {"model": "tripo/task", **values}
+        )
+
+        result: Final = await ahealth_check(deployment)
+
+        assert "error" not in result, result
+        assert server.requests[0].headers["authorization"] == "Bearer resolved-tripo-key"
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_never_sends_an_unresolvable_tripo_oidc_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("QA_TRIPO_OIDC_KEY", raising=False)
+    with recording_service() as server:
+        server.expected_requests = 0
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "oidc/env/QA_TRIPO_OIDC_KEY", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert "error" in result
+        assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_keeps_the_tripo_balance_probe_off_other_providers_3d_models() -> None:
+    with recording_service() as server:
+        server.expected_requests = 0
+        result: Final = await ahealth_check(
+            {"model": "openai/mesh-model", "api_key": "other-key", "api_base": f"{server.base_url}/v3"},
+            mode="3d_generation",
+        )
+
+        assert "error" in result
+        assert server.requests == []
