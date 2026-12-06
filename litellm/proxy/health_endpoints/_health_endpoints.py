@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import secrets
-import time
 import traceback
 from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -788,7 +787,11 @@ async def _save_health_check_to_db(
     user_id: str | None,
     model_id: str | None = None,
 ):
-    """Helper function to save health check results to database"""
+    """Helper function to save health check results to database.
+
+    start_time is kept for compatibility; the written response_time_ms is the measured probe
+    latency of the requested deployment, not derived from this timestamp.
+    """
     try:
         # Extract error message from first unhealthy endpoint if available
         error_message: Final = (
@@ -804,7 +807,7 @@ async def _save_health_check_to_db(
             healthy_count=len(healthy_endpoints),
             unhealthy_count=len(unhealthy_endpoints),
             error_message=error_message,
-            response_time_ms=(time.time() - start_time) * 1000,
+            response_time_ms=_max_measured_response_time(chain(healthy_endpoints, unhealthy_endpoints), model_id),
             details=None,  # Skip details for now to avoid JSON serialization issues
             checked_by=user_id,
         )
@@ -879,6 +882,21 @@ def _model_infos_for_endpoint(
     return model_infos_by_param.get(model_param, ()) if isinstance(model_param, str) else ()
 
 
+def _measured_response_time(endpoint: Mapping[str, object]) -> float | None:
+    latency: Final = endpoint.get("response_time_ms")
+    return float(latency) if isinstance(latency, (int, float)) else None
+
+
+def _max_measured_response_time(endpoints: Iterable[Mapping[str, object]], model_id: str | None = None) -> float | None:
+    measured: Final = tuple(
+        _measured_response_time(endpoint)
+        for endpoint in endpoints
+        if model_id is None or endpoint.get("model_id") == model_id
+    )
+    latencies: Final = tuple(latency for latency in measured if latency is not None)
+    return max(latencies) if latencies else None
+
+
 def _aggregate_health_check_results(
     model_param_to_info: Mapping[str, object],
     healthy_endpoints: Sequence[Mapping[str, object]],
@@ -912,8 +930,15 @@ def _aggregate_health_check_results(
                     "healthy_count": 0,
                     "unhealthy_count": 0,
                     "error_message": None,
+                    "response_time_ms": None,
                 }
             model_results[key]["healthy_count"] += 1
+            latency = _measured_response_time(endpoint)
+            if latency is not None:
+                current_latency = model_results[key]["response_time_ms"]
+                model_results[key]["response_time_ms"] = (
+                    latency if current_latency is None else max(current_latency, latency)
+                )
 
     # Process unhealthy endpoints
     for endpoint in unhealthy_endpoints:
@@ -927,8 +952,15 @@ def _aggregate_health_check_results(
                     "healthy_count": 0,
                     "unhealthy_count": 0,
                     "error_message": None,
+                    "response_time_ms": None,
                 }
             model_results[key]["unhealthy_count"] += 1
+            latency = _measured_response_time(endpoint)
+            if latency is not None:
+                current_latency = model_results[key]["response_time_ms"]
+                model_results[key]["response_time_ms"] = (
+                    latency if current_latency is None else max(current_latency, latency)
+                )
             # Use the first error message encountered
             if not model_results[key]["error_message"] and error_message:
                 model_results[key]["error_message"] = str(error_message)[:500]
@@ -944,6 +976,7 @@ class _AggregatedHealthResult(TypedDict):
     healthy_count: ReadOnly[int]
     unhealthy_count: ReadOnly[int]
     error_message: ReadOnly[str | None]
+    response_time_ms: ReadOnly[float | None]
 
 
 def _new_health_status(result: _AggregatedHealthResult) -> str:
@@ -997,7 +1030,8 @@ async def _save_health_check_results_if_changed(
         prisma_client: Database client
         model_results: Dictionary of aggregated health check results per model
         latest_checks_map: Latest health check per (model_id, model_name), or per model_name for rows without an id
-        start_time: Start time of health check for calculating response time
+        start_time: Kept for compatibility; the written response_time_ms is the measured probe latency
+            carried on each result, not derived from this timestamp
         checked_by: Identifier for who/what performed the check
 
     Returns:
@@ -1015,7 +1049,7 @@ async def _save_health_check_results_if_changed(
             healthy_count=result["healthy_count"],
             unhealthy_count=result["unhealthy_count"],
             error_message=result["error_message"],
-            response_time_ms=(time.time() - start_time) * 1000,
+            response_time_ms=result["response_time_ms"],
             details=None,
             checked_by=checked_by,
         )
@@ -1799,6 +1833,7 @@ async def health_endpoint(
 async def health_check_history_endpoint(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model: str | None = fastapi.Query(None, description="Filter by specific model name"),
+    model_id: str | None = fastapi.Query(None, description="Filter by specific model id"),
     status_filter: str | None = fastapi.Query(None, description="Filter by status (healthy/unhealthy)"),
     limit: int = fastapi.Query(100, description="Number of records to return", ge=1, le=1000),
     offset: int = fastapi.Query(0, description="Number of records to skip", ge=0),
@@ -1813,6 +1848,7 @@ async def health_check_history_endpoint(
     try:
         history: Final = await prisma_client.get_health_check_history(
             model_name=model,
+            model_id=model_id,
             limit=limit,
             offset=offset,
             status_filter=status_filter,
