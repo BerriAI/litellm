@@ -11549,3 +11549,90 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g33-agent-key-breakdown"
+rows = [
+  "A2-g33:GET /agent/daily/activity/aggregated/keys",
+  "A2-g33:GET /agent/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /agent/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window",
+  "http_identity::admin_request_logs::another_organizations_agent_never_appears_in_a_key_breakdown",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-end-user-key-breakdown"
+rows = [
+  "A2-g33:GET /customer/daily/activity/aggregated/keys",
+  "A2-g33:GET /customer/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /customer/daily/activity/aggregated/search",
+  "A2-g33:GET /end_user/daily/activity/aggregated/keys",
+  "A2-g33:GET /end_user/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /end_user/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window",
+  "http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-requesters"
+rows = [
+  "A2-g33:GET /management/v1/spend_logs/end_users",
+  "A2-g33:GET /management/v1/spend_logs/users",
+]
+tests = [
+  "http_identity::admin_request_logs::requesters_list_the_users_and_end_users_of_the_visible_request_rollups",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-deployment-report"
+rows = [
+  "A2-g33:GET /model/metrics",
+  "A2-g33:GET /model/metrics/exceptions",
+  "A2-g33:GET /model/metrics/slow_responses",
+  "A2-g33:GET /model/streaming_metrics",
+]
+tests = [
+  "http_identity::admin_request_logs::deployment_report_reads_the_group_rollups_and_counts_slow_requests_from_the_detail_rows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-owner-key-breakdown"
+rows = [
+  "A2-g33:GET /organization/daily/activity/aggregated/keys",
+  "A2-g33:GET /organization/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /organization/daily/activity/aggregated/search",
+  "A2-g33:GET /team/daily/activity/aggregated/keys",
+  "A2-g33:GET /team/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /team/daily/activity/aggregated/search",
+  "A2-g33:GET /user/daily/activity/aggregated/keys",
+  "A2-g33:GET /user/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /user/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::key_breakdown_ranks_visible_keys_by_ledger_spend_and_narrows_by_owner_group_and_search",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-user-breakdown"
+rows = [
+  "A2-g33:GET /user/daily/activity/aggregated/users",
+]
+tests = [
+  "http_identity::admin_request_logs::user_breakdown_sums_the_membership_rollups_of_the_visible_memberships",
+]
+kind = "local"
+fresh = "hours72"
