@@ -17,7 +17,7 @@ Status: Accepted in part **[设计方决定，控制方签字，用户可否决]
 - **版本号（OD-12）**：P12 门禁前一律 `0.y.z`；GA 时 client 主版本等于 `/admin/v<N>` 的 N。`xtask release-check versions` 断言 workspace、chart `appVersion`、VS Code 扩展、provider 与 client 版本一致（`xtask/src/release_check.rs`，用例 `xtask::release_check::versions`）。provider 暂无版本文件，该项为 `None`。
 - **Windows（OD-13）**：只编译，不做运行测试，登记欠账 P11-G8。
 - **OpenAPI 到 client（OD-2）**：`typify` 生成 schema 类型，xtask 生成操作表，手写泛型调用层。
-- **Terraform 验收网关来源（OD-7）**：默认 `ServerProcess`，testcontainers 变体为 live 用例。
+- **Terraform 验收网关来源（OD-7）**：默认 `ServerProcess`，testcontainers 变体为 live 用例。（2026-12-06 修订，lane test-debt，待用户确认：testcontainers 变体取消，其无启动逻辑的桩 `client::terraform::acceptance_against_a_containerized_gateway` 已删除；网关来源只有 `ServerProcess`，用例 `client::terraform::acceptance_against_a_real_gateway`。理由见设计 §8.27.3 的同日回写。）
 - **`litellm-client` 的发布方案（OD-16）**：取方案 C，整体推迟，不跑 `cargo publish` 及其 dry-run，只做 `cargo package --list` 与依赖闭包断言；方案 A 与 B 待设计方裁定，见 `adr_045`。（2026-12-06 补记，lane test-debt：此前只在 Context 提到 `adr_045`，Decision 中没有本条结果。）
 - **默认只构建，不发布（OD-9）**：每个发布目的地需要用户的账号、令牌或密钥，工作流默认 `publish: false`。
 

@@ -3531,7 +3531,7 @@ rows = [
 tests = [
   "client::terraform::go_unit_tests_pass",
   "client::terraform::provider_never_logs_or_prints",
-  "client::terraform::acceptance_against_a_containerized_gateway",
+  "client::terraform::acceptance_against_a_real_gateway",
 ]
 kind = "local"
 fresh = "hours72"
