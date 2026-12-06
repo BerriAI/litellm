@@ -778,5 +778,7 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
     assert name in [tool["name"] for tool in request["tools"]]
     if drop is None:
         assert request["tool_choice"] == {"type": "function", "name": name}
+    elif drop == "tool_choice":
+        assert "tool_choice" not in request
     else:
         assert name not in json.dumps(request.get("tool_choice"))

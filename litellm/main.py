@@ -5922,13 +5922,16 @@ def _responses_bridge_optional_params(
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
+    chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
     keeps_named_bedrock_choice: Final = (
         custom_llm_provider == "bedrock"
         and isinstance(mapped_tool.get("name"), str)
         and chat_choice.get("type") == "function"
+        and isinstance(chat_name, str)
+        and bool(chat_name)
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        {**mapped_params, "tool_choice": {"type": "function", "function": chat_choice.get("function")}}
+        {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
         if keeps_named_bedrock_choice
         else mapped_params,
         streams_upstream=streams_upstream,
