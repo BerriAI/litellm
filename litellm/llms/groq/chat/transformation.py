@@ -57,6 +57,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
     response_format: dict | None = None
     tools: list | None = None
     tool_choice: str | dict | None = None
+    reasoning_format: str | None = None
 
     def __init__(
         self,
@@ -73,6 +74,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
         response_format: Mapping[str, object] | None = None,
         tools: Sequence[object] | None = None,
         tool_choice: str | Mapping[str, object] | None = None,
+        reasoning_format: str | None = None,
     ) -> None:
         locals_: Final[Mapping[str, object]] = dict(locals())
         for key, value in locals_.items():
@@ -114,11 +116,29 @@ class GroqChatConfig(OpenAILikeChatConfig):
 
         try:
             if litellm.supports_reasoning(model=model, custom_llm_provider=self.custom_llm_provider):
-                base_params.append("reasoning_effort")
+                base_params.append("reasoning_format")
+                if self._model_supports_reasoning_effort(model):
+                    base_params.append("reasoning_effort")
         except Exception as e:
             verbose_logger.debug("Error checking if model supports reasoning: %s", e)
 
         return base_params
+
+    @classmethod
+    def _model_supports_reasoning_effort(cls, model: str) -> bool:
+        """
+        Check if the model accepts reasoning_effort on Groq.
+        Consults the model catalog and returns False only if supports_reasoning_effort is explicitly False.
+        """
+        try:
+            from litellm.utils import get_model_info
+
+            model_info = get_model_info(model=model, custom_llm_provider="groq")
+            if (supports_effort := model_info.get("supports_reasoning_effort")) is not None:
+                return bool(supports_effort)
+        except Exception:
+            pass
+        return True
 
     @staticmethod
     def _is_compound_model(model: str) -> bool:
@@ -278,6 +298,22 @@ class GroqChatConfig(OpenAILikeChatConfig):
                         "response_format", None
                     )  # only remove if it's a json_schema - handled via using groq's tool calling params.
                 # else: model supports native json_schema, let response_format pass through
+        reasoning_format: Final = non_default_params.pop("reasoning_format", None)
+        if reasoning_format is not None:
+            optional_params["reasoning_format"] = reasoning_format
+
+        if not self._model_supports_reasoning_effort(model) and "reasoning_effort" in non_default_params:
+            if drop_params or litellm.drop_params:
+                verbose_logger.warning(
+                    f"Dropping reasoning_effort={non_default_params['reasoning_effort']} for model={model} because Groq does not support reasoning_effort on this model."
+                )
+                non_default_params.pop("reasoning_effort", None)
+            else:
+                raise litellm.UnsupportedParamsError(
+                    message=f"reasoning_effort is not supported for {model} on Groq. To drop unsupported params set `litellm.drop_params = True`",
+                    status_code=400,
+                )
+
         web_search_options: Final = non_default_params.pop("web_search_options", None)
         optional_params = super().map_openai_params(non_default_params, optional_params, model, drop_params)
         if web_search_options is None:
