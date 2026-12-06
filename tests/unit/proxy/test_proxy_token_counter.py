@@ -5245,6 +5245,59 @@ async def _count_through_the_messages_endpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("body_drop_params", "counted"), (({}, False), ({"drop_params": True}, True)))
+async def test_utils_token_counter_drops_a_style_the_model_cannot_take_when_the_body_sets_drop_params(
+    body_drop_params: dict[str, JsonValue], counted: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
+
+    peer: Final = _GeminiCountTokensPeer()
+    styled_message: Final[dict[str, JsonValue]] = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Say hello", "speech_metadata": {"style": "Say it calmly"}}],
+    }
+    body: Final[dict[str, JsonValue]] = {"model": "gemini-text", "messages": [styled_message], **body_drop_params}
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gemini-text", "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "test-key"}}
+        ]
+    )
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            gemini_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(peer)),
+        ),
+    ):
+        try:
+            response: object = await token_counter(
+                request=TokenCountRequest.model_validate(body),
+                http_request=_json_request(body, "python-httpx/0.28.1"),
+                fastapi_response=Response(),
+                user_api_key_dict=UserAPIKeyAuth(),
+                call_endpoint=True,
+            )
+        except ProxyException as rejected:
+            response = rejected
+
+    if not counted:
+        assert isinstance(response, ProxyException)
+        assert response.code == "400"
+        assert "speech_metadata" in response.message
+        assert peer.request_bodies == ()
+        return
+    assert isinstance(response, TokenCountResponse)
+    assert response.total_tokens == 41
+    assert len(peer.request_bodies) == 1
+    sent: Final = json.loads(peer.request_bodies[0])
+    assert "Say hello" in json.dumps(sent)
+    assert "speechMetadata" not in json.dumps(sent) and "Say it calmly" not in json.dumps(sent)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
         "requested_model",

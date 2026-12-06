@@ -7,7 +7,7 @@ import json
 import random
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -1633,11 +1633,29 @@ async def test_should_cooldown_deployment(testing_litellm_router):
     )
 
 
+async def _send_chat_completion(router: Router, messages: list[object]) -> object:
+    return await router.acompletion(model="d1", messages=messages)
+
+
+async def _send_anthropic_messages(router: Router, messages: list[object]) -> object:
+    return await router.aanthropic_messages(model="d1", max_tokens=8, messages=messages)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
-async def test_role_less_requests_do_not_count_toward_the_deployments_failure_rate():
+@pytest.mark.parametrize(
+    "send", [_send_chat_completion, _send_anthropic_messages], ids=["chat_completions", "bridged_anthropic_messages"]
+)
+async def test_role_less_requests_do_not_count_toward_the_deployments_failure_rate(
+    send: Callable[[Router, list[object]], Awaitable[object]],
+):
     """A caller's role-less message is not the deployment failing, so it must not push a healthy one into cooldown."""
-    litellm_params: Final = {"model": "house-model", "custom_llm_provider": "openai", "mock_response": "ok"}
+    litellm_params: Final = {
+        "model": "house-model",
+        "custom_llm_provider": "openai",
+        "api_key": "sk-unused",
+        "api_base": "http://127.0.0.1:9",
+    }
     router: Final = Router(
         model_list=[
             {"model_name": "house", "litellm_params": litellm_params, "model_info": {"id": "d1"}},
@@ -1646,8 +1664,7 @@ async def test_role_less_requests_do_not_count_toward_the_deployments_failure_ra
     )
     for _ in range(6):
         with pytest.raises(litellm.MalformedRequestFieldError):
-            await router.acompletion(model="d1", messages=json.loads('[{"content": "hi"}]'))
-    await asyncio.sleep(1)
+            await send(router, json.loads('[{"content": "hi"}]'))
 
     assert _should_cooldown_deployment(router, "d1", 500, Exception("Test")) is False
 

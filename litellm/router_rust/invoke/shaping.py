@@ -18,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm import exceptions as litellm_exceptions
+from litellm._logging import verbose_router_logger
 from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -89,6 +90,7 @@ _BEDROCK_MANTLE_DESTINATION: Final = (("api_base", "base_url"), ("BEDROCK_MANTLE
 _OPENAI_DESTINATION: Final = (("api_base", "base_url"), ("OPENAI_BASE_URL", "OPENAI_API_BASE"))
 _ANTHROPIC_API_KEY_PREFIX: Final = "sk-ant-"
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 # Generic handlers whose stream timeout is split from the request timeout.
 STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS: Final = frozenset({"anthropic_messages", "aresponses", "responses"})
 
@@ -107,6 +109,7 @@ class Shaping:
     request_timeout: float | None
     stream_timeout: object
     cache_responses: bool
+    host: "PythonHost"
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -287,6 +290,40 @@ def _resolved_upstream(params: Mapping[str, object], group: str, host: "PythonHo
         litellm_params=LiteLLM_Params.model_validate(params),
     )
     return model, custom_llm_provider
+
+
+def deployment_upstream(deployment: Mapping[str, object], group: str, host: "PythonHost") -> tuple[str, str] | None:
+    params: Final = as_dict(deployment.get("litellm_params"))
+    if not params:
+        return None
+    try:
+        return _resolved_upstream(params, group, host)
+    except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no upstream to ask
+        return None
+
+
+def _drop_clear_thinking_edits_the_deployment_cannot_keep(
+    deployment: Mapping[str, object],
+    kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the attempt's request in place
+    host: "PythonHost",
+) -> None:
+    from litellm.llms.anthropic.common_utils import (
+        drop_clear_thinking_edits,
+        effort_none_pin_drops_clear_thinking_edits,
+    )
+
+    group: Final = deployment.get("model_name")
+    upstream: Final = deployment_upstream(deployment, group if isinstance(group, str) else "", host)
+    if upstream is None:
+        return
+    if effort_none_pin_drops_clear_thinking_edits(
+        *upstream, kwargs, kwargs.get("max_tokens")
+    ) and drop_clear_thinking_edits(kwargs):
+        verbose_router_logger.warning(
+            "litellm.router.py: removed the clear_thinking context-management edit for model=%s because its tier "
+            "pins reasoning_effort=none and this deployment does not think under that pin",
+            upstream[0],
+        )
 
 
 def _deployment_base_model(deployment: Mapping[str, object], params: Mapping[str, object]) -> str | None:
@@ -708,6 +745,8 @@ def update_kwargs_with_deployment(
         deployment_params, kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
     ):
         kwargs.pop(key, None)
+    if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
+        _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)

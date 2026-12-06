@@ -139,6 +139,17 @@ def _sl_attribution_fallback(
     return _string_or_empty(standard_logging_payload.get(field))
 
 
+def _nested_payload_text(
+    standard_logging_payload: StandardLoggingPayload | None,
+    field: Literal["hidden_params", "model_map_information"],
+    key: Literal["model_id", "model_map_key"],
+) -> str:
+    container: Final = as_str_mapping(
+        standard_logging_payload.get(field) if standard_logging_payload is not None else None
+    )
+    return _string_or_empty(container.get(key)) if container is not None else ""
+
+
 def _looks_like_model_name(model: str) -> bool:
     candidate: Final = model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX)
     return len(candidate) <= MAX_SPEND_LOG_MODEL_NAME_LENGTH and not any(char.isspace() for char in candidate)
@@ -886,6 +897,14 @@ def logging_payload(
         if model_is_placeholdered and _model_group == raw_model and not _looks_like_model_name(raw_model)
         else _model_group
     )
+    uses_catalog_attribution: Final = (
+        _get_status_for_spend_log(metadata=metadata) == "success" and not model_is_placeholdered
+    )
+    stored_model_group: Final = persisted_model_group or (
+        _nested_payload_text(standard_logging_payload, "model_map_information", "model_map_key")
+        if uses_catalog_attribution
+        else ""
+    )
     route_call_type: Final = _adapter_route_call_type(
         call_type if isinstance(call_type, str) else None,
         cast("Mapping[str, object]", metadata),  # cast-ok: request metadata is an untyped dict here
@@ -1087,8 +1106,13 @@ def logging_payload(
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,
-            model_group=persisted_model_group,
-            model_id=_model_id,
+            model_group=stored_model_group,
+            model_id=_model_id
+            or (
+                _nested_payload_text(standard_logging_payload, "hidden_params", "model_id")
+                if uses_catalog_attribution
+                else ""
+            ),
             mcp_namespaced_tool_name=mcp_namespaced_tool_name,
             agent_id=agent_id,
             billing_agent_id=clean_metadata.get("billing_agent_id"),
