@@ -1,7 +1,9 @@
 import asyncio
 import importlib
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import get_llm_provider
@@ -43,7 +45,7 @@ def test_hyperbolic_get_openai_compatible_provider_info():
 
     # Test default API base
     api_base, api_key = config.get_openai_compatible_provider_info(None, None)
-    assert api_base == "https://api.hyperbolic.xyz/v1"
+    assert api_base == "https://api.hyperbolic.ai/inference/v1"
     # api_key may be set from environment, so we don't test for None
 
     # Test custom API base
@@ -63,7 +65,7 @@ def test_hyperbolic_in_provider_lists():
 
     assert "hyperbolic" in openai_compatible_providers
     assert "hyperbolic" in openai_text_completion_compatible_providers
-    assert "https://api.hyperbolic.xyz/v1" in openai_compatible_endpoints
+    assert "https://api.hyperbolic.ai/inference/v1" in openai_compatible_endpoints
 
 
 def test_hyperbolic_supported_params():
@@ -147,3 +149,38 @@ _SCALAR_DEFAULTS = {
     "api_key": getattr(litellm, "api_key", None),
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
+
+
+@respx.mock
+def test_hyperbolic_completion_goes_to_the_inference_endpoint_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
+    route = respx.post("https://api.hyperbolic.ai/inference/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-hyperbolic",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "meta-llama/Llama-3.3-70B-Instruct",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+    )
+
+    response = litellm.completion(
+        model="hyperbolic/meta-llama/Llama-3.3-70B-Instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="test-key",
+    )
+
+    assert route.call_count == 1
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "ok"
+
+
+def test_get_llm_provider_maps_the_hyperbolic_inference_endpoint() -> None:
+    _, provider, _, api_base = get_llm_provider(
+        model="meta-llama/Llama-3.3-70B-Instruct", api_base="https://api.hyperbolic.ai/inference/v1"
+    )
+
+    assert (provider, api_base) == ("hyperbolic", "https://api.hyperbolic.ai/inference/v1")
