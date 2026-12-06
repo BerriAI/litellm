@@ -3924,6 +3924,25 @@ async def test_test_custom_code_endpoint_awaits_an_async_guardrail():
 
 
 @pytest.mark.asyncio
+async def test_test_custom_code_endpoint_refuses_code_that_steps_an_awaitable_to_the_event_loop() -> None:
+    request: Final = TestCustomCodeGuardrailRequest(
+        custom_code=(
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            '    future = http_post("http://192.0.2.10/").send(None)\n'
+            "    return block(repr(future.get_loop()))\n"
+        ),
+        test_input={"texts": ["x"]},
+    )
+
+    response: Final = await run_custom_code_test_endpoint(request=request, user_api_key_dict=MOCK_ADMIN_USER)
+
+    assert response.success is False
+    assert response.error_type == "execution"
+    assert response.error is not None
+    assert "not available on awaitable objects" in response.error
+
+
+@pytest.mark.asyncio
 async def test_test_custom_code_endpoint_returns_a_sync_guardrails_result():
     request = TestCustomCodeGuardrailRequest(
         custom_code='def apply_guardrail(inputs, request_data, input_type):\n    return block("sync said no")\n',

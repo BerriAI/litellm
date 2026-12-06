@@ -3,6 +3,7 @@ import http.server
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -386,6 +387,124 @@ def test_augmented_assignment_works():
 def test_missing_apply_guardrail_raises():
     with pytest.raises(CustomCodeCompilationError, match="apply_guardrail"):
         _compile("x = 1\n")
+
+
+_REACH_THE_LOOP: Final = "    return block(repr(future.get_loop()))\n"
+
+STEPPED_AWAITABLE_CODE: Final = MappingProxyType(
+    {
+        "primitive": (
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            '    pending = http_post("http://192.0.2.10/")\n'
+            "    future = pending.send(None)\n" + _REACH_THE_LOOP
+        ),
+        "helper_coroutine": (
+            "async def helper():\n"
+            '    return await http_post("http://192.0.2.10/")\n'
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    future = helper().send(None)\n" + _REACH_THE_LOOP
+        ),
+        "async_generator": (
+            "async def source():\n"
+            '    await http_post("http://192.0.2.10/")\n'
+            "    yield 1\n"
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    future = source().asend(None).send(None)\n" + _REACH_THE_LOOP
+        ),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", STEPPED_AWAITABLE_CODE.values(), ids=STEPPED_AWAITABLE_CODE.keys())
+async def test_guardrail_code_cannot_step_an_awaitable_to_reach_the_event_loop(code: str) -> None:
+    guardrail: Final = _compile(code)
+
+    with pytest.raises(CustomCodeExecutionError, match="not available on awaitable objects"):
+        await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data={"model": "m"}, input_type="request")
+
+
+@pytest.mark.asyncio
+async def test_async_guardrail_can_await_helpers_and_iterate_async_generators() -> None:
+    code: Final = (
+        "async def shout(text):\n"
+        "    return upper(text)\n"
+        "async def words(text):\n"
+        '    for word in text.split(" "):\n'
+        "        yield word\n"
+        "async def apply_guardrail(inputs, request_data, input_type):\n"
+        "    seen = []\n"
+        '    async for word in words("hello world"):\n'
+        "        seen.append(await shout(word))\n"
+        '    return block(",".join(seen))\n'
+    )
+
+    reason: Final = await _block_reason(_compile(code))
+
+    assert reason == "HELLO,WORLD"
+
+
+COROUTINE_API_CODE: Final = MappingProxyType(
+    {
+        "asend_aclose": (
+            "async def source():\n"
+            "    yield 1\n"
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    gen = source()\n"
+            "    first = await gen.asend(None)\n"
+            "    await gen.aclose()\n"
+            "    return block(str(first))\n",
+            "1",
+        ),
+        "athrow": (
+            "async def source():\n"
+            "    try:\n"
+            "        yield 1\n"
+            "    except ValueError:\n"
+            "        yield 2\n"
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    gen = source()\n"
+            "    await gen.asend(None)\n"
+            '    return block(str(await gen.athrow(ValueError("x"))))\n',
+            "2",
+        ),
+        "close": (
+            "async def helper():\n"
+            "    return 1\n"
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    pending = helper()\n"
+            "    pending.close()\n"
+            '    return block("closed")\n',
+            "closed",
+        ),
+        "cr_running": (
+            "async def helper():\n"
+            "    return 1\n"
+            "async def apply_guardrail(inputs, request_data, input_type):\n"
+            "    pending = helper()\n"
+            "    running = pending.cr_running\n"
+            "    return block(str(running) + str(await pending))\n",
+            "False1",
+        ),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "reason"), COROUTINE_API_CODE.values(), ids=COROUTINE_API_CODE.keys())
+async def test_custom_code_awaitables_await_only_false_restores_coroutine_methods(
+    code: str, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "custom_code_awaitables_await_only", False)
+
+    assert await _block_reason(_compile(code)) == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", COROUTINE_API_CODE.values(), ids=COROUTINE_API_CODE.keys())
+async def test_coroutine_methods_are_refused_by_default(code: tuple[str, str]) -> None:
+    with pytest.raises(CustomCodeExecutionError, match="not available on awaitable objects"):
+        await _block_reason(_compile(code[0]))
 
 
 class _QuietServer(ThreadingHTTPServer):
