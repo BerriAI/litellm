@@ -4256,6 +4256,65 @@ async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
+    monkeypatch,
+):
+    from litellm.proxy import proxy_server
+
+    success_log_masking: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+
+    class PiiBlockAtTheEnd(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+        async def async_logging_hook(self, kwargs, result, call_type):
+            if not success_log_masking.is_set():
+                success_log_masking.set()
+                await success_log_released.wait()
+            return kwargs, result
+
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "priced", "custom_handler": _PricedChatProvider()}])
+    monkeypatch.setattr(litellm, "callbacks", [PiiBlockAtTheEnd(), spend_rows])
+    response: Final = await litellm.acompletion(
+        model="priced/m",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        input_cost_per_token=1e-6,
+        output_cost_per_token=4e-6,
+    )
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    client: Final = asyncio.ensure_future(
+        _read_all(
+            proxy_server.async_data_generator(
+                response,
+                UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+                {"model": "priced/m", "litellm_logging_obj": response.logging_obj},
+                Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
+            )
+        )
+    )
+    await asyncio.wait_for(success_log_masking.wait(), timeout=10)
+    await asyncio.wait((client,), timeout=1)
+    success_log_released.set()
+    events: Final = await client
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert "PHONE_NUMBER" in str(events[-1])
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
 async def test_refused_chat_stream_bills_its_failure_once_when_the_client_disconnects_before_the_refusal_is_logged(
     monkeypatch,
 ):
