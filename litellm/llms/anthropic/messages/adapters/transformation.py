@@ -1792,7 +1792,9 @@ class LiteLLMAnthropicMessagesAdapter:
                 new_content.append(
                     AnthropicResponseContentBlockText(type="text", text=choice.message.content).model_dump()
                 )
-            if (refusal_text := refusal_reply_text(choice.message)) is not None:
+            if (
+                refusal_text := refusal_reply_text(choice.message)
+            ) is not None and refusal_text != choice.message.content:
                 new_content.append(AnthropicResponseContentBlockText(type="text", text=refusal_text).model_dump())
             # Handle tool calls (in parallel to text content)
             if choice.message.tool_calls is not None and len(choice.message.tool_calls) > 0:
@@ -2143,7 +2145,9 @@ class LiteLLMAnthropicMessagesAdapter:
             return "thinking_delta", ContentThinkingBlockDelta(type="thinking_delta", thinking=reasoning_content)
         else:
             refusal_text: Final = "".join(
-                refusal for choice in choices if (refusal := refusal_reply_text(choice.delta)) is not None
+                refusal
+                for choice in choices
+                if (refusal := refusal_reply_text(choice.delta)) is not None and refusal != choice.delta.content
             )
             return "text_delta", ContentTextBlockDelta(type="text_delta", text=text + refusal_text)
 

@@ -1178,8 +1178,12 @@ _CHAT_PARAMS_MAPPED_TO_RESPONSES_FIELDS: Final = frozenset(
 )
 
 
+def responses_bridge_carries_extra_body_param(key: str) -> bool:
+    return key == "reasoning_effort" or key in ResponsesAPIOptionalRequestParams.__annotations__
+
+
 def responses_bridge_carries_chat_param(key: str) -> bool:
-    return key in _CHAT_PARAMS_MAPPED_TO_RESPONSES_FIELDS or key in ResponsesAPIOptionalRequestParams.__annotations__
+    return key in _CHAT_PARAMS_MAPPED_TO_RESPONSES_FIELDS or responses_bridge_carries_extra_body_param(key)
 
 
 class _RefusalField(TypedDict, total=False):
@@ -2303,15 +2307,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if not extra_body:
             return optional_params
 
-        supported_responses_api_params: Final = set(ResponsesAPIOptionalRequestParams.__annotations__.keys())
-        # Also include params we handle specially
-        supported_responses_api_params.add("reasoning_effort")
-
         # Extract supported params from extra_body and merge into optional_params
         extra_body_copy: Final = extra_body.copy()
         top_level_effort: Final = cast(object, optional_params.get("reasoning_effort"))  # cast-ok: upcast
         for key, value in extra_body_copy.items():
-            if key in supported_responses_api_params:
+            if isinstance(key, str) and responses_bridge_carries_extra_body_param(key):
                 # Prefer extra_body value if it exists (may have more complete info like summary in reasoning_effort)
                 extra_body.pop(key)
                 optional_params[key] = (

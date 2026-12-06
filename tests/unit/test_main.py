@@ -3800,9 +3800,10 @@ _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS: Final = (
     ("logit_bias", {"logit_bias": {"50256": -100}}, _ACCEPTED_REASONING, "o9"),
     ("prediction", {"prediction": {"type": "content", "content": "hi"}}, _ACCEPTED_REASONING, "o9"),
     ("prompt_cache_key", {"prompt_cache_key": "k" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
-    ("user", {"user": "u" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
     ("prompt_cache_key", {"extra_body": {"prompt_cache_key": "k" * 65}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
-    ("user", {"extra_body": {"user": "u" * 65}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("n", {"extra_body": {"n": 2}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("seed", {"extra_body": {"seed": 0}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("max_tokens", {"extra_body": {"max_tokens": 10}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
 )
 _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS_IDS: Final = tuple(
     f"{param}-in-extra_body" if "extra_body" in chat_params else param
@@ -4329,6 +4330,37 @@ def test_openai_chat_bridge_drops_a_prompt_cache_key_over_the_responses_cap_only
 
     assert openai_chat_route.called is False
     assert json.loads(openai_responses_route.calls[0].request.content).get("prompt_cache_key") == sent
+
+
+@pytest.mark.parametrize("drop_params", [False, True], ids=["without-drop-params", "under-drop-params"])
+@pytest.mark.parametrize("in_extra_body", [False, True], ids=["top-level", "in-extra_body"])
+@pytest.mark.parametrize(
+    "bridge_trigger",
+    [
+        {"reasoning_effort": _PRO_MODE_REASONING},
+        {"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}]},
+    ],
+    ids=["reasoning-mode", "function-tools"],
+)
+def test_openai_chat_bridge_cuts_a_user_over_the_responses_cap_to_it(
+    bridge_trigger: dict[str, object],
+    in_extra_body: bool,
+    drop_params: bool,
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    user: Final = "u" * 65
+    litellm.completion(
+        model="openai/gpt-6.1-terra",
+        messages=[{"role": "user", "content": "hello"}],
+        **bridge_trigger,
+        **({"extra_body": {"user": user}} if in_extra_body else {"user": user}),
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["user"] == user[:64]
 
 
 _AZURE_CHAT_BASE: Final = "https://reasoning.openai.azure.com"

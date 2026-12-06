@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
@@ -452,7 +453,7 @@ def _openai_needs_responses_for_reasoning(
 _VALUES_THAT_LEAVE_IT_TO_THE_MODEL: Final = frozenset({("context", "auto")})
 _TRANSPORT_PARAMS: Final = frozenset({"extra_headers", "max_retries"})
 _RESPONSES_STRING_MAX_LENGTH: Final = 64
-_LENGTH_CAPPED_PARAMS: Final = ("user", "prompt_cache_key")
+_LENGTH_CAPPED_PARAM: Final = "prompt_cache_key"
 _SUPPORTED_CHAT_PARAMS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
@@ -467,7 +468,7 @@ def _over_the_responses_length_cap(value: object) -> bool:
 
 
 def _over_its_responses_length_cap(key: str, value: object) -> bool:
-    return key in _LENGTH_CAPPED_PARAMS and _over_the_responses_length_cap(value)
+    return key == _LENGTH_CAPPED_PARAM and _over_the_responses_length_cap(value)
 
 
 def bridge_params_without_strings_openai_responses_refuses(
@@ -507,33 +508,41 @@ def _below_the_responses_token_floor(value: object) -> bool:
 def _what_the_reasoning_bridge_cannot_send(chat_params: Mapping[str, object], model: str) -> str | None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         responses_bridge_carries_chat_param,
+        responses_bridge_carries_extra_body_param,
     )
 
-    uncarried: Final = frozenset(
+    supported: Final = frozenset(
         key
         for key in _SUPPORTED_CHAT_PARAMS.validate_python(
             get_supported_openai_params(model=model, custom_llm_provider="openai") or ()
         )
-        if key not in _TRANSPORT_PARAMS and not responses_bridge_carries_chat_param(key)
+        if key not in _TRANSPORT_PARAMS
     )
+    extra_body: Final = str_keyed_mapping(chat_params.get("extra_body")) or {}
     dropped: Final = next(
-        (key for key, value in chat_params.items() if key in uncarried and _sends_a_value(key, value)), None
+        chain(
+            (
+                key
+                for key, value in chat_params.items()
+                if key in supported and not responses_bridge_carries_chat_param(key) and _sends_a_value(key, value)
+            ),
+            (
+                key
+                for key, value in extra_body.items()
+                if key in supported
+                and not responses_bridge_carries_extra_body_param(key)
+                and _sends_a_value(key, value)
+            ),
+        ),
+        None,
     )
     if dropped is not None:
         return f"LiteLLM can't send `{dropped}` there"
     if any(_below_the_responses_token_floor(chat_params.get(key)) for key in ("max_tokens", "max_completion_tokens")):
         return "the Responses API needs `max_tokens` of at least 16"
-    too_long: Final = next(
-        (
-            key
-            for key in _LENGTH_CAPPED_PARAMS
-            if _over_the_responses_length_cap(_value_the_bridge_sends(chat_params, key))
-        ),
-        None,
-    )
-    if too_long is None:
+    if not _over_the_responses_length_cap(_value_the_bridge_sends(chat_params, _LENGTH_CAPPED_PARAM)):
         return None
-    return f"the Responses API takes a `{too_long}` of at most {_RESPONSES_STRING_MAX_LENGTH} characters"
+    return f"the Responses API takes a `{_LENGTH_CAPPED_PARAM}` of at most {_RESPONSES_STRING_MAX_LENGTH} characters"
 
 
 def _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(

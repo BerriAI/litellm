@@ -171,6 +171,27 @@ def test_translate_chat_refusal_to_anthropic_response():
     }
 
 
+def test_translate_chat_refusal_also_sent_as_content_to_one_text_block():
+    refusal: Final = "I cannot fulfill this request."
+    response: Final = ModelResponse(
+        id="chatcmpl-refusal",
+        model="openai-model",
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(content=refusal, role="assistant", refusal=refusal),
+            )
+        ],
+        usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+
+    assert result["content"] == [{"type": "text", "text": refusal}]
+    assert result["stop_reason"] == "refusal"
+
+
 def test_translate_chat_length_takes_precedence_over_refusal():
     response = ModelResponse(
         id="chatcmpl-partial-refusal",
