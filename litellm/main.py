@@ -1386,6 +1386,11 @@ def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, ob
     if kwargs.get("output_cost_per_token") is None:
         return None
     model_info: Final = get_model_info(model=model, custom_llm_provider=provider)
+    if provider == "vertex_ai" and any(
+        price is not None and (key.endswith("_above_128k_tokens") or "_cost_per_character" in key)
+        for key, price in model_info.items()
+    ):
+        return None
     tiers: Final = model_info.get("tiered_pricing") or []
     if not any(tier.get("_registered_output_by_tier") for tier in tiers):
         return None

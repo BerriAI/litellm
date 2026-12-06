@@ -1936,7 +1936,35 @@ def completion_cost(
             and call_type not in _CALL_TYPES_WITH_DEDICATED_PRICING
             else None
         )
-        model_info_override: Final = requested_model_info_override or deployment_model_info
+        sdk_pricing: Final = (
+            completion_response.scheduled_sdk_pricing
+            if isinstance(completion_response, ModelResponse)
+            and requested_model_info_override is None
+            and deployment_model_info is None
+            and base_model is None
+            and custom_cost_per_token is None
+            and custom_cost_per_second is None
+            and router_model_id is None
+            else None
+        )
+        matching_sdk_pricing: Final = (
+            sdk_pricing
+            if sdk_pricing is not None
+            and custom_llm_provider in (None, sdk_pricing.prices.get("litellm_provider"))
+            and model
+            in (
+                None,
+                sdk_pricing.model,
+                f"{sdk_pricing.prices.get('litellm_provider')}/{sdk_pricing.model}",
+                _get_response_model(completion_response),
+            )
+            else None
+        )
+        model_info_override: Final = (
+            matching_sdk_pricing.prices
+            if matching_sdk_pricing is not None
+            else requested_model_info_override or deployment_model_info
+        )
         raw_candidates: Final = (
             (
                 selected_model,
@@ -2311,8 +2339,10 @@ def completion_cost(
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
                     service_tier=service_tier,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
+                    data_residency=data_residency
+                    or (matching_sdk_pricing.data_residency if matching_sdk_pricing is not None else None),
+                    vertex_location=vertex_location
+                    or (matching_sdk_pricing.vertex_location if matching_sdk_pricing is not None else None),
                     response=completion_response,
                     custom_model_info=_ocr_model_info(litellm_logging_obj, custom_pricing, router_model_id),
                     bedrock_model_info=bedrock_model_info,

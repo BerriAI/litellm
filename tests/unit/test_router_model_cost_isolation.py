@@ -10,6 +10,7 @@ should still use the built-in pricing.
 import asyncio
 import copy
 import itertools
+import json
 import logging
 import os
 import queue
@@ -25,6 +26,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+from openai import OpenAI
 
 import litellm
 from litellm import Router
@@ -196,6 +198,129 @@ def test_sdk_request_output_overrides_registered_priority_after_rollover(
     )
 
     assert response._hidden_params["response_cost"] == expected
+    assert litellm.completion_cost(completion_response=response, model=model) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_name", "catalog_rates", "prompt_tokens", "request_rates", "expected"),
+    [
+        ("text-bison", {"output_cost_per_character": 50.0}, 1, {}, 151.0),
+        (
+            "scheduled-vertex-threshold",
+            {"input_cost_per_token_above_128k_tokens": 5.0, "regional_endpoint_uplift_multiplier": 1.1},
+            200000,
+            {"input_cost_per_token_above_128k_tokens": 5.0, "vertex_location": "us-east5"},
+            1100017.6,
+        ),
+    ],
+)
+def test_scheduled_sdk_preserves_vertex_specific_billing(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    model_name: str,
+    catalog_rates: Mapping[str, float],
+    prompt_tokens: int,
+    request_rates: Mapping[str, object],
+    expected: float,
+) -> None:
+    model: Final = f"vertex_ai/{model_name}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "vertex_ai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                **catalog_rates,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "tiered_pricing": [{"range": [0, 300000], "input_cost_per_token": 1.0}],
+                    }
+                ],
+            },
+        },
+    )
+    litellm.register_model(
+        {model: {"output_cost_per_token": 2.0, "output_cost_per_token_priority": 4.0}},
+        persist_across_reloads=False,
+    )
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Hi"}],
+        mock_response=litellm.ModelResponse(
+            model=model_name,
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "Yes"}, "finish_reason": "stop"}],
+            usage=litellm.Usage(prompt_tokens=prompt_tokens, completion_tokens=2, total_tokens=prompt_tokens + 2),
+            service_tier="priority",
+        ),
+        service_tier="priority",
+        **{"input_cost_per_token": 1.0, "output_cost_per_token": 8.0, **request_rates},
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(expected)
+
+
+def test_public_completion_cost_uses_scheduled_request_rates_for_assembled_stream(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+) -> None:
+    model: Final = "openai/gpt-4o"
+    monkeypatch.setattr(litellm, "open_ai_chat_completion_models", set(litellm.open_ai_chat_completion_models))
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}],
+                    }
+                ],
+            },
+        },
+    )
+    litellm.register_model(
+        {model: {"output_cost_per_token": 2.0, "output_cost_per_token_priority": 4.0}},
+        persist_across_reloads=False,
+    )
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    chunk: Final = {
+        "id": "chatcmpl_scheduled",
+        "created": 1,
+        "model": "gpt-4o",
+        "object": "chat.completion.chunk",
+        "service_tier": "priority",
+    }
+    events: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"content": "Yes", "role": "assistant"}}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}},
+    )
+    wire: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=wire))) as client:
+        response: Final = litellm.completion(
+            model=model,
+            client=OpenAI(api_key="offline", base_url="https://offline.invalid/v1", http_client=client),
+            messages=[{"role": "user", "content": "Hi"}],
+            service_tier="priority",
+            input_cost_per_token=1.0,
+            output_cost_per_token=8.0,
+            stream=True,
+            stream_options={"include_usage": True},
+            complete_response=True,
+        )
+
+    assert response._hidden_params["response_cost"] == 17.0
+    assert litellm.completion_cost(completion_response=response, model=model) == 17.0
 
 
 def test_scheduled_sdk_request_preserves_perplexity_citation_charges(
@@ -698,20 +823,28 @@ def test_scheduled_tier_ignores_unusable_registered_service_rate(
 
 
 @pytest.mark.parametrize(
-    ("service_tier", "scheduled_rates", "expected"),
+    ("service_tier", "scheduled_rates", "flex_rate", "expected"),
     [
-        ("default", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 19.0),
-        ("priority", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 27.0),
-        ("flex", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 19.0),
-        (None, {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}}, 25.0),
+        ("default", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 1.0, 19.0),
+        ("priority", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 1.0, 27.0),
+        ("flex", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 1.0, 19.0),
+        ("flex", {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 3.0}]}, 11.0, 25.0),
+        (None, {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}}, 1.0, 25.0),
     ],
-    ids=["default-tier", "priority-tier", "flex-served-at-default", "deployment-priority-window"],
+    ids=[
+        "default-tier",
+        "priority-tier",
+        "flex-served-at-default",
+        "flex-served-at-flex",
+        "deployment-priority-window",
+    ],
 )
 def test_routed_budget_reserves_requested_scheduled_rate(
     monkeypatch: pytest.MonkeyPatch,
     schedule_epoch: Mock,
     service_tier: str | None,
     scheduled_rates: Mapping[str, object],
+    flex_rate: float,
     expected: float,
 ) -> None:
     backend: Final = "openai/scheduled-budget"
@@ -739,7 +872,7 @@ def test_routed_budget_reserves_requested_scheduled_rate(
         {
             backend: {
                 "output_cost_per_token": 8.0,
-                "output_cost_per_token_flex": 1.0,
+                "output_cost_per_token_flex": flex_rate,
                 "output_cost_per_reasoning_token_priority": 12.0,
             }
         },
@@ -852,9 +985,12 @@ def test_budget_resolves_scheduled_output_precedence(
     assert (sum(billed), estimate, routed_estimate) == (expected, expected, expected)
 
 
-@pytest.mark.parametrize("incomplete_input", [{}, {"input_cost_per_token": None}, {"input_cost_per_token": "bad"}])
+@pytest.mark.parametrize(
+    ("incomplete_input", "output_rate"),
+    [({}, 2.0), ({"input_cost_per_token": None}, 2.0), ({"input_cost_per_token": "bad"}, 6.0)],
+)
 def test_registered_prices_do_not_activate_or_reserve_output_only_scheduled_tier(
-    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, incomplete_input: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, incomplete_input: Mapping[str, object], output_rate: float
 ) -> None:
     model: Final = "openai/output-only-scheduled-tier"
     monkeypatch.setattr(
@@ -891,7 +1027,7 @@ def test_registered_prices_do_not_activate_or_reserve_output_only_scheduled_tier
         llm_router=None,
         input_token_counts={model: 1},
     )
-    assert (billed, estimate, input_floor) == ((7.0, 2.0), 9.0, 7.0)
+    assert (billed, estimate, input_floor) == ((7.0, output_rate), 7.0 + output_rate, 7.0)
 
 
 def test_scheduled_window_reservation_covers_completion_after_close(

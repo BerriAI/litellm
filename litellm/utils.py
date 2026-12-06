@@ -1022,6 +1022,28 @@ def _is_converted_stream_result(result: object) -> bool:
     return isinstance(result, (CustomStreamWrapper, BaseResponsesAPIStreamingIterator))
 
 
+def _build_complete_streaming_response(
+    stream: Iterable[object], messages: Sequence[object] | None
+) -> ModelResponse | TextCompletionResponse | None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    logging_obj: Final = (
+        stream.logging_obj
+        if isinstance(stream, CustomStreamWrapper) and stream.logging_obj.scheduled_sdk_price_entry is not None
+        else None
+    )
+    builder: Final = cast(  # cast-ok: legacy builder accepts a list of provider chunks and sequence of messages
+        _CompleteStreamBuilder, litellm.stream_chunk_builder
+    )
+    response: Final = builder(list(stream), messages=messages, logging_obj=logging_obj)
+    if logging_obj is not None and isinstance(response, ModelResponse):
+        cost: Final = logging_obj.response_cost_calculator(result=response)
+        if cost is not None:
+            hidden_params: Final = cast(dict[str, object], response.hidden_params)  # cast-ok: response metadata
+            hidden_params["response_cost"] = cost
+    return response
+
+
 async def _run_success_deployment_hook_on_converted_chat_stream(
     result: object, request_data: dict[str, object], call_type: str
 ) -> None:
@@ -1056,6 +1078,12 @@ class _NamedFile(Protocol):
 
 class _LoggingClassGetter(Protocol):
     def __call__(self) -> type[LiteLLMLoggingObject]: ...
+
+
+class _CompleteStreamBuilder(Protocol):
+    def __call__(
+        self, chunks: list[object], *, messages: Sequence[object] | None, logging_obj: LiteLLMLoggingObject | None
+    ) -> ModelResponse | TextCompletionResponse | None: ...
 
 
 class _ResponseMetadataUpdater(Protocol):
@@ -1858,10 +1886,10 @@ def client(original_function):
                 call_type=call_type,
             ):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
-                    chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
-                    return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
+                    return _build_complete_streaming_response(
+                        cast(Iterable[object], result),  # cast-ok: streaming results are iterable
+                        cast(Sequence[object] | None, kwargs.get("messages")),  # cast-ok: chat messages
+                    )
                 else:
                     return result
 
@@ -1991,10 +2019,10 @@ def client(original_function):
                 call_type=call_type,
             ):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
-                    chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
-                    return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
+                    return _build_complete_streaming_response(
+                        cast(Iterable[object], result),  # cast-ok: streaming results are iterable
+                        cast(Sequence[object] | None, kwargs.get("messages")),  # cast-ok: chat messages
+                    )
                 else:
                     logging_obj.stream = True
                     logging_obj.model_call_details["stream"] = True
@@ -2286,10 +2314,10 @@ def client(original_function):
                         result=result, request_data=kwargs, call_type=call_type
                     )
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
-                    chunks: Final = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
-                    return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
+                    return _build_complete_streaming_response(
+                        cast(Iterable[object], result),  # cast-ok: streaming results are iterable
+                        cast(Sequence[object] | None, kwargs.get("messages")),  # cast-ok: chat messages
+                    )
                 else:
                     _update_response_metadata(
                         result=result,
@@ -3467,7 +3495,11 @@ def _scheduled_tier_with_flat_prices(
     exact_output: Mapping[str, object],
 ) -> Mapping[str, object]:
     input_key: Final = "input_cost_per_token"
-    has_input: Final = _has_finite_scheduled_rate(tier.get(input_key))
+    tier_input: Final = tier.get(input_key)
+    # The Python reader selects a tier with a supplied input field even if its rate is malformed.
+    has_input: Final = _has_finite_scheduled_rate(tier_input) or (
+        tier_input is not None and input_key in overridden_fields
+    )
     removed_fields: Final = overridden_fields if has_input else (*overridden_fields, input_key)
     return {
         **_without_overridden_rates(tier, removed_fields),
