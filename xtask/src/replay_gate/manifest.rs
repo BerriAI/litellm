@@ -35,6 +35,37 @@ pub struct Reconciliation {
     pub price_evidence: Vec<String>,
 }
 
+impl Manifest {
+    /// Why the batch's O2 record keeps it from passing at cut-over (adr_010 section 6, ruling 130):
+    /// no `[reconciliation]` record, a record still `pending`, a `reconciled` record without the
+    /// export figures of section 5, or a `not_reconcilable` one without its reason and the
+    /// reviewer's price evidence. `None` when the record is complete.
+    pub fn reconciliation_gap(&self) -> Option<&'static str> {
+        let Some(record) = &self.reconciliation else {
+            return Some("no [reconciliation] record");
+        };
+        match record.status {
+            ReconciliationStatus::Pending => Some("the reconciliation is pending"),
+            ReconciliationStatus::Reconciled => {
+                let usage = record.provider_usage_total.is_some()
+                    && record.usage_granularity.is_some()
+                    && record.usage_rows.is_some();
+                let cost = record.billed_cost.is_none()
+                    || (record.cost_quantum.is_some() && record.cost_rows.is_some());
+                (!(usage && cost)).then_some("the reconciled record lacks the export figures")
+            }
+            ReconciliationStatus::NotReconcilable => {
+                let reason = record
+                    .not_reconcilable_reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty());
+                (!(reason && !record.price_evidence.is_empty()))
+                    .then_some("the not-reconcilable record lacks its reason or price evidence")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaiverRecord {

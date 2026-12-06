@@ -120,28 +120,14 @@ fn unreconciled(manifest: &Path) -> Option<String> {
         .parent()
         .and_then(|batch| std::fs::read_dir(batch.join("o2")).ok())
         .map_or(0, |entries| entries.filter_map(Result::ok).count());
-    let Some(record) = loaded.reconciliation else {
-        return Some(format!("{subject}: no [reconciliation] record"));
-    };
-    let complete = match record.status {
-        ReconciliationStatus::Pending => false,
-        ReconciliationStatus::Reconciled => {
-            o2_files > 0
-                && record.provider_usage_total.is_some()
-                && record.usage_granularity.is_some()
-                && record.usage_rows.is_some()
-                && (record.billed_cost.is_none()
-                    || (record.cost_quantum.is_some() && record.cost_rows.is_some()))
-        }
-        ReconciliationStatus::NotReconcilable => {
-            record
-                .not_reconcilable_reason
-                .as_deref()
-                .is_some_and(|reason| !reason.trim().is_empty())
-                && !record.price_evidence.is_empty()
-        }
-    };
-    (!complete).then(|| format!("{subject}: reconciliation {:?} is incomplete", record.status))
+    if let Some(gap) = loaded.reconciliation_gap() {
+        return Some(format!("{subject}: {gap}"));
+    }
+    let reconciled = loaded
+        .reconciliation
+        .as_ref()
+        .is_some_and(|record| record.status == ReconciliationStatus::Reconciled);
+    (reconciled && o2_files == 0).then(|| format!("{subject}: no raw O2 export in o2/"))
 }
 
 /// The O2 reconciliation of every recorded batch (plan P3 Task 33 Step 3, adr_010 sections 5 and
@@ -180,7 +166,7 @@ mod gate {
 
     use ::xtask::parity::ledger::Approvers;
     use ::xtask::parity::rows::{Row, RowId, RowStatus, extract_a1_a2};
-    use ::xtask::replay_gate::manifest::{Manifest, WaiverRecord, load};
+    use ::xtask::replay_gate::manifest::{Manifest, ReconciliationStatus, WaiverRecord, load};
     use ::xtask::replay_gate::{
         CellFacts, CheckInputs, NMin, OpenInput, ReplayFinding, ReplayResult, ReplayResults,
         ReplayRule, Scope, check, evaluate_scope, load_manifests, load_rehearsal, load_results,
@@ -551,6 +537,48 @@ mod gate {
         let mut fixture = Fixture::new("replay_gate_same_person");
         fixture.manifests[0].reviewer = fixture.manifests[0].recorder.clone();
         assert_eq!(rules(&fixture.run()), [ReplayRule::RecorderIsReviewer]);
+    }
+
+    /// adr_010 section 6 and ruling 130: a batch passes only with a complete O2 record, so a
+    /// missing or pending `[reconciliation]` record refuses the cut-over, as does a record that
+    /// claims a status without its figures or evidence.
+    #[test]
+    fn a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover() {
+        let mut fixture = Fixture::new("replay_gate_unreconciled");
+        assert!(fixture.run().is_empty(), "the reconciled fixture passes");
+        let complete = fixture.manifests[0].reconciliation.clone().unwrap();
+        fixture.manifests[0].reconciliation = None;
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut pending = complete.clone();
+        pending.status = ReconciliationStatus::Pending;
+        fixture.manifests[0].reconciliation = Some(pending);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut no_figures = complete.clone();
+        no_figures.usage_rows = None;
+        fixture.manifests[0].reconciliation = Some(no_figures);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut cost_without_quantum = complete.clone();
+        cost_without_quantum.billed_cost = Some(12.0);
+        fixture.manifests[0].reconciliation = Some(cost_without_quantum);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+    }
+
+    #[test]
+    fn a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence() {
+        let mut fixture = Fixture::new("replay_gate_not_reconcilable");
+        let mut record = fixture.manifests[0].reconciliation.clone().unwrap();
+        record.status = ReconciliationStatus::NotReconcilable;
+        record.not_reconcilable_reason = Some("bill under USD 5.00".to_owned());
+        record.price_evidence = Vec::new();
+        fixture.manifests[0].reconciliation = Some(record.clone());
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        record.not_reconcilable_reason = Some("  ".to_owned());
+        record.price_evidence = vec!["price page snapshot".to_owned()];
+        fixture.manifests[0].reconciliation = Some(record.clone());
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        record.not_reconcilable_reason = Some("bill under USD 5.00".to_owned());
+        fixture.manifests[0].reconciliation = Some(record);
+        assert!(fixture.run().is_empty());
     }
 
     #[test]
