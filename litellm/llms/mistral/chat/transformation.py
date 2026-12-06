@@ -101,7 +101,9 @@ _PROVIDER_DEFAULT_EFFORT: Final = "default"
 _SENT_AS_IS: Final = frozenset(
     ("temperature", "top_p", "stop", "response_format", "parallel_tool_calls", "prompt_cache_key")
 )
-_SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(("presence_penalty", "frequency_penalty", "n"))
+_SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(
+    ("presence_penalty", "frequency_penalty", "n", "logprobs", "top_logprobs", "prediction")
+)
 _ACCEPTED_MESSAGE_FIELDS: Final = MappingProxyType(
     {
         "system": frozenset(("role", "content")),
@@ -211,7 +213,7 @@ class MistralConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         is_magistral: Final = "magistral" in model.lower()
         accepts_reasoning_effort: Final = self.accepts_reasoning(model)
-        accepts_prompt_cache_key: Final = self.custom_llm_provider == "mistral"
+        on_mistral_api: Final = self.custom_llm_provider == "mistral"
         return [
             "stream",
             "temperature",
@@ -226,7 +228,7 @@ class MistralConfig(OpenAIGPTConfig):
             "parallel_tool_calls",
             *(("thinking",) if is_magistral else ()),
             *(("reasoning_effort",) if accepts_reasoning_effort else ()),
-            *(("prompt_cache_key",) if accepts_prompt_cache_key else ()),
+            *(("prompt_cache_key", "logprobs", "top_logprobs", "prediction") if on_mistral_api else ()),
         ]
 
     @staticmethod

@@ -10,6 +10,7 @@ import httpx
 import pytest
 import respx
 from openai import AsyncOpenAI
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_BOUNDARY
@@ -2281,3 +2282,58 @@ def test_mistral_streamed_model_length_stop_is_reported_as_length(respx_mock: re
     )
 
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["length"]
+
+
+def test_mistral_forwards_the_logprobs_top_logprobs_and_prediction_mistral_documents(
+    respx_mock: respx.MockRouter,
+) -> None:
+    import litellm
+
+    route: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-mistral",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "mistral-small-latest",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                        "logprobs": {
+                            "content": [
+                                {"token": "ok", "token_id": 1, "logprob": -0.1, "bytes": [111, 107], "top_logprobs": []}
+                            ]
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    prediction: Final = {"type": "content", "content": "ok"}
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-small-latest",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="test-key",
+        logprobs=True,
+        top_logprobs=2,
+        prediction=prediction,
+        max_retries=0,
+    )
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert (sent["logprobs"], sent["top_logprobs"], sent["prediction"]) == (True, 2, prediction)
+    assert isinstance(response, ModelResponse)
+    logprobs: Final = response.choices[0].logprobs
+    assert logprobs is not None
+    assert logprobs["content"][0]["token"] == "ok"
+
+
+def test_vertex_ai_mistral_does_not_take_the_mistral_api_only_logprobs_and_prediction() -> None:
+    supported: Final = VertexAIMistralConfig().get_supported_openai_params(model="mistral-small-2503")
+
+    assert {"logprobs", "top_logprobs", "prediction"}.isdisjoint(supported)
