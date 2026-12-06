@@ -5488,6 +5488,49 @@ _BRIDGED_EVENTS_CUT_MID_ANSWER: Final = (
 )
 
 
+def _a_streamed_chunk() -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-partial-recorded",
+        created=1742056047,
+        model="gpt-4o-mini",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason=None, index=0, delta=Delta(content="The Roman Empire began when", role="assistant")
+            )
+        ],
+        usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "recorded"),
+    [((_a_streamed_chunk(),), True), ((object(),), False), ((), False)],
+    ids=["chunks-it-can-price", "a-chunk-the-builder-cannot-read", "nothing-streamed"],
+)
+def test_record_streamed_usage_for_failure_reports_whether_it_recorded_usage(
+    chunks: tuple[object, ...], recorded: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-recorded",
+        function_id="1245",
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    wrapper.chunks = list(chunks)
+
+    assert (
+        wrapper.record_streamed_usage_for_failure(),
+        "combined_usage_object" in logging_obj.model_call_details,
+    ) == (recorded, recorded)
+
+
 @pytest.mark.parametrize("hosted_tools", [(), ({"type": "tool_search"},)])
 @pytest.mark.asyncio
 async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_its_prompt_tokens(

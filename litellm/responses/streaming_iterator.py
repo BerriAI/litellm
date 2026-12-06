@@ -610,13 +610,20 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        cost: Final = 0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
+        cost: Final = (
+            0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
+        )
         spend: Final = BilledRoundsSpend(
             ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
             cost or 0.0,
             None if self._completed_response_cache_hit else self.logging_obj.cost_breakdown,
+            cache_hit=self._completed_response_cache_hit is True,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._completed_response_cache_hit is True
 
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
@@ -1526,7 +1533,6 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type=call_type,
         )
         self._completed_response_cache_hit = True
-        self.logging_obj.model_call_details["cache_hit"] = True
         self._persist_completed_response_before_logging = False
         self._events: list[ResponsesAPIStreamingResponse] = []
         self._idx = 0
