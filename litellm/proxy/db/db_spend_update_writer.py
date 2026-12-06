@@ -148,11 +148,15 @@ def _org_member_transaction_key(org_id: str, user_id: str) -> str:
     return f"organization_id::{quote(org_id, safe='')}::user_id::{quote(user_id, safe='')}"
 
 
-def _is_batch_cost_row(payload: SpendLogsPayload) -> bool:
+def is_batch_cost_row(payload: Mapping[str, object]) -> bool:
     return payload.get("call_type") == CallTypes.aretrieve_batch.value and payload.get("status") == "success"
 
 
 _BATCH_COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
+
+
+def batch_cost_receipt(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({field: value for field, value in payload.items() if field in _BATCH_COST_CLAIM_FIELDS})
 
 
 def _batch_cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> Mapping[str, object]:
@@ -164,7 +168,7 @@ def _batch_cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool
     """
     if disable_spend_logs is False:
         return payload
-    return MappingProxyType({field: value for field, value in payload.items() if field in _BATCH_COST_CLAIM_FIELDS})
+    return batch_cost_receipt(payload)
 
 
 class _SpendIncrement(TypedDict):
@@ -676,7 +680,7 @@ class DBSpendUpdateWriter:
         disable_spend_logs: bool,
         llm_router: "Router | None" = None,
     ) -> bool:
-        if prisma_client is not None and _is_batch_cost_row(payload):
+        if prisma_client is not None and is_batch_cost_row(payload):
             return await self._claim_batch_cost_spend_log(
                 payload=payload, prisma_client=prisma_client, disable_spend_logs=disable_spend_logs
             )

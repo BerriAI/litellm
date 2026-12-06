@@ -197,7 +197,11 @@ from litellm.proxy.db.create_views import (
     should_create_missing_views,
 )
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import (
+    DBSpendUpdateWriter,
+    batch_cost_receipt,
+    is_batch_cost_row,
+)
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_url_settings import (
     DatabaseURLSettings,
@@ -8436,18 +8440,19 @@ class ProxyUpdateSpend:
         prisma_client: PrismaClient,
         db_writer_client: AsyncHTTPHandler | None,
         proxy_logging_obj: ProxyLogging,
-        logs_to_process: list[dict[str, object]] | None = None,
+        logs_to_process: Sequence[Mapping[str, object]] | None = None,
     ):
         BATCH_SIZE: Final = 1000  # Preferred size of each batch to write to the database
         MAX_LOGS_PER_INTERVAL: Final = 10000  # Maximum number of logs to flush in a single interval
-        popped_batch = False
-        if logs_to_process is None:
-            logs_to_process = await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL)
-            popped_batch = True
-        if len(logs_to_process) > 0:
+        allowed_rows: Final = (
+            _spend_logs_allowed_at_flush(await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL))
+            if logs_to_process is None
+            else logs_to_process
+        )
+        if len(allowed_rows) > 0:
             verbose_proxy_logger.info(
                 "Spend tracking - processing %d spend logs for DB write",
-                len(logs_to_process),
+                len(allowed_rows),
             )
         from litellm.proxy.spend_tracking.spend_tracking_utils import (
             configured_spend_logs_metadata_fields,
@@ -8455,17 +8460,17 @@ class ProxyUpdateSpend:
         )
 
         retention: Final = configured_spend_logs_metadata_fields()
-        rows_to_write: Final = [spend_log_row_with_retained_metadata(row, retention) for row in logs_to_process]
+        rows_to_write: Final = [spend_log_row_with_retained_metadata(row, retention) for row in allowed_rows]
         start_time: Final = time.time()
         try:
             for i in range(n_retry_times + 1):
                 try:
                     base_url = os.getenv("SPEND_LOGS_URL", None)
-                    if len(logs_to_process) > 0 and base_url is not None and db_writer_client is not None:
+                    if len(allowed_rows) > 0 and base_url is not None and db_writer_client is not None:
                         if not base_url.endswith("/"):
                             base_url += "/"
                         verbose_proxy_logger.debug("base_url: %s", base_url)
-                        json_data = json.dumps(rows_to_write)
+                        json_data = json.dumps([dict(row) for row in rows_to_write])
                         response = await db_writer_client.post(
                             url=base_url + "spend/update",
                             data=json_data,
@@ -8499,16 +8504,16 @@ class ProxyUpdateSpend:
                         async with prisma_client._spend_log_transactions_lock:
                             remaining_count = len(prisma_client.spend_log_transactions)
                         verbose_proxy_logger.debug(
-                            "%s logs processed. Remaining in queue: %s", len(logs_to_process), remaining_count
+                            "%s logs processed. Remaining in queue: %s", len(allowed_rows), remaining_count
                         )
                     break
                 except Exception as e:
                     if not _is_transient_spend_log_write_error(e):
                         if PrismaDBExceptionHandler.is_prisma_error(e):
-                            await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
+                            await requeue_spend_logs(prisma_client, proxy_logging_obj, allowed_rows)
                             verbose_proxy_logger.warning(
                                 "Spend tracking - DB error writing spend logs, requeued %d rows for the next flush. error=%s",
-                                len(logs_to_process),
+                                len(allowed_rows),
                                 str(e),
                             )
                         raise
@@ -8516,19 +8521,22 @@ class ProxyUpdateSpend:
                         "Spend tracking - transient DB error writing spend logs, retry %d/%d. logs_count=%d, error=%s",
                         i + 1,
                         n_retry_times,
-                        len(logs_to_process),
+                        len(allowed_rows),
                         str(e),
                     )
                     if i >= n_retry_times:
-                        await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
+                        await requeue_spend_logs(prisma_client, proxy_logging_obj, allowed_rows)
                         raise
                     await asyncio.sleep(1 << i)
+        except asyncio.CancelledError:
+            await requeue_spend_logs(prisma_client, proxy_logging_obj, allowed_rows)
+            verbose_proxy_logger.warning(
+                "Spend tracking - spend log write cancelled, requeued %d rows for the next flush",
+                len(allowed_rows),
+            )
+            raise
         except Exception as e:
             raise_failed_update_spend_exception(e=e, start_time=start_time, proxy_logging_obj=proxy_logging_obj)
-        finally:
-            # Clean up logs_to_process only if we popped it (caller-owned otherwise)
-            if popped_batch:
-                del logs_to_process
 
     @staticmethod
     def disable_spend_updates() -> bool:
@@ -8541,6 +8549,21 @@ class ProxyUpdateSpend:
         if general_settings.get("disable_spend_updates") is True:
             return True
         return False
+
+
+def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    from litellm.proxy.proxy_server import disable_spend_logs, general_settings
+
+    disable_error_logs: Final = general_settings.get("disable_error_logs") is True
+    if not disable_spend_logs and not disable_error_logs:
+        return rows
+
+    def row_for_flush(row: Mapping[str, object]) -> Mapping[str, object] | None:
+        if not (disable_spend_logs or row.get("status") == "failure"):
+            return row
+        return batch_cost_receipt(row) if is_batch_cost_row(row) else None
+
+    return tuple(allowed for row in rows if (allowed := row_for_flush(row)) is not None)
 
 
 async def commit_tool_discoveries(prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging) -> None:
@@ -8764,23 +8787,17 @@ async def _run_spend_logs_job(
     n_retry_times: Final = 3
     MAX_LOGS_PER_INTERVAL: Final = 10000
 
-    logs_to_process: Final = await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL)
+    logs_to_process: Final = _spend_logs_allowed_at_flush(
+        await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL)
+    )
 
-    try:
-        await ProxyUpdateSpend.update_spend_logs(
-            n_retry_times=n_retry_times,
-            prisma_client=prisma_client,
-            proxy_logging_obj=proxy_logging_obj,
-            db_writer_client=db_writer_client,
-            logs_to_process=logs_to_process,
-        )
-    except asyncio.CancelledError:
-        await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
-        verbose_proxy_logger.warning(
-            "Spend tracking - spend log write cancelled, requeued %d rows for the next flush",
-            len(logs_to_process),
-        )
-        raise
+    await ProxyUpdateSpend.update_spend_logs(
+        n_retry_times=n_retry_times,
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_logging_obj,
+        db_writer_client=db_writer_client,
+        logs_to_process=logs_to_process,
+    )
 
     # Guardrail/policy usage tracking (same batch, outside spend-logs update)
     try:
