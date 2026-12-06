@@ -249,7 +249,7 @@ fn waived_backend_case(test: &str, variable: &str, backend: &str) {
 #[test]
 fn docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges() {
     waived_backend_case(
-        "sandbox_runner::backends::docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges",
+        &litellm_test_suite::test_id!(),
         "LITELLM_TEST_DOCKER",
         "docker",
     );
@@ -258,7 +258,7 @@ fn docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges() {
 #[test]
 fn docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked() {
     waived_backend_case(
-        "sandbox_runner::backends::docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked",
+        &litellm_test_suite::test_id!(),
         "LITELLM_TEST_DOCKER",
         "docker",
     );
@@ -267,7 +267,7 @@ fn docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_bloc
 #[test]
 fn kubernetes_pod_security_context_and_network_policy_are_applied() {
     waived_backend_case(
-        "sandbox_runner::backends::kubernetes_pod_security_context_and_network_policy_are_applied",
+        &litellm_test_suite::test_id!(),
         "LITELLM_TEST_K8S_KUBECONFIG",
         "kubernetes",
     );
@@ -276,7 +276,7 @@ fn kubernetes_pod_security_context_and_network_policy_are_applied() {
 #[test]
 fn kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed() {
     waived_backend_case(
-        "sandbox_runner::backends::kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed",
+        &litellm_test_suite::test_id!(),
         "LITELLM_TEST_K8S_KUBECONFIG",
         "kubernetes",
     );
@@ -302,7 +302,7 @@ fn proc_limit(limits: &str, row: &str) -> (String, String) {
 /// kernel's own table, and an address space below what a program maps keeps it from running.
 #[test]
 fn resource_limits_are_enforced_on_linux() {
-    let test = "sandbox_runner::backends::resource_limits_are_enforced_on_linux";
+    let test = &litellm_test_suite::test_id!();
     let missing: &[&str] = if cfg!(target_os = "linux") {
         &[]
     } else {
