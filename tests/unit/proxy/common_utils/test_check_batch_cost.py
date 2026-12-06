@@ -200,6 +200,28 @@ class TestCheckBatchCost:
         assert check_batch_cost_instance._has_batch_processed_column is False
 
     @pytest.mark.asyncio
+    async def test_a_pending_migration_on_another_column_keeps_the_batch_processed_claim(
+        self, check_batch_cost_instance, mock_prisma_client
+    ):
+        pending_migration: Final = Exception(
+            "The column `LiteLLM_ManagedObjectTable.project_id` does not exist in the current database."
+        )
+        table: Final = mock_prisma_client.db.litellm_managedobjecttable
+        table.find_first = AsyncMock(side_effect=pending_migration)
+        table.find_many = AsyncMock(side_effect=pending_migration)
+        table.update_many = AsyncMock(return_value=1)
+
+        await check_batch_cost_instance.confirm_batch_processed_support()
+        with pytest.raises(Exception, match="project_id"):
+            await check_batch_cost_instance.check_batch_cost()
+
+        table.find_many = AsyncMock(return_value=[])
+        await check_batch_cost_instance.check_batch_cost()
+
+        assert table.find_many.call_args[1]["where"]["batch_processed"] is False
+        assert check_batch_cost_instance.batch_processed_support_confirmed is True
+
+    @pytest.mark.asyncio
     async def test_startup_probe_transient_error_defers_to_poll_cycle(
         self, check_batch_cost_instance, mock_prisma_client
     ):
