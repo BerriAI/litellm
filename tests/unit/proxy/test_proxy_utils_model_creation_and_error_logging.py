@@ -351,7 +351,11 @@ async def test_proxy_only_error_log_keeps_the_prompt_out_of_optional_params(
         ("/v1/embeddings", {"input": ""}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/images/generations", {"prompt": "PROMPT-CANARY"}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": 7}, [{"role": "user", "content": "default-message-value"}]),
-        ("/v1/embeddings", {"input": {"text": "PROMPT-CANARY"}}, [{"role": "user", "content": "default-message-value"}]),
+        (
+            "/v1/embeddings",
+            {"input": {"text": "PROMPT-CANARY"}},
+            [{"role": "user", "content": "default-message-value"}],
+        ),
         ("/v1/completions", {"prompt": [15339, 1917]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/embeddings", {"input": [[15339, 1917], [1]]}, [{"role": "user", "content": "default-message-value"}]),
         ("/v1/responses", {"input": ["PROMPT-CANARY", 7]}, [{"role": "user", "content": "default-message-value"}]),
@@ -522,7 +526,11 @@ async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_mes
             {**_SYSTEMONE_REQUEST, "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}}},
         ),
         ("/v1/decisions", "adecisions", {**_DECISION_REQUEST, "metadata": {"turn_off_message_logging": True}}),
-        ("/v1/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}}),
+        (
+            "/v1/systemone",
+            "asystemone",
+            {**_SYSTEMONE_REQUEST, "litellm_metadata": {"turn_off_message_logging": "true"}},
+        ),
         ("/v1/responses", "aresponses", {"input": "PROMPT-CANARY", "turn_off_message_logging": True}),
         (
             "/v1/responses",
@@ -2625,13 +2633,15 @@ class TestPostCallFailureHookLLMExceptionAlerting:
     client errors must be excluded so a guardrail content-policy block never
     pages on-call. 5xx proxy errors still alert."""
 
-    async def _alerted(self, exc: Exception) -> AsyncMock:
+    async def _alerted(self, exc: Exception, filters: tuple[dict[str, str], ...] = ()) -> AsyncMock:
         import asyncio
 
         from litellm.proxy._types import AlertType, UserAPIKeyAuth
 
         proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
-        proxy_logging_obj.alert_types = [AlertType.llm_exceptions]
+        proxy_logging_obj.update_values(
+            alert_types=[AlertType.llm_exceptions], alerting_args={"llm_exception_filters": filters}
+        )
         alerting_handler = AsyncMock()
         with (
             patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()),
@@ -2678,6 +2688,48 @@ class TestPostCallFailureHookLLMExceptionAlerting:
     @pytest.mark.asyncio
     async def test_genuine_llm_api_error_still_alerts(self):
         assert (await self._alerted(Exception("upstream 503"))).called is True
+
+    @staticmethod
+    def _overloaded(model: str = "gpt-6.1-sol") -> InternalServerError:
+        return InternalServerError(
+            message="Our servers are currently overloaded. Please try again later.",
+            model=model,
+            llm_provider="openai",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "alert_filter",
+        (
+            {"exception_type": "InternalServerError", "message_pattern": "currently overloaded"},
+            {"message_pattern": "currently overloaded", "model": "gpt-6.1-sol", "custom_llm_provider": "openai"},
+            {"exception_type": "InternalServerError"},
+        ),
+    )
+    async def test_matching_filter_suppresses_the_alert(self, alert_filter: dict[str, str]) -> None:
+        assert (await self._alerted(self._overloaded(), filters=(alert_filter,))).called is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "alert_filter",
+        (
+            {"exception_type": "InternalServerError", "message_pattern": "rate limit"},
+            {"exception_type": "RateLimitError", "message_pattern": "overloaded"},
+            {"message_pattern": "overloaded", "model": "another-model"},
+            {"message_pattern": "overloaded", "custom_llm_provider": "anthropic"},
+        ),
+    )
+    async def test_filter_that_misses_one_criterion_keeps_the_alert(self, alert_filter: dict[str, str]) -> None:
+        assert (await self._alerted(self._overloaded(), filters=(alert_filter,))).called is True
+
+    @pytest.mark.asyncio
+    async def test_filter_only_suppresses_the_errors_it_matches(self) -> None:
+        overload_filter: Final = {"exception_type": "InternalServerError", "message_pattern": "currently overloaded"}
+        other_failure: Final = InternalServerError(
+            message="upstream exploded", model="gpt-6.1-sol", llm_provider="openai"
+        )
+
+        assert (await self._alerted(other_failure, filters=(overload_filter,))).called is True
 
     @pytest.mark.asyncio
     async def test_http_exception_5xx_alerts(self):
@@ -5943,7 +5995,9 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     from mcp.types import CallToolResult, TextContent
 
     guardrail = guardrail_class(event_hook=GuardrailEventHooks.post_mcp_call)
-    litellm.callbacks = [guardrail]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
+    litellm.callbacks = [
+        guardrail
+    ]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
     proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
     result = CallToolResult(content=[TextContent(type="text", text="jane@example.com")], isError=False)
 

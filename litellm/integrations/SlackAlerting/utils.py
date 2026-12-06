@@ -3,13 +3,14 @@ Utils used for slack alerting
 """
 
 import asyncio
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.secret_managers.main import get_secret
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType, LLMExceptionAlertFilter
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _Logging
@@ -97,3 +98,24 @@ async def add_langfuse_trace_id_to_alert(
 
 
 _add_langfuse_trace_id_to_alert = add_langfuse_trace_id_to_alert
+
+
+def _matches_llm_exception_filter(alert_filter: LLMExceptionAlertFilter, exception: Exception, message: str) -> bool:
+    if alert_filter.exception_type is not None and alert_filter.exception_type not in {
+        cls.__name__ for cls in type(exception).__mro__
+    }:
+        return False
+    if alert_filter.message_pattern is not None and re.search(alert_filter.message_pattern, message) is None:
+        return False
+    if alert_filter.model is not None and getattr(exception, "model", None) != alert_filter.model:
+        return False
+    return (
+        alert_filter.custom_llm_provider is None
+        or getattr(exception, "llm_provider", None) == alert_filter.custom_llm_provider
+    )
+
+
+def is_llm_exception_alert_suppressed(
+    filters: tuple[LLMExceptionAlertFilter, ...], exception: Exception, message: str
+) -> bool:
+    return any(_matches_llm_exception_filter(alert_filter, exception, message) for alert_filter in filters)

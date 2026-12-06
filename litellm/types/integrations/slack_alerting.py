@@ -1,12 +1,13 @@
 import enum
 import os
+import re
 import time
 from collections.abc import Mapping
 from datetime import datetime as dt
 from enum import Enum
 from typing import Any, Final, Literal, Optional, Union
 
-from pydantic import Field
+from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -50,6 +51,33 @@ class SlackAlertingArgsEnum(Enum):
     minor_outage_alert_threshold = 1 * 5
     major_outage_alert_threshold = 1 * 10
     max_outage_alert_list_size = 1 * 10
+
+
+class LLMExceptionAlertFilter(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    exception_type: str | None = Field(
+        default=None,
+        description="Class name of the exception, such as `InternalServerError`. Subclasses of that class match too.",
+    )
+    message_pattern: str | None = Field(
+        default=None,
+        description="Regular expression searched in the exception message.",
+    )
+    model: str | None = Field(default=None, description="Only match failures from this model.")
+    custom_llm_provider: str | None = Field(default=None, description="Only match failures from this provider.")
+
+    @model_validator(mode="after")
+    def _require_exception_criterion(self) -> "LLMExceptionAlertFilter":
+        if self.exception_type is None and self.message_pattern is None:
+            raise ValueError("an llm exception alert filter needs `exception_type` or `message_pattern`")
+        if self.message_pattern is None:
+            return self
+        try:
+            re.compile(self.message_pattern)
+        except re.error as error:
+            raise ValueError(f"invalid `message_pattern`: {error}") from error
+        return self
 
 
 class SlackAlertingArgs(LiteLLMPydanticObjectBase):
@@ -127,6 +155,10 @@ class SlackAlertingArgs(LiteLLMPydanticObjectBase):
         default=3600,
         ge=60,
         description="How often (in seconds) to check per-user spend thresholds and anomalies. Default is hourly.",
+    )
+    llm_exception_filters: tuple[LLMExceptionAlertFilter, ...] = Field(
+        default=(),
+        description="Failures matching any filter send no `llm_exceptions` alert and are left out of its digest.",
     )
 
 
