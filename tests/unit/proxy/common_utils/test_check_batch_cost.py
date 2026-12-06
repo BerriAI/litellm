@@ -10,10 +10,12 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
 from hashlib import sha256
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,7 +23,10 @@ import pytest
 from fastapi import HTTPException
 from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
+import litellm
+from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import unified_batch_object_id
+from litellm.proxy.spend_tracking.spend_tracking_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.types.utils import LiteLLMBatch
 
 if TYPE_CHECKING:
@@ -4437,6 +4442,82 @@ class TestCreatorTurnedOffMessageLogging:
 
         assert await instance._creator_turned_off_message_logging(self._job(api_key=api_key)) is False
         instance.prisma_client.db.litellm_verificationtoken.find_unique.assert_not_called()
+
+
+_BATCH_MODEL_GROUPS: Final = (
+    {"model_name": "gpt-4-batch", "litellm_params": {"model": "openai/gpt-4"}, "model_info": {"id": "model-123"}},
+    {
+        "model_name": "claude-batch",
+        "litellm_params": {"model": "bedrock/anthropic.claude-sonnet-4-5"},
+        "model_info": {"id": "model-789"},
+    },
+)
+
+
+def _spend_logs_charging(*charged_ids: str) -> SimpleNamespace:
+    request_ids: Final = frozenset(f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in charged_ids)
+
+    async def count(*, where: Mapping[str, Sequence[Mapping[str, Mapping[str, Sequence[str]]]]]) -> int:
+        listed: Final = next(clause["request_id"]["in"] for clause in where["AND"] if "request_id" in clause)
+        return len(request_ids.intersection(listed))
+
+    return SimpleNamespace(count=count)
+
+
+class TestThePollerBillsABatchOnlyOnce:
+    """A read of a finished batch while the poller was off bills it under the id it was read by. Once the poller is
+    on again it must retire that batch without billing it a second time under its unified id."""
+
+    @staticmethod
+    def _setup(journal: list[str], spend_logs: SimpleNamespace) -> tuple[_FakeManagedObjectRow, CheckBatchCost]:
+        row, instance = TestBatchLineItemsFromThePoller._setup(journal)
+        instance.prisma_client.db.litellm_spendlogs = spend_logs
+        instance.llm_router.get_model_list.return_value = list(_BATCH_MODEL_GROUPS)
+        instance.llm_router.get_deployment.return_value.model_dump.return_value = _BATCH_MODEL_GROUPS[0]
+        return row, instance
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "charged_id",
+        ("batch-456", _CLAIM_UNIFIED_BATCH_ID, encode_file_id_with_model("batch-456", "gpt-4-batch", id_type="batch")),
+        ids=("raw_id", "unified_id", "model_encoded_id"),
+    )
+    async def test_a_batch_a_read_already_billed_is_retired_without_billing_it_again(
+        self, charged_id: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        journal: Final[list[str]] = []
+        row, instance = self._setup(journal, _spend_logs_charging(charged_id))
+        logger: Final = TestBatchLineItemsFromThePoller._recording_logger(journal)
+        monkeypatch.setattr(litellm, "batch_line_item_callbacks", (logger,))
+
+        with TestBatchLineItemsFromThePoller._provider(journal):
+            await instance.check_batch_cost()
+            await TestBatchLineItemsFromThePoller._stored(instance)
+
+        assert journal == ["finalize", f"read {_CLAIM_OUTPUT_FILE_ID}", "read file-input-1", "lines"]
+        assert (row.batch_processed, row.status) == (True, "completed")
+        ((line,),) = [payload["lines"] for payload in logger.payloads]
+        assert line["usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spend_logs",
+        (
+            _spend_logs_charging(),
+            _spend_logs_charging(encode_file_id_with_model("batch-456", "claude-batch", id_type="batch")),
+            SimpleNamespace(count=AsyncMock(side_effect=RuntimeError("spend logs are unreachable"))),
+        ),
+        ids=("nothing_billed_it", "model_encoded_id_of_another_provider", "spend_logs_unreadable"),
+    )
+    async def test_a_batch_no_read_billed_is_billed_by_the_poller(self, spend_logs: SimpleNamespace) -> None:
+        journal: Final[list[str]] = []
+        row, instance = self._setup(journal, spend_logs)
+
+        with TestBatchLineItemsFromThePoller._provider(journal):
+            await instance.check_batch_cost()
+
+        assert journal == [f"read {_CLAIM_OUTPUT_FILE_ID}", "claim", "bill"]
+        assert row.batch_processed is True
 
 
 @pytest.mark.asyncio

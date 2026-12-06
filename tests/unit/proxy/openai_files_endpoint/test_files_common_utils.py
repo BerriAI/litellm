@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
@@ -14,12 +14,15 @@ from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN
 from litellm.caching.caching import DualCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_unified_file_ids,
+    batch_cost_already_charged,
     configured_drop_params,
     canonical_provider_file_id,
     encode_file_id_with_model,
     get_credentials_for_model,
     is_litellm_executed_batch,
+    managed_batch_counterpart_id,
     map_raw_file_ids_to_unified,
+    model_names_served_for_provider,
     provider_file_id_spellings,
     router_default_drop_params,
 )
@@ -516,6 +519,81 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkey
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", False, raising=False)
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+
+
+class _UnreadableTable:
+    async def find_first(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+    async def count(self, *, where: Mapping[str, object]) -> int:
+        raise RuntimeError("database unavailable")
+
+
+def _unreadable_database() -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedobjecttable = _UnreadableTable()
+    prisma_client.db.litellm_spendlogs = _UnreadableTable()
+    return prisma_client
+
+
+_BEDROCK_BATCH_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", (_unreadable_database, lambda: None), ids=("unreadable", "absent"))
+async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed_it(
+    database: Callable[[], MagicMock | None],
+):
+    model_encoded_id: Final = encode_file_id_with_model(_BEDROCK_BATCH_ARN, "nova-batch", id_type="batch")
+
+    assert await managed_batch_counterpart_id(_BEDROCK_BATCH_ARN, False, database()) is None
+    assert await batch_cost_already_charged(_BEDROCK_BATCH_ARN, (model_encoded_id,), database()) is False
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_names"),
+    (
+        ("bedrock", {"nova-batch", "nova-deployment", "team-nova-internal", "team-nova", "team-nova-deployment"}),
+        ("openai", {"gpt-4o", "gpt-4o-deployment"}),
+        (
+            None,
+            {
+                "gpt-4o",
+                "gpt-4o-deployment",
+                "nova-batch",
+                "nova-deployment",
+                "team-nova-internal",
+                "team-nova",
+                "team-nova-deployment",
+            },
+        ),
+    ),
+    ids=("bedrock", "openai", "unknown_provider"),
+)
+def test_a_raw_batch_read_looks_up_every_model_group_and_deployment_that_could_have_created_it(
+    provider: str | None, model_names: set[str]
+):
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}, "model_info": {"id": "gpt-4o-deployment"}},
+            {
+                "model_name": "nova-batch",
+                "litellm_params": {"model": "bedrock/us.amazon.nova-lite-v1:0"},
+                "model_info": {"id": "nova-deployment"},
+            },
+            {
+                "model_name": "team-nova-internal",
+                "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},
+                "model_info": {"id": "team-nova-deployment", "team_id": "team-a", "team_public_model_name": "team-nova"},
+            },
+        ]
+    )
+
+    assert model_names_served_for_provider(router, provider) == model_names
+
+
+def test_a_raw_batch_read_without_a_router_has_no_model_groups_to_look_up():
+    assert model_names_served_for_provider(None, None) == frozenset()
 
 
 def _completed_batch() -> LiteLLMBatch:
