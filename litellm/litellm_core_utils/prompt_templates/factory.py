@@ -5459,6 +5459,12 @@ def _sort_bedrock_assistant_content_blocks(
       0 - reasoningContent
       1 - text / image / document / video / other non-tool blocks
       2 - toolUse
+
+    Claude can write text before it thinks and think again after text or a
+    tool call. Each run of reasoningContent then starts its own group, sorted
+    on its own, so the replayed blocks keep the order Claude wrote them in.
+    A tool call ahead of the first run still sorts behind it, since that is a
+    client resending its function_call items first.
     """
 
     def _sort_key(block: BedrockContentBlock) -> int:
@@ -5472,7 +5478,19 @@ def _sort_bedrock_assistant_content_blocks(
             return 2
         return 1
 
-    return sorted(blocks, key=_sort_key)
+    starts: Final = _reasoning_run_starts(blocks)
+    return list(
+        itertools.chain.from_iterable(
+            sorted(blocks[start:end], key=_sort_key) for start, end in itertools.pairwise((0, *starts, len(blocks)))
+        )
+    )
+
+
+def _reasoning_run_starts(blocks: Sequence[BedrockContentBlock]) -> tuple[int, ...]:
+    reasons: Final = tuple("reasoningContent" in block for block in blocks)
+    starts: Final = tuple(index for index in range(1, len(blocks)) if reasons[index] and not reasons[index - 1])
+    calls_before_thinking: Final = bool(starts) and any("toolUse" in block for block in blocks[: starts[0]])
+    return starts[1:] if calls_before_thinking and not reasons[0] else starts
 
 
 def _is_blank_text_block(block: object) -> bool:

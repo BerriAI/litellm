@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
+from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
@@ -250,6 +251,25 @@ def test_redaction_redacts_reasoning_copied_into_hidden_params_in_place() -> Non
     assert metadata["hidden_params"]["model_id"] == "deployment"
     assert metadata["hidden_params"]["provider_specific_fields"]["thought_signatures"] == [SIGNATURE]
     assert hidden_params == original_hidden_params
+
+
+@pytest.mark.parametrize("provider_fields", [{"provider_specific_fields": _provider_fields()}, {}])
+def test_redaction_drops_the_layout_copied_into_hidden_params(provider_fields: dict[str, object]) -> None:
+    layout: Final = (
+        {"type": "thinking", "chars": 12},
+        {"type": "search", "call_id": "srvtoolu_1"},
+        {"type": "text", "chars": 5},
+    )
+    hidden_params: Final = {"model_id": "deployment", THINKING_TEXT_LAYOUT_KEY: layout, **provider_fields}
+    metadata: Final[dict[str, object]] = {"hidden_params": hidden_params}
+    details: Final[dict[str, object]] = {"litellm_params": _request_params(metadata)}
+
+    perform_redaction(details, None)
+
+    assert details["litellm_params"]["metadata"] is metadata
+    assert THINKING_TEXT_LAYOUT_KEY not in metadata["hidden_params"], metadata
+    assert metadata["hidden_params"]["model_id"] == "deployment"
+    assert hidden_params[THINKING_TEXT_LAYOUT_KEY] == layout
 
 
 def test_per_callback_redaction_leaves_shared_request_body_and_hidden_params() -> None:

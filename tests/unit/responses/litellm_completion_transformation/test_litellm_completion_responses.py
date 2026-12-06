@@ -29,7 +29,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_messages_pt,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.responses.litellm_completion_transformation.reasoning_items import encode_thinking_blocks
+from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    decode_thinking_blocks,
+    encode_thinking_blocks,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import tool_search_routing
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALLS_CACHE,
@@ -5168,6 +5172,8 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._tool_search = tool_search_routing(None)
         iterator._tool_search_executions = MappingProxyType({})
         iterator.tool_call_provider_fields = False
+        iterator._function_call_names = MappingProxyType({})
+        iterator._rolled_function_calls = 0
         return iterator
 
     def _make_text_chunk(self):
@@ -9805,3 +9811,116 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+_OPENING_THINKING: Final = {
+    "type": "thinking",
+    "thinking": "I'm planning the opening.",
+    "signature": "CAQSpxEKEAgUGAI4AUIIdGhpbmtpbmcSDEdrYLlY",
+}
+_TWIST_THINKING: Final = {
+    "type": "thinking",
+    "thinking": "I'm weighing the twist.",
+    "signature": "CAQS8msKEAgUGAI4AUIIdGhpbmtpbmcSDJiJ9x/N",
+}
+_STORY_PARAGRAPHS: Final = ("Every watch told Ines how it had been worn.", " Inside the caseback was her own mark.")
+
+
+def _thinking_run(block: Mapping[str, object], chars_moved: int = 0) -> dict[str, object]:
+    return {"type": "thinking", "blocks": 1, "chars": len(str(block["thinking"])) + chars_moved}
+
+
+def _text_run(text: str) -> dict[str, object]:
+    return {"type": "text", "chars": len(text)}
+
+
+_STORY_LAYOUT: Final = (
+    _thinking_run(_OPENING_THINKING),
+    _text_run(_STORY_PARAGRAPHS[0]),
+    _thinking_run(_TWIST_THINKING),
+    _text_run(_STORY_PARAGRAPHS[1]),
+)
+_URL_CITATION: Final = {
+    "type": "url_citation",
+    "url_citation": {"start_index": 0, "end_index": 5, "url": "https://example.com", "title": "Example"},
+}
+
+
+def _interleaved_story_output(layout: object, **message_fields: object) -> list[object]:
+    chat_completion_response: Final = ModelResponse(
+        id="chatcmpl-interleaved-story",
+        created=1748575031,
+        model="claude-sonnet-5-5",
+        object="chat.completion",
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(
+                    role="assistant",
+                    content="".join(_STORY_PARAGRAPHS),
+                    reasoning_content=f"{_OPENING_THINKING['thinking']}{_TWIST_THINKING['thinking']}",
+                    thinking_blocks=[_OPENING_THINKING, _TWIST_THINKING],
+                    **message_fields,
+                ),
+            )
+        ],
+    )
+    setattr(chat_completion_response, HIDDEN_PARAMS_ATTR, {THINKING_TEXT_LAYOUT_KEY: layout})
+    return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Write a paragraph, think about a twist, then write the twist.",
+        responses_api_request={},
+        chat_completion_response=chat_completion_response,
+    ).output
+
+
+def test_a_thinking_text_layout_that_fits_the_message_gives_each_run_its_own_item() -> None:
+    output: Final = _interleaved_story_output(list(_STORY_LAYOUT))
+
+    assert [(item.type, decode_thinking_blocks(item.encrypted_content)) for item in output[::2]] == [
+        ("reasoning", (_OPENING_THINKING,)),
+        ("reasoning", (_TWIST_THINKING,)),
+    ]
+    assert [(item.type, item.content[0].text) for item in output[1::2]] == [
+        ("message", _STORY_PARAGRAPHS[0]),
+        ("message", _STORY_PARAGRAPHS[1]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("layout", "message_fields"),
+    [
+        pytest.param([*_STORY_LAYOUT[:3], _text_run(_STORY_PARAGRAPHS[1][1:])], {}, id="text_shorter_than_content"),
+        pytest.param([*_STORY_LAYOUT[:2], {**_STORY_LAYOUT[2], "blocks": 2}, _STORY_LAYOUT[3]], {}, id="extra_block"),
+        pytest.param(
+            [
+                _thinking_run(_OPENING_THINKING, chars_moved=-3),
+                _STORY_LAYOUT[1],
+                _thinking_run(_TWIST_THINKING, chars_moved=3),
+                _STORY_LAYOUT[3],
+            ],
+            {},
+            id="thinking_split_inside_a_block",
+        ),
+        pytest.param([{"type": "image", "chars": 3}], {}, id="not_a_layout"),
+        pytest.param(
+            [{"type": "thinking", "blocks": 2, "chars": 48}, _text_run("".join(_STORY_PARAGRAPHS))],
+            {},
+            id="no_thinking_after_text",
+        ),
+        pytest.param(list(_STORY_LAYOUT), {"annotations": [_URL_CITATION]}, id="message_with_annotations"),
+        pytest.param(
+            [*_STORY_LAYOUT[:2], {"type": "search", "call_id": "srvtoolu_01NotInTheResponse"}, *_STORY_LAYOUT[2:]],
+            {},
+            id="search_the_response_lacks",
+        ),
+    ],
+)
+def test_a_thinking_text_layout_that_does_not_fit_the_message_keeps_one_reasoning_and_one_message_item(
+    layout: object, message_fields: dict[str, object]
+) -> None:
+    output: Final = _interleaved_story_output(layout, **message_fields)
+
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert decode_thinking_blocks(output[0].encrypted_content) == (_OPENING_THINKING, _TWIST_THINKING)
+    assert output[1].content[0].text == "".join(_STORY_PARAGRAPHS)

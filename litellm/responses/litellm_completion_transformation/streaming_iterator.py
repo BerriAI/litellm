@@ -1,7 +1,9 @@
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from functools import reduce
+from itertools import chain, islice
+from operator import itemgetter
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
@@ -9,7 +11,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_items,
+    attribute_or_none,
+    require_attributes,
+)
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
     get_or_create_hidden_params,
@@ -19,6 +26,19 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.litellm_core_utils.thinking_text_layout import (
+    THINKING_TEXT_LAYOUT_KEY,
+    SearchRun,
+    TextRun,
+    ThinkingRun,
+    ThinkingTextLayout,
+    ToolCallRun,
+    delta_thinking_run,
+    extend_layout,
+    interleaved_layout,
+    layout_hidden_param,
+    streamed_text,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_call_fields,
     anthropic_server_tool_calls,
@@ -27,6 +47,7 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
+from litellm.responses.litellm_completion_transformation.code_execution_results import with_claude_code_run_detail
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
 from litellm.responses.litellm_completion_transformation.custom_tools import (
@@ -39,6 +60,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
+    provider_replays_thinking_in_order,
     tool_search_routing,
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
@@ -87,7 +109,7 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation
+from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, OutputCodeInterpreterCall
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -100,31 +122,13 @@ from litellm.types.utils import (
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
-def _index_of_output_item_type(items: Sequence[object], item_type: str) -> int | None:
-    return next(
-        (index for index, item in enumerate(items) if getattr(item, "type", None) == item_type),
-        None,
-    )
-
-
 class _CopiesWithUpdate(Protocol):
     def model_copy(self, *, update: Mapping[str, object]) -> object: ...
 
 
-def _output_items_with_id(items: tuple[object, ...], item_type: str, item_id: str | None) -> tuple[object, ...]:
-    if item_id is None:
-        return items
-
-    target_index: Final = _index_of_output_item_type(items, item_type)
-    if target_index is None:
-        return items
-
-    return tuple(
-        require_attributes(item, _CopiesWithUpdate, "model_copy").model_copy(update={"id": item_id})
-        if index == target_index
-        else item
-        for index, item in enumerate(items)
-    )
+def _ordinals_within_type(items: Sequence[object]) -> tuple[int, ...]:
+    item_types: Final = tuple(attribute_or_none(item, "type") for item in items)
+    return tuple(item_types[:index].count(item_type) for index, item_type in enumerate(item_types))
 
 
 def _tool_call_objects(tool_calls: object) -> tuple[object, ...]:
@@ -197,6 +201,18 @@ def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
 
 def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
     return _delta_opens_reasoning(delta) and bool(delta.content or delta.tool_calls)
+
+
+def _web_search_status(web_search_call: object) -> object:
+    fields: Final = as_str_mapping(web_search_call)
+    return fields.get("status") if fields is not None else attribute_or_none(web_search_call, "status")
+
+
+def _replays_thinking_in_order(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        return provider_replays_thinking_in_order(model, custom_llm_provider)
+    except litellm.exceptions.BadRequestError:
+        return False
 
 
 _WEB_SEARCH_PROGRESS_EVENTS: Final = (
@@ -292,6 +308,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
+        self._splits_interleaved_runs: Final = compaction_summary is None
+        self._route_replays_thinking_in_order: bool | None = None
+        self._rolled_message_slots: tuple[tuple[str, int], ...] = ()
+        self._rolled_reasoning_slots: tuple[tuple[str, int], ...] = ()
+        self._rolled_runs: ThinkingTextLayout = ()
+        self._rolled_text_chars: int = 0
+        self._followed_hosted_tool_ids: tuple[str, ...] = ()
+        self._server_tool_call_ids: tuple[str, ...] = ()
+        self._segment_thinking: ThinkingRun = ThinkingRun(blocks=0, chars=0)
+        self._segment_text_chars: int = 0
+        self._segment_first_chunk: int = 0
+        self._function_call_names: Mapping[str, str] = MappingProxyType({})
+        self._rolled_function_calls: int = 0
 
     def close(self) -> None:
         self.litellm_custom_stream_wrapper.close()
@@ -384,6 +413,31 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         )
 
+    def _queue_arrived_code_interpreter_calls(self) -> None:
+        results: Final = parts_of(self._accumulated_provider_specific_fields.get("code_interpreter_results"))
+        tool_results: Final = self._accumulated_provider_specific_fields.get("tool_results")
+        arrived: Final = tuple(
+            with_claude_code_run_detail(call, tool_results)
+            for call in map(OutputCodeInterpreterCall.model_validate, results)
+            if call.id not in self._tool_output_index_by_call_id
+        )
+        for call in arrived:
+            self._queue_code_interpreter_call(call)
+
+    def _queue_code_interpreter_call(self, call: OutputCodeInterpreterCall) -> None:
+        output_index: Final = self._get_or_assign_tool_output_index(call.id)
+        self._queue_output_item_added(
+            output_index,
+            BaseLiteLLMOpenAIResponseObject(**call.model_copy(update={"status": "in_progress"}).model_dump()),
+        )
+        self._pending_tool_events.append(
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=output_index,
+                item=BaseLiteLLMOpenAIResponseObject(**call.model_dump()),
+            )
+        )
+
     def _queue_streamed_tool_search_calls(self, chunk: ModelResponseStream) -> None:
         if not chunk.choices:
             return
@@ -421,12 +475,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _streamed_output_index(self, item: object) -> int | None:
         match getattr(item, "type", None):
-            case "message":
-                return self._message_output_index
-            case "reasoning":
-                return self._reasoning_output_index
-            case "compaction":
-                return self._compaction_output_index
             case "tool_search_output":
                 return self._tool_search_output_index_by_call_id.get(str(getattr(item, "call_id", None)))
             case _:
@@ -603,6 +651,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._tool_args_by_call_id[call_id] = ""
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
                 self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
+                self._function_call_names = MappingProxyType({**self._function_call_names, call_id: fn_name})
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             if fn_args_delta:
@@ -640,10 +689,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
 
         server_tool_call_ids: Final = frozenset(tool_call.id for tool_call in server_tool_calls)
+        closed_function_call_ids: Final = frozenset(self._rolled_function_call_ids())
 
         for tc in tool_calls:
             call_id_raw = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-            if not call_id_raw:
+            if not call_id_raw or call_id_raw in closed_function_call_ids:
                 continue
             call_id = str(call_id_raw)
             output_index = self._get_or_assign_tool_output_index(call_id)
@@ -699,25 +749,34 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     )
                     self._pending_tool_events.append(delta_event)
 
-            done_event = FunctionCallArgumentsDoneEvent(
-                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
-                item_id=self._tool_item_id_by_call_id.get(call_id, call_id),
-                output_index=output_index,
-                arguments=final_args,
+            self._pending_tool_events.extend(
+                self._tool_call_done_events(
+                    call_id,
+                    fn_name,
+                    final_args,
+                    _tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {},
+                )
             )
-            self._pending_tool_events.append(done_event)
 
-            item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, final_args, "completed")
-            item_kwargs["id"] = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
-            item_done_event = OutputItemDoneEvent(
+    def _tool_call_done_events(
+        self, call_id: str, fn_name: str, arguments: str, provider_fields: Mapping[str, object]
+    ) -> tuple[FunctionCallArgumentsDoneEvent, OutputItemDoneEvent]:
+        output_index: Final = self._get_or_assign_tool_output_index(call_id)
+        item_kwargs: Final = self._tool_call_item_kwargs(call_id, fn_name, arguments, "completed")
+        item_id: Final = self._tool_item_id_by_call_id.setdefault(call_id, item_kwargs["id"])
+        return (
+            FunctionCallArgumentsDoneEvent(
+                type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
+                item_id=item_id,
+                output_index=output_index,
+                arguments=arguments,
+            ),
+            OutputItemDoneEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
                 output_index=output_index,
-                item=BaseLiteLLMOpenAIResponseObject(
-                    **item_kwargs,
-                    **(_tool_call_provider_specific_fields(tc) if self.tool_call_provider_fields else {}),
-                ),
-            )
-            self._pending_tool_events.append(item_done_event)
+                item=BaseLiteLLMOpenAIResponseObject(**{**item_kwargs, "id": item_id}, **provider_fields),
+            ),
+        )
 
     def _queue_web_search_events(self, call_id: str, web_search_call: object) -> None:
         self._pending_tool_events.extend(self._web_search_events(call_id, web_search_call))
@@ -1054,7 +1113,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 dict[str, object], response_hidden_params.setdefault("provider_specific_fields", {})
             )
             provider_specific_fields.update(self._accumulated_provider_specific_fields)
+        if response is not None:
+            self._apply_streamed_layout(response)
         return response
+
+    def _apply_streamed_layout(self, response: ModelResponse) -> None:
+        hidden_params: Final = get_hidden_params(response) or {}
+        layout: Final = self._streamed_layout()
+        if layout is None and THINKING_TEXT_LAYOUT_KEY not in hidden_params:
+            return
+        kept: Final = {name: value for name, value in hidden_params.items() if name != THINKING_TEXT_LAYOUT_KEY}
+        set_hidden_params(
+            response, kept if layout is None else {**kept, THINKING_TEXT_LAYOUT_KEY: layout_hidden_param(layout)}
+        )
 
     @staticmethod
     def _snapshot_chunk_for_stream_chunk_builder(
@@ -1137,24 +1208,26 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def create_output_text_done_event(self, litellm_complete_object: ModelResponse) -> OutputTextDoneEvent:
-        if self._cached_item_id is None:
-            self._cached_item_id = f"msg_{uuid.uuid4()}"
+        return self._output_text_done_event(self._final_segment_text(litellm_complete_object.choices[0].message))
 
+    def _output_text_done_event(self, text: str) -> OutputTextDoneEvent:
         return OutputTextDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE,
-            item_id=self._cached_item_id,
+            item_id=self._message_item_id(),
             output_index=self._message_index(),
             content_index=0,
-            text=getattr(litellm_complete_object.choices[0].message, "content", "") or "",
+            text=text,
         )
 
     def create_output_content_part_done_event(self, litellm_complete_object: ModelResponse) -> ContentPartDoneEvent:
-        if self._cached_item_id is None:
-            self._cached_item_id = f"msg_{uuid.uuid4()}"
+        message: Final = litellm_complete_object.choices[0].message
+        return self._output_content_part_done_event(
+            self._final_segment_text(message), getattr(message, "annotations", None)
+        )
 
-        text: Final = getattr(litellm_complete_object.choices[0].message, "content", "") or ""
-        annotations: Final = getattr(litellm_complete_object.choices[0].message, "annotations", None)
-
+    def _output_content_part_done_event(
+        self, text: str, annotations: Sequence[ChatCompletionAnnotation] | None
+    ) -> ContentPartDoneEvent:
         response_annotations: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
@@ -1169,20 +1242,21 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
         return ContentPartDoneEvent(
             type=ResponsesAPIStreamEvents.CONTENT_PART_DONE,
-            item_id=self._cached_item_id,
+            item_id=self._message_item_id(),
             output_index=self._message_index(),
             content_index=0,
             part=part,
         )
 
     def create_output_item_done_event(self, litellm_complete_object: ModelResponse) -> OutputItemDoneEvent:
-        if self._cached_item_id is None:
-            self._cached_item_id = f"msg_{uuid.uuid4()}"
-
         message: Final = litellm_complete_object.choices[0].message
-        text: Final = message.content or ""
-        annotations = getattr(message, "annotations", None)
+        return self._output_item_done_event(
+            self._final_segment_text(message), getattr(message, "annotations", None), openai_chat_refusal_text(message)
+        )
 
+    def _output_item_done_event(
+        self, text: str, annotations: Sequence[ChatCompletionAnnotation] | None, refusal: str | None
+    ) -> OutputItemDoneEvent:
         response_annotations: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
                 annotations=annotations
@@ -1193,14 +1267,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self.sent_content_part_added_event
             else ()
         )
-        refusal: Final = openai_chat_refusal_text(message)
         refusal_parts: Final = ({"type": "refusal", "refusal": refusal},) if refusal is not None else ()
         return OutputItemDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
             output_index=self._message_index(),
             item=BaseLiteLLMOpenAIResponseObject(
                 **{
-                    "id": self._cached_item_id,
+                    "id": self._message_item_id(),
                     "status": "completed",
                     "type": "message",
                     "role": "assistant",
@@ -1256,7 +1329,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         message: Final = litellm_complete_object.choices[0].message
         refusal: Final = openai_chat_refusal_text(message)
         if self.sent_message_item_added_event is False:
-            final_content: Final = message.content or ""
+            final_content: Final = self._final_segment_text(message)
             if not final_content and refusal is None:
                 self.sent_output_text_done_event = True
                 self.sent_output_content_part_done_event = True
@@ -1367,21 +1440,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
             self._reasoning_item_id = self._cached_reasoning_item_id
-
-            self._pending_response_events.append(
-                OutputItemAddedEvent(
-                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
-                    output_index=self._reasoning_index(),
-                    item=BaseLiteLLMOpenAIResponseObject(
-                        **{
-                            "id": self._cached_reasoning_item_id,
-                            "type": "reasoning",
-                            "status": "in_progress",
-                            "summary": None,
-                        }
-                    ),
-                )
-            )
+            self._pending_response_events.append(self._reasoning_item_added_event(self._cached_reasoning_item_id))
             return
 
         # Tool-first
@@ -1395,6 +1454,201 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         self._queue_message_item_added_events()
         return
+
+    def _reasoning_item_added_event(self, reasoning_item_id: str) -> OutputItemAddedEvent:
+        return OutputItemAddedEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+            output_index=self._reasoning_index(),
+            item=BaseLiteLLMOpenAIResponseObject(
+                **{
+                    "id": reasoning_item_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": None,
+                }
+            ),
+        )
+
+    def _follow_thinking_text_runs(self, chunk: ModelResponseStream) -> None:
+        delta: Final = _first_delta(chunk)
+        if delta is None or not self._splits_interleaved_runs or not self._replays_runs_in_order():
+            return
+        self._server_tool_call_ids = tuple(
+            dict.fromkeys((*self._server_tool_call_ids, *(call.id for call in anthropic_server_tool_calls(delta))))
+        )
+        opens_reasoning: Final = _delta_opens_reasoning(delta)
+        if self._hosted_tool_call_ids():
+            self._follow_hosted_tools(opens_reasoning, bool(delta.content))
+        if delta.content and self._segment_function_call_ids() and self._rolls_over_in_plain_stream():
+            self._roll_over_past_segment()
+        if opens_reasoning and self._opens_another_reasoning_item() and self._rolls_over_in_plain_stream():
+            self._roll_over_to_next_reasoning_item()
+        if opens_reasoning:
+            run: Final = delta_thinking_run(delta)
+            self._segment_thinking = ThinkingRun(
+                blocks=self._segment_thinking.blocks + run.blocks, chars=self._segment_thinking.chars + run.chars
+            )
+        self._segment_text_chars += len(delta.content or "")
+
+    def _segment_text(self) -> str:
+        return streamed_text(islice(self.collected_chat_completion_chunks, self._segment_first_chunk, None))[
+            : self._segment_text_chars
+        ]
+
+    def _opens_another_reasoning_item(self) -> bool:
+        follows_hosted_tool: Final = bool(self._rolled_runs) and isinstance(self._rolled_runs[-1], SearchRun)
+        return (
+            self._segment_text_chars > 0
+            or len(self._function_call_names) > self._rolled_function_calls
+            or (follows_hosted_tool and self._reasoning_output_index is None)
+        )
+
+    def _rolled_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[: self._rolled_function_calls]
+
+    def _segment_function_call_ids(self) -> tuple[str, ...]:
+        return tuple(self._function_call_names)[self._rolled_function_calls :]
+
+    def _hosted_tool_call_ids(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self._web_search_calls, *self._server_tool_call_ids)))
+
+    def _placed_hosted_tool_ids(self) -> tuple[str, ...]:
+        return tuple(run.call_id for run in self._rolled_runs if isinstance(run, SearchRun))
+
+    def _follow_hosted_tools(self, opens_reasoning: bool, carries_text: bool) -> None:
+        started: Final = tuple(
+            call_id for call_id in self._hosted_tool_call_ids() if call_id not in self._followed_hosted_tool_ids
+        )
+        for call_id in started:
+            if not (opens_reasoning or carries_text) and self._rolls_over_in_plain_stream():
+                self._roll_over_past_segment(call_id)
+            self._followed_hosted_tool_ids = (*self._followed_hosted_tool_ids, call_id)
+        self._queue_finished_web_searches()
+
+    def _unplaced_hosted_tool_ids(self) -> tuple[str, ...]:
+        placed: Final = self._placed_hosted_tool_ids()
+        return tuple(call_id for call_id in self._followed_hosted_tool_ids if call_id not in placed)
+
+    def _queue_finished_web_searches(self) -> None:
+        finished: Final = tuple(
+            call_id
+            for call_id in self._placed_hosted_tool_ids()
+            if call_id in self._web_search_calls
+            and call_id not in self._queued_web_search_call_ids
+            and _web_search_status(self._web_search_calls[call_id]) != "in_progress"
+        )
+        for call_id in finished:
+            self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
+            self._queued_web_search_call_ids.add(call_id)
+
+    def _rolls_over_in_plain_stream(self) -> bool:
+        return self._plain_stream() and not self._unplaced_hosted_tool_ids()
+
+    def _plain_stream(self) -> bool:
+        return (
+            self._compaction_output_index is None
+            and not self._tool_calls_held_behind_text
+            and self._tool_output_index_by_call_id.keys()
+            <= self._web_search_calls.keys() | self._function_call_names.keys() | set(self._server_tool_call_ids)
+            and not self._ambiguous_tool_call_indexes
+            and not (self.tool_call_provider_fields and self._function_call_names)
+            and not self._annotations_awaiting_message
+            and self._annotation_index == 0
+            and self._replays_runs_in_order()
+        )
+
+    def _replays_runs_in_order(self) -> bool:
+        if self._route_replays_thinking_in_order is None:
+            self._route_replays_thinking_in_order = _replays_thinking_in_order(self.model, self.custom_llm_provider)
+        return self._route_replays_thinking_in_order
+
+    def _close_segment(self, *hosted_tools: SearchRun) -> None:
+        segment_text: Final = self._segment_text()
+        if self.sent_message_item_added_event:
+            self._pending_response_events.extend(
+                (
+                    self._output_text_done_event(segment_text),
+                    self._output_content_part_done_event(segment_text, None),
+                    self._output_item_done_event(segment_text, None, None),
+                )
+            )
+            self._rolled_message_slots = (
+                *self._rolled_message_slots,
+                (self._message_item_id(), self._message_index()),
+            )
+        function_call_ids: Final = self._segment_function_call_ids()
+        self._pending_response_events.extend(
+            chain.from_iterable(
+                self._tool_call_done_events(
+                    call_id, self._function_call_names[call_id], self._tool_args_by_call_id.get(call_id, ""), {}
+                )
+                for call_id in function_call_ids
+            )
+        )
+        if self._cached_reasoning_item_id is not None and self._reasoning_output_index is not None:
+            self._rolled_reasoning_slots = (
+                *self._rolled_reasoning_slots,
+                (self._cached_reasoning_item_id, self._reasoning_output_index),
+            )
+        self._rolled_runs = reduce(
+            extend_layout,
+            (
+                self._segment_thinking,
+                TextRun(chars=len(segment_text)),
+                *map(ToolCallRun, function_call_ids),
+                *hosted_tools,
+            ),
+            self._rolled_runs,
+        )
+        self._rolled_function_calls += len(function_call_ids)
+        self._rolled_text_chars += len(segment_text)
+        self._segment_thinking = ThinkingRun(blocks=0, chars=0)
+        self._segment_text_chars = 0
+        self._segment_first_chunk = len(self.collected_chat_completion_chunks) - 1
+        self._cached_item_id = None
+        self._message_output_index = None
+        self.sent_message_item_added_event = False
+        self.sent_content_part_added_event = False
+
+    def _roll_over_past_segment(self, *call_ids: str) -> None:
+        self._queue_reasoning_done_events()
+        self._close_segment(*(SearchRun(call_id=call_id) for call_id in call_ids))
+        self._reasoning_output_index = None
+        self._cached_reasoning_item_id = None
+        self._reasoning_item_id = None
+        self._reasoning_done_emitted = False
+        self._accumulated_reasoning_content_parts.clear()
+
+    def _roll_over_to_next_reasoning_item(self) -> None:
+        self._close_segment()
+        self._reasoning_output_index = self._allocate_output_index()
+        self._cached_reasoning_item_id = mint_reasoning_item_id()
+        self._reasoning_item_id = self._cached_reasoning_item_id
+        self._reasoning_active = True
+        self._reasoning_done_emitted = False
+        self._accumulated_reasoning_content_parts.clear()
+        self._pending_response_events.append(self._reasoning_item_added_event(self._cached_reasoning_item_id))
+
+    def _emitted_layout(self) -> ThinkingTextLayout | None:
+        if not self._rolled_runs:
+            return None
+        return interleaved_layout(
+            (
+                *self._rolled_runs,
+                self._segment_thinking,
+                TextRun(chars=self._segment_text_chars),
+                *map(ToolCallRun, self._segment_function_call_ids()),
+            )
+        )
+
+    def _streamed_layout(self) -> ThinkingTextLayout | None:
+        if not frozenset(self._hosted_tool_call_ids()).issubset(self._placed_hosted_tool_ids()):
+            return None
+        return self._emitted_layout()
+
+    def _final_segment_text(self, message: object) -> str:
+        content: Final = attribute_or_none(message, "content")
+        return content[self._rolled_text_chars :] if isinstance(content, str) else ""
 
     def _queue_reasoning_done_events_on_reasoning_end(self, chunk: ModelResponseStream) -> None:
         if not self._reasoning_active or self._reasoning_done_emitted:
@@ -1487,12 +1741,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._merge_provider_specific_fields(src)
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
+                                self._queue_arrived_code_interpreter_calls()
                         self._queue_web_search_calls_opening_the_output(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
                             self._snapshot_chunk_for_stream_chunk_builder(received)
                         )
+                        self._follow_thinking_text_runs(chunk)
                         self._queue_reasoning_done_events_on_reasoning_end(chunk)
                         self._queue_arrived_web_search_calls(chunk)
                         self._queue_chunk_events(chunk)
@@ -1553,6 +1809,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._merge_provider_specific_fields(src)
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
+                            self._queue_arrived_code_interpreter_calls()
                     self._queue_web_search_calls_opening_the_output(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
@@ -1562,6 +1819,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     self.collected_chat_completion_chunks.append(
                         self._snapshot_chunk_for_stream_chunk_builder(received)
                     )
+                    self._follow_thinking_text_runs(chunk)
                     self._queue_reasoning_done_events_on_reasoning_end(chunk)
                     self._queue_arrived_web_search_calls(chunk)
                     self._queue_chunk_events(chunk)
@@ -1702,21 +1960,36 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         """
         Reuse the item IDs already emitted by the incremental streaming events in the
         ``response.completed`` snapshot, so a streaming client that replays the snapshot
-        sends back the same IDs it observed mid-stream.
+        sends back the same IDs it observed mid-stream. The k-th item of a type takes the
+        k-th streamed item of that type's id and output_index.
         """
-        message_aligned: Final = _output_items_with_id(
-            tuple(responses_api_response.output or ()),
-            "message",
-            self._cached_item_id,
+        items: Final = tuple(attribute_items(responses_api_response, "output"))
+        placed: Final = tuple(map(self._placed_output_item, items, _ordinals_within_type(items)))
+        streamed: Final = (pair for pair in placed if not self._is_unstreamed_empty_message(pair[0]))
+        return tuple(item for item, _ in sorted(streamed, key=itemgetter(1)))
+
+    def _streamed_slots(self, item_type: object) -> tuple[tuple[str | None, int | None], ...]:
+        match item_type:
+            case "message":
+                return (*self._rolled_message_slots, (self._cached_item_id, self._message_output_index))
+            case "reasoning":
+                return (*self._rolled_reasoning_slots, (self._cached_reasoning_item_id, self._reasoning_output_index))
+            case "compaction":
+                return ((self._compaction_item_id, self._compaction_output_index),)
+            case _:
+                return ()
+
+    def _placed_output_item(self, item: object, ordinal: int) -> tuple[object, tuple[bool, int]]:
+        slots: Final = self._streamed_slots(attribute_or_none(item, "type"))
+        if not slots:
+            return item, self._streamed_output_position(item)
+        item_id, index = slots[ordinal] if ordinal < len(slots) else (None, slots[-1][1])
+        placed: Final = (
+            item
+            if item_id is None
+            else require_attributes(item, _CopiesWithUpdate, "model_copy").model_copy(update={"id": item_id})
         )
-        reasoning_aligned: Final = _output_items_with_id(
-            message_aligned,
-            "reasoning",
-            self._cached_reasoning_item_id,
-        )
-        compaction_aligned: Final = _output_items_with_id(reasoning_aligned, "compaction", self._compaction_item_id)
-        streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
-        return tuple(sorted(streamed_items, key=self._streamed_output_position))
+        return placed, (index is None, index or 0)
 
     def _is_unstreamed_empty_message(self, item: object) -> bool:
         if getattr(item, "type", None) != "message" or self._message_output_index is not None:
@@ -1784,11 +2057,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(built, ModelResponse):
             return None
+        self._apply_streamed_layout(built)
         responses_api_response: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
                 request_input=self.request_input,
                 chat_completion_response=self._with_usage_of_every_streamed_chunk(built, messages),
                 responses_api_request=self.responses_api_request,
+                emitted_layout=self._emitted_layout(),
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -1813,6 +2088,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     request_input=self.request_input,
                     chat_completion_response=litellm_model_response,
                     responses_api_request=self.responses_api_request,
+                    emitted_layout=self._emitted_layout(),
                 )
             )
 

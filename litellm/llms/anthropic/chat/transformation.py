@@ -79,6 +79,18 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_non_string_reasoning_effort
+from litellm.litellm_core_utils.thinking_text_layout import (
+    THINKING_TEXT_LAYOUT_KEY,
+    LayoutRun,
+    SearchRun,
+    TextRun,
+    ThinkingRun,
+    ThinkingTextLayout,
+    ToolCallRun,
+    interleaved_layout,
+    layout_hidden_param,
+    record_streamed_layout,
+)
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
@@ -612,6 +624,33 @@ _RESPONSE_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(
 def _server_tool_use_ids(completion_response: Mapping[str, object]) -> frozenset[str]:
     blocks: Final = _CONTENT_BLOCKS_ADAPTER.validate_python(completion_response.get("content") or ())
     return frozenset(filter(None, map(_server_tool_use_id, blocks)))
+
+
+def _layout_runs_of_block(block: object) -> tuple[LayoutRun, ...] | None:
+    match block:
+        case {"type": "thinking", "thinking": str() as thinking}:
+            return (ThinkingRun(blocks=1, chars=len(thinking)),)
+        case {"type": "redacted_thinking"}:
+            return (ThinkingRun(blocks=1, chars=0),)
+        case {"type": "text", "text": str() as text}:
+            return (TextRun(chars=len(text)),)
+        case {"type": "server_tool_use", "id": str() as call_id}:
+            return (SearchRun(call_id=call_id),)
+        case {"type": str() as block_type} if block_type.endswith("_tool_result"):
+            return ()
+        case {"type": "tool_use", "id": str() as call_id}:
+            return (ToolCallRun(call_id=call_id),)
+        case _:
+            return None
+
+
+def _thinking_text_layout(completion_response: Mapping[str, object]) -> ThinkingTextLayout | None:
+    blocks: Final = _CONTENT_BLOCKS_ADAPTER.validate_python(completion_response.get("content") or ())
+    runs_per_block: Final = tuple(map(_layout_runs_of_block, blocks))
+    known_runs: Final = tuple(runs for runs in runs_per_block if runs is not None)
+    if len(known_runs) != len(runs_per_block):
+        return None
+    return interleaved_layout(chain.from_iterable(known_runs))
 
 
 def _hosted_web_call(call_id: str, tool_name: str, tool_input: object, result: object) -> ResponseFunctionWebSearch:
@@ -3630,6 +3669,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_results,
             compaction_blocks,
         ) = self.extract_response_content(completion_response=completion_response)
+        unprefixed_text_content: Final = text_content
 
         # Reverse-map rewritten tool names back to caller's originals so a
         # downstream OpenAI-style dispatcher can match on the registered name.
@@ -3674,6 +3714,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         merged_text = text_content or ""
         if json_extra_content:
             merged_text = merged_text + json_extra_content if merged_text else json_extra_content
+        thinking_text_layout: Final = (
+            _thinking_text_layout(_RESPONSE_BODY_ADAPTER.validate_python(completion_response))
+            if json_mode_message is None and merged_text == unprefixed_text_content
+            else None
+        )
 
         refusal_fields: Final = refusal_params(STOP_REASON_FIELDS.validate_python(completion_response))
         _message = litellm.Message(
@@ -3721,6 +3766,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
+        if thinking_text_layout is not None:
+            _hidden_params[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(thinking_text_layout)
         model_response.hidden_params = _hidden_params
         return model_response
 
@@ -3803,6 +3850,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             response_format_schema=response_format_schema,
         )
         return model_response
+
+    def apply_assembled_streaming_response_metadata(self, response: ModelResponse, chunks: Sequence[object]) -> None:
+        record_streamed_layout(response, chunks)
 
     @staticmethod
     def _convert_tool_response_to_message(
