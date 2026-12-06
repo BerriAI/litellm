@@ -119,6 +119,7 @@ IGNORE_FUNCTIONS = [
     "_cause_chain",  # openai common_utils: max depth set (_LONGEST_CAUSE_CHAIN links of __cause__ / __context__).
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
     "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
+    "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
 ]
 

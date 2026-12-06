@@ -170,8 +170,19 @@ def _is_root_definition_ref(ref: object, parameters: Mapping[str, object]) -> bo
             return False
 
 
+def _data_holds_ref(value: object, depth: int = 0) -> bool:
+    if depth > _SCHEMA_DEPTH_CHECKED:
+        return True
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return "$ref" in fields or any(_data_holds_ref(item, depth + 1) for item in fields.values())
+    return any(_data_holds_ref(item, depth + 1) for item in as_object_list(value) or ())
+
+
 def _inlines_exactly(node: Mapping[str, object], depth: int, parameters: Mapping[str, object]) -> bool:
     if depth > _SCHEMA_DEPTH_CHECKED or (depth > 0 and node.keys() & _DEFINITION_KEYWORDS):
+        return False
+    if any(_data_holds_ref(node[keyword]) for keyword in node.keys() & _SCHEMA_KEYWORDS_HOLDING_DATA):
         return False
     return "$ref" not in node or (
         node.keys() <= _INLINED_REF_KEYS and _is_root_definition_ref(node["$ref"], parameters)
@@ -375,10 +386,14 @@ def _every_subschema(schema: Mapping[str, object]) -> Iterator[object]:
         yield from _keyword_subschemas(keyword, value)
 
 
+def _ends_with_end_anchor(pattern: str) -> bool:
+    before_dollar: Final = pattern[:-1]
+    escaping_backslashes: Final = len(before_dollar) - len(before_dollar.rstrip("\\"))
+    return pattern.endswith("$") and escaping_backslashes % 2 == 0
+
+
 def _is_anchored(pattern: object) -> bool:
-    return isinstance(pattern, str) and (
-        pattern.startswith("^") or (pattern.endswith("$") and not pattern.endswith("\\$"))
-    )
+    return isinstance(pattern, str) and (pattern.startswith("^") or _ends_with_end_anchor(pattern))
 
 
 def _pattern_cohere_rejects(pattern: object) -> bool:
