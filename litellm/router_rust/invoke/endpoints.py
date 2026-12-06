@@ -1731,6 +1731,7 @@ class RustEndpoints:
             request_timeout=self._request_timeout,
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
+            host=self._core.host,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
