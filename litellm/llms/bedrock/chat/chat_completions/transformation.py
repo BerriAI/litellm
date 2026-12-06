@@ -372,6 +372,9 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
         stream: bool | None = None,
     ) -> str:
+        # A blank api_base (empty or whitespace-only) means unset, like None.
+        if api_base is not None and not api_base.strip():
+            api_base = None
         configured_runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
         runtime_endpoint: Final = (
             configured_runtime_endpoint
