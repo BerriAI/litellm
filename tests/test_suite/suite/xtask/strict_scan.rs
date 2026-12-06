@@ -423,7 +423,11 @@ fn a_new_copy_of_the_actor_scope_helpers_is_rejected_outside_the_allowlist() {
 
 #[test]
 fn an_admin_resource_without_a_matrix_row_is_rejected() {
-    let source = "#[derive(Debug)]\npub enum AdminResource {\n    /// The teams, with a { brace.\n    Teams,\n    Keys,\n}\n\npub enum Action {\n    Read,\n}\n".to_owned();
+    let source = concat!(
+        "#[derive(Debug)]\npub enum AdminResource {\n    /// The teams, with a { brace.\n",
+        "    Teams,\n    Keys,\n}\n\npub enum Action {\n    Read,\n}\n",
+    )
+    .to_owned();
     let matrix = "rows = [\n  [\"org_admin\", \"own_org\", \"Teams\", \"write\", \"allow\"],\n]\n";
     let root = fixture(
         "strict_scan_matrix_rows",
