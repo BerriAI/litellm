@@ -2538,6 +2538,17 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
         pytest.param(
             [
                 {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_time", 9)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("call_get_time", '{"temp_c": 9}')],
+            id="uncalled_function_does_not_take_the_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
                 {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
                 {"role": "model", "parts": [_weather_call("c", "get_weather", "Rome")]},
                 {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
