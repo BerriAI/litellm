@@ -11194,11 +11194,17 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
 def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
     model_info: Final = model.get("model_info", {})
     priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+    litellm_params: Final = model.get("litellm_params", {})
+    model_to_lookup = litellm_params.get("model", None)
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
     try:
         if "azure" in model_to_lookup or priced_base_model:
             model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
+            litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
+        elif custom_llm_provider:
+            litellm_model_info = litellm.get_model_info(model_to_lookup, custom_llm_provider=custom_llm_provider)
+        else:
+            litellm_model_info = litellm.get_model_info(model_to_lookup)
         return litellm_model_info
     except Exception:
         # this should not block returning on /model/info
