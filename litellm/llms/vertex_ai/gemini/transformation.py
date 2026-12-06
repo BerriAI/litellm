@@ -1109,11 +1109,13 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
-def _reject_an_unnamed_tool_result_with_a_non_string_id(message: object, index: int) -> None:
+def _reject_an_unnamed_tool_result_with_a_non_string_id(messages: Sequence[object], index: int) -> None:
+    message: Final = messages[index]
     tool_call_id: Final = message_field(message, "tool_call_id")
     if isinstance(tool_call_id, str | None) or message_field(message, "name"):
         return
-    raise MessageFieldError(MessageFieldFault(index, message_field(message, "role"), ("tool_call_id",), tool_call_id))
+    fault: Final = MessageFieldFault(index, message_field(message, "role"), ("tool_call_id",), tool_call_id)
+    raise MessageFieldError(fault.counted_in(messages))
 
 
 def gemini_convert_messages_with_history(
@@ -1325,7 +1327,7 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
-                _reject_an_unnamed_tool_result_with_a_non_string_id(messages[msg_i], msg_i)
+                _reject_an_unnamed_tool_result_with_a_non_string_id(messages, msg_i)
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,

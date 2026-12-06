@@ -8800,6 +8800,22 @@ _A_LIST_TOOL_CALL_ID_AFTER_A_TOOL_CALL: Final = (
         ),
         pytest.param(
             {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Find it"},
+                    _LOOKUP_TOOL_CALL,
+                    {"role": "tool", "name": "lookup", "tool_call_id": ["call_1"], "content": "found"},
+                    _LOOKUP_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": ["call_1"], "content": "found again"},
+                ],
+            },
+            "messages[4].tool_call_id",
+            id="gemini-unnamed-tool-result-after-a-named-one-with-the-same-list-id",
+        ),
+        pytest.param(
+            {
                 **_CLAUDE,
                 "ensure_alternating_roles": True,
                 "messages": [

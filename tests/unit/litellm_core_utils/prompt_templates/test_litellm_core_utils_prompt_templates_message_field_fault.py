@@ -29,6 +29,17 @@ def test_a_caller_turn_with_fewer_content_parts_is_skipped_not_indexed_past_its_
     assert located.path == "messages[2].content[1].type"
 
 
+def test_a_fault_on_a_later_holder_of_the_same_value_names_the_callers_later_holder() -> None:
+    accepted: Final = {"role": "tool", "name": "lookup", "tool_call_id": ["call_1"], "content": "found"}
+    rejected: Final = {"role": "tool", "tool_call_id": ["call_1"], "content": "found again"}
+    caller: Final = ({"role": "user", "content": "Find it"}, accepted, rejected)
+    checked: Final = ({"role": "system", "content": "Be brief."}, *caller)
+
+    fault: Final = MessageFieldFault(index=3, role="tool", field=("tool_call_id",), value=["call_1"])
+
+    assert fault.counted_in(checked).located_in(caller).path == "messages[2].tool_call_id"
+
+
 def test_caller_positions_stop_applying_once_a_later_step_changes_the_message_count() -> None:
     caller: Final = ({"role": ["user"], "content": "Go on"}, {"role": "user", "content": "Hi"})
     templated: Final = ({"role": "system", "content": "Answer in one word."}, *caller)

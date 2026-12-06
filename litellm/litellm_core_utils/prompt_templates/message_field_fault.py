@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial, reduce
+from itertools import islice
 from typing import Final
 
 from typing_extensions import Self
@@ -68,6 +69,7 @@ class MessageFieldFault:
     field: tuple[str | int, ...]
     value: object
     expected: str = "a string"
+    earlier_holders: int = 0
 
     @property
     def path(self) -> str:
@@ -78,10 +80,12 @@ class MessageFieldFault:
     def message(self) -> str:
         return invalid_type_message(self.path, self.value, self.expected)
 
+    def counted_in(self, messages: Sequence[object]) -> Self:
+        return replace(self, earlier_holders=sum(map(self._is_held_by, messages[: self.index])))
+
     def located_in(self, caller_messages: Sequence[object]) -> Self:
-        caller_index: Final = next(
-            (index for index, message in enumerate(caller_messages) if self._is_held_by(message)), self.index
-        )
+        holders: Final = (index for index, message in enumerate(caller_messages) if self._is_held_by(message))
+        caller_index: Final = next(islice(holders, self.earlier_holders, None), self.index)
         return replace(self, index=caller_index)
 
     def _is_held_by(self, message: object) -> bool:
