@@ -13525,7 +13525,7 @@ class Router:
             if isinstance(litellm_model := deployment.get("litellm_params", {}).get("model"), str) and litellm_model
         )
 
-    def get_zero_cost_cache(self) -> dict[str, bool]:
+    def get_zero_cost_cache(self) -> dict[str, bool]:  # mutable-ok: auth memoizes decisions in this per-Router cache.
         self.refresh_scheduled_price_caches()
         return self._zero_cost_cache
 
