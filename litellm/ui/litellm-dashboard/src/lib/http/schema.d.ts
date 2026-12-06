@@ -32268,6 +32268,10 @@ export interface components {
         };
         /** ChatCompletionAudioObject */
         ChatCompletionAudioObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
@@ -32392,6 +32396,10 @@ export interface components {
         };
         /** ChatCompletionImageUrlObject */
         ChatCompletionImageUrlObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Detail */
             detail?: string;
             /** Format */
@@ -32405,6 +32413,10 @@ export interface components {
         };
         /** ChatCompletionInputAudio */
         ChatCompletionInputAudio: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Data */
             data: string;
             /** Format */
@@ -32477,6 +32489,13 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionSpeechMetadata */
+        ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
+            /** Style */
+            style?: string;
+        };
         /** ChatCompletionSystemMessage */
         ChatCompletionSystemMessage: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
@@ -32493,6 +32512,7 @@ export interface components {
         /** ChatCompletionTextObject */
         ChatCompletionTextObject: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
+            speech_metadata?: components["schemas"]["ChatCompletionSpeechMetadata"];
             /** Text */
             text: string;
             /**
@@ -39621,6 +39641,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -39975,6 +39997,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -53544,6 +53568,8 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
             /** Messages */
             messages?: {
                 [key: string]: unknown;
@@ -57426,6 +57452,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -57780,6 +57808,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;

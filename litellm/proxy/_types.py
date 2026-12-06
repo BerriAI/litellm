@@ -3837,6 +3837,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
@@ -4904,6 +4905,8 @@ class LitellmDataForBackendLLMCall(TypedDict, total=False):
     # deliberately tiny value isn't treated as a deployment health signal (see
     # router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt).
     client_side_timeout: bool
+    # True when the request body supplied the separate first-output deadline.
+    client_side_stream_ttft_timeout: bool  # writable-ok: proxy setup assembles this trusted marker in place
     keepalive_seconds: float | None
 
 

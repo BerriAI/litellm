@@ -1165,6 +1165,7 @@ def _count_messages(
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+REPLY_PRIMER_TOKENS: Final = 3
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -1200,9 +1201,8 @@ def _count_extra(
         tool_section (Optional[ChatTemplateToolSection]): How the model's chat template renders tools, if known.
         tool_choice_tokens (Optional[ToolChoiceTokens]): What the model's chat template adds per tool choice, if any.
     """
-    reply_primer_tokens: Final = 3
     return (
-        reply_primer_tokens
+        REPLY_PRIMER_TOKENS
         + _count_tool_definitions(count_function, tools, includes_system_message, tool_section)
         + (_count_tool_choice(count_function, tool_choice, tool_choice_tokens) if tools else 0)
     )
@@ -1240,6 +1240,12 @@ def _count_tool_choice(
             return 0
 
 
+def chat_template_tool_choice_count(model: str, tool_choice: str | Mapping[str, object] | None) -> int:
+    tool_section: Final = chat_template_tool_section(model)
+    choice_tokens: Final = None if tool_section is None else chat_template_tool_choice_tokens(model, tool_section)
+    return _count_tool_choice(_get_count_function(model), tool_choice, choice_tokens)
+
+
 def _named_function_definitions(tools: Sequence[object]) -> Iterable[Mapping[str, object]]:
     return (function for function in _function_definitions(_tools_sent_as_functions(tools)) if function.get("name"))
 
@@ -1252,22 +1258,26 @@ def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object
     return {key: value for key, value in function.items() if key != "strict" or value}
 
 
-def _count_chat_template_tools(
-    count_function: TokenCounterFunction,
-    tools: Sequence[object],
-    includes_system_message: bool,
-    tool_section: ChatTemplateToolSection,
-) -> int:
+def chat_template_tool_schemas(tools: Sequence[object], tool_section: ChatTemplateToolSection) -> str | None:
     named_functions: Final = tuple(_named_function_definitions(tools))
     functions: Final = (
         tuple(map(_without_false_strict, named_functions))
         if tool_section.renders_strict_only_when_true
         else named_functions
     )
-    if not functions:
+    return tool_section.render_tool_schemas(functions) if functions else None
+
+
+def _count_chat_template_tools(
+    count_function: TokenCounterFunction,
+    tools: Sequence[object],
+    includes_system_message: bool,
+    tool_section: ChatTemplateToolSection,
+) -> int:
+    schemas: Final = chat_template_tool_schemas(tools, tool_section)
+    if schemas is None:
         return 0
     system_turn_tokens: Final = 0 if includes_system_message else tool_section.implicit_system_turn_tokens
-    schemas: Final = tool_section.render_tool_schemas(functions)
     return tool_section.preamble_tokens + system_turn_tokens + count_function(schemas)
 
 
