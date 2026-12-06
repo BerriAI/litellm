@@ -110338,6 +110338,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -110373,6 +110374,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -110440,6 +110442,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -110473,6 +110476,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
