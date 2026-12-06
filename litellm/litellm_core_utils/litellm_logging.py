@@ -2126,7 +2126,7 @@ class Logging(LiteLLMLoggingBaseClass):
         raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
         data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
         vertex_location: Final = resolve_vertex_location_for_cost(
-            custom_llm_provider=cost_custom_llm_provider,
+            custom_llm_provider=provider_value if isinstance(provider_value, str) else None,
             litellm_params=litellm_params,
             optional_params=object_mapping(getattr(self, "optional_params", None)),
             model=model_value,

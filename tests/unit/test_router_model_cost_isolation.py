@@ -33,7 +33,7 @@ from litellm import Router
 from litellm._internal_context import pinned_billing_time
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import default_image_cost_calculator, default_video_cost_calculator
+from litellm.cost_calculator import cost_per_token, default_image_cost_calculator, default_video_cost_calculator
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
@@ -49,7 +49,7 @@ from litellm.types.router import (
     LiteLLMParamsTypedDict,
     ModelInfo,
 )
-from litellm.types.utils import CompletionTokensDetailsWrapper
+from litellm.types.utils import CompletionTokensDetailsWrapper, ModelInfo as PricingModelInfo
 from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
     reapply_runtime_model_cost_registrations,
@@ -244,6 +244,31 @@ def test_sdk_request_output_overrides_registered_priority_after_rollover(
 
     assert response._hidden_params["response_cost"] == expected
     assert litellm.completion_cost(completion_response=response, model=model) == expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "data_residency", "vertex_location"),
+    [("openai", "eu", None), ("vertex_ai", None, "us-east5")],
+)
+def test_explicit_price_override_without_schedule_keeps_its_rates(
+    provider: str, data_residency: str | None, vertex_location: str | None
+) -> None:
+    price: Final[PricingModelInfo] = {
+        "input_cost_per_token": 1.0,
+        "output_cost_per_token": 2.0,
+        "regional_processing_uplift_multiplier_eu": 1.25,
+        "regional_endpoint_uplift_multiplier": 1.1,
+    }
+
+    assert cost_per_token(
+        model="custom-override",
+        custom_llm_provider=provider,
+        prompt_tokens=5,
+        completion_tokens=2,
+        requested_model_info_override=price,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+    ) == (5.0, 4.0)
 
 
 @pytest.mark.parametrize(

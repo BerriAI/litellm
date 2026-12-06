@@ -524,6 +524,7 @@ def cost_per_token(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    apply_regional_uplift_to_override: bool = False,
     ### NUMBER OF QUERIES ###
     number_of_queries: int | None = None,
     ### USAGE OBJECT ###
@@ -660,8 +661,8 @@ def cost_per_token(
             usage=usage_block,
             custom_llm_provider=custom_llm_provider or "",
             service_tier=service_tier,
-            data_residency=data_residency,
-            vertex_location=vertex_location,
+            data_residency=data_residency if apply_regional_uplift_to_override else None,
+            vertex_location=vertex_location if apply_regional_uplift_to_override else None,
             model_info=requested_model_info_override,
         )
 
@@ -1965,6 +1966,11 @@ def completion_cost(
             if matching_sdk_pricing is not None
             else requested_model_info_override or deployment_model_info
         )
+        scheduled_sdk_override: Final = matching_sdk_pricing is not None or (
+            model_info_override is not None
+            and litellm_logging_obj is not None
+            and model_info_override is litellm_logging_obj.scheduled_sdk_price_entry
+        )
         raw_candidates: Final = (
             (
                 selected_model,
@@ -2330,6 +2336,7 @@ def completion_cost(
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
                     requested_model_info_override=model_info_override,
+                    apply_regional_uplift_to_override=scheduled_sdk_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
