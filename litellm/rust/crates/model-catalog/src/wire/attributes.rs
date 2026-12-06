@@ -54,6 +54,7 @@ attributes! {
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
+    bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     comment: String,
@@ -333,6 +334,8 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
+    #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
+    #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
