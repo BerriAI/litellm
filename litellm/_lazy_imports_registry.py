@@ -214,6 +214,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OllamaDecisionsConfig": (".llms.ollama.decisions.transformation", "OllamaDecisionsConfig"),
                 "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
+                "NadirDecisionsConfig": (".llms.nadir.decisions.transformation", "NadirDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",
