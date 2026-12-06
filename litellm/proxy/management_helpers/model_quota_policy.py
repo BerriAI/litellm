@@ -282,6 +282,9 @@ class TeamRouteWrite:
         return self.model_info is None or self.model_info.get("blocked") is True
 
 
+_NO_WRITE: Final = TeamRouteWrite(replaced_id=None, model_info=None)
+
+
 def _team_route_after(
     llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
 ) -> Sequence[Mapping[str, object]]:
@@ -334,14 +337,17 @@ def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model
 def team_write_serves(
     llm_router: "Router | None", team_id: str, public_name: str, model: str, write: TeamRouteWrite
 ) -> bool:
-    """Whether a request from the team for ``model`` reaches the team route named ``public_name`` once ``write``
-    applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows, no team
-    pattern the router tries first takes, and no proxy-wide pattern matching the model as spelled outranks by
-    ``wildcard_order``. Paused deployments count on neither side, as the router leaves them out of a wildcard route."""
+    """Whether a request from the team for ``model`` reaches the team route named ``public_name`` before or once
+    ``write`` applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows,
+    no team pattern the router tries first takes, and no proxy-wide pattern matching the model as spelled outranks by
+    ``wildcard_order``. Paused deployments count on neither side, as the router leaves them out of a wildcard route.
+    A model the team route serves only before the write counts, as the write hands it to another route."""
     target: Final = _routable_name(llm_router, model)
     if "*" not in public_name or llm_router is None:
         return target == public_name
-    return _team_pattern_serves(llm_router, team_id, public_name, target, write)
+    return _team_pattern_serves(llm_router, team_id, public_name, target, write) or _team_pattern_serves(
+        llm_router, team_id, public_name, target, _NO_WRITE
+    )
 
 
 def _served_params(litellm_params: object, public_name: str, model: str) -> object:
@@ -368,7 +374,10 @@ def team_route_after_write(
     replaced_id: str | None,
     written_params: Mapping[str, object] | None,
     model: str,
+    write: TeamRouteWrite | None = None,
 ) -> ModelRoute | None:
+    """The route ``model`` has for the team once the write applies. With ``write``, a `*` team route a proxy-wide
+    pattern outranks after the write gives way to that proxy-wide route, as it does when no team deployment is left."""
     deployments: Final = (
         () if llm_router is None else llm_router.registry().deployments(public_name, source="all", team_id=team_id)
     )
@@ -381,7 +390,13 @@ def team_route_after_write(
     )
     team_params: Final = kept if written_params is None else (*kept, written_params)
     target: Final = _routable_name(llm_router, model)
-    if team_params:
+    outranked: Final = (
+        write is not None
+        and llm_router is not None
+        and "*" in public_name
+        and _proxy_wide_pattern_serves_instead(llm_router, team_id, public_name, target, write)
+    )
+    if team_params and not outranked:
         return ModelRoute(
             team_deployments=frozenset(
                 team_deployment(_served_params(litellm_params, public_name, target)) for litellm_params in team_params
@@ -400,8 +415,9 @@ def limits_added_by_team_write(
     replaced_id: str | None,
     written_params: Mapping[str, object] | None,
     model: str,
+    write: TeamRouteWrite | None = None,
 ) -> frozenset[QuotaLimit]:
-    after: Final = team_route_after_write(llm_router, team_id, public_name, replaced_id, written_params, model)
+    after: Final = team_route_after_write(llm_router, team_id, public_name, replaced_id, written_params, model, write)
     if after is None:
         return frozenset()
     now: Final = router_model_routes(llm_router, team_id)(model)

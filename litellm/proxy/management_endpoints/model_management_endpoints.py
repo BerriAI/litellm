@@ -1219,7 +1219,7 @@ async def _raise_if_team_write_leaves_projects_short(
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, routed_params, model
+                    policy, llm_router, team_id, public_name, replaced_id, routed_params, model, write
                 )
             )
             and (short := _projects_short_on(projects, model, added))

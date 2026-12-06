@@ -1858,17 +1858,17 @@ _ALL_DAY_FOR_ANOTHER_TEAM: Final = [
             id="a-created-route-reserved-for-another-team",
         ),
         pytest.param({"t5": 5}, "t5", {"wildcard_order": 0}, True, id="an-update-replacing-a-later-order"),
-        pytest.param({"t5": 0}, "t5", {"wildcard_order": 5}, False, id="an-update-replacing-an-earlier-order"),
+        pytest.param({"t5": 0}, "t5", {"wildcard_order": 5}, True, id="an-update-replacing-an-earlier-order"),
         pytest.param({"t5": 0}, "t5", {"wildcard_order": 0}, True, id="a-partial-update-keeping-the-stored-order"),
-        pytest.param({"t5": 0, "t6": None}, "t5", {"wildcard_order": 5}, False, id="an-unordered-member-left-behind"),
+        pytest.param({"t5": 0, "t6": None}, "t5", {"wildcard_order": 5}, True, id="an-unordered-member-left-behind"),
         pytest.param({"t5": 0, "t6": None}, "t6", {"wildcard_order": 5}, True, id="another-member-keeps-its-order"),
-        pytest.param({"t5": 0, "t6": None}, "t5", None, False, id="removing-the-ordered-member"),
+        pytest.param({"t5": 0, "t6": None}, "t5", None, True, id="removing-the-ordered-member"),
         pytest.param({"t5": 0, "t6": None}, "t6", None, True, id="removing-an-unordered-member"),
         pytest.param({"t5": 0}, "t5", None, True, id="removing-the-only-member-of-a-route-that-serves"),
         pytest.param({"t5": 5}, "t5", None, False, id="removing-the-only-member-of-a-route-that-does-not-serve"),
     ],
 )
-def test_team_write_serves_by_the_wildcard_order_the_route_has_once_the_write_applies(
+def test_team_write_serves_by_the_wildcard_order_the_route_has_before_or_once_the_write_applies(
     team_orders: Mapping[str, int | None],
     replaced_id: str | None,
     written_model_info: Mapping[str, object] | None,
@@ -2140,6 +2140,30 @@ def test_quota_route_leaves_paused_wildcard_deployments_out_like_a_model_list_wi
         ),
         pytest.param(
             False,
+            (("audio-*", "t5", 0, False), ("audio-*", "t6", None, False)),
+            "t5",
+            {"wildcard_order": 0, "blocked": True},
+            True,
+            id="a-write-pausing-the-best-ranked-member-beside-an-unranked-one-is-checked",
+        ),
+        pytest.param(
+            False,
+            (("audio-*", "t5", 0, False), ("audio-*", "t6", None, False)),
+            "t5",
+            {"wildcard_order": 5},
+            True,
+            id="a-write-moving-the-route-behind-the-proxy-wide-order-is-checked",
+        ),
+        pytest.param(
+            False,
+            (("audio-*", "t5", 5, False), ("audio-*", "t6", None, False)),
+            "t6",
+            {"blocked": True},
+            False,
+            id="a-write-on-a-route-the-proxy-wide-order-already-outranks-is-not",
+        ),
+        pytest.param(
+            False,
             (("audio-*", "t5", 0, True),),
             "t5",
             {"wildcard_order": 0, "blocked": False},
@@ -2185,6 +2209,52 @@ def test_team_write_serves_counts_only_unpaused_deployments_on_either_route(
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
 
     assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is served
+
+
+_TEAM_AUDIO_ROUTE: Final = ModelRoute(
+    team_deployments=frozenset({TeamDeployment(provider="runwayml", called_model="hd-1")})
+)
+
+
+@pytest.mark.parametrize(
+    ("replaced_id", "written_model_info", "route"),
+    [
+        pytest.param(
+            "t5",
+            {"wildcard_order": 0, "blocked": True},
+            ModelRoute(providers=frozenset({"openai"})),
+            id="pausing-the-best-ranked-member-hands-the-model-to-the-proxy-wide-route",
+        ),
+        pytest.param(
+            "t5",
+            {"wildcard_order": 5},
+            ModelRoute(providers=frozenset({"openai"})),
+            id="a-worse-order-hands-the-model-to-the-proxy-wide-route",
+        ),
+        pytest.param("t6", {"blocked": True}, _TEAM_AUDIO_ROUTE, id="pausing-the-unranked-member-keeps-the-team-route"),
+        pytest.param("t5", {"wildcard_order": 1}, _TEAM_AUDIO_ROUTE, id="a-tied-order-keeps-the-team-route"),
+    ],
+)
+def test_team_route_after_a_wildcard_write_is_the_route_the_router_serves(
+    replaced_id: str, written_model_info: Mapping[str, object], route: ModelRoute
+):
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
+
+    router: Final = _pausable_router(
+        (
+            ("audio-hd-*", "shared", None, "openai", 1, False),
+            ("audio-*", "t5", "media-team", "runwayml", 0, False),
+            ("audio-*", "t6", "media-team", "runwayml", None, False),
+        )
+    )
+    paused: Final = written_model_info.get("blocked") is True
+    write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+
+    after: Final = team_route_after_write(
+        router, "media-team", "audio-*", replaced_id, None if paused else {"model": "runwayml/*"}, "audio-hd-1", write
+    )
+
+    assert after == route
 
 
 @pytest.mark.parametrize(
