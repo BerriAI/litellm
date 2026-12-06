@@ -152,6 +152,7 @@ fn stored(
         last_turn_at: None,
         heartbeat_at: None,
         turn_started_at: None,
+        max_session_seconds: MAX_SECONDS,
         billed_turns: turns,
         billed_seconds: seconds,
         billing,

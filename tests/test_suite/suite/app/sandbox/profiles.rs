@@ -878,8 +878,8 @@ async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
         let session = to_uuid(Ulid::new());
         for (status, deletable) in [("running", false), ("terminated", true)] {
             sqlx::query!(
-                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour')
+                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour', 3600)
                  ON CONFLICT (id) DO UPDATE SET status = $5",
                 session,
                 to_uuid(env.a.org),

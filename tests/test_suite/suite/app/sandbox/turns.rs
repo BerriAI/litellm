@@ -213,7 +213,7 @@ async fn harness_turn_timeout_above_max_turn_seconds_is_refused_before_the_runne
         assert_eq!(
             refused,
             SessionError::Invalid(
-                "timeout_s 601 is above the profile's max_turn_seconds 600".to_owned()
+                "timeout_s 601 is above the session's max turn seconds 600".to_owned()
             )
         );
         assert!(

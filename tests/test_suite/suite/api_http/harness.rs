@@ -118,6 +118,7 @@ fn stored() -> StoredHarnessSession {
         last_turn_at: None,
         heartbeat_at: None,
         turn_started_at: None,
+        max_session_seconds: 3600,
         billed_turns: 0,
         billed_seconds: 0,
         billing: None,

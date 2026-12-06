@@ -1668,3 +1668,18 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.6 profile 超 `session_ttl`：建会话 | 已存 profile 超过时建会话 400 并记 ERROR `harness_profile_above_session_ttl`，不预占、不调 runner；删除 `.min(self.cfg.max_ttl)` | Task 21 补丁：`crates/app/src/sandbox/session.rs`（`DEFAULT_SESSION_TTL`）；用例 `app::sandbox::session::a_stored_profile_above_the_session_ttl_starts_no_session_and_reserves_nothing` |
 
 **双向审查结论**：核对范围为设计 §8.23.6 中 ruling 125 的两段回写（turn 端点下的上限条目、profile 字段下的 `session_ttl` 条目）与 lane caps-refuse 的两个 sandbox 提交。正向，ruling 125 中 sandbox 的三项（`timeout_s`、`max_turns`、`max_session_seconds`）各有写入、拒绝与用例行；反向，两个提交的每处改动都追溯到上表，`harness_wire` 常量与 server 的两处接线是同一裁定的最小外围改动。不匹配项：会话 `max_turns` 只存于 runner，所以网关不能先于 runner 拒绝它（设计回写已写明）；处理为 runner 拒绝并由网关答 400，无需 DDL。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 134，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.23.6 turn `max_turns` 由 runner 拒绝 | 接受，不加 DDL；网关 `timeout_s` 上限改为会话单轮上限（`session_turn_seconds`） | Task 25 补丁：`crates/app/src/sandbox/session.rs` `begin_turn` |
+| §8.23.6 建会话 `timeout_s`：拒绝 | 0 按预检拒绝；大于 profile `max_session_seconds` 400，先于预占与 runner | Task 21 补丁：`session.rs::session_lifetime`；用例 `app::sandbox::session::a_session_timeout_of_zero_or_above_the_profile_is_refused_before_anything_is_reserved` |
+| §8.23.6 建会话 `timeout_s`：收窄 | 预占、runner `max_lifetime_secs`、key 与会话 `expires_at` 用收窄值，发给 runner 的单轮上限不超过它 | Task 21 补丁：`session.rs` `create`；用例 `app::sandbox::session::a_session_timeout_narrows_the_lifetime_it_reserves_runs_and_expires_for` |
+| §8.23.6 `harness_sessions.max_session_seconds` | DDL 新列（NOT NULL，无默认值）；`NewHarnessSession`/`StoredHarnessSession` 加字段；结算与回收的 `terms_of` 读会话自己的值 | Task 21 补丁：`scripts/schema.sql`、`crates/ports/src/platform.rs`、`crates/infra-postgres/src/harness_sessions.rs`；测试原始 INSERT 写明该列（`app::sandbox::profiles`、`infra_postgres::p9_schema`） |
+
+**双向审查结论**：核对范围为设计 §8.23.6 两条 ruling 134 回写与提交 `fix(sandbox): a session's timeout_s narrows ...`。正向，裁定的接受、拒绝、收窄与存储各有一行与用例；反向，提交的 DDL、ports、infra-postgres 与 strict-scan 清单一行都追溯到上表。不匹配项：无。

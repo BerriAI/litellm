@@ -225,6 +225,7 @@ impl HarnessRunner for Runner {
 #[derive(Default)]
 pub(super) struct FakeBilling {
     reserved: Mutex<Vec<HarnessSessionId>>,
+    reserved_seconds: Mutex<Vec<u32>>,
     released: Mutex<Vec<HarnessSessionId>>,
     ended: Mutex<Vec<(HarnessSessionId, SessionEnd)>>,
     turn: Mutex<Option<TurnSettlement>>,
@@ -240,9 +241,14 @@ impl SessionBilling for Billing {
     async fn reserve(
         &self,
         _scope: &BillingScope,
-        _terms: &SandboxTerms,
+        terms: &SandboxTerms,
         session: HarnessSessionId,
     ) -> Result<SessionBillingState, SandboxBillingError> {
+        self.0
+            .reserved_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(terms.max_session_seconds);
         self.0
             .reserved
             .lock()
@@ -1143,6 +1149,69 @@ async fn a_stored_profile_above_the_session_ttl_starts_no_session_and_reserves_n
         );
         assert!(env.runner.created.lock().unwrap().is_empty());
         assert!(env.billing.reserved.lock().unwrap().is_empty());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_timeout_narrows_the_lifetime_it_reserves_runs_and_expires_for() {
+    bounded(async {
+        let env = env("harness_session_timeout_narrows", session_config()).await;
+        let mut request = env.request(Harness::ClaudeCode, &[]);
+        request.request.timeout_seconds = Some(900);
+
+        let session = env.svc.create(&env.caller, request).await.unwrap();
+
+        assert_eq!(session.max_session_seconds, 900);
+        let lifetime = session.expires_at.duration_since(session.created_at).as_secs();
+        assert!(
+            (890..=900).contains(&lifetime),
+            "the session expires at the asked time, not the profile's 3600 seconds: {lifetime}"
+        );
+        assert_eq!(*env.billing.reserved_seconds.lock().unwrap(), [900]);
+        let created = env.runner.created.lock().unwrap().clone();
+        assert_eq!(created[0].resources.max_lifetime_secs, 900);
+        assert_eq!(created[0].max_turn_seconds, 600);
+
+        let mut short = env.request(Harness::ClaudeCode, &[]);
+        short.request.timeout_seconds = Some(300);
+        env.svc.create(&env.caller, short).await.unwrap();
+        let created = env.runner.created.lock().unwrap().clone();
+        assert_eq!(
+            created[1].max_turn_seconds, 300,
+            "a turn cannot outlive the narrowed session"
+        );
+        assert_eq!(*env.billing.reserved_seconds.lock().unwrap(), [900, 300]);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_timeout_of_zero_or_above_the_profile_is_refused_before_anything_is_reserved() {
+    bounded(async {
+        let env = env("harness_session_timeout_refused", session_config()).await;
+        for (asked, reason) in [
+            (
+                3601,
+                "timeout_s 3601 is above the profile's max_session_seconds 3600",
+            ),
+            (0, "timeout_s must be greater than 0"),
+        ] {
+            let mut request = env.request(Harness::ClaudeCode, &[]);
+            request.request.timeout_seconds = Some(asked);
+
+            let refused = env.svc.create(&env.caller, request).await.unwrap_err();
+
+            assert_eq!(refused, SessionError::Invalid(reason.to_owned()));
+        }
+        assert!(env.billing.reserved.lock().unwrap().is_empty());
+        assert!(env.runner.created.lock().unwrap().is_empty());
+        let mut at_profile = env.request(Harness::ClaudeCode, &[]);
+        at_profile.request.timeout_seconds = Some(3600);
+        let session = env.svc.create(&env.caller, at_profile).await.unwrap();
+        assert_eq!(session.max_session_seconds, 3600);
         env.close().await;
     })
     .await;

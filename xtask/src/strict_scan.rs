@@ -111,7 +111,7 @@ const CLIENT_LIMIT_NEEDLES: [&str; 15] = [
 /// Clamps under `crates` that the scan accepts: `(file, text on the line, reason)`. The text
 /// keeps an entry on its line when other lines of the file move. Each reason says why the value
 /// is not a client limit lowered in silence (reaudit 2026-12-06c appendix A, OK rows).
-pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 26] = [
+pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 27] = [
     (
         "crates/api-http/src/inbound.rs",
         "limit.max_bytes.min(length)",
@@ -176,6 +176,11 @@ pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 26] = [
         "crates/app/src/router/queue.rs",
         "self.limits.poll.min(left)",
         "poll pause bounded by the remaining deadline",
+    ),
+    (
+        "crates/app/src/sandbox/session.rs",
+        "profile.max_turn_seconds.min(lifetime_secs)",
+        "the operator's turn cap held within the session lifetime the client narrowed (ruling 134); no client value is lowered",
     ),
     (
         "crates/app/src/session/engine.rs",
