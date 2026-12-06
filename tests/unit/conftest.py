@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -271,6 +272,33 @@ def _allow_loopback_only() -> None:
 
 
 _allow_loopback_only()
+
+
+def _is_importable_module(name: str) -> bool:
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _names_a_test_location(location: str, invocation_dir: Path, *, pyargs: bool) -> bool:
+    return (invocation_dir / location).exists() or (pyargs and _is_importable_module(location))
+
+
+def missing_test_locations(arguments: Iterable[str], invocation_dir: Path, *, pyargs: bool) -> tuple[str, ...]:
+    return tuple(
+        argument
+        for argument in arguments
+        if not _names_a_test_location(argument.partition("::")[0], invocation_dir, pyargs=pyargs)
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    missing: Final = missing_test_locations(
+        config.args, config.invocation_params.dir, pyargs=config.getoption("pyargs") is True
+    )
+    if missing:
+        raise pytest.UsageError(f"file or directory not found: {' '.join(missing)}")
 
 
 def pytest_collectstart() -> None:
