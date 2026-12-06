@@ -35,14 +35,6 @@ class PatchModelRequest(updateDeployment):
 
 
 class ModelGroupInfoProxy(ModelGroupInfo):
-    configured_max_input_tokens: tuple[int | None, ...] = Field(
-        default=(),
-        description=(
-            "The max_input_tokens each deployment a request to this model group can route to sets in its own "
-            "model_info, null for a deployment that sets none. Unlike max_input_tokens, a limit only the cost map "
-            "gives is left out"
-        ),
-    )
     supports_background_chat: bool = Field(
         default=False, description="Whether cache-backed background Responses runs are enabled for this model group"
     )
@@ -54,6 +46,16 @@ class ModelGroupInfoProxy(ModelGroupInfo):
     pass_through_methods: tuple[str, ...] | None = Field(default=None)
     custom_tags: tuple[str, ...] | None = None
     custom_metadata: Mapping[str, str | int | float | bool] | None = None
+
+
+class ModelGroupInfoWithConfiguredLimits(ModelGroupInfoProxy):
+    configured_max_input_tokens: tuple[int | None, ...] = Field(
+        description=(
+            "The max_input_tokens each deployment a request to this model group can route to sets in its own "
+            "model_info, null for a deployment that sets none. Unlike max_input_tokens, a limit only the cost map "
+            "gives is left out"
+        ),
+    )
 
 
 class UpdateUsefulLinksRequest(LiteLLMBaseModel):

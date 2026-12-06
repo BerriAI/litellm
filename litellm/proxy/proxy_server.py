@@ -1197,6 +1197,7 @@ from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     ModelGroupInfoProxy,
+    ModelGroupInfoWithConfiguredLimits,
 )
 from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
@@ -19559,7 +19560,6 @@ def get_model_group_info(
                 ModelGroupInfoProxy.model_validate(
                     {
                         **_model_group_info.model_dump(),
-                        "configured_max_input_tokens": registry.group(model, field="max_input_tokens", team_id=team_id),
                         "supports_background_chat": supports_background_chat,
                         **model_group_custom_fields(
                             registry.deployments(
@@ -19847,9 +19847,18 @@ async def model_group_info(
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
+    registry: Final = llm_router.registry()
     groups_by_lookup_id: Final = MappingProxyType(
-        dict(
-            zip(
+        {
+            lookup_id: ModelGroupInfoWithConfiguredLimits.model_validate(
+                {
+                    **group.model_dump(),
+                    "configured_max_input_tokens": registry.group(
+                        lookup_id, field="max_input_tokens", team_id=user_api_key_dict.team_id
+                    ),
+                }
+            )
+            for lookup_id, group in zip(
                 lookup_ids,
                 get_model_group_info(
                     llm_router=llm_router,
@@ -19859,7 +19868,7 @@ async def model_group_info(
                 ),
                 strict=True,
             )
-        )
+        }
     )
 
     return {
