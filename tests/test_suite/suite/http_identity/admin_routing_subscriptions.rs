@@ -2081,6 +2081,109 @@ async fn shadow_eval_access_follows_the_router_owner_and_the_visible_scope() {
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// Design §8.24.7 "汇总（按 tier、模型、leg、路由器）在读取时从 attempts 计算": the read of a job
+/// carries the summaries PostgreSQL computes from its judged attempts (an error attempt is counted
+/// but never judged, a cache-served turn is left out of both spends, a classifier cost is added
+/// to the real arm only when reported); a list carries none; the job stays a 404 for an
+/// administrator who may not read it.
+#[tokio::test]
+async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not() {
+    let rig = AdminRig::new("shadow_summaries").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let router = smart_router(&rig, None, "auto").await;
+    let team = rig.base.team;
+    let (status, job) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    assert!(job["summaries"].is_null(), "nothing judged yet: {job}");
+    let id = job["id"].as_str().unwrap().to_owned();
+    let leg: Ulid = job["legs"][0]["id"].as_str().unwrap().parse().unwrap();
+    let money = |raw: &str| raw.parse::<rust_decimal::Decimal>().unwrap();
+    for (outcome, tier, confidence, real, classifier, shadow, cache_hit) in [
+        (
+            "shadow",
+            Some("SIMPLE"),
+            Some(0.8),
+            "0.10",
+            Some("0.02"),
+            "0.04",
+            false,
+        ),
+        ("real", Some("SIMPLE"), None, "0.20", None, "0.30", false),
+        ("tie", None, Some(0.6), "0.50", None, "0.50", true),
+        ("error", Some("SIMPLE"), None, "9.00", None, "9.00", false),
+    ] {
+        sqlx::query!(
+            "INSERT INTO shadow_eval_attempts
+               (id, job_id, request_id, outcome, router_group_id, tier, real_model, shadow_model,
+                confidence, judge_cost, shadow_cost, real_cost, real_classifier_cost, real_cache_hit)
+             VALUES ($1, $2, $3, $4, $5, $6, 'gpt-a', 'gpt-b', $7, 0.01, $8, $9, $10, $11)",
+            to_uuid(Ulid::new()),
+            to_uuid(leg),
+            to_uuid(Ulid::new()),
+            outcome,
+            to_uuid(router),
+            tier,
+            confidence,
+            money(shadow),
+            money(real),
+            classifier.map(money),
+            cache_hit,
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    }
+
+    let (status, read, _) = get(&rig, &admin, &format!("{SHADOW}/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let summaries = &read["summaries"];
+    assert_eq!(summaries["judged"], 3, "the error attempt is not judged");
+    assert_eq!(
+        summaries["unpriced_turns"], 2,
+        "the unpriced error attempt is not judged"
+    );
+    assert_eq!(summaries["errors"], 1);
+    assert_eq!(summaries["judge_cost"], "0.04");
+    assert_eq!(summaries["overall_shadow_win_rate_pct"], 33.3);
+    assert_eq!(summaries["sampled_real_spend"], "0.32");
+    assert_eq!(summaries["sampled_shadow_spend"], "0.34");
+    let tiers = summaries["by_tier"].as_array().unwrap();
+    assert_eq!(tiers.len(), 2, "{summaries}");
+    assert_eq!(tiers[0]["group"], "SIMPLE");
+    assert_eq!(tiers[0]["turns"], 2);
+    assert_eq!(
+        tiers[0]["unpriced_turns"], 1,
+        "the turn without a classifier cost"
+    );
+    assert_eq!(tiers[0]["shadow_win_rate_pct"], 50.0);
+    assert_eq!(
+        tiers[0]["avg_judge_confidence"], 0.8,
+        "only the recorded confidence"
+    );
+    assert_eq!(tiers[0]["real_spend"], "0.32", "classifier cost added once");
+    assert_eq!(tiers[1]["group"], "UNCLASSIFIED");
+    assert_eq!(tiers[1]["cache_hit_turns"], 1);
+    assert_eq!(tiers[1]["unpriced_turns"], 1);
+    assert_eq!(
+        tiers[1]["real_spend"], "0",
+        "a cache-served turn costs nothing here"
+    );
+    assert_eq!(summaries["by_model"][0]["group"], "gpt-a");
+    assert_eq!(summaries["by_model"][0]["turns"], 3);
+    assert_eq!(summaries["by_router"][0]["group"], router.to_string());
+    assert_eq!(read["legs"][0]["verdicts"]["group"], team.to_string());
+    assert_eq!(read["legs"][0]["verdicts"]["turns"], 3);
+    assert_eq!(read["legs"][0]["verdicts"]["unpriced_turns"], 2);
+
+    let (_, list, _) = get(&rig, &admin, SHADOW).await;
+    assert!(list["items"][0]["summaries"].is_null(), "{list}");
+    assert!(list["items"][0]["legs"][0]["verdicts"].is_null());
+    let (status, hidden, _) = get(&rig, &oa, &format!("{SHADOW}/{id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    assert!(hidden.get("summaries").is_none());
+}
+
 /// A rig without a data plane has no seat to give: every test below that is refused before the
 /// seat is asked sees 403, and one that is let through to it sees the 503 of this refusal.
 struct NoSeats;
