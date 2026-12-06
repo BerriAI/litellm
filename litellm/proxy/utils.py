@@ -166,7 +166,12 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     inferred_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import (
+    BilledRoundsDispatch,
+    Logging,
+    a_provider_was_called,
+    deployment_pricing_model_info,
+)
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -1782,7 +1787,12 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
-        ("cache_hit", True if _model_call_details.get("cache_hit") is True else None),
+        (
+            "cache_hit",
+            True
+            if _model_call_details.get("cache_hit") is True and not a_provider_was_called(_model_call_details)
+            else None,
+        ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         (

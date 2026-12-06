@@ -1623,6 +1623,47 @@ async def test_a_stream_refused_after_a_mid_stream_fallback_to_a_cached_reply_is
     assert rows[0]["completion_tokens"] > 0
 
 
+@pytest.mark.parametrize(
+    "model, called_a_provider",
+    [("luna-primary", True), ("luna", False)],
+    ids=["after-a-mid-stream-fallback-to-a-cached-reply", "cached-reply-alone"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_logger_chunk_hook_crash_after_a_cached_stream_ended_labels_a_cache_hit_only_without_a_provider_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, called_a_provider: bool
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    _ = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [ProxyDBLogger()],
+        _LoggedEvents(),
+        {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE},
+        "aresponses",
+    )
+    logged: Final = _LoggedEvents()
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [_HoldsTheWholeStream(), _CrashesOnCedarAsALogger(), ProxyDBLogger()],
+        logged,
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": model},
+    )
+
+    with contextlib.suppress(ValueError):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, database)
+
+    assert ("cut.example.com" in [call.request.url.host for call in respx_mock.calls]) is called_a_provider
+    assert [(row["cache_hit"], row["spend"]) for row in rows if row["status"] == "failure"] == [
+        ("False" if called_a_provider else "True", 0.0)
+    ]
+
+
 def _two_luna_deployments_that_cool_on_their_first_failure() -> Router:
     return Router(
         model_list=[
