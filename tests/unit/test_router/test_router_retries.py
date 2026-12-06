@@ -954,9 +954,12 @@ async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     assert create_route.call_count == 2
 
 
-@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
+@pytest.mark.parametrize(
+    ("create", "sends_to_the_unreachable_deployment"), [("batch", 1), ("file", 1), ("fine-tuning-job", 3)]
+)
 async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fallback(
     create: str,
+    sends_to_the_unreachable_deployment: int,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -977,8 +980,7 @@ async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fal
     with pytest.raises(openai.APITimeoutError) as raised:
         await _create(_batch_router(api_bases, num_retries=0), create)
 
-    assert routes[0].called
-    assert [route.call_count for route in routes[1:]] == [1, 0]
+    assert [route.call_count for route in routes] == [sends_to_the_unreachable_deployment, 1, 0]
     assert "No fallback was attempted" not in raised.value.message
 
 

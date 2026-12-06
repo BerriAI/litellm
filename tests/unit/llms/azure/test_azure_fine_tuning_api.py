@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -159,8 +160,8 @@ async def test_azure_acancel_fine_tuning_job_request_and_output_match_expected_j
 async def test_azure_fine_tuning_create_sends_the_callers_training_type_or_defaults_to_supervised(
     azure_create_route: respx.Route, caller_training_type: int | None, sent_training_type: int, is_async: bool
 ):
-    create = litellm.acreate_fine_tuning_job if is_async else litellm.create_fine_tuning_job
-    request = {
+    create: Final = litellm.acreate_fine_tuning_job if is_async else litellm.create_fine_tuning_job
+    request: Final = {
         "model": "gpt-4o-mini",
         "training_file": "file-test",
         "custom_llm_provider": "azure",
@@ -170,7 +171,7 @@ async def test_azure_fine_tuning_create_sends_the_callers_training_type_or_defau
         **({"trainingType": caller_training_type} if caller_training_type is not None else {}),
     }
 
-    result = create(**request)
+    result: Final = create(**request)
     if is_async:
         await result
 
