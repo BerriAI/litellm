@@ -1226,6 +1226,104 @@ async fn team_override_is_confined_to_own_team() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn team_admin_reads_its_organizations_tools_with_only_its_own_team_overrides() {
+    let w = world("http_mcp_catalog_team_tools").await;
+    let global = w.server("global_one", None).await;
+    let alpha = w.server("alpha_private", Some(w.org_a)).await;
+    let beta = w.server("beta_private", Some(w.org_b)).await;
+    w.seen_tool(&global, "g_tool").await;
+    w.seen_tool(&alpha, "a_tool").await;
+    w.seen_tool(&beta, "b_tool").await;
+    let a_tool = w.tool_id("a_tool").await;
+    let b_tool = w.tool_id("b_tool").await;
+    let g_tool = w.tool_id("g_tool").await;
+    let overrides = format!("/admin/v1/tools/{a_tool}/overrides");
+    for body in [
+        json!({"team_id": w.team_a1.to_string(), "policy": "deny"}),
+        json!({"team_id": w.team_a2.to_string(), "policy": "allow"}),
+        json!({"key_id": w.key_a1.to_string(), "policy": "require_approval"}),
+    ] {
+        let (status, reply) = w.call("POST", &overrides, "platform", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    let admin = w.team_admin(w.team_a1);
+    // The list holds its organization's tools only, filtered in the query.
+    let (status, listed) = w.call("GET", "/admin/v1/tools", &admin, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let names: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a_tool"]);
+    // The detail carries its own team's overrides (the team's and its key's), not another team's.
+    let (status, detail) = w
+        .call("GET", &format!("/admin/v1/tools/{a_tool}"), &admin, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let shown = detail["overrides"].as_array().unwrap();
+    assert_eq!(shown.len(), 2, "{detail}");
+    assert!(
+        shown
+            .iter()
+            .all(|row| row["target"]["id"] != w.team_a2.to_string()),
+        "{detail}"
+    );
+    // Another organization's tool and a global tool are absent; the spend and the tool's own
+    // policy stay with the organization.
+    for path in [
+        format!("/admin/v1/tools/{b_tool}"),
+        format!("/admin/v1/tools/{g_tool}"),
+        format!("/admin/v1/tools/{a_tool}/spend"),
+    ] {
+        let (status, _) = w.call("GET", &path, &admin, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _) = w
+        .call(
+            "PUT",
+            &format!("/admin/v1/tools/{a_tool}/policy"),
+            &admin,
+            Some(json!({"policy": "allow"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // An override on another organization's tool is refused as absent, for a team admin and an
+    // org admin alike.
+    let (status, _) = w
+        .call(
+            "POST",
+            &format!("/admin/v1/tools/{b_tool}/overrides"),
+            &admin,
+            Some(json!({"team_id": w.team_a1.to_string(), "policy": "deny"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = w
+        .call(
+            "POST",
+            &format!("/admin/v1/tools/{b_tool}/overrides"),
+            &w.org_admin(w.org_a),
+            Some(json!({"team_id": w.team_a1.to_string(), "policy": "deny"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The org admin of the tool's organization sees every override of it.
+    let (status, detail) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}"),
+            &w.org_admin(w.org_a),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["overrides"].as_array().unwrap().len(), 3);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mcp_tools_listing_shows_only_principal_visible_tools() {
     let w = world("http_mcp_catalog_visible_tools").await;
     let global = w.server("global_one", None).await;

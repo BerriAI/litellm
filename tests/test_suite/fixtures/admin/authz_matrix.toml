@@ -1043,9 +1043,12 @@ rows = [
   ["billing_admin", "platform", "McpUserCredentials", "read", "deny"],
 
   # platform-only management resources (platform Target in every use case): MCP stdio specs (design
-  # 8.10.7 mcp_stdio:manage), the tool registry (8.11.5; an org_admin reaches a tool of its own
-  # server through McpServers), provider specs, cache and job runs (8.11 platform-wide).
-  # platform_admin writes, platform_viewer reads, nobody else. MCP settings (8.10.23, ruling 137):
+  # 8.10.7 mcp_stdio:manage), provider specs, cache and job runs (8.11 platform-wide).
+  # platform_admin writes, platform_viewer reads, nobody else. The tool registry (8.11.5 tools P;O;T,
+  # ruling 137): a tool takes its owner organization's Target (a global tool the platform Target),
+  # an override the Target of its key or team; team_admin is reached only by a Target carrying its
+  # team, so it reads and writes its own team's overrides and never a tool's own policy. MCP
+  # settings (8.10.23, ruling 137):
   # the platform document takes the platform Target, an organization's override that
   # organization's Target, so its org_admin reads and writes it. The embedded MCP catalog
   # (8.10.23 platform_viewer/org_admin and above, ruling 137) is read by whoever visible_scope
@@ -1087,14 +1090,28 @@ rows = [
   ["viewer", "own_team", "McpCatalog", "read", "deny"],
   ["billing_admin", "platform", "McpCatalog", "read", "deny"],
   ["platform_admin", "platform", "Tools", "write", "allow"],
+  ["platform_admin", "other_org", "Tools", "write", "allow"],
   ["platform_viewer", "platform", "Tools", "read", "allow"],
   ["platform_viewer", "platform", "Tools", "write", "deny"],
   ["org_admin", "platform", "Tools", "read", "deny"],
   ["org_admin", "platform", "Tools", "write", "deny"],
-  ["org_admin", "own_org", "Tools", "write", "deny"],
-  ["team_admin", "own_team", "Tools", "write", "deny"],
+  ["org_admin", "own_org", "Tools", "read", "allow"],
+  ["org_admin", "own_org", "Tools", "write", "allow"],
+  ["org_admin", "other_org", "Tools", "read", "deny"],
+  ["org_admin", "other_org", "Tools", "write", "deny"],
+  ["team_admin", "own_team", "Tools", "read", "allow"],
+  ["team_admin", "own_team", "Tools", "write", "allow"],
+  ["team_admin", "own_org", "Tools", "read", "deny"],
+  ["team_admin", "own_org", "Tools", "write", "deny"],
+  ["team_admin", "other_team_same_org", "Tools", "read", "deny"],
+  ["team_admin", "other_team_same_org", "Tools", "write", "deny"],
+  ["team_admin", "other_org", "Tools", "read", "deny"],
+  ["team_admin", "platform", "Tools", "write", "deny"],
+  ["project_admin", "own_project", "Tools", "write", "deny"],
   ["member", "own_object", "Tools", "read", "deny"],
+  ["member", "own_object", "Tools", "write", "deny"],
   ["viewer", "own_team", "Tools", "read", "deny"],
+  ["viewer", "own_team", "Tools", "write", "deny"],
   ["billing_admin", "platform", "Tools", "read", "deny"],
   ["platform_admin", "platform", "ProviderSpecs", "write", "allow"],
   ["platform_viewer", "platform", "ProviderSpecs", "read", "allow"],

@@ -1015,12 +1015,7 @@ fn mcp_stdio_manage_is_platform_admin_only() {
             "{at:?}"
         );
     }
-    for r in [
-        R::McpCatalog,
-        R::Tools,
-        R::OauthClients,
-        R::SandboxInstances,
-    ] {
+    for r in [R::McpCatalog, R::OauthClients, R::SandboxInstances] {
         for at in EVERYWHERE {
             assert_eq!(
                 roles_at(Action::Write(r), at),
@@ -1075,6 +1070,34 @@ fn mcp_catalog_is_read_by_an_org_admin_in_its_own_organization_only() {
             "{at:?}"
         );
     }
+}
+
+#[test]
+fn tools_are_written_by_the_owning_org_admin_and_by_a_team_admin_at_its_own_team_only() {
+    let w = Action::Write(R::Tools);
+    assert_eq!(roles_at(w, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(w, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(
+        roles_at(w, At::OwnTeam),
+        vec![Who::PlatformAdmin, Who::OrgAdmin, Who::TeamAdmin]
+    );
+    assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(Action::Read(R::Tools), At::OwnTeam),
+        vec![
+            Who::PlatformAdmin,
+            Who::PlatformViewer,
+            Who::OrgAdmin,
+            Who::TeamAdmin
+        ]
+    );
+    assert_eq!(
+        roles_at(Action::Read(R::Tools), At::OtherOrg),
+        vec![Who::PlatformAdmin, Who::PlatformViewer]
+    );
 }
 
 #[test]

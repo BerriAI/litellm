@@ -704,6 +704,8 @@ fn org_manages(resource: AdminResource) -> bool {
         // An organization's own MCP settings override (§8.10.23); the platform document takes the
         // platform Target, so it stays platform-only (ruling 137).
         | AdminResource::McpSettings
+        // The tools of the organization's own servers and their policies (§8.11.5 scope O).
+        | AdminResource::Tools
         | AdminResource::Integrations
         | AdminResource::Agents
         | AdminResource::ClaudeCodePlugins
@@ -747,7 +749,6 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::GatedConfigs
         | AdminResource::McpStdioSpecs
         | AdminResource::McpCatalog
-        | AdminResource::Tools
         | AdminResource::OauthClients
         | AdminResource::SandboxInstances
         | AdminResource::UiPlugins
@@ -953,6 +954,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 // The search tools its team can see, callable fields only (§8.23.26,
                 // [用户裁定 2026-12-06：ruling 86]); writing them stays with the organization.
                 | AdminResource::SearchTools
+                // The tools of its team's organization and its own team's overrides (§8.11.5
+                // scope T, ruling 137): only a target with its team reaches it.
+                | AdminResource::Tools
         ),
         Action::Write(r) => matches!(
             r,
@@ -963,6 +967,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Integrations
                 | AdminResource::VectorStores
                 | AdminResource::Agents
+                // Its own team's tool overrides (§8.11.5 scope T); a tool's own policy takes a
+                // Target without a team, so it stays with the organization.
+                | AdminResource::Tools
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).
