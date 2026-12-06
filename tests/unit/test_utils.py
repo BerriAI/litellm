@@ -10650,10 +10650,22 @@ def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-def test_trimming_never_returns_a_newest_text_turn_over_the_limit() -> None:
+_LONG_QUESTION: Final = "Where is my package and when will it arrive? " * 40
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _LONG_QUESTION,
+        [{"type": "text", "text": _LONG_QUESTION}],
+        [{"type": "tool_result", "tool_use_id": "toolu_01", "content": _LONG_QUESTION}],
+    ],
+    ids=["string", "text_part", "tool_result"],
+)
+def test_trimming_never_returns_a_newest_turn_without_media_over_the_limit(content: object) -> None:
     system: Final = {"role": "system", "content": "You answer questions about package deliveries."}
     limit: Final = litellm.token_counter(model="gpt-4o", messages=[system]) + 8
-    history: Final = [system, {"role": "user", "content": "Where is my package and when will it arrive? " * 40}]
+    history: Final = [system, {"role": "user", "content": content}]
 
     trimmed: Final = trim_messages(history, model="gpt-4o", max_tokens=limit)
 

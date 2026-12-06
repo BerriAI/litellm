@@ -9591,9 +9591,12 @@ def attempt_message_addition(
     return final_messages
 
 
+_MEDIA_PART_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
+
+
 def _has_media_part(message: Mapping[str, object]) -> bool:
     parts: Final = map(as_str_mapping, as_object_list(message.get("content")) or ())
-    return any(part is not None and part.get("type") != "text" for part in parts)
+    return any(part is not None and part.get("type") in _MEDIA_PART_TYPES for part in parts)
 
 
 def can_add_message(message, messages, max_tokens: float, model: str | None):
