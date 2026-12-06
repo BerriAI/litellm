@@ -286,7 +286,7 @@ async def pick_async(
                 call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
         case LowestTPMLoggingHandler() if strategy == "usage-based-routing":
-            return selector.get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
+            return await selector.async_get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
                 healthy_deployments=deployments,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
