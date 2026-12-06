@@ -111,12 +111,13 @@ describe('shell', () => {
     expect(root.dataset['theme']).toBe('dark');
     expect(root.style.colorScheme).toBe('dark');
     expect(icon()).toHaveAttribute('href', '/ui/v1/favicon');
-    applyBrand({ theme: 'ocean', banner: null, logo_url: null, favicon_url: null });
-    expect(root.dataset['theme']).toBe('ocean');
-    expect(root.style.colorScheme).toBe('');
+    applyBrand({ theme: 'light', banner: null, logo_url: null, favicon_url: null });
+    expect(root.dataset['theme']).toBe('light');
+    expect(root.style.colorScheme).toBe('light');
     expect(icon()).toBeNull();
     applyBrand({ theme: null, banner: null, logo_url: null, favicon_url: null });
     expect(root.dataset['theme']).toBeUndefined();
+    expect(root.style.colorScheme).toBe('');
   });
 
   it('nav_visibility_lists_only_the_named_pages_to_a_caller_without_ui_settings_write', async () => {

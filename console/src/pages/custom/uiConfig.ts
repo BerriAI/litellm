@@ -2,7 +2,8 @@ import { request } from '../../api/request';
 
 /** The gateway's branding (`ui-settings` theme and banner, the uploaded logo and favicon). */
 export interface UiBrand {
-  theme: string | null;
+  /** `light` or `dark` (the gateway refuses any other value); null keeps the browser scheme. */
+  theme: 'light' | 'dark' | null;
   banner: string | null;
   logo_url: string | null;
   favicon_url: string | null;
@@ -26,8 +27,8 @@ export const getFullUiConfig = () => request<FullUiConfig>('GET', '/ui/v1/config
 /** The UI config as the signed-in frame holds it: not read yet, read, or unreadable. */
 export type UiConfigState = FullUiConfig | 'failed' | undefined;
 
-/** Applies the theme and the favicon to the document: the theme as `data-theme` on the root (and
- * as its `color-scheme` when it names one), the favicon link only when one is uploaded. */
+/** Applies the theme and the favicon to the document: the theme as `data-theme` and `color-scheme`
+ * on the root, the favicon link only when one is uploaded. */
 export function applyBrand(brand: UiBrand, doc: Document = document): void {
   const root = doc.documentElement;
   if (brand.theme === null) {
@@ -35,7 +36,7 @@ export function applyBrand(brand: UiBrand, doc: Document = document): void {
     root.style.colorScheme = '';
   } else {
     root.dataset['theme'] = brand.theme;
-    root.style.colorScheme = brand.theme === 'light' || brand.theme === 'dark' ? brand.theme : '';
+    root.style.colorScheme = brand.theme;
   }
   const icon = doc.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (brand.favicon_url === null) {

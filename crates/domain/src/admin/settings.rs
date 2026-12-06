@@ -35,6 +35,7 @@ pub struct ReleaseCheckSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiSettings {
+    /// `light` or `dark`; unset, the console keeps the browser's own scheme.
     pub theme: Option<String>,
     pub nav_visibility: Vec<String>,
     pub page_access: Vec<String>,
@@ -81,9 +82,21 @@ impl ObservabilitySettings {
 const MAX_BANNER: usize = 500;
 const MAX_LIST: usize = 100;
 const LANGUAGES: [&str; 1] = ["en"];
+/// The console themes: an allowlist; any other value is refused, never mapped to a default.
+const THEMES: [&str; 2] = ["light", "dark"];
 
 impl UiSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self
+            .theme
+            .as_deref()
+            .is_some_and(|theme| !THEMES.contains(&theme))
+        {
+            return Err(SettingsError {
+                path: "theme",
+                reason: "must be light or dark",
+            });
+        }
         if !LANGUAGES.contains(&self.default_language.as_str()) {
             return Err(SettingsError {
                 path: "default_language",
