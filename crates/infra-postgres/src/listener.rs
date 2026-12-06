@@ -13,6 +13,7 @@ use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
 
+use crate::pool_auth::PgCredential;
 use crate::revision::revision_age;
 
 /// A dedicated connection listening on `litellm_config` and `litellm_end_users`. Once it
@@ -38,6 +39,7 @@ impl PgConfigSubscription {
     /// database time that each configuration notification's latency is measured against.
     pub(crate) async fn connect(
         url: &SecretValue,
+        credential: &PgCredential,
         application_name: &str,
         clock: PgPool,
         metrics: Arc<dyn PlatformMetrics>,
@@ -45,6 +47,11 @@ impl PgConfigSubscription {
         let options = PgConnectOptions::from_str(url.expose())
             .map_err(|e| SnapshotError::Subscribe(e.to_string()))?
             .application_name(application_name);
+        // A token is issued per subscription: a lost one is replaced by a new `connect`.
+        let options = credential
+            .options(options)
+            .await
+            .map_err(|e| SnapshotError::Subscribe(e.to_string()))?;
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .min_connections(0)

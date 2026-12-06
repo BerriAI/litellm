@@ -10671,3 +10671,23 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "ruling 91 (2026-12-06): vector store file update and content per the reference's OpenAI vector store files config"
+
+[[evidence]]
+id = "a3-10-20"
+rows = [
+  "A3.10:DB 健康看门狗、Prisma IAM token 刷新循环",
+]
+tests = [
+  "infra_postgres::pools::rds_iam_pools_open_each_connection_with_the_current_token_and_keep_open_ones_across_a_refresh",
+  "infra_postgres::pools::a_token_that_cannot_be_issued_refuses_the_connection_and_never_falls_back_to_a_password",
+  "infra_postgres::pools::a_failed_refresh_keeps_the_previous_token_and_is_reported_then_retried",
+  "infra_postgres::pools::rds_iam_urls_carry_no_password_and_ask_for_tls",
+  "infra_postgres::pools::rebuilding_a_pool_replaces_idle_connections_and_keeps_one_in_use_until_it_returns",
+  "infra_postgres::pools::the_watchdog_rebuilds_every_pool_whose_probe_fails_once_per_cooldown",
+  "infra_postgres::pools::a_primary_pool_whose_sessions_turn_read_only_is_rebuilt_with_a_doubling_backoff",
+  "infra_cloud_auth::rds::rds_token_issuer_signs_now_and_reports_the_fifteen_minute_expiry",
+  "server::p3_wiring::rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 92 (2026-12-06): the token source is faked at the AWS boundary over the real PG rig; real RDS is the live case infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token"
