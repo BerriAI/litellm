@@ -190,10 +190,14 @@ def _malformed_fields(request_fields: Mapping[str, object], request_body: Mappin
     return tuple(chain(top_level, tuning))
 
 
+def _has_pass_through_wrapper(fields: Mapping[str, object]) -> bool:
+    return any(fields.get(wrapper) is not None for wrapper in _PASS_THROUGH_WRAPPERS)
+
+
 def _selector(
     request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str
 ) -> WatsonxSelector | MalformedWatsonxPassThroughRequest:
-    if any(request_body.get(wrapper) is not None for wrapper in _PASS_THROUGH_WRAPPERS):
+    if _has_pass_through_wrapper(request_body) or _has_pass_through_wrapper(query_params):
         return MalformedWatsonxPassThroughRequest(
             reason="custom_body and query_params are not supported here, send the IBM request body itself"
         )

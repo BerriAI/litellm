@@ -186,6 +186,16 @@ def test_watsonx_passthrough_sends_project_b_with_its_own_key_and_checks_the_key
                 assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
                 assert wire.drain() == (), "a key without the deployment's model reached the upstream"
 
+                wrapped_in_query: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(models=["something-else"], allowed_passthrough_routes=["/watsonx"]),
+                    params={"query_params": "1"},
+                )
+                assert wrapped_in_query.status_code == 400, wrapped_in_query.text
+                assert wire.drain() == (), "a query string wrapper skipped the key's model check"
+
                 wrapped: Final = candidate.request(
                     "POST",
                     "/watsonx/ml/v1/text/generation",

@@ -838,6 +838,18 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
             "custom_body and query_params are not supported here",
             id="query-params-wrapper",
         ),
+        pytest.param(
+            {"model_id": _GRANITE, "input": "hi"},
+            b"query_params=1",
+            "custom_body and query_params are not supported here",
+            id="query-params-wrapper-in-query-string",
+        ),
+        pytest.param(
+            {"model_id": _GRANITE, "input": "hi"},
+            b"custom_body=x",
+            "custom_body and query_params are not supported here",
+            id="custom-body-wrapper-in-query-string",
+        ),
     ],
 )
 async def test_watsonx_route_refuses_a_malformed_selector_whether_or_not_a_deployment_is_flagged(
