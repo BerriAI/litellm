@@ -27,6 +27,7 @@ from mcp.types import Tool as MCPTool
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.mcp_client.tools import transform_mcp_tool_to_openai_tool
+from litellm.proxy.guardrails.guardrail_hooks.mcp_data_protection.guardrail import MCPDataProtection
 from litellm.proxy.mcp_server.utils import (
     MAX_STRUCTURED_CONTENT_SCAN_DEPTH,
     JSONLeafPath,
@@ -152,6 +153,10 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
             verbose_proxy_logger.debug("MCP Guardrail: mcp_tool_name missing")
             return data
 
+        if isinstance(guardrail_to_apply, MCPDataProtection):
+            await guardrail_to_apply.apply_guardrail(GenericGuardrailAPIInputs(), data, "request")
+            return data
+
         # Convert MCP input via transform_mcp_tool_to_openai_tool, then map to litellm
         # ChatCompletionToolParam (openai SDK type has incompatible strict/cache_control).
         mcp_tool: Final = MCPTool.model_validate(
@@ -257,6 +262,11 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
         )
 
         structured: Final = mcp_tool_result_structured_content(response)
+        if isinstance(guardrail_to_apply, MCPDataProtection):
+            await guardrail_to_apply.check_result(
+                tuple(text for _, text in text_blocks), structured, request_data or {}, user_api_key_dict
+            )
+            return response
         structured_leaves: Final = json_string_leaves(structured) if structured is not None else ()
         structured_labels: Final = json_unrewritable_labels(structured) if structured is not None else ()
         if structured_leaves is None or structured_labels is None:
