@@ -237,6 +237,7 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
+CROSS_ORGANIZATION_READ_ROUTES: Final = ("/policies/attachments/list", "/audit", "/audit/{id}")
 
 
 class LiteLLMRoutes(enum.Enum):
@@ -1139,7 +1140,11 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     # All routes accesible by an Org Admin
-    org_admin_allowed_routes = org_admin_only_routes + management_routes + self_managed_routes + admin_viewer_routes
+    org_admin_allowed_routes = tuple(
+        route
+        for route in org_admin_only_routes + management_routes + self_managed_routes + admin_viewer_routes
+        if route not in CROSS_ORGANIZATION_READ_ROUTES
+    )
 
 
 class LiteLLMPromptInjectionParams(LiteLLMPydanticObjectBase):
