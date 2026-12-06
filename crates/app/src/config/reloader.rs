@@ -359,7 +359,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         } else {
             Arc::new(data.global)
         };
-        let orgs: im::HashMap<OrgId, Arc<_>> = data
+        let orgs: imbl::HashMap<OrgId, Arc<_>> = data
             .orgs
             .into_iter()
             .map(|(id, config)| match prev.orgs.get(&id) {
@@ -557,7 +557,7 @@ fn overlaid(
     Arc::new(document.with_price_overrides(&parsed.prices))
 }
 
-type OrgCatalogs = im::HashMap<OrgId, Arc<litellm_domain::cost::catalog::CatalogDocument>>;
+type OrgCatalogs = imbl::HashMap<OrgId, Arc<litellm_domain::cost::catalog::CatalogDocument>>;
 
 /// The organization catalogs and the cost adjustments of the price version `global` holds (§8.8),
 /// reused from `prev` while the catalog and the overrides revision are those it was built from.

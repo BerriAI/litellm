@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-im.workspace = true
+imbl.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true
