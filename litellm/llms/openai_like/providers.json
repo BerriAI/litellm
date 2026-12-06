@@ -86,6 +86,14 @@
     "base_url": "https://api.gmi-serving.com/v1",
     "api_key_env": "GMI_API_KEY"
   },
+  "gnani": {
+    "base_url": "https://api.vachana.ai",
+    "model_base_urls": {
+      "evon-v3.5": "https://api.vachana.ai/v1"
+    },
+    "api_key_env": "GNANI_API_KEY",
+    "api_base_env": "GNANI_API_BASE"
+  },
   "sarvam": {
     "base_url": "https://api.sarvam.ai/v2",
     "model_base_urls": {
