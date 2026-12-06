@@ -2928,6 +2928,26 @@
       "loading": "正在加载密钥…",
       "empty": "未找到密钥",
       "searchPlaceholder": "按密钥别名或 ID 搜索…",
+      "viewMode": {
+        "label": "虚拟密钥分组方式",
+        "byKey": "按密钥",
+        "byOwner": "按所有者"
+      },
+      "ownerRollup": {
+        "searchPlaceholder": "按所有者、密钥别名或 ID 搜索…",
+        "columns": {
+          "owner": "所有者",
+          "share": "费用占比",
+          "spend": "费用"
+        },
+        "keyCount_one": "{{count}} 个密钥",
+        "keyCount_other": "{{count}} 个密钥",
+        "unassigned": "未分配",
+        "defaultProxyAdmin": "默认代理管理员",
+        "toggleOwner": "展开或收起 {{owner}} 的密钥",
+        "shareAriaLabel": "{{owner}} 占总费用的 {{percent}}%",
+        "truncatedNotice": "按费用显示前 {{loaded}} 个（共 {{total}} 个）匹配密钥。缩小筛选范围以包含所有密钥。"
+      },
       "bulkActions": {
         "select": "选择密钥",
         "cancel": "取消选择",

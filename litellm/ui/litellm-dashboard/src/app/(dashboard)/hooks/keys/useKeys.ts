@@ -125,6 +125,83 @@ export const useKeys = (
   });
 };
 
+export const ROLLUP_PAGE_SIZE = 100;
+export const ROLLUP_MAX_PAGES = 20;
+const ROLLUP_CONCURRENCY = 4;
+
+export interface AllKeysRollupResult {
+  keys: KeyResponse[];
+  totalCount: number;
+  isTruncated: boolean;
+}
+
+const keysRollupKeys = createQueryKeys("keysRollup");
+
+const fetchAllKeysForRollup = async (
+  accessToken: string,
+  options: KeyListCallOptions,
+): Promise<AllKeysRollupResult> => {
+  const queryOptions: KeyListCallOptions = {
+    ...options,
+    sortBy: "spend",
+    sortOrder: "desc",
+    expand: "user",
+  };
+
+  const firstPage: KeysResponse = await keyListCall(accessToken, 1, ROLLUP_PAGE_SIZE, queryOptions);
+  const totalPages = Math.max(1, firstPage.total_pages ?? 1);
+  const pagesToFetch = Math.min(totalPages, ROLLUP_MAX_PAGES);
+  const seen = new Set<string>();
+  const collected: KeyResponse[] = [];
+
+  const appendUnique = (pageKeys: KeyResponse[] | undefined) => {
+    for (const key of pageKeys ?? []) {
+      const id = key.token || key.token_id;
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      collected.push(key);
+    }
+  };
+
+  appendUnique(firstPage.keys);
+
+  for (let start = 2; start <= pagesToFetch; start += ROLLUP_CONCURRENCY) {
+    const batchPages: number[] = [];
+    for (let page = start; page < start + ROLLUP_CONCURRENCY && page <= pagesToFetch; page += 1) {
+      batchPages.push(page);
+    }
+    const batchResults: KeysResponse[] = await Promise.all(
+      batchPages.map((page) => keyListCall(accessToken, page, ROLLUP_PAGE_SIZE, queryOptions)),
+    );
+    for (const result of batchResults) {
+      appendUnique(result.keys);
+    }
+  }
+
+  return {
+    keys: collected,
+    totalCount: firstPage.total_count ?? collected.length,
+    isTruncated: totalPages > ROLLUP_MAX_PAGES,
+  };
+};
+
+export const useAllKeysForRollup = (
+  options: KeyListCallOptions = {},
+  queryOptions: { enabled?: boolean } = {},
+): UseQueryResult<AllKeysRollupResult> => {
+  const { accessToken } = useAuthorized();
+
+  const rollupQueryOptions = {
+    queryKey: keysRollupKeys.list({ page: 1, limit: ROLLUP_PAGE_SIZE, ...options }),
+    queryFn: async () => await fetchAllKeysForRollup(accessToken!, options),
+    enabled: Boolean(accessToken) && (queryOptions.enabled ?? true),
+    staleTime: 30000,
+    placeholderData: keepPreviousData,
+  };
+
+  return useQuery<AllKeysRollupResult>(rollupQueryOptions);
+};
+
 const infiniteKeyKeys = createQueryKeys("infiniteKeys");
 
 export const useInfiniteKeys = (pageSize: number, options: KeyListCallOptions = {}) => {
@@ -150,7 +227,9 @@ export const deletedKeyKeys = createQueryKeys("deletedKeys");
 
 export const invalidateKeyQueries = (queryClient: QueryClient) =>
   Promise.allSettled(
-    [keyKeys, deletedKeyKeys, infiniteKeyKeys].map((keys) => queryClient.invalidateQueries({ queryKey: keys.all })),
+    [keyKeys, deletedKeyKeys, infiniteKeyKeys, keysRollupKeys].map((keys) =>
+      queryClient.invalidateQueries({ queryKey: keys.all }),
+    ),
   );
 
 export const useDeletedKeys = (
