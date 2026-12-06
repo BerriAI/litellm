@@ -3576,7 +3576,7 @@ async def view_spend_logs(
 
     Example Request for specific user_id
     ```
-    curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=ishaan@berri.ai" \
+    curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=bob@example.com" \
 -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
 
