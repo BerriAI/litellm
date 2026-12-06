@@ -1615,3 +1615,14 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 | §8.2 covers 规则（用户裁定 35）与 §5.2 分层 | G22：规则只在 `domain::limits::LimitScope::covers`；`infra-postgres` 的 `billing/admit.rs` 校验与 `billing/settle.rs` 计提调用它，infra 副本删除 | 用例 `domain::limits::owner_scope_covers_every_operation_and_resource_scope_covers_its_own_and_child_operations`；既有准入用例 `app::admission` 的 ruling 35 用例回归 |
 
 **双向审查结论**（2026-12-06）：正向——G11、G19 两项、ruling 102 的 SLA 上界、G22 各有一行交付与用例；反向——本节每行都回指上列设计条目，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，复审 N7 price-missing-ssot lane）
+
+复审 `reaudit-2026-12-06b-p0-p6.md` N7 在本计划交付面上关闭（分支 `feature/price-missing-ssot`）。语义不变，设计无需回写。
+
+| 设计条目 | 计划任务 / 交付 | 说明 |
+|---|---|---|
+| §6.4 `Price` 缺价拒绝（用户裁定 2026-12-06：ruling 71）的唯一权威原因码 | N7：`app` 的 guardrails/billing、jobs/{async_jobs,batches,runs}、mcp/semantic_filter、sandbox/billing、inference/search/caller 与全部 provider bound 改用 `litellm_domain::cost::bound::PRICE_MISSING`；`manus.rs` 私有副本删除；`resources/misc.rs` 改调 `crate::inference::zero_bound`，私有副本删除 | 既有缺价拒绝用例回归（`domain::bound`、`app::inference::search_call`、`app::async_jobs::batches`、`infra_providers::*` 的 `price_missing` 断言） |
+| §3 约束（静态检查）与 §6.4 | N7：`xtask strict-scan` 新增 `RetypedRefusalReason` 规则：`crates/` 生产代码中 `"price_missing"`/`"price_required"`/`"bound_required"` 字面量在 `REFUSAL_REASON_ALLOWLIST`（定义文件、告警种类、结算证据键）外即违规 | 用例 `xtask::strict_scan::a_refusal_reason_literal_in_crates_outside_the_allowlist_is_rejected`、`every_refusal_reason_allowlist_entry_names_a_reason`、`crates_are_scanned_only_for_star_projections_and_refusal_reasons`、`the_real_repository_has_zero_violations` |
+
+**双向审查结论**（2026-12-06）：正向——§6.4 原因码 SSOT 与静态检查各一行；反向——本节两行都回指上列设计条目，无超范围项。不匹配清单：无。
