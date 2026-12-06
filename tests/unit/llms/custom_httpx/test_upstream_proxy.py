@@ -16,6 +16,7 @@ from litellm.llms.custom_httpx.upstream_proxy import (
     NamedUpstreamProxy,
     UpstreamProxyRegistry,
     current_upstream_proxy,
+    reject_upstream_proxy_for_aws_sdk,
     upstream_proxy_scope,
 )
 from litellm.types.router import LiteLLM_Params
@@ -214,7 +215,7 @@ async def test_a_name_with_no_configured_proxy_fails_the_call_instead_of_going_o
 
 
 def test_sync_call_with_upstream_proxy_fails_instead_of_silently_using_the_environment() -> None:
-    with pytest.raises(ValueError, match="upstream_proxy only applies to async calls"):
+    with pytest.raises(ValueError, match="Sync calls always raise"):
         _complete("http://upstream.invalid", upstream_proxy="http://10.80.0.64:3128")
 
 
@@ -260,7 +261,7 @@ def test_environment_reference_cannot_borrow_a_named_proxy(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_call_bringing_its_own_client_fails_instead_of_silently_skipping_the_proxy() -> None:
-    with pytest.raises(ValueError, match="without a client of the caller's own"):
+    with pytest.raises(ValueError, match="caller-supplied client"):
         await _acomplete("http://upstream.invalid", upstream_proxy="http://10.80.0.64:3128", client=object())
 
 
@@ -272,6 +273,22 @@ def test_nested_scope_without_a_proxy_keeps_the_enclosing_one() -> None:
             assert current_upstream_proxy() == "http://eu.invalid:3128"
         assert current_upstream_proxy() == "http://jp.invalid:3128"
     assert current_upstream_proxy() is None
+
+
+def test_aws_sdk_surface_refuses_a_call_made_under_an_active_proxy() -> None:
+    with upstream_proxy_scope("http://jp.invalid:3128", lambda: True):
+        with pytest.raises(
+            ValueError, match=r"upstream_proxy cannot be used with Bedrock files \(S3\)"
+        ) as caught:
+            reject_upstream_proxy_for_aws_sdk("Bedrock files (S3)")
+
+    assert "network level" in str(caught.value)
+
+
+def test_aws_sdk_surface_without_an_active_proxy_is_a_no_op() -> None:
+    reject_upstream_proxy_for_aws_sdk("Bedrock realtime")
+    with upstream_proxy_scope(None, lambda: False):
+        reject_upstream_proxy_for_aws_sdk("Bedrock realtime")
 
 
 @pytest.mark.parametrize(

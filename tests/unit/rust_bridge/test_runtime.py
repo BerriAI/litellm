@@ -8,6 +8,7 @@ import pytest
 from litellm.exceptions import APIError
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
+from litellm.llms.custom_httpx.upstream_proxy import upstream_proxy_scope
 from litellm.rust_bridge import bindings, configuration, runtime
 from litellm.rust_bridge._rust import RustBridgeDeclined, RustUpstreamError
 from litellm.rust_bridge.catalog import Route, RouteContext, RouteRule
@@ -530,5 +531,91 @@ async def test_route_without_python_rejects_rules_that_could_select_python(
 
     with pytest.raises(runtime.NoPythonImplementationError, match="messages has no Python implementation"):
         await run_without_python(rollout, calls, asynchronous=asynchronous, context=context)
+
+    assert calls.calls == ()
+
+
+_PROXY: Final = "http://jp.invalid:3128"
+
+
+def test_upstream_proxy_refuses_an_egress_route_dispatched_to_rust() -> None:
+    calls: Final = recorder()
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        with pytest.raises(
+            ValueError, match="upstream_proxy cannot be used with messages when the Rust bridge is active"
+        ):
+            run(Rollout.RUST_OPT_OUT, calls)
+
+    assert calls.calls == ()
+
+
+def test_upstream_proxy_refusal_names_the_context_and_the_way_out_before_any_dispatch() -> None:
+    calls: Final = recorder()
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        with pytest.raises(ValueError, match="Set LITELLM_RUST=false") as caught:
+            run(Rollout.RUST_REQUIRED, calls, native_missing=True)
+
+    assert "provider='anthropic'" in str(caught.value)
+    assert "model='model'" in str(caught.value)
+    assert calls.calls == (), "the refusal must precede native admission and the Python fallback"
+
+
+def test_upstream_proxy_refusal_applies_when_the_environment_switches_an_opt_in_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1")
+    calls: Final = recorder()
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        with pytest.raises(ValueError, match="when the Rust bridge is active"):
+            run(Rollout.RUST_OPT_IN, calls)
+
+    assert calls.calls == ()
+
+
+def test_opt_in_route_that_stays_on_python_still_honours_the_proxy() -> None:
+    calls: Final = recorder()
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        assert run(Rollout.RUST_OPT_IN, calls) == PYTHON
+
+    assert calls.calls == (PYTHON,)
+
+
+def test_upstream_proxy_does_not_block_local_routes_with_no_egress() -> None:
+    calls: Final = recorder()
+    context: Final = RouteContext(Route.TOKEN_COUNTER)
+    local: Final = (RouteRule(Route.TOKEN_COUNTER, Rollout.RUST_REQUIRED),)
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        result: Final = runtime.run(
+            context, binding=binding(calls.rust), native=lambda fn: fn(), python=calls.python, rules=local
+        )
+
+    assert result == RUST
+    assert calls.calls == (RUST,)
+
+
+@pytest.mark.asyncio
+async def test_arun_refuses_an_egress_route_dispatched_to_rust() -> None:
+    calls: Final = recorder()
+
+    async def native(fn: NativeFn) -> str:
+        return fn()
+
+    async def python() -> str:
+        return calls.python()
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        with pytest.raises(ValueError, match="upstream_proxy cannot be used with messages"):
+            await runtime.arun(
+                CONTEXT,
+                binding=binding(calls.rust),
+                native=native,
+                python=python,
+                rules=rules(Rollout.RUST_OPT_OUT),
+            )
 
     assert calls.calls == ()

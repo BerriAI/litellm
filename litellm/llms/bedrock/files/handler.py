@@ -94,6 +94,11 @@ class BedrockFilesHandler(BaseAWSLLM):
         import boto3
         from botocore.credentials import Credentials
 
+        from litellm.llms.custom_httpx.upstream_proxy import reject_upstream_proxy_for_aws_sdk
+
+        # Before credential resolution: an assume-role STS call would already egress through boto3.
+        reject_upstream_proxy_for_aws_sdk("Bedrock files (S3)")
+
         file_id: Final = file_content_request.get("file_id")
         if not file_id:
             raise ValueError("file_id is required in file_content_request")

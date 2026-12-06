@@ -139,6 +139,23 @@ def resolve_upstream_proxy(configured: str, registry: UpstreamProxyRegistry) -> 
     return named.connect_url()
 
 
+def reject_upstream_proxy_for_aws_sdk(surface: str) -> None:
+    """Raise if an upstream_proxy is active on a call whose transport an AWS SDK owns.
+
+    boto3 and the Bedrock realtime SDK (aws_sdk_bedrock_runtime over CRT) each
+    build and manage their own HTTP transport, so neither can honour the
+    upstream_proxy ContextVar. An operator who sets one for a Bedrock deployment
+    must get a clear error rather than traffic silently leaving through the
+    wrong path.
+    """
+    if _UPSTREAM_PROXY.get() is not None:
+        raise ValueError(
+            f"upstream_proxy cannot be used with {surface}: its AWS SDK client manages its own HTTP "
+            "transport and cannot be redirected through an upstream proxy. "
+            "Use an HTTP proxy at the network level for AWS SDK-based Bedrock operations."
+        )
+
+
 def current_upstream_proxy() -> str | None:
     return _UPSTREAM_PROXY.get()
 
@@ -175,8 +192,10 @@ def upstream_proxy_scope(
         raise TypeError(f"{UPSTREAM_PROXY_PARAM} must be a string, got {type(configured).__name__}")
     if not transport_honors_it():
         raise ValueError(
-            f"{UPSTREAM_PROXY_PARAM} only applies to async calls on the aiohttp transport without a client of the "
-            "caller's own, which this call is not"
+            f"{UPSTREAM_PROXY_PARAM} is not supported on this call. "
+            "Sync calls always raise because the OpenAI SDK manages its own HTTP client. "
+            "Async calls raise when a caller-supplied client is passed, because that client "
+            "was built outside litellm and cannot be redirected."
         )
     token: Final = _UPSTREAM_PROXY.set(resolve_upstream_proxy(configured, registry))
     try:

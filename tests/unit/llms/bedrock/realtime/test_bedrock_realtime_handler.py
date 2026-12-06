@@ -38,6 +38,7 @@ from litellm.llms.bedrock.realtime.handler import (
     SessionEndSignals,
 )
 from litellm.llms.bedrock.realtime.transformation import BedrockRealtimeConfig
+from litellm.llms.custom_httpx.upstream_proxy import upstream_proxy_scope
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.realtime_api import main as realtime_main
@@ -2830,3 +2831,28 @@ class _ChargesWhenClientReceives(RealtimeClientWS):
         await super().send_text(message)
         if json.loads(message)["type"] == "response.done":
             self.charges_seen_with_done = (*self.charges_seen_with_done, self.limiter.charges)
+
+
+class TestBedrockRealtimeUpstreamProxy:
+    """The CRT transport cannot be redirected through upstream_proxy, so the session must refuse before dialing"""
+
+    @pytest.mark.asyncio
+    async def test_upstream_proxy_refuses_the_session_before_credentials_or_sdk_client(
+        self, stub_aws_sdk_client: _EndpointCapture
+    ) -> None:
+        websocket: Final = RealtimeClientWS()
+
+        with upstream_proxy_scope("http://jp.invalid:3128", lambda: True):
+            with pytest.raises(ValueError, match="upstream_proxy cannot be used with Bedrock realtime"):
+                await BedrockRealtime().async_realtime(
+                    model="amazon.nova-sonic-v1:0",
+                    websocket=websocket,
+                    logging_obj=FakeLogging(),
+                    aws_region_name="us-east-1",
+                    aws_access_key_id="k",
+                    aws_secret_access_key="s",
+                )
+
+        assert "config_kwargs" not in stub_aws_sdk_client, "the SDK config must not be resolved"
+        assert "client_config" not in stub_aws_sdk_client, "the SDK client must not be built"
+        assert websocket.sent_to_client == [], "the client must not see a session.created for a refused session"
