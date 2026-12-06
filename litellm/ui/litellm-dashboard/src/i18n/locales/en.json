@@ -334,6 +334,14 @@
       },
       "loading": "Loading",
       "regionLabel": "Agent Identity",
+      "okta": {
+        "title": "Agent Identity: Okta",
+        "issuer": "Authorization server:",
+        "clientId": "Client ID:",
+        "requiredScopes": "Required scopes:",
+        "anyScope": "Any scope",
+        "evidenceNote": "Recent evidence comes from a validated Okta token matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately."
+      },
       "title": "Agent Identity: Microsoft Entra ID",
       "tenant": "Tenant:",
       "clientId": "Application (Client) ID:",
@@ -358,6 +366,7 @@
         "disabled": "Disabled"
       },
       "errors": {
+        "invalidOktaBinding": "Select a trusted Okta issuer and enter the application client ID",
         "providersLoadFailed": "Could not load the gateway's trusted identity providers"
       },
       "regionLabel": "Agent Identity",
@@ -393,6 +402,26 @@
         "note": "Users must first sign in through this gateway's Microsoft SSO. Subsequent delegated calls must satisfy both user and agent permissions."
       },
       "executionLabel": "Execution",
+      "okta": {
+        "issuer": {
+          "label": "Trusted Okta Authorization Server",
+          "required": "Select a trusted authorization server",
+          "autonomousRequiresCustom": "Choose a custom authorization server for autonomous execution.",
+          "placeholder": "Select the gateway's trusted authorization server",
+          "noneAvailable": "Add a trusted Okta issuer with an audience, agent_identity_provider: okta and okta_org to the gateway JWT settings.",
+          "description": "Choose a custom authorization server for agent access tokens. An org authorization server is for delegated ID-JAG redemption."
+        },
+        "clientId": {
+          "label": "Client ID",
+          "required": "Enter the Okta application client ID",
+          "description": "Enter the client ID of the Okta application you want to bind to this agent. Leave its client secret in Okta."
+        },
+        "requiredScopes": {
+          "label": "Required Scopes",
+          "description": "Scopes every agent token must carry, separated by spaces. Leave empty to accept any scope."
+        },
+        "verificationNote": "LiteLLM verifies the agent's Okta token before matching this identity. On behalf of a user, the token must name a LiteLLM user who has access to this agent."
+      },
       "verificationNote": "LiteLLM verifies the agent's Entra token before matching this identity. Saving these fields configures the binding; an authenticated request provides verification. Runtime authentication headers are configured separately."
     },
     "formKit": {
@@ -864,6 +893,7 @@
           "hint": "Optionally select a team for the Virtual Key. The agent identity and its permissions are managed separately."
         },
         "entraNotice": "This agent will authenticate with Microsoft Entra ID. You can skip Virtual Key creation.",
+        "oktaNotice": "This agent will authenticate with Okta. You can skip Virtual Key creation.",
         "createNew": {
           "title": "Create a new key for this agent",
           "description": "A dedicated key scoped to this agent.",
@@ -881,6 +911,7 @@
         },
         "skip": {
           "entra": "Use Entra JWT authentication",
+          "okta": "Use Okta JWT authentication",
           "later": "Skip for now, I’ll assign a key later"
         }
       },
@@ -888,6 +919,7 @@
         "title": "Agent Created!",
         "keyAssigned": "Key <alias/> has been assigned to this agent.",
         "entraConfigured": "Microsoft Entra ID is configured. Send an authenticated agent request to verify the connection.",
+        "oktaConfigured": "Okta is configured. Send an authenticated agent request to verify the connection.",
         "noKey": "No key assigned. You can create one from the Virtual Keys page."
       },
       "dialog": {
@@ -15556,6 +15588,8 @@
         "exportCapped": "Export limited to the first {{count}} logs.",
         "exportEmpty": "No matching logs to export.",
         "customRange": "Custom Range",
+        "browserLocal": "Browser local",
+        "timeZone": "Time zone",
         "rangeSeparator": "to"
       },
       "timeRange": {
@@ -16108,6 +16142,10 @@
       "view": "View user record"
     },
     "clientPanel": {
+      "allAITools": "All AI tools",
+      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
+      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
+      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16308,6 +16346,8 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
+        "antigravity": "Google's agentic development platform",
+        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17376,6 +17416,20 @@
   },
   "teams": {
     "teamInfo": {
+      "aiToolBudgets": {
+        "title": "AI tool budgets",
+        "tools": "AI tool IDs (comma-separated)",
+        "limit": "Limit (USD)",
+        "duration": "Budget duration (UTC)",
+        "perMember": "Per team member",
+        "create": "Create AI tool budget",
+        "delete": "Delete budget scope",
+        "refresh": "Refresh spend",
+        "loading": "Loading AI tool budgets…",
+        "error": "Could not load AI tool budgets.",
+        "empty": "No AI tool budgets for this team.",
+        "spend": "${{spend}} spent / ${{limit}} limit per {{duration}}"
+      },
       "tabs": {
         "overview": "Overview",
         "myUser": "My User",
@@ -17848,6 +17902,51 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
+    },
+    "aiToolBudgets": {
+      "sharedLimit": "Shared limit",
+      "remove": "Remove",
+      "removeFor": "Remove {{tool}} shared limit",
+      "title": "Per AI tool limits",
+      "column": "AI tools",
+      "viewDetails": "View AI tool spend and limits",
+      "setLimits": "Set limits",
+      "addLimit": "Add limit",
+      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
+      "description": "Set a spend limit and optional reset period for each tool.",
+      "teamDescription": "Set shared tool limits and default limits for team members.",
+      "resetPeriod": "Reset period",
+      "lifetime": "Never",
+      "period1d": "Daily",
+      "period7d": "Weekly",
+      "period30d": "Monthly",
+      "resetsAt": "Resets {{date}}",
+      "teamDefault": "Team default",
+      "override": "Member override",
+      "memberDefaultLimit": "Default per member (USD)",
+      "memberDefaultSummary": "{{limit}} default per member",
+      "balance": "{{spend}} of {{limit}}",
+      "withoutLimit": "{{spend}} spent · No limit",
+      "atLimit": "At limit",
+      "nearLimit": "Near limit",
+      "limit": "Limit (USD)",
+      "limitFor": "{{tool}} limit (USD)",
+      "unlimited": "No limit",
+      "set": "Set limit",
+      "setFor": "Set {{tool}} limit",
+      "edit": "Edit limit",
+      "editFor": "Edit {{tool}} limit",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saveFor": "Save {{tool}} limit",
+      "saved": "AI tool budget saved",
+      "saveError": "Could not save the AI tool budget. Please try again.",
+      "moreTools": "Tools with no spend or limit",
+      "allToolsUsage": "View usage for all AI tools",
+      "viewUsage": "View usage",
+      "clientUsage": "View usage for {{tool}}",
+      "loadError": "Could not load AI tool budgets.",
+      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
@@ -22249,6 +22348,9 @@
     "loadMore": "Load more"
   },
   "lensWorkspace": {
+    "reconnecting": "The gateway couldn’t reach Lens. It will check again automatically.",
+    "stalled": "Lens hasn’t finished opening. Reload it to try again.",
+    "reload": "Reload Lens",
     "opening": "Opening Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22259,7 +22361,15 @@
     },
     "unavailable": {
       "title": "Could not connect to Lens",
-      "body": "We could not verify the Lens connection. If Lens is already configured, check that the service is running and that the gateway has its connection credentials, then try again."
+      "body": "The gateway couldn’t reach Lens. Check the connection again or reopen this page."
+    },
+    "signedOut": {
+      "title": "Your session has expired",
+      "body": "Sign in to the gateway again, then reopen Lens."
+    },
+    "forbidden": {
+      "title": "Lens access is restricted",
+      "body": "Your account cannot open Lens on this gateway. Ask your proxy administrator for access."
     },
     "retry": "Check connection",
     "docs": "Lens documentation",

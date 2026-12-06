@@ -29840,6 +29840,15 @@
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
     },
+    "fal_ai/fal-ai/rife/exr": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "frame interpolation between OpenEXR frames; fal bills $0.00025 per megapixel of generated frames (source frames are not billed) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.00025,
+        "source": "https://fal.ai/models/fal-ai/rife/exr"
+    },
     "fal_ai/fal-ai/hunyuan3d-v3/text-to-3d": {
         "litellm_provider": "fal_ai",
         "metadata": {
@@ -33286,6 +33295,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_speech_metadata": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -34365,6 +34375,7 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
+        "supports_speech_metadata": false,
         "tpm": 4000000,
         "rpm": 10,
         "supports_audio_input": false,
@@ -35546,6 +35557,7 @@
         "supports_function_calling": false,
         "supports_prompt_caching": true,
         "supports_response_schema": false,
+        "supports_speech_metadata": false,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": false,
@@ -42254,7 +42266,8 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-2.1-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -42292,7 +42305,8 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -65040,6 +65054,7 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
+        "supports_speech_metadata": false,
         "tpm": 4000000,
         "rpm": 10,
         "supports_function_calling": false,
@@ -65064,7 +65079,8 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_prompt_caching": false
+        "supports_prompt_caching": false,
+        "supports_speech_metadata": true
     },
     "gemini/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -65084,7 +65100,8 @@
         "supported_endpoints": [
             "/v1/audio/speech"
         ],
-        "supports_prompt_caching": false
+        "supports_prompt_caching": false,
+        "supports_speech_metadata": true
     },
     "gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2026-12-18",
@@ -65106,6 +65123,7 @@
         "supports_audio_input": false,
         "supports_function_calling": false,
         "supports_response_schema": false,
+        "supports_speech_metadata": false,
         "supports_web_search": false
     },
     "gemini-flash-latest": {
@@ -77658,6 +77676,8 @@
     },
     "azure/us-gov/gpt-4.1": {
         "cache_read_input_token_cost": 6.88e-07,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 2.75e-06,
         "output_cost_per_token": 1.1e-05,
         "litellm_provider": "azure",
@@ -77688,6 +77708,8 @@
     },
     "azure/us-gov/gpt-4.1-mini": {
         "cache_read_input_token_cost": 1.38e-07,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 5.5e-07,
         "output_cost_per_token": 2.2e-06,
         "litellm_provider": "azure",
@@ -77718,6 +77740,8 @@
     },
     "azure/us-gov/gpt-4o": {
         "cache_read_input_token_cost": 1.719e-06,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 3.438e-06,
         "output_cost_per_token": 1.375e-05,
         "litellm_provider": "azure",
@@ -77869,6 +77893,8 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')"
     },
     "azure/us-gov/text-embedding-ada-002": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.25e-07,
         "litellm_provider": "azure",
         "max_input_tokens": 8192,
@@ -77878,6 +77904,8 @@
     },
     "azure/us-gov/gpt-5.1": {
         "cache_read_input_token_cost": 1.71875e-07,
+        "deprecation_date": "2027-07-13",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "default_reasoning_effort": "none",
         "input_cost_per_token": 1.71875e-06,
         "litellm_provider": "azure",
@@ -77912,6 +77940,8 @@
     },
     "azure/us-gov/o3-mini": {
         "cache_read_input_token_cost": 7.57e-07,
+        "deprecation_date": "2026-11-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.513e-06,
         "litellm_provider": "azure",
         "max_input_tokens": 200000,
@@ -77925,6 +77955,8 @@
         "supports_vision": false
     },
     "azure/us-gov/text-embedding-3-large": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.63e-07,
         "litellm_provider": "azure",
         "max_input_tokens": 8192,
@@ -77932,6 +77964,8 @@
         "output_cost_per_token": 0.0
     },
     "azure/us-gov/text-embedding-3-small": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 2.5e-08,
         "litellm_provider": "azure",
         "max_input_tokens": 8192,
@@ -78536,7 +78570,8 @@
         "mode": "audio_speech",
         "output_cost_per_audio_token": 1e-05,
         "output_cost_per_token": 1e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.1-flash-tts-preview": {
         "input_cost_per_token": 1e-06,
@@ -78545,7 +78580,8 @@
         "mode": "audio_speech",
         "output_cost_per_audio_token": 2e-05,
         "output_cost_per_token": 2e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.5-transcribe": {
         "input_cost_per_audio_token": 2e-06,
@@ -81302,6 +81338,8 @@
     },
     "aiand/deepseek-ai/deepseek-v4-pro": {
         "cache_read_input_token_cost": 2.5e-07,
+        "successor_model": "aiand/deepseek-ai/deepseek-v4-pro-0813",
+        "deprecation_date": "2026-12-01",
         "input_cost_per_token": 1e-06,
         "litellm_provider": "aiand",
         "max_input_tokens": 1048576,
@@ -81473,6 +81511,8 @@
     },
     "aiand/qwen/qwen3.6-27b": {
         "cache_read_input_token_cost": 2e-07,
+        "successor_model": "aiand/qwen/qwen3.8-27b",
+        "deprecation_date": "2026-12-01",
         "input_cost_per_token": 3.2e-07,
         "litellm_provider": "aiand",
         "max_input_tokens": 262144,
@@ -82909,7 +82949,8 @@
         "mode": "audio_speech",
         "output_cost_per_audio_token": 1e-05,
         "output_cost_per_token": 1e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-2.5-pro-tts": {
         "input_cost_per_token": 1e-06,
@@ -82918,7 +82959,8 @@
         "mode": "audio_speech",
         "output_cost_per_audio_token": 2e-05,
         "output_cost_per_token": 2e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supports_speech_metadata": true
     },
     "anthropic.claude-mythos-5-1": {
         "litellm_provider": "bedrock_converse",
@@ -86000,7 +86042,8 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
             "/v1/audio/speech"
-        ]
+        ],
+        "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -86013,7 +86056,8 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
             "/v1/audio/speech"
-        ]
+        ],
+        "supports_speech_metadata": true
     },
     "vertex_ai/xai/grok-4.7": {
         "cache_read_input_token_cost": 5e-07,
@@ -130623,5 +130667,26 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "fal_ai/baidu/unlimited-svg": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-SVG vectorization; fal bills $0.1 per 1000 output tokens and reports the output token count divided by 1000 in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.1,
+        "source": "https://fal.ai/models/baidu/unlimited-svg"
+    },
+    "fal_ai/kandinsky/image-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image upscaling; fal bills $0.001 per output megapixel (1024x1024 pixels), rounded up to the next whole megapixel, and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.001,
+        "source": "https://fal.ai/models/kandinsky/image-sr/v2"
+    },
+    "fal_ai/kandinsky/video-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"video upscaling; fal bills $0.0003 per megapixel of upscaled video (output width x height x frames, 1 megapixel is 1,000,000 pixels) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.0003,
+        "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     }
 }

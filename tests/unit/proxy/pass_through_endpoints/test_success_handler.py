@@ -673,12 +673,16 @@ REALTIME_FRAMES: Final = [
 ]
 
 
-def _normalize(url_route: str, response_body: dict[str, object] | list[dict[str, object]]) -> dict:
+def _normalize(
+    url_route: str,
+    response_body: dict[str, object] | list[dict[str, object]],
+    request_body: dict[str, object] | None = None,
+) -> dict:
     logging_obj: Final = MagicMock(model_call_details={}, litellm_call_id="call-fake")
     return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
         httpx_response=MagicMock(spec=httpx.Response),
         response_body=response_body,
-        request_body={},
+        request_body=request_body or {},
         logging_obj=logging_obj,
         url_route=url_route,
         result="websocket_connection_successful",
@@ -866,3 +870,24 @@ async def test_completed_passthrough_cancellation_preserves_accounting(
     assert reservation["finalized"] is True
     for key in ("spend:key:pass-through-key", "spend:team:pass-through-team"):
         assert counters.get_local(key) == pytest.approx(1.98)
+
+
+_DISCOVERY_RANK_PATH: Final = "/v1/projects/p/locations/global/rankingConfigs/default_ranking_config:rank"
+_RANKER: Final = "semantic-ranker-default-004"
+
+
+@pytest.mark.parametrize(
+    ("url", "request_body", "priced"),
+    (
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}?alt=json", {"model": _RANKER}, True),
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}", {}, False),
+        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, False),
+        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, False),
+    ),
+)
+def test_only_discovery_ranking_configs_receive_rerank_pricing(
+    url: str, request_body: dict[str, str], priced: bool
+) -> None:
+    normalized: Final = _normalize(url, {"records": []}, {**request_body, "records": [{"id": "a"}]})
+    expected: Final = litellm.model_cost[f"vertex_ai/{_RANKER}"]["input_cost_per_query"] if priced else None
+    assert normalized["kwargs"].get("response_cost") == expected
