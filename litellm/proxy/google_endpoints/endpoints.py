@@ -25,6 +25,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import ModelArmorGeminiBlock
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -426,6 +427,13 @@ async def google_stream_generate_content(
             user_api_base=user_api_base,
             version=version,
         )
+    except ModelArmorGeminiBlock as block:
+        try:
+            await processor.handle_llm_api_exception(
+                e=block, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj, version=version
+            )
+        except ProxyException as error:
+            return _google_error_response(request, error)
     except Exception as e:
         raise await processor.handle_llm_api_exception(
             e=e,
