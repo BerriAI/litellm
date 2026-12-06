@@ -71,13 +71,17 @@ async def worker_redis_recovery(sentinel: str) -> JSONResponse:
     import litellm
     from litellm.proxy.proxy_server import user_api_key_cache
     from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.rust_bridge._rust import RedisStoreError
 
     assert user_api_key_cache.has_redis
     assert litellm.cache is not None
     value: Final = await user_api_key_cache.async_get_cache(key=AuthObject.user(sentinel + ":input"))
     if value != sentinel:
         return JSONResponse(content={"native": False})
-    await user_api_key_cache.async_set_cache(key=AuthObject.user(sentinel + ":native"), value=value, ttl=30)
+    try:
+        await user_api_key_cache.store.set(AuthObject.user(sentinel + ":native"), value, 30)
+    except RedisStoreError:
+        return JSONResponse(content={"native": False})
     await litellm.cache.async_add_cache(result=value, cache_key=sentinel + ":response", ttl=30)
     return JSONResponse(content={"native": True})
 
