@@ -3801,6 +3801,12 @@ _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS: Final = (
     ("prediction", {"prediction": {"type": "content", "content": "hi"}}, _ACCEPTED_REASONING, "o9"),
     ("prompt_cache_key", {"prompt_cache_key": "k" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
     ("user", {"user": "u" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("prompt_cache_key", {"extra_body": {"prompt_cache_key": "k" * 65}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("user", {"extra_body": {"user": "u" * 65}}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+)
+_CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS_IDS: Final = tuple(
+    f"{param}-in-extra_body" if "extra_body" in chat_params else param
+    for param, chat_params, *_ in _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS
 )
 _CHAT_PARAMS_THE_REASONING_BRIDGE_ADJUSTS: Final = (("max_tokens", {"max_tokens": 10}, "max_output_tokens", 16),)
 
@@ -3815,7 +3821,7 @@ _CHAT_PARAMS_THE_REASONING_BRIDGE_ADJUSTS: Final = (("max_tokens", {"max_tokens"
         ),
     ),
     ids=[
-        *(param for param, *_ in _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS),
+        *_CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS_IDS,
         *(param for param, *_ in _CHAT_PARAMS_THE_REASONING_BRIDGE_ADJUSTS),
     ],
 )
@@ -3844,7 +3850,7 @@ def test_openai_chat_rejects_a_chat_param_the_reasoning_bridge_cannot_send_witho
 @pytest.mark.parametrize(
     "param, chat_params, reasoning, model",
     _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS,
-    ids=[param for param, *_ in _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS],
+    ids=_CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS_IDS,
 )
 def test_openai_chat_bridges_a_reasoning_mode_and_drops_a_chat_param_the_bridge_cannot_send_under_drop_params(
     param: str,
@@ -4299,10 +4305,12 @@ def test_openai_chat_streams_the_refusal_of_a_bridged_reply_as_a_refusal(openai_
     [("k" * 64, True, "k" * 64), ("k" * 65, False, "k" * 65), ("k" * 65, True, None)],
     ids=["at-the-cap-under-drop-params", "over-the-cap-without-drop-params", "over-the-cap-under-drop-params"],
 )
+@pytest.mark.parametrize("in_extra_body", [False, True], ids=["top-level", "in-extra_body"])
 def test_openai_chat_bridge_drops_a_prompt_cache_key_over_the_responses_cap_only_under_drop_params(
     prompt_cache_key: str,
     drop_params: bool,
     sent: str | None,
+    in_extra_body: bool,
     openai_chat_route: respx.Route,
     openai_responses_route: respx.Route,
 ):
@@ -4310,7 +4318,11 @@ def test_openai_chat_bridge_drops_a_prompt_cache_key_over_the_responses_cap_only
         model="openai/gpt-6.1-terra",
         messages=[{"role": "user", "content": "hello"}],
         tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
-        prompt_cache_key=prompt_cache_key,
+        **(
+            {"extra_body": {"prompt_cache_key": prompt_cache_key}}
+            if in_extra_body
+            else {"prompt_cache_key": prompt_cache_key}
+        ),
         drop_params=drop_params,
         api_key="fake-key",
     )

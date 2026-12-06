@@ -479,7 +479,23 @@ def bridge_params_without_strings_openai_responses_refuses(
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     if not drop_params or not _reaches_openai(custom_llm_provider, api_base):
         return params
-    return {key: value for key, value in params.items() if not _over_its_responses_length_cap(key, value)}
+    return {
+        key: _extra_body_without_strings_over_the_cap(value) if key == "extra_body" else value
+        for key, value in params.items()
+        if not _over_its_responses_length_cap(key, value)
+    }
+
+
+def _extra_body_without_strings_over_the_cap(extra_body: object) -> object:
+    nested: Final = str_keyed_mapping(extra_body)
+    if nested is None:
+        return extra_body
+    return {key: value for key, value in nested.items() if not _over_its_responses_length_cap(key, value)}
+
+
+def _value_the_bridge_sends(params: Mapping[str, object], key: str) -> object:
+    extra_body: Final = str_keyed_mapping(params.get("extra_body")) or {}
+    return extra_body.get(key, params.get(key))
 
 
 def _below_the_responses_token_floor(value: object) -> bool:
@@ -508,7 +524,12 @@ def _what_the_reasoning_bridge_cannot_send(chat_params: Mapping[str, object], mo
     if any(_below_the_responses_token_floor(chat_params.get(key)) for key in ("max_tokens", "max_completion_tokens")):
         return "the Responses API needs `max_tokens` of at least 16"
     too_long: Final = next(
-        (key for key in _LENGTH_CAPPED_PARAMS if _over_the_responses_length_cap(chat_params.get(key))), None
+        (
+            key
+            for key in _LENGTH_CAPPED_PARAMS
+            if _over_the_responses_length_cap(_value_the_bridge_sends(chat_params, key))
+        ),
+        None,
     )
     if too_long is None:
         return None
