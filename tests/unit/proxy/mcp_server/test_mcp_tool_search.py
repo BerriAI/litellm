@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,7 +24,7 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException
-from mcp.types import ListToolsResult, Tool
+from mcp.types import CallToolResult, ListToolsResult, Tool
 from pydantic import JsonValue
 
 import litellm
@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.tool_search import (
     MCP_TOOL_CALL_TOOL_NAME,
     MCP_TOOL_SEARCH_TOOL_NAME,
     SKILL_SEARCH_TOOL_NAME,
+    SearchSettingsRefused,
     SemanticToolRanker,
     ToolSearchResult,
     coerce_top_k,
@@ -48,6 +49,7 @@ from litellm.proxy.mcp_server.tool_search import (
     handle_mcp_proxy_tool,
     handle_mcp_tool_search,
     rank_mcp_tools,
+    resolved_mcp_tool_search_settings,
     search_mcp_tools,
     search_tools,
     with_mcp_proxy_identity,
@@ -191,12 +193,11 @@ FAKE_VECTORS: dict[str, Vector] = {
 }
 
 
-
-
 def _paged_params():
     from mcp.types import PaginatedRequestParams
 
     return PaginatedRequestParams()
+
 
 class RecordingEmbedder:
     def __init__(self) -> None:
@@ -1482,7 +1483,8 @@ class TestDispatchVirtualMcpTool:
         sentinel_logging_obj = object()
         with (
             patch.object(
-                mcp_operations, "_build_virtual_call_logging_obj",
+                mcp_operations,
+                "_build_virtual_call_logging_obj",
                 new_callable=AsyncMock,
                 return_value=sentinel_logging_obj,
             ) as mock_build,
@@ -1615,7 +1617,9 @@ class TestCaptureHostProgressCallback:
     @pytest.mark.parametrize("token", ["tok12345", 12345, 0])
     @pytest.mark.parametrize("message", [None, "halfway"])
     @pytest.mark.parametrize("delivery_error", [None, RuntimeError("request stream closed")])
-    async def test_forwards_progress_on_originating_request(self, _mcp_request_ctx, token, message, delivery_error) -> None:
+    async def test_forwards_progress_on_originating_request(
+        self, _mcp_request_ctx, token, message, delivery_error
+    ) -> None:
         from mcp.server.connection import Connection
         from mcp.server.session import ServerSession
         from mcp.shared.dispatcher import DispatchContext
@@ -1797,3 +1801,1267 @@ async def test_cold_concurrent_schema_validation_accepts_valid_arguments() -> No
             os.sched_setaffinity(0, original_affinity)
 
 
+_PROXY_KEYWORD: Final = MCPToolSearchSettings()
+_PROXY_EMBEDDING: Final = MCPToolSearchSettings(embedding_model="proxy-emb", top_k=10, similarity_threshold=0.5)
+
+
+def _ranking(ranking: str | None = None, model: str | None = None) -> LiteLLM_ObjectPermissionTable:
+    return _make_perm(
+        mcp_tool_search_enabled=True, mcp_tool_search_ranking=ranking, mcp_tool_search_embedding_model=model
+    )
+
+
+def _caller(
+    key: LiteLLM_ObjectPermissionTable | None = None, team: LiteLLM_ObjectPermissionTable | None = None
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="k", object_permission=key, team_object_permission=team)
+
+
+@pytest.mark.parametrize(
+    ("proxy", "key", "team", "embedding_model"),
+    [
+        pytest.param(_PROXY_KEYWORD, None, None, None, id="no_override_keeps_proxy_keyword"),
+        pytest.param(_PROXY_EMBEDDING, None, None, "proxy-emb", id="no_override_keeps_proxy_embedding"),
+        pytest.param(_PROXY_EMBEDDING, _ranking("keyword"), None, None, id="key_keyword_beats_proxy_embedding"),
+        pytest.param(_PROXY_KEYWORD, _ranking("embedding", "key-emb"), None, "key-emb", id="key_embedding_own_model"),
+        pytest.param(_PROXY_EMBEDDING, _ranking("embedding"), None, "proxy-emb", id="key_embedding_proxy_model"),
+        pytest.param(
+            _PROXY_KEYWORD, _ranking(), _ranking("embedding", "team-emb"), "team-emb", id="key_inherits_team_embedding"
+        ),
+        pytest.param(
+            _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
+        ),
+        pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"
+        ),
+        pytest.param(
+            _PROXY_KEYWORD,
+            _ranking(model="key-emb"),
+            _ranking("embedding", "team-emb"),
+            "key-emb",
+            id="key_model_beats_team_model",
+        ),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), _ranking("keyword"), None, id="team_keyword_beats_proxy"
+        ),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking("embedding", "   "), None, "proxy-emb", id="blank_key_model_falls_back_to_proxy"
+        ),
+    ],
+)
+def test_ranking_resolves_key_then_team_then_proxy(
+    proxy: MCPToolSearchSettings,
+    key: LiteLLM_ObjectPermissionTable | None,
+    team: LiteLLM_ObjectPermissionTable | None,
+    embedding_model: str | None,
+) -> None:
+    assert resolved_mcp_tool_search_settings(_caller(key, team), proxy) == proxy.model_copy(
+        update={"embedding_model": embedding_model}
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        pytest.param(
+            _ranking("embedding"),
+            "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
+            "on the key, its team or litellm_settings.mcp_tool_search",
+            id="embedding_without_any_model",
+        ),
+        pytest.param(
+            _ranking("Keyword"),
+            "mcp_tool_search_ranking 'Keyword' is not 'keyword' or 'embedding'",
+            id="stored_value_outside_the_literal",
+        ),
+    ],
+)
+def test_an_unresolvable_ranking_is_reported_instead_of_picking_a_mode(
+    key: LiteLLM_ObjectPermissionTable, reason: str
+) -> None:
+    assert resolved_mcp_tool_search_settings(_caller(key), _PROXY_KEYWORD) == SearchSettingsRefused(reason)
+
+
+async def _native_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+    return await handle_mcp_tool_search(query=query, top_k=5, user_api_key_dict=caller)
+
+
+async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+    return await handle_mcp_proxy_tool(
+        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller
+    )
+
+
+def _catalog_for(
+    **kwargs: object,
+) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+    tools: Final = (
+        [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
+    )
+    return AggregateToolListing(tools=list(tools), outcomes={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_a_key_set_to_keyword_never_embeds_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "proxy-emb"})
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock()
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(_caller(_ranking("keyword")), "foreign")
+
+    router.aembedding.assert_not_awaited()
+    assert (result.is_error, [hit["name"] for hit in json.loads(result.content[0].text)]) == (False, [FX_TOOL.name])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {})
+
+    async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
+        raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
+
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock(side_effect=refuse)
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(_caller(_ranking("embedding", "key-emb"), _ranking("keyword")), "FX")
+
+    assert (result.is_error, "no healthy deployments for key-emb" in result.content[0].text) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+@pytest.mark.parametrize(
+    "proxy_setting, key_permission, team_permission, key_models, agent_models, expected",
+    [
+        pytest.param(
+            {"embedding_model": "proxy-emb"},
+            _ranking(),
+            None,
+            ["gpt-4o"],
+            None,
+            (False, FX_TOOL.name),
+            id="proxy_model_is_not_checked",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["gpt-4o"],
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_key_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            (False, FX_TOOL.name),
+            id="override_inside_the_key_models",
+        ),
+        pytest.param(
+            {"embedding_model": "proxy-emb"},
+            _ranking("keyword", "key-emb"),
+            None,
+            ["gpt-4o"],
+            None,
+            (False, FX_TOOL.name),
+            id="override_model_under_keyword_ranking_is_not_checked",
+        ),
+        pytest.param(
+            {},
+            _ranking(),
+            _ranking("embedding", "key-emb"),
+            ["gpt-4o"],
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="team_override_outside_the_key_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking(),
+            _ranking("embedding", "key-emb"),
+            ["key-emb"],
+            None,
+            (False, FX_TOOL.name),
+            id="team_override_inside_the_key_models",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            ["gpt-4o"],
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_managed_agents_model_grants_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            ["key-emb"],
+            (False, FX_TOOL.name),
+            id="override_inside_the_managed_agents_model_grants",
+        ),
+    ],
+)
+async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_models(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]],
+    proxy_setting: Mapping[str, str],
+    key_permission: LiteLLM_ObjectPermissionTable,
+    team_permission: LiteLLM_ObjectPermissionTable | None,
+    key_models: Sequence[str],
+    agent_models: Sequence[str] | None,
+    expected: tuple[bool, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.agents import AgentResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", dict(proxy_setting))
+
+    async def embed(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> MagicMock:
+        response: Final = MagicMock()
+        response.model_dump.return_value = {
+            "data": [{"embedding": [1.0, 0.0] if "foreign" in t.lower() or t == "FX" else [0.0, 1.0]} for t in input]
+        }
+        return response
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "stub"}}
+            for name in ("proxy-emb", "key-emb", "gpt-4o")
+        ]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    key: Final = UserAPIKeyAuth(
+        api_key="k", models=list(key_models), object_permission=key_permission, team_object_permission=team_permission
+    )
+    agent: Final = (
+        None
+        if agent_models is None
+        else AgentResponse(
+            agent_id="agent-1",
+            agent_name="agent",
+            agent_card_params={},
+            object_permission={"models": list(agent_models)},
+        )
+    )
+    caller: Final = (
+        key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; the router's model access lookups stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX" if key_permission.mcp_tool_search_ranking != "keyword" else "foreign")
+
+    text: Final = result.content[0].text
+    assert (result.is_error, text if result.is_error else json.loads(text)[0]["name"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_invalid_proxy_settings_are_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 0})
+    with patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the settings check under test stays real
+        "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+    ):
+        result: Final = await search(_caller(_ranking("keyword")), "FX")
+
+    assert (result.is_error, "top_k" in result.content[0].text) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {})
+    list_tools: Final = AsyncMock(side_effect=_catalog_for)
+    with patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+        "litellm.proxy.mcp_server.operations._list_mcp_tools", list_tools
+    ):
+        result: Final = await search(_caller(_ranking("embedding")), "FX")
+
+    list_tools.assert_not_awaited()
+    assert (result.is_error, result.content[0].text) == (
+        True,
+        "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
+        "on the key, its team or litellm_settings.mcp_tool_search",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_key_access_group_override_is_allowed_outside_team_models_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "chat-model", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "group-emb", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+        ]
+    )
+    auth_cache: Final = UserApiKeyCache()
+    auth_cache.set_cache(
+        key=AuthObject.access_group("emb-group"),
+        value=LiteLLM_AccessGroupTable(
+            access_group_id="emb-group",
+            access_group_name="emb-group",
+            access_model_names=["group-emb"],
+            assigned_team_ids=["team-1"],
+        ),
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        team_id="team-1",
+        team_models=["chat-model"],
+        models=[],
+        access_group_ids=["emb-group"],
+        object_permission=_ranking("embedding", "group-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: prisma_client is a module global; non-None enables the real cache-backed access-group lookup
+            "litellm.proxy.proxy_server.prisma_client", object()
+        ),
+        patch(  # test-quality-ok: user_api_key_cache is a module global; the real DualCache serves the access group
+            "litellm.proxy.proxy_server.user_api_key_cache", auth_cache
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; the router's access-group lookups stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert json.loads(result.content[0].text)[0]["name"] == "treasury-get_rates"
+    assert called_models and set(called_models) == {"group-emb"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_key_alias_override_calls_resolved_target_model_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "forbidden-emb", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+            {"model_name": "allowed-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+        ]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["allowed-emb"],
+        aliases={"forbidden-emb": "allowed-emb"},
+        object_permission=_ranking("embedding", "forbidden-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; the router's model access lookups stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert json.loads(result.content[0].text)[0]["name"] == "treasury-get_rates"
+    assert called_models and set(called_models) == {"allowed-emb"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_saved_model_group_alias_override_allows_and_dispatches_target_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "allowed-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["allowed-emb"],
+        router_settings={"model_group_alias": {"saved-emb": "allowed-emb"}},
+        object_permission=_ranking("embedding", "saved-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; the router's model access lookups stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert json.loads(result.content[0].text)[0]["name"] == "treasury-get_rates"
+    assert called_models and set(called_models) == {"allowed-emb"}
+
+
+@pytest.mark.asyncio
+async def test_team_alias_override_cannot_bypass_project_model_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    router: Final = Router(
+        model_list=[
+            {"model_name": "allowed-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+            {"model_name": "forbidden-emb", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+        ]
+    )
+    auth_cache: Final = UserApiKeyCache()
+    auth_cache.set_cache(
+        key=AuthObject.project("proj-1"),
+        value=LiteLLM_ProjectTableCachedObj(
+            project_id="proj-1",
+            models=["team-emb"],
+            created_by="admin",
+            updated_by="admin",
+        ),
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        team_id="team-1",
+        project_id="proj-1",
+        team_models=["team-emb", "forbidden-emb"],
+        team_model_aliases={"team-emb": "forbidden-emb"},
+        models=["team-emb", "forbidden-emb"],
+        object_permission=_ranking("embedding", "team-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: prisma_client is a module global; non-None enables the real cache-backed project lookup
+            "litellm.proxy.proxy_server.prisma_client", object()
+        ),
+        patch(  # test-quality-ok: user_api_key_cache is a module global; the real DualCache serves the project allowlist
+            "litellm.proxy.proxy_server.user_api_key_cache", auth_cache
+        ),
+        patch.object(  # test-quality-ok: the embedding provider must not be called when project access denies the resolved target
+            router, "aembedding", new_callable=AsyncMock
+        ) as mock_embed,
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is True
+    assert "not a model this key can call" in result.content[0].text
+    mock_embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_team_alias_with_key_alias_to_forbidden_model_is_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    router: Final = Router(
+        model_list=[
+            {"model_name": "allowed-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+            {"model_name": "forbidden-emb", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+        ]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        team_id="team-1",
+        team_models=["allowed-emb"],
+        team_model_aliases={"stale-emb": "model_name_team-1_deleted"},
+        models=["allowed-emb"],
+        aliases={"stale-emb": "forbidden-emb"},
+        object_permission=_ranking("embedding", "stale-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider must not be called when the key alias target is denied
+            router, "aembedding", new_callable=AsyncMock
+        ) as mock_embed,
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is True
+    assert "not a model this key can call" in result.content[0].text
+    mock_embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_personal_key_override_tolerates_missing_owner_and_enforces_cached_owner_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "allowed-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    auth_cache: Final = UserApiKeyCache()
+    auth_cache.set_cache(
+        key=AuthObject.user("restricted-owner"),
+        value=LiteLLM_UserTable(user_id="restricted-owner", models=["other-model"]),
+    )
+    unregistered_caller: Final = UserAPIKeyAuth(
+        api_key="k1",
+        user_id="missing-owner",
+        models=["allowed-emb"],
+        object_permission=_ranking("embedding", "allowed-emb"),
+    )
+    restricted_caller: Final = UserAPIKeyAuth(
+        api_key="k2",
+        user_id="restricted-owner",
+        models=["allowed-emb"],
+        object_permission=_ranking("embedding", "allowed-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: prisma_client is None to verify cached owner enforcement and missing-owner tolerance without DB
+            "litellm.proxy.proxy_server.prisma_client", None
+        ),
+        patch(  # test-quality-ok: user_api_key_cache is a module global; the real DualCache serves the owner row
+            "litellm.proxy.proxy_server.user_api_key_cache", auth_cache
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; personal-key owner auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        allowed_result: Final = await _native_search(unregistered_caller, "FX")
+        denied_result: Final = await _native_search(restricted_caller, "FX")
+
+    assert allowed_result.is_error is False, allowed_result.content[0].text
+    assert called_models and set(called_models) == {"allowed-emb"}
+    assert denied_result.is_error is True
+    assert "not a model this key can call" in denied_result.content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_global_alias_only_grant_override_allows_and_dispatches_target_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    monkeypatch.setitem(litellm.model_alias_map, "friendly-emb", "actual-emb")
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "actual-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["friendly-emb"],
+        object_permission=_ranking("embedding", "friendly-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; global alias auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert json.loads(result.content[0].text)[0]["name"] == "treasury-get_rates"
+    assert called_models and set(called_models) == {"actual-emb"}
+
+
+@pytest.mark.asyncio
+async def test_chained_key_aliases_cannot_bypass_model_allowlist_on_dispatched_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    router: Final = Router(
+        model_list=[
+            {"model_name": "c", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+            {"model_name": "d", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+        ]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["d"],
+        aliases={"a": "b", "b": "c", "c": "d"},
+        object_permission=_ranking("embedding", "a"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider must not be called when the dispatched model is forbidden
+            router, "aembedding", new_callable=AsyncMock
+        ) as mock_embed,
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is True
+    assert "not a model this key can call" in result.content[0].text
+    mock_embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_key_alias_to_global_alias_requires_dispatched_model_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    monkeypatch.setitem(litellm.model_alias_map, "global-emb", "forbidden-emb")
+    router: Final = Router(
+        model_list=[{"model_name": "forbidden-emb", "litellm_params": {"model": "openai/text-embedding-3-large"}}]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["global-emb"],
+        aliases={"key-emb": "global-emb"},
+        object_permission=_ranking("embedding", "key-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider must not be called when the dispatched target is forbidden
+            router, "aembedding", new_callable=AsyncMock
+        ) as mock_embed,
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is True
+    assert "not a model this key can call" in result.content[0].text
+    mock_embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_team_deployment_grant_and_global_to_router_alias_target_are_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    monkeypatch.setitem(litellm.model_alias_map, "friendly-emb", "router-emb")
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-1_legacy_emb",
+                "litellm_params": {"model": "openai/text-embedding-3-small"},
+                "model_info": {"team_id": "team-1"},
+            },
+            {"model_name": "actual-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+        ],
+        model_group_alias={"router-emb": "actual-emb"},
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    legacy_caller: Final = UserAPIKeyAuth(
+        api_key="k-legacy",
+        team_id="team-1",
+        models=["team-emb"],
+        team_models=["team-emb"],
+        team_model_aliases={"team-emb": "model_name_team-1_legacy_emb"},
+        object_permission=_ranking("embedding", "team-emb"),
+    )
+    router_alias_caller: Final = UserAPIKeyAuth(
+        api_key="k-router",
+        models=["actual-emb"],
+        object_permission=_ranking("embedding", "friendly-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; legacy team and router-alias auth stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        legacy_result: Final = await _native_search(legacy_caller, "FX")
+        router_result: Final = await _proxy_search(router_alias_caller, "FX")
+
+    assert legacy_result.is_error is False, legacy_result.content[0].text
+    assert router_result.is_error is False, router_result.content[0].text
+    assert "model_name_team-1_legacy_emb" in called_models
+    assert "router-emb" in called_models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_key_alias_to_router_alias_honors_router_alias_only_grant_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "actual-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}}],
+        model_group_alias={"public-emb": "actual-emb"},
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=["public-emb"],
+        aliases={"short-emb": "public-emb"},
+        object_permission=_ranking("embedding", "short-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; key-to-router alias auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert called_models and set(called_models) == {"public-emb"}
+
+
+@pytest.mark.asyncio
+async def test_saved_model_group_alias_takes_precedence_and_feeds_key_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "dedicated-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+            {"model_name": "final-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+        ]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    shadowed_caller: Final = UserAPIKeyAuth(
+        api_key="k-shadow",
+        models=["dedicated-emb"],
+        aliases={"search-emb": "shared-emb"},
+        router_settings={"model_group_alias": {"search-emb": "dedicated-emb"}},
+        object_permission=_ranking("embedding", "search-emb"),
+    )
+    chained_caller: Final = UserAPIKeyAuth(
+        api_key="k-chain",
+        models=["final-emb"],
+        aliases={"mid-emb": "final-emb"},
+        router_settings={"model_group_alias": {"search-emb": "mid-emb"}},
+        object_permission=_ranking("embedding", "search-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; saved-alias precedence stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        shadowed_result: Final = await _native_search(shadowed_caller, "FX")
+        chained_result: Final = await _proxy_search(chained_caller, "FX")
+
+    assert shadowed_result.is_error is False, shadowed_result.content[0].text
+    assert chained_result.is_error is False, chained_result.content[0].text
+    assert "dedicated-emb" in called_models
+    assert "final-emb" in called_models
+
+
+@pytest.mark.asyncio
+async def test_standard_team_model_alias_allows_public_name_and_dispatches_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "emb-team-1", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k-team-alias",
+        team_id="team-1",
+        models=["public-emb"],
+        team_models=["public-emb"],
+        team_model_aliases={"public-emb": "emb-team-1"},
+        object_permission=_ranking("embedding", "public-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; standard team-alias auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert called_models and set(called_models) == {"emb-team-1"}
+
+
+@pytest.mark.asyncio
+async def test_team_alias_allows_project_grant_on_embedding_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "team-embedding", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    auth_cache: Final = UserApiKeyCache()
+    await auth_cache.async_set_cache(
+        key=AuthObject.project("proj-target"),
+        value=LiteLLM_ProjectTable(project_id="proj-target", models=["team-embedding"]),
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k-proj-target",
+        team_id="team-1",
+        project_id="proj-target",
+        models=["team-embedding"],
+        team_models=["team-embedding"],
+        team_model_aliases={"public-emb": "team-embedding"},
+        object_permission=_ranking("embedding", "public-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: non-None prisma_client enables cache-backed project lookup without a database
+            "litellm.proxy.proxy_server.prisma_client", object()
+        ),
+        patch(  # test-quality-ok: the auth cache is a module global; project model access reads from it in production
+            "litellm.proxy.proxy_server.user_api_key_cache", auth_cache
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; project target grant auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert called_models and set(called_models) == {"team-embedding"}
+
+
+@pytest.mark.asyncio
+async def test_chained_router_model_group_alias_does_not_double_hop_to_forbidden_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "group-b", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+            {"model_name": "group-c", "litellm_params": {"model": "openai/text-embedding-3-large"}},
+        ],
+        model_group_alias={"group-a": "group-b", "group-b": "group-c"},
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k-router-chain",
+        models=["group-a"],
+        object_permission=_ranking("embedding", "group-a"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; router alias dispatch stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert called_models and set(called_models) == {"group-a"}
+    selected: Final = router.get_available_deployment(called_models[0])
+    assert selected["model_name"] == "group-b"
+
+    second_hop_only_caller: Final = UserAPIKeyAuth(
+        api_key="k-router-second-hop",
+        models=["group-c"],
+        object_permission=_ranking("embedding", "group-a"),
+    )
+    called_models.clear()
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; second-hop denial stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        denied_result: Final = await _native_search(second_hop_only_caller, "FX")
+
+    assert denied_result.is_error is True
+    assert "not a model this key can call" in denied_result.content[0].text
+    assert called_models == []
+
+
+@pytest.mark.asyncio
+async def test_retargeting_router_model_group_alias_reembeds_tool_descriptions_with_same_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    embed_batches: list[tuple[str, int]] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        embed_batches.append((model, len(input)))
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "embedding-a", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+            {"model_name": "embedding-b", "litellm_params": {"model": "openai/text-embedding-3-small"}},
+        ],
+        model_group_alias={"search-emb": "embedding-a"},
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k-retarget",
+        models=["search-emb"],
+        object_permission=_ranking("embedding", "search-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; index keying on alias retarget stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        first: Final = await _native_search(caller, "FX")
+        assert first.is_error is False, first.content[0].text
+        # Warm cache hit under embedding-a embeds only the query (batch size 1).
+        embed_batches.clear()
+        warm: Final = await _native_search(caller, "FX")
+        assert warm.is_error is False, warm.content[0].text
+        assert embed_batches == [("search-emb", 1)]
+
+        # Retarget alias to embedding-b with identical 2-d vectors: tool descriptions must be re-embedded.
+        router.model_group_alias = {"search-emb": "embedding-b"}
+        embed_batches.clear()
+        retargeted: Final = await _native_search(caller, "FX")
+        assert retargeted.is_error is False, retargeted.content[0].text
+        assert embed_batches == [("search-emb", 4)]
+
+
+@pytest.mark.asyncio
+async def test_saved_model_group_alias_chain_continues_after_key_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router import Router
+    from litellm.types.utils import EmbeddingResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 5})
+    called_models: list[str] = []
+
+    async def embed(model: str, input: list[str], **kwargs: Any) -> EmbeddingResponse:
+        called_models.append(model)
+        return EmbeddingResponse(
+            data=[{"embedding": [1.0, 0.0] if ("FX" in text or "foreign" in text) else [0.0, 1.0]} for text in input]
+        )
+
+    router: Final = Router(
+        model_list=[{"model_name": "final-emb", "litellm_params": {"model": "openai/text-embedding-3-small"}}]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    caller: Final = UserAPIKeyAuth(
+        api_key="k-group-key-group",
+        models=["final-emb"],
+        aliases={"mid-emb": "key-target"},
+        router_settings={"model_group_alias": {"search-emb": "mid-emb", "key-target": "final-emb"}},
+        object_permission=_ranking("embedding", "search-emb"),
+    )
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; saved-to-key-to-saved alias auth stays real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await _native_search(caller, "FX")
+
+    assert result.is_error is False, result.content[0].text
+    assert called_models and set(called_models) == {"final-emb"}
