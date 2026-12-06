@@ -3011,9 +3011,10 @@ def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
-    if ctx.custom_llm_provider == "bigmodel" and not ctx.api_key:
+    provider: Final = ctx.custom_llm_provider
+    if (provider == "bigmodel" or provider == "iteracompute") and not ctx.api_key:
         return AuthenticationError(
-            message="Set BIGMODEL_API_KEY or pass api_key", llm_provider="bigmodel", model=ctx.model
+            message=f"Set {provider.upper()}_API_KEY or pass api_key", llm_provider=provider, model=ctx.model
         )
     return missing_json_provider_key_error(
         ctx.custom_llm_provider,
@@ -3097,11 +3098,15 @@ def _complete_custom_openai(
         has_client=isinstance(client, (openai.OpenAI, openai.AsyncOpenAI))
         and not get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"),
     )
-    organization = (
-        organization
-        or (None if custom_llm_provider == "bigmodel" else litellm.organization or get_secret("OPENAI_ORGANIZATION"))
-        or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
-    )
+    if custom_llm_provider == "iteracompute":
+        # An empty value prevents the OpenAI client from reading OPENAI_ORGANIZATION.
+        organization = organization or ""
+    else:
+        organization = (
+            organization
+            or (None if custom_llm_provider == "bigmodel" else litellm.organization or get_secret("OPENAI_ORGANIZATION"))
+            or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
+        )
     openai.organization = organization
     # set API KEY
     api_key = (
