@@ -680,6 +680,25 @@ async def test_watsonx_route_follows_deployments_added_and_removed_after_a_reque
 
 
 @pytest.mark.asyncio
+async def test_watsonx_route_follows_deployments_written_through_the_live_model_list(monkeypatch):
+    llm_router: Final = litellm.Router(model_list=[_flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a")])
+    project_b: Final = _generation(project_id="project-b")
+
+    with pytest.raises(ProxyException) as before_append:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+    llm_router.registry().all().append(
+        {**_flagged("wx-project-b", _US_SOUTH, "key-b", project_id="project-b"), "model_info": {"id": "wx-b"}}
+    )
+    target, _, iam_apikey = await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+    _ = llm_router.registry().all().pop()
+    with pytest.raises(ProxyException) as after_pop:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/text/generation", "key-b")
+    assert before_append.value.code == after_pop.value.code == "400"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("project_id", "expected_base", "expected_key"),
     [("project-a", _EU_DE, "key-a"), ("project-z", _US_SOUTH, "key-any")],

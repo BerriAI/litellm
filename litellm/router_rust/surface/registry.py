@@ -902,7 +902,11 @@ class HostRegistry(HostModelInfo):
         self._core_model_group_alias: dict[str, str | RouterModelGroupAliasItem] = model_group_alias  # mutable-ok: the live alias map  # fmt: skip
         # The live model_list: router-core's deployments read back, every write a changeset.
         self._core_model_list: Final[HostedModelList] = HostedModelList(
-            self._live_handle, self._hand_changes, self.live_params, self.live_info, lock=self._deployment_index_lock
+            self._live_handle,
+            self._hand_list_changes,
+            self.live_params,
+            self.live_info,
+            lock=self._deployment_index_lock,
         )
         # The litellm_params values a deployment's JSON cannot carry (an Exception or model object as
         # ``mock_response``, a callable ``azure_ad_token_provider``), by deployment id: an attempt is called with them, as Python's list held them.
@@ -1707,6 +1711,10 @@ class HostRegistry(HostModelInfo):
     def _live_handle(self) -> "RouterCoreHandle | None":
         return None if self.handle_lookup is None else self.handle_lookup()
 
+    def _hand_list_changes(self, changes: Mapping[str, object]) -> None:
+        self._hand_changes(changes)
+        self._registry_version += 1
+
     def _hand_changes(self, changes: Mapping[str, object]) -> None:
         if self.changes_runner is None:
             raise RuntimeError("the host registry writes deployments through its Rust core")
@@ -1837,7 +1845,6 @@ class HostRegistry(HostModelInfo):
         """``router.model_list = [...]``: the list is swapped as given, without reindexing, and
         router-core takes it whole."""
         self._core_model_list.replace(model_list)
-        self._registry_version += 1
         self._on_change()
 
     def _served_by_other_routers(self) -> tuple[UntypedEntry, ...]:
