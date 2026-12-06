@@ -152,7 +152,10 @@ func handleTeamMemberDeleteResponse(resp *http.Response) error {
 	if resp.StatusCode != http.StatusBadRequest {
 		return handleResponse(resp, "deleting team member")
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("error reading team member delete response: %w", err)
+	}
 	var parsed struct {
 		Detail struct {
 			Error string `json:"error"`

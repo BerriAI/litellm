@@ -5,7 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -148,5 +150,13 @@ func TestTeamMemberAddDeleteTreatsAlreadyRemovedMembersAsDeleted(t *testing.T) {
 				t.Fatalf("expected ID cleared, got %q", d.Id())
 			}
 		})
+	}
+}
+
+func TestTeamMemberDeleteRejectsIncompleteResponse(t *testing.T) {
+	body := io.MultiReader(strings.NewReader(`{"detail":{"error":"User not found in team"}}`), iotest.ErrReader(io.ErrUnexpectedEOF))
+	resp := &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(body)}
+	if err := handleTeamMemberDeleteResponse(resp); err == nil {
+		t.Fatal("an incomplete response must leave the delete retryable")
 	}
 }
