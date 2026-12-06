@@ -85,7 +85,6 @@ fresh = "hours72"
 [[evidence]]
 id = "g04-01"
 rows = [
-  "A2-g04:POST /models/{model_name:path}:generateContent",
   "A2-g04:POST /v1beta/models/{model_name:path}:generateContent",
 ]
 tests = [
@@ -10643,3 +10642,17 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g04-05"
+rows = [
+  "A2-g04:POST /models/{model_name:path}:generateContent",
+  "A2-g04:POST /models/{model_name:path}:countTokens",
+  "A2-g04:POST /models/{model_name:path}:streamGenerateContent",
+]
+tests = [
+  "api_http::gemini_routes::unprefixed_model_routes_serve_the_three_methods_under_the_same_rules",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 91 (2026-12-06): the unprefixed routes are served by the same handler as /v1beta/models/{*spec}"

@@ -192,6 +192,7 @@ const FAMILIES: &[Family] = &[
             ("POST", "/engines/{model}/completions"),
             ("POST", "/engines/{model}/embeddings"),
             ("POST", "/v1beta/models/{*spec}"),
+            ("POST", "/models/{*spec}"),
             ("GET", "/utils/model_info"),
             ("GET", "/utils/supported_openai_params"),
             ("POST", "/utils/token_counter"),
