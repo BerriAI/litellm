@@ -183,6 +183,11 @@ impl Gateway {
         self.server.port()
     }
 
+    /// The database the gateway process writes.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Waits until the gateway's `/v1/models` lists every group.
     async fn wait_until_served(&self, groups: &[Group]) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -667,6 +672,118 @@ async fn sigterm_drains_inflight_stream() {
     assert_eq!(gateway.held().await, 0);
 }
 
+/// The `llm_exceptions` alert rows the gateway wrote to its outbox.
+async fn llm_exception_alerts(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar!(
+        "SELECT metadata FROM event_outbox
+          WHERE kind = 'alert' AND metadata->>'alert_type' = 'llm_exceptions'
+          ORDER BY created_seq"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Design A.3.8 `llm_exceptions` and §8.22.2: a call whose upstream fails with a server error
+/// writes one `llm_exceptions` alert per deployment, class and window, naming the request and
+/// never its content, and the gateway's own alert router delivers it to a routed webhook
+/// channel. An upstream client error (400) raises nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn an_upstream_server_error_raises_one_llm_exceptions_alert_that_reaches_its_routed_webhook()
+{
+    let upstream = FakeOllama::start(Behavior::Status(
+        500,
+        json!({ "error": "model runner crashed" }).to_string(),
+        Vec::new(),
+    ))
+    .await
+    .unwrap();
+    let hook = FakeOllama::start(Behavior::Json(json!({}))).await.unwrap();
+    let gateway = Gateway::open(
+        "e2e_ollama_llm_exceptions",
+        &[Group::new("local", &[&upstream.base_url()])],
+        |_| {},
+    )
+    .await;
+    let channel = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO alert_channels (id, kind, config) VALUES ($1, 'webhook', $2)",
+        to_uuid(channel),
+        json!({ "endpoint": format!("{}/alerts", hook.base_url()) })
+    )
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO alert_routes (id, alert_type, scope_type, min_level, channel_id)
+         VALUES ($1, 'llm_exceptions', 'global', 'low', $2)",
+        to_uuid(Ulid::new()),
+        to_uuid(channel)
+    )
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+
+    let first = gateway.chat("local", false, 16).await;
+    assert!(first.status >= 500, "{}: {}", first.status, first.body);
+    let request_id = first.header("x-request-id").unwrap().to_owned();
+    let second = gateway.chat("local", false, 16).await;
+    assert!(second.status >= 500, "{}", second.body);
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    let alerts = loop {
+        let alerts = llm_exception_alerts(&gateway.pool).await;
+        if !alerts.is_empty() || Instant::now() >= deadline {
+            break alerts;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        alerts.len(),
+        1,
+        "two failures of one deployment and class inside one window raise one alert: {alerts:?}"
+    );
+    let alert = &alerts[0];
+    assert_eq!(alert["error_class"], "server");
+    assert_eq!(alert["provider"], "ollama");
+    assert_eq!(alert["request_id"], json!(request_id));
+    assert!(
+        !alert.to_string().contains("model runner crashed"),
+        "the alert names the request, never its content: {alert}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let delivered = loop {
+        let delivered = hook.requests_to("/alerts");
+        if !delivered.is_empty() || Instant::now() >= deadline {
+            break delivered;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(delivered.len(), 1, "{}", gateway.server.output_text());
+    let body = delivered[0].json();
+    assert_eq!(body["event"], "llm_exceptions");
+    assert!(body.to_string().contains(&request_id), "{body}");
+
+    upstream.queue(Behavior::Status(
+        400,
+        json!({ "error": "bad option" }).to_string(),
+        Vec::new(),
+    ));
+    let refused = gateway.chat("local", false, 16).await;
+    assert!(
+        (400..500).contains(&refused.status),
+        "{}",
+        refused.body
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        llm_exception_alerts(&gateway.pool).await.len(),
+        1,
+        "an upstream client error raises no llm_exceptions alert"
+    );
+}
+
 // ---- Through the gateway, against a real Ollama ----
 
 fn live_vars(test: &str) -> Option<BTreeMap<String, String>> {
@@ -867,4 +984,232 @@ async fn fault_proxy_cut_after_commit_live() {
     let ops = gateway.wait_settled(1).await;
     assert_eq!(ops[0].basis.as_deref(), Some("partial_evidence"));
     assert_eq!(reason_of(&ops[0]), Some("stream_interrupted"));
+}
+
+// ---- The inference routes of appendix A.2 end to end over a real provider ----
+//
+// The A.2 Chat and Anthropic rows ("经真实 provider 的端到端随 Part B 验收") are accepted by these
+// cases: every route and alias path reaches a real Ollama through the gateway process and the
+// ledger settles on the counts Ollama reported to the client (live debts, group G15).
+
+fn live_embed_vars(test: &str) -> Option<BTreeMap<String, String>> {
+    live::require(
+        test,
+        &[
+            "LITELLM_TEST_OLLAMA_URL",
+            "LITELLM_TEST_OLLAMA_MODEL",
+            "LITELLM_TEST_OLLAMA_EMBED_MODEL",
+        ],
+    )
+    .unwrap()
+}
+
+impl Gateway {
+    async fn post(&self, path: &str, body: &Value) -> Reply {
+        send(
+            self.port(),
+            &post_request(path, Some(&self.key), &[], &body.to_string()),
+        )
+        .await
+    }
+
+    /// Waits until `expected` calls settled and answers every settled event's (input, output).
+    async fn settled_usages(&self, expected: usize) -> Vec<(Option<u64>, Option<u64>)> {
+        self.wait_settled(expected).await;
+        let events = self.events().await;
+        assert_eq!(events.len(), expected);
+        for event in &events {
+            assert_eq!(
+                (event.basis.as_deref(), event.status.as_str()),
+                (Some("authoritative"), "settled"),
+                "{:?}",
+                event.detail
+            );
+            assert_eq!(event.origin, "user");
+        }
+        let mut usages: Vec<_> = events.iter().map(usage_of).collect();
+        usages.sort();
+        usages
+    }
+}
+
+async fn live_gateway(case: &str, vars: &BTreeMap<String, String>) -> Gateway {
+    let url = vars["LITELLM_TEST_OLLAMA_URL"]
+        .trim_end_matches('/')
+        .to_owned();
+    Gateway::open(case, &[live_group(vars, "live", &[&url])], |_| {}).await
+}
+
+fn sorted(mut usages: Vec<(Option<u64>, Option<u64>)>) -> Vec<(Option<u64>, Option<u64>)> {
+    usages.sort();
+    usages
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn completions_on_every_path_settle_the_real_providers_counts_live() {
+    let Some(vars) = live_vars(&litellm_test_suite::test_id!()) else {
+        return;
+    };
+    let gateway = live_gateway("e2e_ollama_live_completions", &vars).await;
+    let mut reported = Vec::new();
+    for path in [
+        "/v1/completions",
+        "/engines/live/completions",
+        "/openai/deployments/live/completions",
+    ] {
+        let reply = gateway
+            .post(
+                path,
+                &json!({ "model": "live", "prompt": "Say hi", "max_tokens": 8 }),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        let body = reply.json();
+        assert!(body["choices"][0]["text"].is_string(), "{path}: {body}");
+        reported.push((
+            body["usage"]["prompt_tokens"].as_u64(),
+            body["usage"]["completion_tokens"].as_u64(),
+        ));
+    }
+    assert!(reported.iter().all(|(input, _)| input.is_some_and(|n| n > 0)));
+    assert_eq!(
+        gateway.settled_usages(3).await,
+        sorted(reported),
+        "each call settles on the counts Ollama reported to the client"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn chat_on_the_alias_paths_settles_the_real_providers_counts_live() {
+    let Some(vars) = live_vars(&litellm_test_suite::test_id!()) else {
+        return;
+    };
+    let gateway = live_gateway("e2e_ollama_live_chat_alias", &vars).await;
+    let mut reported = Vec::new();
+    for path in [
+        "/engines/live/chat/completions",
+        "/openai/deployments/live/chat/completions",
+    ] {
+        let reply = gateway
+            .post(
+                path,
+                &json!({ "max_tokens": 8, "messages": [{ "role": "user", "content": "hi" }] }),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        let body = reply.json();
+        assert!(
+            body["choices"][0]["message"]["content"].is_string(),
+            "{path}: {body}"
+        );
+        reported.push((
+            body["usage"]["prompt_tokens"].as_u64(),
+            body["usage"]["completion_tokens"].as_u64(),
+        ));
+    }
+    assert_eq!(gateway.settled_usages(2).await, sorted(reported));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn embeddings_on_every_path_settle_the_real_providers_counts_live() {
+    let Some(vars) = live_embed_vars(&litellm_test_suite::test_id!()) else {
+        return;
+    };
+    let url = vars["LITELLM_TEST_OLLAMA_URL"]
+        .trim_end_matches('/')
+        .to_owned();
+    let mut group = Group::new("embed", &[&url]);
+    group.model = vars["LITELLM_TEST_OLLAMA_EMBED_MODEL"].clone();
+    let gateway = Gateway::open("e2e_ollama_live_embeddings", &[group], |_| {}).await;
+    let mut reported = Vec::new();
+    for path in [
+        "/v1/embeddings",
+        "/engines/embed/embeddings",
+        "/openai/deployments/embed/embeddings",
+    ] {
+        let reply = gateway
+            .post(path, &json!({ "model": "embed", "input": ["hello there"] }))
+            .await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        let body = reply.json();
+        assert_eq!(body["object"], "list", "{path}");
+        assert!(
+            body["data"][0]["embedding"]
+                .as_array()
+                .is_some_and(|vector| !vector.is_empty()),
+            "{path}: one non-empty vector"
+        );
+        reported.push(body["usage"]["prompt_tokens"].as_u64());
+    }
+    assert!(reported.iter().all(|input| input.is_some_and(|n| n > 0)));
+    let settled: Vec<Option<u64>> = gateway
+        .settled_usages(3)
+        .await
+        .into_iter()
+        .map(|(input, _)| input)
+        .collect();
+    reported.sort();
+    assert_eq!(
+        settled, reported,
+        "each embedding settles on the input count Ollama reported"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn messages_route_answers_in_the_anthropic_shape_and_settles_the_real_providers_counts_live()
+{
+    let Some(vars) = live_vars(&litellm_test_suite::test_id!()) else {
+        return;
+    };
+    let gateway = live_gateway("e2e_ollama_live_messages", &vars).await;
+    let reply = gateway
+        .post(
+            "/v1/messages",
+            &json!({ "model": "live", "max_tokens": 8,
+                     "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let message = reply.json();
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["role"], "assistant");
+    assert!(message["content"].is_array(), "{message}");
+    let reported = (
+        message["usage"]["input_tokens"].as_u64(),
+        message["usage"]["output_tokens"].as_u64(),
+    );
+    assert!(reported.0.is_some_and(|n| n > 0));
+    assert_eq!(
+        gateway.settled_usages(1).await,
+        vec![reported],
+        "the bridged call settles on the counts Ollama reported"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn count_tokens_over_a_real_deployment_is_estimated_and_never_billed_live() {
+    let Some(vars) = live_vars(&litellm_test_suite::test_id!()) else {
+        return;
+    };
+    let gateway = live_gateway("e2e_ollama_live_count_tokens", &vars).await;
+    let reply = gateway
+        .post(
+            COUNT_TOKENS,
+            &json!({ "model": "live",
+                     "messages": [{ "role": "user", "content": "hello there, how are you today" }] }),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.header("x-litellm-token-count"), Some("estimated"));
+    assert!(
+        reply.json()["input_tokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(gateway.ops().await.is_empty(), "a count is never billed");
 }

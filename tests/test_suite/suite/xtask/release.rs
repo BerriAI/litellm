@@ -408,6 +408,85 @@ fn dirty_tree_is_refused_in_cutover_profile() {
     assert!(outcome.detail.contains("dirty"), "{}", outcome.detail);
 }
 
+/// A clean checkout whose workspace (and so `litellm-client`, which takes the workspace version)
+/// is at `version` and whose admin OpenAPI document speaks `/admin/v<api>`.
+fn release_checkout(case: &str, version: &str, api: u64) -> PathBuf {
+    let dir = repo(case);
+    commit(
+        &dir,
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"{version}\"\n"),
+    );
+    commit(
+        &dir,
+        ::xtask::openapi_client::DEFAULT_SPEC,
+        &format!(
+            "{{\"openapi\": \"3.1.0\", \"paths\": {{\"/admin/v{api}/keys\": {{}}, \"/admin/v{api}/teams/{{id}}\": {{}}}}}}"
+        ),
+    );
+    dir
+}
+
+/// Plan P12 Task 39b (D11, P11 OD-12): `release-gate --profile cutover` refuses while
+/// `release-check` would still print the `0.y.z` pre-release note. The Preconditions stage fails
+/// naming the pre-release client, and the cutover condition `version_ga` is false.
+#[test]
+fn cutover_precondition_fails_while_the_client_version_is_pre_1_0() {
+    let dir = release_checkout("release_cutover_pre_1_0", "0.9.4", 1);
+    let outcome = preconditions(&context(dir.clone(), Profile::Cutover));
+    assert_eq!(outcome.stage, Stage::Preconditions);
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("0.9.4") && outcome.detail.contains("pre-release"),
+        "the precondition names the pre-release client: {}",
+        outcome.detail
+    );
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(!workspace_version_is_ga(&manifest).unwrap());
+    let stages: Vec<StageResult> = plan(Profile::Cutover)
+        .into_iter()
+        .map(|stage| StageResult {
+            stage,
+            ok: stage != Stage::Preconditions,
+            detail: String::new(),
+        })
+        .collect();
+    let state = cutover(&stages, &[], false);
+    assert!(!state.all_green());
+    assert_eq!(state.failing(), ["python_free_path", "version_ga"]);
+}
+
+/// The other half of Task 39b: from 1.0.0 on the client major must equal the `/admin/v<N>` major.
+/// A client at the API's major raises no client finding in the cutover Preconditions; a client at
+/// another major is refused there like a pre-release one.
+#[test]
+fn cutover_precondition_passes_when_client_major_equals_the_admin_api_major() {
+    let agreeing = preconditions(&context(
+        release_checkout("release_cutover_client_agrees", "1.0.0", 1),
+        Profile::Cutover,
+    ));
+    assert!(
+        !agreeing.detail.contains("litellm-client"),
+        "a client at the API major raises no client finding: {}",
+        agreeing.detail
+    );
+    let manifest = "[workspace.package]\nversion = \"1.0.0\"\n";
+    assert!(workspace_version_is_ga(manifest).unwrap());
+
+    let disagreeing = preconditions(&context(
+        release_checkout("release_cutover_client_disagrees", "2.0.0", 1),
+        Profile::Cutover,
+    ));
+    assert!(!disagreeing.ok);
+    assert!(
+        disagreeing
+            .detail
+            .contains("client major 2 differs from the API path major 1"),
+        "a client at another major is refused: {}",
+        disagreeing.detail
+    );
+}
+
 fn sample_report() -> Report {
     Report {
         source_tip: "aaaa".to_owned(),
@@ -1062,7 +1141,7 @@ fn live_debt_without_an_owner_or_a_reason_is_refused() {
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 215);
+    assert_eq!(debts.len(), 227);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts

@@ -343,7 +343,7 @@ fn continuation_check(
 #[tokio::test]
 async fn mid_stream_continuation_chat_is_seamless() {
     continuation(
-        &test_name("mid_stream_continuation_chat_is_seamless"),
+        &litellm_test_suite::test_id!(),
         "anthropic/chat/stream",
         DONE,
         true,
@@ -354,7 +354,7 @@ async fn mid_stream_continuation_chat_is_seamless() {
 #[tokio::test]
 async fn mid_stream_continuation_messages_is_seamless() {
     continuation(
-        &test_name("mid_stream_continuation_messages_is_seamless"),
+        &litellm_test_suite::test_id!(),
         MSG_STREAM,
         "message_stop",
         true,
@@ -365,7 +365,7 @@ async fn mid_stream_continuation_messages_is_seamless() {
 #[tokio::test]
 async fn mid_stream_continuation_disabled_ends_with_error() {
     continuation(
-        &test_name("mid_stream_continuation_disabled_ends_with_error"),
+        &litellm_test_suite::test_id!(),
         CHAT_STREAM,
         DONE,
         false,
