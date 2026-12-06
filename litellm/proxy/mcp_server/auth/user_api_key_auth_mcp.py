@@ -923,6 +923,15 @@ class MCPRequestHandler:
                 admitted_credential=admitted_credential,
             )
 
+            await MCPRequestHandler._validate_targeted_true_passthrough_servers(
+                request_route=request_route,
+                mcp_servers=mcp_servers,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                mcp_auth_header=mcp_auth_header,
+                oauth2_headers=oauth2_headers,
+                request=request,
+            )
+
             return (
                 validated_user_api_key_auth,
                 mcp_auth_header,
@@ -1052,6 +1061,74 @@ class MCPRequestHandler:
         return [servers_and_path]
 
     @staticmethod
+    def _true_passthrough_targets(
+        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+    ) -> tuple[MCPServer, ...]:
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
+            global_mcp_server_manager,
+        )
+        from litellm.types.mcp import MCPAuth  # noqa: PLC0415  # keep lazy import consistent with sibling helper
+
+        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        if not target_names:
+            return ()
+
+        servers: Final = tuple(
+            global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip) for name in target_names
+        )
+        passthrough_servers: Final = tuple(
+            server for server in servers if server is not None and server.auth_type == MCPAuth.true_passthrough
+        )
+        return passthrough_servers if len(passthrough_servers) == len(servers) else ()
+
+    @staticmethod
+    async def _validate_targeted_true_passthrough_servers(
+        *,
+        request_route: str,
+        mcp_servers: Sequence[str] | None,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None,
+        mcp_auth_header: str | None,
+        oauth2_headers: Mapping[str, str] | None,
+        request: Request,
+    ) -> None:
+        if request_route.startswith("/.well-known/"):
+            return
+        targeted: Final = MCPRequestHandler._targeted_true_passthrough_servers(
+            path=request_route,
+            mcp_servers=mcp_servers,
+            client_ip=IPAddressUtils.get_mcp_client_ip(request),
+        )
+        if targeted:
+            await MCPRequestHandler._validate_true_passthrough_jwt_if_configured(
+                targets=targeted,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                mcp_auth_header=mcp_auth_header,
+                oauth2_headers=oauth2_headers,
+                request=request,
+            )
+
+    @staticmethod
+    def _targeted_true_passthrough_servers(
+        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+    ) -> tuple[MCPServer, ...]:
+        """Every resolved targeted server whose ``auth_type == true_passthrough``, even in mixed-target requests."""
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # lazy import avoids circular dependency
+            global_mcp_server_manager,
+        )
+        from litellm.types.mcp import MCPAuth  # noqa: PLC0415  # keep lazy import consistent with sibling helper
+
+        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        if not target_names:
+            return ()
+
+        return tuple(
+            server
+            for name in target_names
+            if (server := global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)) is not None
+            and server.auth_type == MCPAuth.true_passthrough
+        )
+
+    @staticmethod
     def _target_servers_are_true_passthrough(path: str, mcp_servers: list[str] | None, client_ip: str | None) -> bool:
         """
         True only when EVERY MCP server the request targets is ``auth_type == true_passthrough``.
@@ -1061,20 +1138,9 @@ class MCPRequestHandler:
         transparent proxy and the caller's ``Authorization`` is an upstream token, never a LiteLLM key.
         A mixed-target request keeps normal auth.
         """
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
+        return bool(
+            MCPRequestHandler._true_passthrough_targets(path=path, mcp_servers=mcp_servers, client_ip=client_ip)
         )
-        from litellm.types.mcp import MCPAuth
-
-        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
-        if not target_names:
-            return False
-
-        for name in target_names:
-            server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
-                return False
-        return True
 
     _SCOPE_SEQUENCE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
     _JWT_CLAIMS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -1194,6 +1260,39 @@ class MCPRequestHandler:
         )
 
     @staticmethod
+    def _resolve_true_passthrough_server_token(
+        server: MCPServer,
+        *,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None,
+        mcp_auth_header: str | None,
+        oauth2_headers: Mapping[str, str] | None,
+    ) -> str | None:
+        from litellm.proxy.mcp_server.utils import (
+            lookup_mcp_server_auth_in_headers,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        per_server: Final = (
+            lookup_mcp_server_auth_in_headers(
+                {k: dict(v) for k, v in mcp_server_auth_headers.items()},
+                alias=server.alias,
+                server_name=server.server_name,
+                access_groups=server.access_groups,
+            )
+            if mcp_server_auth_headers
+            else None
+        )
+        selected_header: Final = mcp_auth_header if per_server is None else per_server
+        if isinstance(selected_header, Mapping):
+            per_server_auth: Final = next((v for k, v in selected_header.items() if k.lower() == "authorization"), None)
+            if per_server_auth is not None:
+                return per_server_auth
+            if server.spec_path and mcp_auth_header:
+                return mcp_auth_header
+        elif isinstance(selected_header, str) and selected_header:
+            return selected_header
+        return (oauth2_headers or {}).get("Authorization")
+
+    @staticmethod
     def _true_passthrough_challenge_headers(
         server: MCPServer,
         *,
@@ -1294,15 +1393,47 @@ class MCPRequestHandler:
             raw_credential=raw_credential,
         )
         if denial is not None:
+            from litellm.proxy.mcp_server.mcp_context import (
+                get_active_mcp_http_request,  # noqa: PLC0415  # lazy import avoids circular dependency
+            )
+
+            effective_request: Final = request if request is not None else get_active_mcp_http_request()
             raise HTTPException(
                 status_code=denial.status_code,
                 detail=denial.detail,
                 headers=MCPRequestHandler._true_passthrough_challenge_headers(
                     server,
-                    request=request,
+                    request=effective_request,
                     challenge_error=denial.challenge_error,
                     challenge_scope=denial.challenge_scope,
                 ),
+            )
+
+    @staticmethod
+    async def _validate_true_passthrough_jwt_if_configured(
+        *,
+        targets: Sequence[MCPServer],
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
+        mcp_auth_header: str | None = None,
+        oauth2_headers: Mapping[str, str] | None = None,
+        request: Request | None = None,
+    ) -> None:
+        configured_targets: Final = tuple(
+            server for server in targets if MCPRequestHandler._true_passthrough_requires_jwt_validation(server)
+        )
+        if not configured_targets:
+            return
+
+        for server in configured_targets:
+            await MCPRequestHandler.validate_single_true_passthrough_server(
+                server,
+                raw_credential=MCPRequestHandler._resolve_true_passthrough_server_token(
+                    server,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    mcp_auth_header=mcp_auth_header,
+                    oauth2_headers=oauth2_headers,
+                ),
+                request=request,
             )
 
     @staticmethod

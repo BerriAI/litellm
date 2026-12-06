@@ -7553,6 +7553,21 @@ class MCPServerManager:
         """
         spec: Final = to_server_spec(mcp_server)
         if spec is None:
+            if mcp_server.auth_type == MCPAuth.true_passthrough and (
+                mcp_server.accepted_audiences or mcp_server.required_scopes
+            ):
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+                )
+
+                candidate_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header) or next(
+                    (v for k, v in (forwarded_headers or {}).items() if k.lower() == "authorization"),
+                    None,
+                )
+                await MCPRequestHandler.validate_single_true_passthrough_server(
+                    mcp_server,
+                    raw_credential=candidate_token,
+                )
             if oauth2_headers:
                 return None, forwarded_headers
             stored_headers = await self._resolve_oauth2_headers_for_tool_call(mcp_server, None, user_api_key_auth)
@@ -7567,6 +7582,17 @@ class MCPServerManager:
             inbound_token, forwarded_headers = take_forwarded_authorization(forwarded_headers)
             per_server_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header)
             subject_token = per_server_token if per_server_token is not None else inbound_token
+            if mcp_server.auth_type == MCPAuth.true_passthrough and (
+                mcp_server.accepted_audiences or mcp_server.required_scopes
+            ):
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+                )
+
+                await MCPRequestHandler.validate_single_true_passthrough_server(
+                    mcp_server,
+                    raw_credential=subject_token,
+                )
 
         resolved_auth, forwarded_headers = await resolve_upstream_auth(
             root_path=get_request_root_path(),

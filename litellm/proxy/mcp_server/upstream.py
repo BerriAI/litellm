@@ -262,12 +262,22 @@ async def prepare_upstream_client(
             if isinstance(spec.config, PassthroughConfig)
             else None
         )
+        effective_subject_token: Final = per_server_token if per_server_token is not None else inbound_token
+        if server.auth_type == MCPAuth.true_passthrough and (server.accepted_audiences or server.required_scopes):
+            from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+                MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+            )
+
+            await MCPRequestHandler.validate_single_true_passthrough_server(
+                server,
+                raw_credential=effective_subject_token,
+            )
         resolved_auth, resolved_headers = await resolve_upstream_auth(
             server=server,
             spec=spec,
             provider=provider,
             root_path=root_path,
-            subject_token=per_server_token if per_server_token is not None else inbound_token,
+            subject_token=effective_subject_token,
             user_api_key_auth=user_api_key_auth,
             extra_headers=forwarded_headers,
         )
@@ -314,23 +324,41 @@ async def prepare_upstream_client(
         if extra_headers
         else AuthResolution.no_auth
     )
+    client: Final = MCPClient(
+        server_url=server.url or "",
+        transport_type=transport,
+        protocol_version=protocol_version,
+        skip_tool_output_validation=server.skip_tool_output_validation,
+        upstream_transport=upstream_transport,
+        auth_type=server.auth_type,
+        auth_value=auth_value,
+        auth_header_name=auth_header_name,
+        timeout=timeout,
+        extra_headers=extra_headers,
+        aws_auth=aws_auth,
+        sampling_callback=sampling_callback,
+        elicitation_callback=elicitation_callback,
+    )
+    if server.auth_type == MCPAuth.true_passthrough and (server.accepted_audiences or server.required_scopes):
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+            MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        outbound_auth_header: Final = next(
+            (
+                v
+                for k, v in client._get_auth_headers().items()  # pyright: ignore[reportPrivateUsage]  # MCPClient._get_auth_headers is the canonical header builder
+                if k.lower() == "authorization"
+            ),
+            None,
+        )
+        await MCPRequestHandler.validate_single_true_passthrough_server(
+            server,
+            raw_credential=outbound_auth_header,
+        )
     record_auth_resolution(server.server_id, source)
     return await prepare_mcp_client(
         server,
-        MCPClient(
-            server_url=server.url or "",
-            transport_type=transport,
-            protocol_version=protocol_version,
-            skip_tool_output_validation=server.skip_tool_output_validation,
-            upstream_transport=upstream_transport,
-            auth_type=server.auth_type,
-            auth_value=auth_value,
-            auth_header_name=auth_header_name,
-            timeout=timeout,
-            extra_headers=extra_headers,
-            aws_auth=aws_auth,
-            sampling_callback=sampling_callback,
-            elicitation_callback=elicitation_callback,
-        ),
+        client,
         for_tool_listing=for_tool_listing,
     )

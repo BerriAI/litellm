@@ -1343,6 +1343,7 @@ if MCP_AVAILABLE:
         from litellm.proxy.common_request_processing import (
             ProxyBaseLLMRequestProcessing,
         )
+        from litellm.proxy.mcp_server.mcp_context import mcp_active_http_request
         from litellm.proxy.proxy_server import (
             general_settings,
             proxy_config,
@@ -1350,6 +1351,7 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
+        http_request_token: Final = mcp_active_http_request.set(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
             body: Final = await request.json()
@@ -1551,6 +1553,8 @@ if MCP_AVAILABLE:
                     "message": f"An unexpected error occurred: {e}",
                 },
             )
+        finally:
+            mcp_active_http_request.reset(http_request_token)
 
     ########################################################
     # MCP Connection testing routes
