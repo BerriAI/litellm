@@ -18,7 +18,9 @@
 //!
 //! The retry without native output rebuilds its body through steps 4 and 6, for the same URL.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
+
+use bytes::Bytes;
 
 use litellm_auth::{AuthServices, CredentialPlacement};
 use litellm_core_utils::{
@@ -28,7 +30,7 @@ use litellm_core_utils::{
 use litellm_env::Lookup;
 use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
 use litellm_http::request::without_headers;
-use litellm_inference::context::CallContext;
+use litellm_inference::{context::CallContext, outbound::raw_leaf_body};
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
 use litellm_llms::base_llm::{
     auth::{
@@ -61,7 +63,7 @@ use super::{
 /// A provider request ready to send, with what sending, retrying and decoding it need.
 pub(super) struct ProviderCall {
     pub(super) identity: ProviderIdentity,
-    pub(super) wire: WireRequest,
+    pub(super) wire: SerializedRequest,
     pub(super) provider: MessagesProvider,
     pub(super) signer: Option<litellm_auth_aws::SigV4Signer>,
     pub(super) timeout: Option<Duration>,
@@ -76,6 +78,38 @@ pub(super) struct ProviderCall {
     pub(super) ascii_request_headers: bool,
     pub(super) connect_retry: bool,
     pub(super) requested_pricing: RequestedPricing,
+}
+
+/// The provider request as it goes out, its body serialized once for every attempt.
+pub(super) struct SerializedRequest {
+    pub(super) url: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Bytes,
+    /// The body as the interceptors left it, kept only when parsing `body` would not give it back.
+    kept_value: Option<Value>,
+}
+
+impl SerializedRequest {
+    fn new(wire: WireRequest) -> Result<Self, Error> {
+        let body = raw_leaf_body(&wire.body)?;
+        Ok(Self {
+            kept_value: (!litellm_host::raw_json::is_round_trip_exact(&wire.body))
+                .then_some(wire.body),
+            url: wire.url,
+            headers: wire.headers,
+            body,
+        })
+    }
+
+    /// The body as a value, for a retry that rewrites it or a cache that keys on it.
+    pub(super) fn value(&self) -> Result<Cow<'_, Value>, Error> {
+        match &self.kept_value {
+            Some(value) => Ok(Cow::Borrowed(value)),
+            None => serde_json::from_slice(&self.body)
+                .map(Cow::Owned)
+                .map_err(serialize_failure),
+        }
+    }
 }
 
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
@@ -141,7 +175,7 @@ impl BodyTransform {
 }
 
 struct FinalizedRequest {
-    body: MessagesRequest,
+    model: String,
     headers: Headers,
     wire_body: Value,
     stream_moved_to_url: bool,
@@ -275,7 +309,7 @@ pub(super) async fn provider_call(
     let finalized = finalize_request(config, body, headers, &transform_context)?;
 
     let request_context = RequestContext {
-        model: config.logged_model(&finalized.body.model),
+        model: config.logged_model(&finalized.model),
         custom_llm_provider: provider.as_str().to_string(),
         optional_params: logged_params,
         secret_fields: Vec::new(),
@@ -311,6 +345,7 @@ pub(super) async fn provider_call(
         finalized.stream_moved_to_url,
         litellm_python_compat::truthy::json_truthy,
     );
+    let wire = SerializedRequest::new(wire)?;
 
     Ok(ProviderCall {
         identity,
@@ -702,7 +737,7 @@ fn finalize_request(
         stream_moved_to_url: body.params.streams()
             && serialized_stream
             && wire_body.get("stream").is_none(),
-        body,
+        model: body.model,
         headers,
         wire_body,
     })
@@ -745,7 +780,7 @@ mod tests {
 
     use super::*;
     use crate::{MessagesSettings, MessagesShaping, common_utils::messages_provider};
-    use litellm_inference::outbound::{raw_leaf_body, serialized_outbound_request};
+    use litellm_inference::outbound::serialized_outbound_request;
     use litellm_inference::provider::resolve_llm_provider;
     use litellm_llms::base_llm::auth::Authenticated;
 
@@ -876,7 +911,7 @@ mod tests {
             shaping,
         })
         .await
-        .map(|call| call.wire.body)
+        .and_then(|call| Ok(call.wire.value()?.into_owned()))
     }
 
     #[rstest]
@@ -1002,7 +1037,10 @@ mod tests {
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(
-            (version_headers, &call.wire.body["anthropic_version"]),
+            (
+                version_headers,
+                &call.wire.value().unwrap()["anthropic_version"]
+            ),
             (Vec::<&str>::new(), &json!(body_version))
         );
     }
@@ -1128,7 +1166,10 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert_eq!(call.wire.body.get("temperature").cloned(), temperature);
+        assert_eq!(
+            call.wire.value().unwrap().get("temperature").cloned(),
+            temperature
+        );
     }
 
     #[rstest]
@@ -1155,7 +1196,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            (call.wire.url.as_str(), call.wire.body.get("temperature")),
+            (
+                call.wire.url.as_str(),
+                call.wire.value().unwrap().get("temperature")
+            ),
             (
                 "https://api.deepseek.com/anthropic/v1/messages",
                 Some(&json!(1))
@@ -1753,7 +1797,7 @@ mod tests {
                 signer: call.signer,
             },
             &call.wire.url,
-            raw_leaf_body(&call.wire.body).unwrap(),
+            call.wire.body.clone(),
             None,
         )
         .unwrap();
@@ -1857,6 +1901,25 @@ mod tests {
         #[case] model: &str,
     ) {
         let call = mantle_call(model, json!({"stream": "true"}), Some("key")).await;
-        assert_eq!((call.wire.body.get("stream"), call.stream), (None, false));
+        assert_eq!(
+            (call.wire.value().unwrap().get("stream"), call.stream),
+            (None, false)
+        );
+    }
+
+    #[rstest]
+    #[case::a_plain_body(json!({"model": "m", "temperature": 0.7, "messages": [{"role": "user", "content": "hi"}]}))]
+    #[case::a_raw_leaf(json!({"model": "m", "seed": litellm_host::raw_json::encode("18446744073709551616")}))]
+    fn a_serialized_request_gives_back_the_body_it_serialized(#[case] body: Value) {
+        let sent = SerializedRequest::new(WireRequest {
+            url: String::new(),
+            headers: Vec::new(),
+            body: body.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            (sent.value().unwrap().into_owned(), sent.body),
+            (body.clone(), raw_leaf_body(&body).unwrap())
+        );
     }
 }
