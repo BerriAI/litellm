@@ -10642,6 +10642,54 @@ def test_get_valid_models_does_not_ask_a_timed_out_hosted_vllm_server_again_on_t
     assert (listings, models_route.call_count) == (([], []), 1)
 
 
+def _oauth_gateway_deployment(client_id: str) -> LiteLLM_Params:
+    return LiteLLM_Params(
+        model="openai/*",
+        api_base="https://gw.test/openai/v1",
+        oauth_client_credentials=True,
+        oauth_token_url="https://idp.test/oauth/token",
+        oauth_client_id=client_id,
+        oauth_client_secret="idp-secret",
+    )
+
+
+@respx.mock
+def test_get_valid_models_does_not_ask_a_timed_out_oauth_token_endpoint_again_on_the_next_listing(
+    reset_mock_cache: None,
+) -> None:
+    token_route: Final = respx.post("https://idp.test/oauth/token").mock(
+        side_effect=httpx.ConnectTimeout("IdP did not answer")
+    )
+    deployment: Final = _oauth_gateway_deployment("idp-hung")
+
+    listings: Final = tuple(
+        get_valid_models(check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment)
+        for _ in range(2)
+    )
+
+    assert (listings, token_route.call_count) == (([], []), 1)
+
+
+@respx.mock
+def test_get_valid_models_lists_an_oauth_gateway_again_right_after_its_token_endpoint_refuses(
+    reset_mock_cache: None,
+) -> None:
+    respx.post("https://idp.test/oauth/token").mock(
+        side_effect=(httpx.Response(503), httpx.Response(200, json={"access_token": "gw-token", "expires_in": 3600}))
+    )
+    respx.get("https://gw.test/openai/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+    deployment: Final = _oauth_gateway_deployment("idp-recovers")
+
+    listings: Final = tuple(
+        get_valid_models(check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment)
+        for _ in range(2)
+    )
+
+    assert listings == ([], ["gemini-4-example"])
+
+
 @respx.mock
 def test_get_valid_models_lists_a_provider_again_right_after_a_fast_failure(reset_mock_cache: None) -> None:
     respx.get("https://openrouter.ai/api/v1/models/user").mock(
@@ -13453,3 +13501,26 @@ def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> 
         litellm.get_model_info.cache_clear()
 
     assert shared_after == shared_before
+
+
+@respx.mock
+def test_get_valid_models_honors_deployment_check_provider_endpoint(
+    monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    import httpx
+
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    route: Final = respx.get("https://gw.test/subpath/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+    deployment: Final = LiteLLM_Params(
+        model="openai/gemini-*",
+        api_base="https://gw.test/subpath/v1",
+        api_key="gw-key",
+        check_provider_endpoint=True,
+    )
+
+    assert get_valid_models(custom_llm_provider="openai", litellm_params=deployment) == ["gemini-4-example"]
+    assert route.called
