@@ -751,12 +751,241 @@ async fn gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded() {
     .await;
 }
 
+/// The transcription models the overrides of the unit cases declare.
+const DECLARED_TRANSCRIPTION: [&str; 2] = ["gpt-4o-transcribe", "whisper-1"];
+
 fn capped() -> SessionOverrides {
     SessionOverrides {
         max_response_output_tokens: Some(u64::from(CAP)),
         can_disable_auto_reply: false,
         transcription_only: false,
+        transcription_models: DECLARED_TRANSCRIPTION
+            .iter()
+            .map(|model| (*model).to_owned())
+            .collect(),
     }
+}
+
+/// Ruling 132: a `session.update` whose input transcription names a model the deployment does not
+/// declare, or names none, is refused naming the field and not forwarded; a declared one goes, and
+/// is the model the window's transcription is priced under.
+#[test]
+fn a_transcription_model_the_deployment_does_not_declare_is_refused() {
+    let declared = [
+        json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"model": "gpt-4o-transcribe"}}}}}),
+        json!({"type": "session.update", "session": {
+            "input_audio_transcription": {"model": "whisper-1"}}}),
+        json!({"type": "session.update", "session": {"input_audio_transcription": null}}),
+    ];
+    for frame in &declared {
+        assert_eq!(refusal::<RealtimeEndpoint>(frame), None, "{frame}");
+    }
+    let refused = [
+        (json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"model": "gpt-4o-mini-transcribe"}}}}}),
+            "session.audio.input.transcription.model"),
+        (json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"language": "en"}}}}}),
+            "session.audio.input.transcription.model"),
+        (json!({"type": "transcription_session.update", "session": {
+            "input_audio_transcription": {"model": "gpt-4o-transcribe-diarize"}}}),
+            "session.input_audio_transcription.model"),
+    ];
+    for (frame, field) in &refused {
+        let bytes = frame.to_string();
+        let kind = RealtimeEndpoint::classify_client(bytes.as_bytes());
+        let error = RealtimeEndpoint::refuse_client(bytes.as_bytes(), kind, &capped())
+            .unwrap_or_else(|| panic!("{frame} was forwarded"));
+        let error: Value = serde_json::from_slice(&error).unwrap();
+        assert_eq!(error["error"]["code"], "transcription_model_not_allowed", "{frame}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{frame}: {message}");
+    }
+    let undeclared = SessionOverrides {
+        transcription_models: std::collections::BTreeSet::new(),
+        ..capped()
+    };
+    let frame = declared[0].to_string();
+    assert!(
+        RealtimeEndpoint::refuse_client(
+            frame.as_bytes(),
+            ClientFrameKind::SessionUpdate,
+            &undeclared
+        )
+        .is_some(),
+        "a deployment that declares none takes no transcription model"
+    );
+    assert_eq!(
+        RealtimeEndpoint::transcription_model(frame.as_bytes()).as_deref(),
+        Some("gpt-4o-transcribe")
+    );
+    assert_eq!(
+        RealtimeEndpoint::transcription_model(declared[1].to_string().as_bytes()).as_deref(),
+        Some("whisper-1")
+    );
+}
+
+/// Ruling 132: a Gemini Live `thinkingConfig` goes only with an explicit `thinkingBudget` that,
+/// with `maxOutputTokens` (the cap when unset), stays within the deployment cap; otherwise the
+/// setup is refused.
+#[test]
+fn gemini_live_thinking_goes_only_within_the_output_cap() {
+    let setup = |config: Value| json!({"setup": {"generationConfig": config}});
+    let forwarded = [
+        json!({"maxOutputTokens": CAP - 100, "thinkingConfig": {"thinkingBudget": 100}}),
+        json!({"thinkingConfig": {"thinkingBudget": 0, "includeThoughts": false}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": 20}}),
+        json!({"thinkingConfig": null}),
+    ];
+    for config in forwarded {
+        assert_eq!(refusal::<GeminiLiveEndpoint>(&setup(config.clone())), None, "{config}");
+    }
+    let refused = [
+        json!({"thinkingConfig": {}}),
+        json!({"thinkingConfig": {"includeThoughts": true}}),
+        json!({"thinkingConfig": {"thinkingBudget": 1}}),
+        json!({"maxOutputTokens": CAP - 100, "thinkingConfig": {"thinkingBudget": 101}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": -1}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": "auto"}}),
+    ];
+    for config in refused {
+        assert_eq!(
+            refusal::<GeminiLiveEndpoint>(&setup(config.clone())).as_deref(),
+            Some("thinking_budget_above_limit"),
+            "{config}"
+        );
+    }
+    assert_eq!(
+        refusal::<GeminiLiveEndpoint>(&setup(json!({"thinkingConfig": {"thinkingBudget": 1, "level": "x"}}))).as_deref(),
+        Some("unknown_parameter")
+    );
+    let uncapped = SessionOverrides {
+        max_response_output_tokens: None,
+        ..capped()
+    };
+    let frame = setup(json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": 1}}))
+        .to_string();
+    assert!(
+        GeminiLiveEndpoint::refuse_client(
+            frame.as_bytes(),
+            ClientFrameKind::SessionUpdate,
+            &uncapped
+        )
+        .is_some(),
+        "no cap counts no thinking"
+    );
+}
+
+fn declaring(models: &[&str]) -> DeploymentParams {
+    DeploymentParams {
+        max_response_output_tokens: std::num::NonZeroU32::new(CAP),
+        realtime_transcription_models: models.iter().map(|m| (*m).to_owned()).collect(),
+        ..DeploymentParams::default()
+    }
+}
+
+/// `usage` priced under the real catalog row of `model`.
+fn catalog_cost(model: &str, usage: &Usage) -> Decimal {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(model).unwrap();
+    apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        usage,
+        &PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        },
+    )
+    .unwrap()
+    .total
+    .amount()
+}
+
+/// Ruling 132 (and ruling 71): a declared transcription model the catalog does not know refuses
+/// the session before anything is connected or armed.
+#[tokio::test]
+async fn a_declared_transcription_model_without_a_price_refuses_the_session() {
+    bounded(async {
+        let w = World::open_with(
+            "rt_transcription_unpriced",
+            Setup::default(),
+            MODEL,
+            &declaring(&["no-such-transcription-model"]),
+        )
+        .await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(run.finished().await.is_err());
+        assert_eq!(w.stub().connects.load(Ordering::SeqCst), 0, "nothing was connected");
+        assert!(w.ops(run.request).await.is_empty(), "no window was armed");
+        w.close().await;
+    })
+    .await;
+}
+
+/// Ruling 132: a conversation window reserves the dearest declared transcription model on top of
+/// its own bound, and settles the transcription it reports under the catalog row of the model the
+/// session named, beside the turn's own usage under the session model's row.
+#[tokio::test]
+async fn a_conversation_window_bills_its_transcription_under_the_declared_model() {
+    bounded(async {
+        let transcriber = DECLARED_TRANSCRIPTION[0];
+        let w = World::open_with(
+            "rt_transcription_priced",
+            Setup::default(),
+            MODEL,
+            &declaring(&[transcriber]),
+        )
+        .await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert!(
+            reserved > window_bound(&cfg(), false, 0).amount(),
+            "the window reserves the transcription too"
+        );
+        let before = w.stub().frames().len();
+        run.client
+            .send(json!({"type": "session.update", "session": {
+                "audio": {"input": {"transcription": {"model": transcriber}}}}}))
+            .await;
+        forwarded_after(&w, before).await;
+        w.stub().push_json(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "i1", "transcript": "hello",
+            "usage": {"type": "tokens", "input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+        }));
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(text_usage(100, 20)));
+        let rows = w
+            .until(run.request, "the turn settled", |r| {
+                r.first().is_some_and(|row| row.settled_as("authoritative"))
+            })
+            .await;
+        let mut turn = Usage::default();
+        turn.input_uncached = 100;
+        turn.output_text = 20;
+        let mut transcription = Usage::default();
+        transcription.audio_in = 12;
+        transcription.output_text = 3;
+        let expected = catalog_cost(MODEL, &turn) + catalog_cost(transcriber, &transcription);
+        assert_eq!(rows[0].amount, Some(expected), "{rows:?}");
+        assert_eq!(
+            rows[0].evidence.as_ref().unwrap()["transcription"]["model"],
+            transcriber
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
 }
 
 /// The error code `S` refuses `frame` with, or `None` when the frame goes upstream.

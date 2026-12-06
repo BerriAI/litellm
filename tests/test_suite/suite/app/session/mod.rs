@@ -45,16 +45,26 @@ pub(super) struct World {
 impl World {
     /// A group `realtime` served by one stub deployment of `model`, capped at `cap` output tokens.
     pub(super) async fn open(case: &str, setup: Setup, model: &str, cap: Option<u32>) -> World {
-        let mut rig = Rig::open(case, setup).await;
-        let group = rig
-            .group("realtime", ModelGroupKind::Exact, GroupPolicy::default())
-            .await;
         let params = DeploymentParams {
             max_response_output_tokens: cap.and_then(std::num::NonZeroU32::new),
             ..DeploymentParams::default()
         };
+        World::open_with(case, setup, model, &params).await
+    }
+
+    /// A group `realtime` served by one stub deployment of `model` with `params`.
+    pub(super) async fn open_with(
+        case: &str,
+        setup: Setup,
+        model: &str,
+        params: &DeploymentParams,
+    ) -> World {
+        let mut rig = Rig::open(case, setup).await;
+        let group = rig
+            .group("realtime", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
         let deployment = rig
-            .deployment_with(group, STUB_REALTIME, closed_base(), model, &params)
+            .deployment_with(group, STUB_REALTIME, closed_base(), model, params)
             .await;
         rig.publish().await;
         World { rig, deployment }

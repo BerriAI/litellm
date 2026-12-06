@@ -1,6 +1,8 @@
 //! The wire shapes of the OpenAI Realtime protocol and of Gemini Live (design §8.18.3 B table):
 //! how their frames and events are told apart and how their usage becomes [`Usage`].
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{ModelGroupId, RequestId};
@@ -170,7 +172,16 @@ impl SessionEndpoint for RealtimeEndpoint {
             can_disable_auto_reply: !transcription_only
                 && MANUAL_RESPONSE_PROVIDERS.contains(&d.provider.as_str()),
             transcription_only,
+            transcription_models: d.params.realtime_transcription_models.clone(),
         }
+    }
+
+    fn transcription_model(frame: &[u8]) -> Option<String> {
+        let (value, _) = event_type(frame)?;
+        TRANSCRIPTION_MODEL_PATHS
+            .into_iter()
+            .find_map(|path| value.pointer(path).and_then(Value::as_str))
+            .map(str::to_owned)
     }
 
     fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
@@ -304,6 +315,40 @@ const FIELD_REFUSED: &str = "unknown_parameter";
 /// level and the GA `audio.input`.
 const TURN_DETECTION_PATHS: [&str; 2] = ["/session/turn_detection", "/session/audio/input/turn_detection"];
 
+/// The code of the error that refuses a `session.update` whose input transcription does not name
+/// one of the deployment's `realtime_transcription_models` (ruling 132).
+const TRANSCRIPTION_MODEL_REFUSED: &str = "transcription_model_not_allowed";
+
+/// Where a `session.update` configures input transcription: the beta top level and the GA
+/// `audio.input`.
+const TRANSCRIPTION_PATHS: [&str; 2] = [
+    "/session/input_audio_transcription",
+    "/session/audio/input/transcription",
+];
+
+/// The model of each of [`TRANSCRIPTION_PATHS`].
+const TRANSCRIPTION_MODEL_PATHS: [&str; 2] = [
+    "/session/input_audio_transcription/model",
+    "/session/audio/input/transcription/model",
+];
+
+/// Why a `session.update`'s input transcription is not forwarded (ruling 132): it is set (not
+/// null) and does not name one of `allowed`, so it would bill a model the deployment does not
+/// price. A transcription that names no model would run the upstream's default and is refused too.
+fn transcription_refusal(value: &Value, allowed: &BTreeSet<String>) -> Option<String> {
+    TRANSCRIPTION_PATHS.into_iter().find_map(|path| {
+        let transcription = value.pointer(path).filter(|t| !t.is_null())?;
+        let named = transcription.get("model").and_then(Value::as_str);
+        if named.is_some_and(|model| allowed.contains(model)) {
+            return None;
+        }
+        let field = format!("{}.model", path.trim_start_matches('/').replace('/', "."));
+        Some(format!(
+            "{field} must name one of the deployment's transcription models"
+        ))
+    })
+}
+
 /// An OpenAI Realtime `error` event of type `invalid_request_error`.
 fn invalid_request(code: &str, message: &str) -> Bytes {
     json_frame(&json!({
@@ -325,6 +370,9 @@ fn realtime_refusal(
     };
     if let Some(path) = refused_field(value, *shape) {
         return Some((FIELD_REFUSED, field_not_accepted("", &path)));
+    }
+    if let Some(message) = transcription_refusal(value, &o.transcription_models) {
+        return Some((TRANSCRIPTION_MODEL_REFUSED, message));
     }
     let cap = o.max_response_output_tokens?;
     let (scope, kept) = match event {
@@ -640,6 +688,9 @@ const BLOB: Shape = Shape::Keys(&[("mimeType", TEXT), ("data", TEXT)]);
 
 const EMPTY: Shape = Shape::Keys(&[]);
 
+/// A Live `thinkingConfig`; its budget is checked against the cap (`thinking_refusal`).
+const LIVE_THINKING: Shape = Shape::Keys(&[("thinkingBudget", ANY), ("includeThoughts", ANY)]);
+
 /// A Live `setup.generationConfig`. `candidateCount` is refused: more than one candidate multiplies
 /// the output a turn's bound allows for.
 const LIVE_GENERATION: Shape = Shape::Keys(&[
@@ -653,7 +704,7 @@ const LIVE_GENERATION: Shape = Shape::Keys(&[
     ("responseModalities", TEXTS),
     ("speechConfig", ANY),
     ("mediaResolution", ANY),
-    ("thinkingConfig", ANY),
+    ("thinkingConfig", LIVE_THINKING),
     ("enableAffectiveDialog", ANY),
 ]);
 
@@ -752,16 +803,57 @@ fn live_refusal(
     {
         return Some((FIELD_REFUSED, reason));
     }
-    let cap = o.max_response_output_tokens?;
-    let asked = body.pointer("/generationConfig/maxOutputTokens")?;
-    above_cap(asked, cap).then(|| {
-        (
+    let cap = o.max_response_output_tokens;
+    let asked = body
+        .pointer("/generationConfig/maxOutputTokens")
+        .filter(|asked| !asked.is_null());
+    if let (Some(cap), Some(asked)) = (cap, asked)
+        && above_cap(asked, cap)
+    {
+        return Some((
             OUTPUT_CAP_REFUSED,
             format!(
                 "setup.generationConfig.maxOutputTokens must be a number of tokens at most the model's limit of {cap}; the setup was not sent"
             ),
-        )
-    })
+        ));
+    }
+    thinking_refusal(body, cap, asked)
+}
+
+/// The code of the error that refuses a Live `thinkingConfig` the turn bound cannot count
+/// (ruling 132).
+const THINKING_REFUSED: &str = "thinking_budget_above_limit";
+
+/// Why a Live `setup.generationConfig.thinkingConfig` is not forwarded (ruling 132): it needs an
+/// explicit `thinkingBudget` that, with the response's `maxOutputTokens` (the deployment cap when
+/// unset, as `rewrite_client` fills it), stays within the deployment cap. The turn bound reserves
+/// the cap at the dearest output price and Gemini bills thinking tokens as output tokens, so a
+/// budget within it is counted; any other is refused, as is any thinking without a cap.
+fn thinking_refusal(
+    setup: &Value,
+    cap: Option<u64>,
+    asked: Option<&Value>,
+) -> Option<(&'static str, String)> {
+    let thinking = setup
+        .pointer("/generationConfig/thinkingConfig")
+        .filter(|thinking| !thinking.is_null())?;
+    let budget = thinking.get("thinkingBudget").and_then(Value::as_u64);
+    let within = cap.zip(budget).is_some_and(|(cap, budget)| {
+        asked
+            .map_or(Some(cap), Value::as_u64)
+            .and_then(|output| output.checked_add(budget))
+            .is_some_and(|total| total <= cap)
+    });
+    if within {
+        return None;
+    }
+    let limit = cap.map_or_else(|| "the deployment's output cap".to_owned(), |cap| cap.to_string());
+    Some((
+        THINKING_REFUSED,
+        format!(
+            "setup.generationConfig.thinkingConfig needs a thinkingBudget that, with maxOutputTokens (the limit itself when unset), stays within {limit}; the setup was not sent"
+        ),
+    ))
 }
 
 fn is_user_text(value: &Value) -> bool {
@@ -868,6 +960,8 @@ impl SessionEndpoint for GeminiLiveEndpoint {
                 .map(|cap| u64::from(cap.get())),
             can_disable_auto_reply: false,
             transcription_only: transcription_provider(d),
+            // Gemini Live transcription names no model: it is the session model's own.
+            transcription_models: BTreeSet::new(),
         }
     }
 

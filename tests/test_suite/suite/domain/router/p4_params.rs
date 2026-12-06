@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 
 use litellm_domain::router::policy::{
     DeploymentParams, FailedJobBilling, PolicyError, check_failed_job_billing,
+    check_transcription_models,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -45,6 +46,36 @@ fn p4_fields_round_trip_and_unknown_key_is_rejected() {
             "{bad}"
         );
     }
+}
+
+/// Ruling 132: realtime transcription models are named plainly and each must be priced; none is
+/// declared by default, so a session can name none.
+#[test]
+fn realtime_transcription_models_must_be_named_and_priced() {
+    let declaring = |models: &[&str]| DeploymentParams {
+        realtime_transcription_models: models.iter().map(|m| (*m).to_owned()).collect(),
+        ..DeploymentParams::default()
+    };
+    assert!(DeploymentParams::default().realtime_transcription_models.is_empty());
+    assert!(declaring(&["gpt-4o-transcribe", "whisper-1"]).validate().is_ok());
+    for bad in ["", " ", " whisper-1", "whisper-1 "] {
+        assert_eq!(
+            declaring(&[bad]).validate(),
+            Err(PolicyError::TranscriptionModelName),
+            "{bad:?}"
+        );
+    }
+    let params = declaring(&["gpt-4o-transcribe", "whisper-1"]);
+    assert_eq!(
+        check_transcription_models(&params, &|model| model == "whisper-1"),
+        Err(PolicyError::TranscriptionModelUnpriced(
+            "gpt-4o-transcribe".to_owned()
+        ))
+    );
+    assert_eq!(check_transcription_models(&params, &|_| true), Ok(()));
+    let decoded: DeploymentParams =
+        serde_json::from_value(json!({"realtime_transcription_models": ["whisper-1"]})).unwrap();
+    assert_eq!(decoded, declaring(&["whisper-1"]));
 }
 
 #[test]
