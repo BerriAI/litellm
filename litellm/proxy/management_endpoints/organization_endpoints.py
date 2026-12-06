@@ -58,6 +58,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
     validate_budget_duration,
 )
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_auth_profile_grants
 from litellm.proxy.management_helpers.object_permission_utils import (
     handle_update_object_permission_common,
     prepare_object_permission_upsert,
@@ -487,6 +488,7 @@ async def new_organization(
     if llm_router is None:
         raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
 
+    refuse_auth_profile_grants("organization", data.object_permission)
     # Validate budget values are not negative
     if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
         raise HTTPException(
@@ -775,6 +777,7 @@ async def update_organization(
     # Transform UI payload to expected format
     raw_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(await request.json())
     raw_data_with_flat_budget_fields: Final = handle_nested_budget_structure_in_organization_update_request(raw_data)
+    refuse_auth_profile_grants("organization", raw_data.get("object_permission"))
 
     # Create validated data model
     data: Final = LiteLLM_OrganizationTableUpdate(**raw_data_with_flat_budget_fields)
@@ -974,6 +977,7 @@ async def update_organization_v2(
         except ValueError as e:
             raise HTTPException(status_code=422, detail={"error": str(e)})
 
+    refuse_auth_profile_grants("organization", data.object_permission)
     if "organization_alias" in data.model_fields_set and data.organization_alias is None:
         raise HTTPException(
             status_code=422,
