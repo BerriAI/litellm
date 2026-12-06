@@ -247,6 +247,13 @@ def test_output_models_collects_from_successful_only(monkeypatch):
     assert result.models == ["gpt-4o", "claude-3"]
 
 
+def test_output_models_lists_each_model_once_in_the_order_first_seen(monkeypatch):
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kw: 0.0)
+    rows = [_success_row(model=model) for model in ("gpt-4o", "claude-3", "gpt-4o", "claude-3", "gpt-4o")]
+    result = bu._aggregate_batch_cost_usage_models(entries=rows, custom_llm_provider="openai")
+    assert result.models == ["gpt-4o", "claude-3"]
+
+
 def test_output_models_skips_successful_without_model(monkeypatch):
     monkeypatch.setattr(litellm, "completion_cost", lambda **kw: 0.0)
     rows = [{"response": {"status_code": 200, "body": {}}}]
@@ -644,7 +651,7 @@ def test_empty_body_line_does_not_zero_whole_batch():
 
     assert result.cost > 0.0
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gpt-4o", "gpt-4o"]
+    assert result.models == ["gpt-4o"]
     assert (result.successful_requests, result.failed_requests) == (3, 0)
 
 
@@ -680,7 +687,7 @@ def test_aggregate_consumes_entries_in_a_single_pass(monkeypatch):
 
     assert result.cost == 1.0
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gpt-4o", "gpt-4o"]
+    assert result.models == ["gpt-4o"]
     assert result.successful_requests == 2
     assert result.failed_requests == 1
 
@@ -1163,7 +1170,7 @@ async def test_handle_completed_vertex_batch_computes_cost_usage_and_models(monk
     assert result.cost > 0
     assert result.cost == pytest.approx(30 * batch_input + 15 * batch_output)
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gemini-3.6-flash", "gemini-3.6-flash"]
+    assert result.models == ["gemini-3.6-flash"]
     assert result.successful_requests == 2
     assert result.failed_requests == 0
 
@@ -3135,7 +3142,7 @@ async def test_handle_completed_batch_computes_real_cost_from_output_file(
     assert result.usage.prompt_tokens == 42
     assert result.usage.completion_tokens == 20
     assert result.usage.total_tokens == 62
-    assert result.models == ["gpt-4o-mini-2024-07-18", "gpt-4o-mini-2024-07-18"]
+    assert result.models == ["gpt-4o-mini-2024-07-18"]
     assert result.successful_requests == 2
     assert result.failed_requests == 0
 

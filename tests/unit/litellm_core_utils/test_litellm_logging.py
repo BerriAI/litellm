@@ -1505,6 +1505,26 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert payload["model"] == retrieve_kwargs.get("model", "fake-regional-batch-model")
 
     @pytest.mark.asyncio
+    async def test_a_finished_vertex_batch_read_by_raw_id_logs_its_cost_without_a_cost_failure(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "global"})
+        _mock_finished_vertex_batch(
+            respx_mock,
+            "https://aiplatform.googleapis.com",
+            "global",
+            tuple(_gemini_row("fake-regional-batch-model", 7, 1) for _ in range(3)),
+        )
+
+        await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        assert payload["response_cost"] == pytest.approx(_batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 21, 3))
+        assert payload["response_cost_failure_debug_info"] is None
+        assert payload["hidden_params"]["batch_models"] == ["fake-regional-batch-model"]
+
+    @pytest.mark.asyncio
     async def test_reading_a_finished_vertex_batch_again_bills_it_the_same_without_downloading_its_output_again(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
