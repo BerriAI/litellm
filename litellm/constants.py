@@ -736,8 +736,10 @@ VLLM_FINISH_CHOICE_FIELDS: Final = ("stop_reason",)
 STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_specific_fields")
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
+LITELLM_MODEL_PREFIX_HIDDEN_PARAM: Final = "litellm_model_prefix"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
 VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
+STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 ### SPEND TRACKING ###
@@ -1186,6 +1188,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://inference.runanywhere.ai/v1",
     "https://api.impact-relay.com/v1",
     "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
+    "https://api.lyceum.technology/openai/v1",
     "https://gigachat.devices.sberbank.ru/api/v1",
     "https://api.openinfer.ai/v1",
     "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
@@ -1279,6 +1282,7 @@ openai_compatible_providers: Final[list[str]] = [
     "wally",
     "impact_relay",
     "huawei_maas",
+    "lyceum",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1787,6 +1791,7 @@ ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
+UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -2138,6 +2143,7 @@ LENGTH_OF_LITELLM_GENERATED_KEY: Final = get_env_int("LENGTH_OF_LITELLM_GENERATE
 MINIMUM_CUSTOM_KEY_LENGTH: Final = get_env_int("MINIMUM_CUSTOM_KEY_LENGTH", 16)
 SECRET_MANAGER_REFRESH_INTERVAL: Final = get_env_int("SECRET_MANAGER_REFRESH_INTERVAL", 86400)
 OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS: Final = frozenset({"openai", "azure"})
+GEMINI_FILE_INSPECTION_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [

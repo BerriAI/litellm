@@ -156,6 +156,7 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/routes",
         "/lens",
         "/alerts",
+        "/wrapped/summary",
         "/openapi.json",
         "/docs",
         "/docs/oauth2-redirect",

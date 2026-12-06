@@ -260,6 +260,7 @@ from litellm.redis.stores.spend_counters import team_counter, team_window_counte
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.budget_scope_repository import delete_team_scopes
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.organization_repository import OrganizationRepository
@@ -4226,6 +4227,11 @@ def cleanup_members_with_roles(
 _cleanup_members_with_roles: Final = cleanup_members_with_roles
 
 
+class UserNotInTeamError(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=400, detail={"error": "User not found in team"})
+
+
 @router.post(
     "/team/member_delete",
     tags=["team management"],
@@ -4367,7 +4373,7 @@ async def _team_member_delete(
         user_ids_to_delete: Final = addressed_user_ids.union(user.user_id for user in cleanup_user_rows if user.user_id)
 
         if not removed_team_members and not stale_user_rows:
-            raise HTTPException(status_code=400, detail={"error": "User not found in team"})
+            raise UserNotInTeamError()
 
         ## DELETE KEYS CREATED BY USER FOR THIS TEAM
         # Fetch keys before deletion so their audit records can be persisted alongside the delete.
@@ -5164,11 +5170,15 @@ async def delete_validated_teams(
         llm_router=llm_router,
     )
 
+    async def delete_scopes(tx: "Prisma", _members: tuple[str, ...]) -> None:
+        await delete_team_scopes(tx, tuple(team_ids))
+
     return await delete_validated_team_rows(
         teams=teams,
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
+        before_commit=delete_scopes,
     )
 
 

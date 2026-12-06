@@ -424,6 +424,14 @@ def test_tool_result_text_indices_covers_every_text_block_of_a_tool_message():
     assert tool_result_text_indices(messages, ["ask", "a", "b"]) == frozenset({1, 2})
 
 
+def test_tool_result_text_indices_counts_a_speech_style_ahead_of_its_text():
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "ask", "speech_metadata": {"style": "calm"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "result"},
+    ]
+    assert tool_result_text_indices(messages, ["calm", "ask", "result"]) == frozenset({2})
+
+
 def test_tool_result_text_indices_empty_when_texts_do_not_replay_messages():
     messages = [
         {"role": "user", "content": "ask"},

@@ -15,10 +15,11 @@ import pytest
 import respx
 
 import litellm
-from litellm._logging import verbose_logger
 from litellm import ModelResponse, Router, completion
+from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -30,7 +31,6 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS,
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
@@ -186,7 +186,7 @@ def test_bedrock_converse_1h_cache_write_billed_at_1h_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/converse/global.anthropic.claude-opus-4-8"
-    prompt_cost, completion_cost = litellm.cost_calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     expected_prompt_cost = (
         16 * model_info["input_cost_per_token"] + 11632 * model_info["cache_creation_input_token_cost_above_1hr"]
@@ -269,7 +269,7 @@ def test_bedrock_invoke_nova_cache_read_billed_at_discounted_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/invoke/us.amazon.nova-pro-v1:0"
-    prompt_cost, completion_cost = litellm.cost_calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     assert 0 < model_info["cache_read_input_token_cost"] < model_info["input_cost_per_token"]
     assert prompt_cost == pytest.approx(
@@ -1098,7 +1098,11 @@ def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking
 
     assert fields["thinking"]["type"] == "enabled"
     assert any(
-        _PROFILE_ARN in record.getMessage() and "`base_model`" in record.getMessage() for record in caplog.records
+        _PROFILE_ARN in record.getMessage()
+        and "`model_info.base_model`" in record.getMessage()
+        and "system inference profile or foundation model" in record.getMessage()
+        and "`base_model` argument" in record.getMessage()
+        for record in caplog.records
     )
 
 
@@ -9328,7 +9332,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_when_no_tools():
     (#24158, #27138)."""
     messages = _orphaned_tool_history_messages()
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     serialized = json.dumps(result)
     assert "tool_calls" not in serialized
@@ -9367,7 +9373,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_tool_result_only_history():
         {"role": "tool", "tool_call_id": "call_xyz", "content": "lookup result"},
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert not any(m.get("role") in ("tool", "function") for m in result)
     serialized = json.dumps(result)
@@ -9404,7 +9412,9 @@ def test_neutralize_orphaned_tool_blocks_non_text_result_marked_not_empty():
         },
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     rewritten = next(m for m in result if m.get("role") == "user" and m is not messages[0])
     text = rewritten["content"]
@@ -9430,7 +9440,9 @@ def test_neutralize_orphaned_tool_blocks_noop_when_no_tool_history():
     """Plain conversation with no tool blocks is returned unchanged."""
     messages = [{"role": "user", "content": "hi"}]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert result is messages
 
@@ -13111,6 +13123,47 @@ def test_a_default_native_schema_rejection_retries_with_the_json_tool(
     assert "toolConfig" in retry_request and "outputConfig" not in retry_request
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_native_schema_fallback_does_not_restore_a_rejected_service_tier(
+    local_model_cost_map: None, asynchronous: bool
+) -> None:
+    sent: Final[list[dict[str, object]]] = []  # mutable-ok: capture requests at the transport boundary
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent.append(body)
+        if "serviceTier" in body:
+            return httpx.Response(400, json={"message": "The provided service tier is not supported for this model."})
+        if "outputConfig" in body:
+            return httpx.Response(400, json={"message": _BEDROCK_SCHEMA_REFUSAL})
+        return _converse_capital_answer(request)
+
+    transport: Final = httpx.MockTransport(respond)
+    kwargs: Final = {
+        "model": "bedrock/converse/us.anthropic.claude-sonnet-5",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "response_format": CAPITAL_RESPONSE_FORMAT,
+        "thinking": {"type": "disabled"},
+        "service_tier": "priority",
+        "drop_params": True,
+        "num_retries": 0,
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    response: Final = (
+        await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        if asynchronous
+        else completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+    )
+
+    first, second, third = sent
+    assert [body.get("serviceTier") for body in (first, second, third)] == [{"type": "priority"}, None, None]
+    assert "outputConfig" in first and "outputConfig" in second
+    assert "outputConfig" not in third and "toolConfig" in third
+    assert json.loads(response.choices[0].message.content) == {"city": "Paris", "country": "France"}
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_a_native_schema_rejection_retry_still_drops_additional_drop_params_from_extra_body(
     respx_mock: respx.Router, local_model_cost_map: None
@@ -13214,6 +13267,33 @@ def test_a_deployment_with_a_batch_control_plane_endpoint_keeps_it_out_of_chat_r
 
     assert response.choices[0].message.content == "ok"
     assert "aws_bedrock_control_plane_endpoint" not in route.calls[0].request.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("service_tier", "sent_tier"),
+    [
+        ("default", "default"),
+        ("StAnDaRd", "default"),
+        ("standard_only", "default"),
+        ("reserved", "reserved"),
+        ("AUTO", None),
+        (None, None),
+    ],
+)
+def test_converse_keeps_standard_and_reserved_tiers_and_omits_auto(
+    monkeypatch: pytest.MonkeyPatch, service_tier: str | None, sent_tier: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": service_tier},
+        optional_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        drop_params=False,
+    )
+
+    assert result.get("serviceTier") == ({"type": sent_tier} if sent_tier is not None else None)
 
 
 _HOSTED_MCP_TOOL: Final = {
@@ -13519,7 +13599,9 @@ def test_converse_claude_request_over_the_cache_control_cap_drops_the_oldest_hin
     ],
 )
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final[dict[str, object]] = {}
     AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params, drop_params)
     assert params.get("thinking") == expected
@@ -13599,10 +13681,7 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *(
-            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
-            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
-        ),
+        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -13814,9 +13893,7 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param(
-            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
-        ),
+        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(
