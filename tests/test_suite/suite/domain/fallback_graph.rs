@@ -1,9 +1,11 @@
 //! Fallback chain validation over the whole graph of model groups (plan P10 Task 18; design
 //! §8.23.18).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use litellm_domain::admin::fallback_graph::{FallbackError, FallbackGraph, GroupOwner, check};
+use litellm_domain::admin::fallback_graph::{
+    FallbackError, FallbackGraph, GroupOwner, check, check_defaults,
+};
 use litellm_domain::ids::{ModelGroupId, OrgId};
 use litellm_domain::router::fallback::FallbackPolicy;
 use ulid::Ulid;
@@ -163,4 +165,60 @@ fn long_acyclic_chain_is_accepted() {
         world.check(groups[39], &generic(&[groups[0]])),
         Err(FallbackError::Cycle(path)) if path.len() == 41
     ));
+}
+
+fn budget(targets: &[ModelGroupId]) -> FallbackPolicy {
+    FallbackPolicy {
+        budget: targets.to_vec(),
+        ..FallbackPolicy::default()
+    }
+}
+
+/// Design §8.3 and §8.23.18, ruling 126: the budget chain is checked like the other three: it may
+/// not name its own group, it closes cycles with the other chains, it only names groups its owner
+/// may use, and the global defaults may only name live global groups in it.
+#[test]
+fn a_budget_chain_is_checked_like_the_other_chains() {
+    let (a, b) = (group(), group());
+    let mut world = World::new(&[(a, GroupOwner::Global), (b, GroupOwner::Global)]);
+    assert_eq!(
+        world.check(a, &budget(&[a])),
+        Err(FallbackError::SelfReference)
+    );
+    world.chains.insert(b, generic(&[a]));
+    assert!(matches!(
+        world.check(a, &budget(&[b])),
+        Err(FallbackError::Cycle(path)) if path == vec![a, b, a]
+    ));
+    world.chains.clear();
+    world.chains.insert(b, budget(&[a]));
+    assert!(matches!(
+        world.check(a, &generic(&[b])),
+        Err(FallbackError::Cycle(path)) if path == vec![a, b, a]
+    ));
+
+    let x = org();
+    let (private, global_plain) = (group(), group());
+    let owned = World::new(&[
+        (private, GroupOwner::Org(x)),
+        (global_plain, GroupOwner::Global),
+    ]);
+    assert_eq!(
+        owned.check(private, &budget(&[global_plain])),
+        Err(FallbackError::TargetNotAvailable(global_plain)),
+        "a global group not granted to the organization is not a budget fallback either"
+    );
+    assert_eq!(
+        owned.check(global_plain, &budget(&[private])),
+        Err(FallbackError::TargetNotAvailable(private)),
+        "a global group never falls back to a private one on a budget refusal"
+    );
+    assert_eq!(
+        check_defaults(&budget(&[private]), &BTreeSet::from([global_plain])),
+        Err(FallbackError::TargetNotAvailable(private))
+    );
+    assert_eq!(
+        check_defaults(&budget(&[global_plain]), &BTreeSet::from([global_plain])),
+        Ok(())
+    );
 }

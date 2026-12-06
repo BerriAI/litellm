@@ -1803,6 +1803,28 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
   - **探活条件与节奏（E-T32-1）**：只探 `cooling_down` 且冷却已结束的 deployment（读状态不取权；先准备好适配器、凭证、成本上界、系统团队，并完成 `admit` 与 `dispatch`，再取探活权），未取到权（被真实请求抢先）则该 operation 按 `NotInvoked` 结算；准备或账本步骤失败则不发、不取权、不上报，该 group 记一条 WARN 并等一个间隔再试。`probe_interval_s` 下限 **30 s**（命名常量 `MIN_PROBE_INTERVAL_S`，策略校验拒绝更小值）：探活是对一个已在失败的 deployment 的真实计费调用，任务每 5 s 扫一次到期 group，更短的间隔会把冷却中的 deployment 变成持续的请求流。
   - **探活失败的结算（E-T32-1）**：与任何调用同规则（§8.7.1）：请求未发出，或状态码在适配器声明的不计费集合内，为 `ProvenZero`；请求在发送后失败（超时、重置、5xx 等）时，以 `PartialEvidence`（估算用量，探活是一个有界的微小请求）结算，不进入 `uncertain`，也不声称 `ProvenZero`（**E-T32-2**，取代 E-T32-1 原文的 `Unknown`：`uncertain` 没有过期机制，付费上游持续故障时每个探活间隔会多出一个 `uncertain`，按 D9 累计进部署与租户积压并阻塞租户）。本实例已有未决探活 operation 的 deployment 不再探活（进程内记录，兜底，正常情况下为空）。`admit` 与 `dispatch` 之后的任何错误路径都先以 `CallEnd::NotInvoked` 结算再返回，不留已 dispatch 的 operation。探活结果写共享健康态：`Failed{cooldown_ms}` 仅当该错误计入失败率（`counts_toward_failure_rate`），请求自身的 4xx 视为 deployment 可用。
 - **Fallback**：重试耗尽后按 group 的 fallback 链（按 `model_group_id`）切换；`context_window_fallbacks` / `content_policy_fallbacks` 按错误分类匹配，优先于通用 fallback。每个 fallback 目标重新执行授权（§6.3）与独立预占（§8.2）。
+  - **预算 fallback 链（`budget_fallbacks`，附录 A.3.3 `model_max_budget_limiter`）[协调方按推荐裁定 2026-12-06：ruling 126]**：
+    - **配置**：`FallbackPolicy` 有第四条链 `budget`（按 `model_group_id`）。它与另外三条链受同一套 §8.23.18 校验：不能自引用，四条链合起来不能成环，目标对组的 owner 可用，每条链最多 5 个组。被 `budget` 链引用的组同样不能删除（`fallback_referrers`）。请求级 fallback 列表不能指定预算链，客户端不能扩大它。
+    - **触发**：请求的**第一次准入**（路由前，attempt 0）被 402 `budget_exceeded` 拒绝，而且拒绝的作用域是**所请求组自身的按模型预算**，即 `LimitScope.resource = ModelGroup(该组)`，owner 可以是 key、team、user、end_user 等任一种（判定函数 `domain::router::fallback::opens_budget_chain`）。owner 的整体预算被拒时不触发，因为任何目标都要从同一份预算里支出。
+    - **原组可证明未计费**：准入被拒时整批回滚，Redis 计数已补偿（`app::admission::e2e::budget_rejection_compensates_redis`）。此时请求还没有写入任何 operation，也没有 dispatch，pre 阶段的附属 operation 也只在准入成功后才运行。
+    - **逐个尝试链上目标**：
+      - 目标由 `Router::budget_fallback_targets` 对调用者重新授权。它与 `fallback_targets` 共用同一个目标解析函数（可见范围 SSOT），调用者不可见的目标被跳过并留痕。
+      - 容量低于客户端输出上限的目标被跳过（ruling 97）。
+      - 目标以自己 deployment 的上界独立准入：价格缺失时按 `price_missing` 拒绝，不 clamp，不按 0 计费。
+      - 目标自己的预算也拒绝（402）时，试下一个目标。
+      - 其他拒绝（`price_missing`、限流、503 类）直接作为答复，失败关闭。
+      - 链为空，或全部目标都因预算被拒时，返回原 402。
+    - **命中后**：
+      - 该目标成为本请求的服务组：路由、重试、缓存键与 `x-litellm-model-group` 都用它，`x-litellm-fallback: true`。
+      - usage 事件的 `requested_group` 与 `requested_model` 仍是客户端请求的组。
+      - 原组放进已尝试路径，后续 fallback 链不会再回到它。
+      - 重试策略、护栏与 pre_call 结果沿用原请求，与其他 fallback 链相同。
+    - **不触发**：
+      - 重试或其他 fallback 的准入被拒：这时已有 attempt 发出，原组不再能证明未计费，仍返回 402。
+      - smart router 组：它有自己的 router fallback。
+      - 请求带 `disable_fallbacks`，或调用只允许一次 attempt。
+    - **差异**：旧系统的 `budget_fallbacks` 存在 key 上（`{model: [fallback]}`，`P/hooks/model_max_budget_limiter.py:881-893`，`P/auth/user_api_key_auth.py:1016-1066`），只看 key 的按模型预算。新系统把它作为组的一条 fallback 链（与本节"作为 fallback 链的一种"一致），由组的运营方配置，对任何 owner 的按模型预算都生效。旧 key 上的 `budget_fallbacks` 不导入（§2.1）。
+    - **测试**：`app::inference::budget_fallbacks::*`、`domain::fallback_graph::a_budget_chain_is_checked_like_the_other_chains`、`domain::router::retry::the_budget_chain_is_never_chosen_by_an_upstream_error_and_keeps_each_group_once`、`domain::router::retry::only_a_budget_on_the_requested_group_itself_opens_its_budget_chain`。
 - **截止时间**：拆为四个超时，均可按 group 配置，通过 `Call.timeouts` 传给适配器（§7.2）：`connect`（建连）、`ttft`（首个内容事件）、`idle`（流内两次事件的最大间隔）、`total_non_stream`（**单次 attempt** 的非流式上限）。流式请求不设总时长上限，避免切断长推理流。请求级累计预算 `Call.request_budget`：重试、fallback、连续性域等待的累计时间不超过 `ttft × (1 + max_retries)`（可配），超出即停止重试并返回最后一个错误。
 - **流式提交点**：提交点 = 第一个**携带内容**的事件（文本、tool call、reasoning 的 delta）。在此之前，`message_start`、`ping`、`response.created` 等元事件由网关缓冲、不写给客户端，因此上游在提交点之前失败（例如 Anthropic 先发 `message_start` 再发 `overloaded_error`）仍可重试或 fallback。提交点之后上游失败，按协议写错误后结束：
   - Anthropic messages：`event: error`；
@@ -6473,7 +6495,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（已决定�
 - RBAC：不在任何非 admin 列表中，实际只有 admin 可调用。
 
 **新设计**
-- 本质是 §6.3 `RoutingPolicy` 中的 fallback 链。新系统的规范接口为 `PUT /admin/v1/model-groups/{id}/fallbacks`，body 为 `{general: [group_id], context_window: [...], content_policy: [...]}`。
+- 本质是 §6.3 `RoutingPolicy` 中的 fallback 链。新系统的规范接口为 `PUT /admin/v1/model-groups/{id}/fallbacks`，body 为 `{general: [group_id], context_window: [...], content_policy: [...]}`。**[协调方按推荐裁定 2026-12-06：ruling 126]** body 与回复增加 `budget: [...]`，即预算 fallback 链（§8.3）。它与另外三条链同样解析名字，同样受下列校验。
 - 管理 API 接受模型组名字时，按调用者所在组织的解析规则（§6.3）转换为 `model_group_id`。
 - 校验：
   - 不能自引用；不能成环（domain 检查整张 fallback 图）；
@@ -9905,7 +9927,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | batch_rate_limiter | `acreate_batch` 时读取 JSONL 输入文件，按批内请求数与 token 总量原子计入 RPM/TPM；有 `tpd_limit` 的作用域计入 24h `_tpd` 描述符；逐行检查模型权限与文件归属（`batch_rate_limiter.py`） | §8.2 + §8.18 batches | 批创建在准入时按文件解析结果一次性预占 rpm/tpm/tpd 与预算上界（§8.18 异步作业）；`tpd` 按 §8.2 的 UTC 日历日（**差异**：旧为首次命中起 24h 窗口）；逐行模型授权失败返回 403 **P4 用例**：app::async_jobs::batches（create_and_passthrough_batch_registration_admit_alike）。 | 已验收（用例 `app::async_jobs::batches::d_bt1_batch_over_tpd_is_429_tokens_tpd`；见 **P4 用例**） |
 | batch_enqueued_tokens | 批级"已排队 token"额度，提交时预留、终态（completed/failed/expired/cancelled）时退还，Redis TTL 8 天 | §8.2 新作用域维度 `enqueued_tokens`（key、team） | 预留记录存 PG（与异步作业 operation 绑定，§8.18），不依赖 Redis TTL：作业进入终态的同一结算事务中释放，杜绝 8 天 TTL 过期导致的额度"自动恢复" **P4 用例**：app::async_jobs::batches、app::async_jobs::executed_batch。 | 已验收（用例 `app::async_jobs::batches::enqueued_tokens_cap_is_429_and_a_finished_batch_frees_the_room`；见 **P4 用例**） |
 | batch_redis_get | 首个请求时 SCAN 预取该 key 的全部响应缓存到内存 | 不适用 | 新缓存（§8.5）每次查 L1/L2 并逐次授权，预取会绕过授权检查；矩阵记"不适用（附理由）" | 不适用（新缓存每次查 L1/L2 并逐次授权，预取会绕过授权检查，§8.5）**[设计方决定]** |
-| model_max_budget_limiter | 认证阶段检查 key/user/end_user/team/team_member 的按模型预算（必须有 `budget_duration`），超额 422 `budget_exceeded`；`budget_fallbacks` 可改写到预算内的模型；成功后把 `response_cost` 计入 Redis/DualCache | §8.2 硬预算 `resource_budgets`（kind=model_group）+ domain::limits | 准入事务中原子预占（不再"先检查后计费"，消除并发超支）；状态码只有 402（**差异**：旧 422，旧 `litellm.budget_exceeded_status_code` 开关不保留，§2.1 不兼容旧接口）；`budget_fallbacks` 作为 fallback 链的一种（预算类错误触发），目标重新授权与预占；周期按 §8.2 日历周期（**差异**：旧为首次花费起算的滚动窗口，见差异用例 D-B1） **阶段回写（P2）**：按模型硬预算的原子预占已验收（`infra_redis::limiter_diff::{d_b1, d_b2}`），准入编排的 `budget_exceeded` 与 Redis 补偿已验收（`app::admission::e2e::budget_rejection_compensates_redis`）；402 的 HTTP 写出与 `budget_fallbacks`（随 fallback 链）在 P3 | 实现中（402 HTTP 与 `budget_fallbacks` 归 P3） |
+| model_max_budget_limiter | 认证阶段检查 key/user/end_user/team/team_member 的按模型预算（必须有 `budget_duration`），超额 422 `budget_exceeded`；`budget_fallbacks` 可改写到预算内的模型；成功后把 `response_cost` 计入 Redis/DualCache | §8.2 硬预算 `resource_budgets`（kind=model_group）+ domain::limits | 准入事务中原子预占（不再"先检查后计费"，消除并发超支）；状态码只有 402（**差异**：旧 422，旧 `litellm.budget_exceeded_status_code` 开关不保留，§2.1 不兼容旧接口）；`budget_fallbacks` 作为 fallback 链的一种（预算类错误触发），目标重新授权与预占；周期按 §8.2 日历周期（**差异**：旧为首次花费起算的滚动窗口，见差异用例 D-B1） **阶段回写（P2）**：按模型硬预算的原子预占已验收（`infra_redis::limiter_diff::{d_b1, d_b2}`），准入编排的 `budget_exceeded` 与 Redis 补偿已验收（`app::admission::e2e::budget_rejection_compensates_redis`）；402 的 HTTP 写出与 `budget_fallbacks`（随 fallback 链）在 P3 **[协调方按推荐裁定 2026-12-06：ruling 126] 回写**：`budget_fallbacks` 实现为组的第四条 fallback 链 `budget`（契约见 §8.3"预算 fallback 链"）。触发条件是第一次准入被所请求组自身的按模型预算拒绝，此时原组可证明未计费。目标重新授权（可见范围 SSOT），按自己的价格独立准入，价格缺失时 `price_missing` 拒绝，不 clamp；没有目标时返回原 402。与旧系统的差异（key 级改为组级）也写在 §8.3。用例：`app::inference::budget_fallbacks::{a_model_budget_breach_is_served_by_the_budget_fallback_at_its_own_price, an_unpriced_budget_fallback_is_refused_price_missing_and_nothing_is_sent, a_model_budget_breach_without_a_budget_fallback_is_402_and_nothing_is_written, a_budget_fallback_the_caller_cannot_see_is_not_used_and_the_breach_is_402, an_owner_budget_breach_does_not_open_the_budget_chain, a_budget_fallback_over_its_own_budget_is_passed_over_for_the_next}` | 实现中（`budget_fallbacks` 已实现，待 RC 运行验收；402 HTTP 见 `sdk::errors_openai_budget_exceeded_402`） |
 | model_budget_shared_windows | 无 Redis 时用 `LiteLLM_BudgetWindowSpend` 让多副本共享窗口 | 不适用 | 预算账户本就在 PG（§8.7），天然共享 | 不适用（预算账户本就在 PG，天然共享，§8.7）**[设计方决定]** |
 | max_budget_per_session_limiter | agent 的 `max_budget_per_session`，session_id 来自 metadata；调用前检查 spend ≥ max（可单次超支），调用后累加；Redis 键 TTL 1h；429 `rate_limit_type=BUDGET` | §8.2 新作用域 `session`（仅 agent 与带 session 的请求）+ 硬预算 | session 预算账户存 PG（`budget_accounts` scope=`agent_session`，周期 = session 生命周期，空闲 `session_ttl` 后关闭），准入时按上界预占，不再单次超支（**差异**，用例 D-S1）；错误 402 `session_budget_exceeded`（旧为 429，不提供回退开关） **阶段回写（P2）**：`agent_session` 硬预算已验收（`infra_redis::limiter_diff::d_s1`）；P2 的准入失败对它与其他预算一样给出 `budget_exceeded`，区分的错误码 `session_budget_exceeded` 与 session 作用域的来源随 agent session 在 P9 落地，402 的 HTTP 写出在 P3 | 已验收（用例 `app::agents::session::session_budget_denial_is_402_session_budget_exceeded`；session 来源与 `session_budget_exceeded` 错误码归 P9） |
 | max_iterations_limiter | 每个带 session_id 的请求计 1 次迭代（失败也计），超过 agent/key `max_iterations` 返回 429 `MAX_ITERATIONS`；计数键不分租户 | §8.2 新计数作用域 `agent_session_iterations` | Redis 计数键按 `{org}:{session}` 隔离（**[设计方决定]** 修正旧系统跨租户共享同一 session_id 计数的问题）；其余语义保持（失败也计、第 max+1 次被拒） **阶段回写（P2）**：按组织隔离的迭代计数已验收（`infra_redis::limiter_diff::d_i1`）；`RateLimiter::incr_iterations` 在 P2 尚无准入调用方，随 agent session 来源在 P9 接入，429 的 HTTP 写出在 P3 | 已验收（用例 `app::agents::session::session_iterations_over_max_are_429_and_failed_requests_also_count`；准入接入归 P9） |

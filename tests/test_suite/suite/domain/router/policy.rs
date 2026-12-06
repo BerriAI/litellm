@@ -51,6 +51,7 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
             generic: vec![ModelGroupId::new(Ulid::from(1u128))],
             context_window: vec![ModelGroupId::new(Ulid::from(2u128))],
             content_policy: vec![ModelGroupId::new(Ulid::from(3u128))],
+            budget: vec![ModelGroupId::new(Ulid::from(4u128))],
         },
         cooldown: CooldownPolicy {
             cooldown_ms: NonZeroU64::new(9_000).unwrap(),

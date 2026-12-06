@@ -744,6 +744,38 @@ async fn delete_global_group_referenced_by_fallback_is_refused() {
     );
 }
 
+/// Design §8.3 and §8.23.18, ruling 126: a group a budget chain names is referenced like one any
+/// other chain names; the chain round-trips through the fallbacks resource.
+#[tokio::test]
+async fn delete_group_named_only_by_a_budget_chain_is_refused() {
+    let rig = Rig::new("models_delete_budget_fallback", false).await;
+    let primary = rig.group(&rig.root, None, "primary").await;
+    let backup = rig.group(&rig.root, None, "backup").await;
+    let draft = litellm_app::admin::routing::FallbackDraft {
+        budget: vec![litellm_app::admin::routing::GroupRef::Name(
+            "backup".to_owned(),
+        )],
+        ..Default::default()
+    };
+    let (chains, _) = rig
+        .routing
+        .put_fallbacks(&rig.root, primary.id, 1, draft)
+        .await
+        .unwrap();
+    assert_eq!(chains.budget, vec![backup.id]);
+    assert!(chains.generic.is_empty());
+    assert_eq!(
+        rig.models
+            .delete_group(&rig.root, backup.id)
+            .await
+            .unwrap_err(),
+        AdminFailure::CascadeConflict {
+            kind: "fallback".to_owned(),
+            count: 1
+        }
+    );
+}
+
 #[tokio::test]
 async fn alias_collision_with_another_group_is_refused() {
     let rig = Rig::new("models_alias", false).await;
