@@ -146,12 +146,14 @@ def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
     current: Final = row.get(name)
     if current != value:
         return True
+    if name == "off_peak_pricing":
+        return _rate_block_changes_billability(current, value)
     if name == "tiered_pricing" and isinstance(current, list) and isinstance(value, list):
         return any(
             _rate_block_changes_billability(old, new)
             for old, new in zip(_TIER_ROWS.validate_python(current), _TIER_ROWS.validate_python(value))
         )
-    return name == "off_peak_pricing" and _rate_block_changes_billability(current, value)
+    return False
 
 
 def _rate_block_changes_billability(current: object, value: object) -> bool:
