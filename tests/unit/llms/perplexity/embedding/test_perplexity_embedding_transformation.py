@@ -5,17 +5,20 @@ Unit tests for Perplexity embedding transformation logic.
 import base64
 import datetime
 import struct
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.perplexity.embedding.transformation import (
     PerplexityEmbeddingConfig,
     PerplexityEmbeddingError,
 )
+import litellm
 from litellm import completion_cost
 from litellm.types.utils import EmbeddingResponse
 
@@ -437,3 +440,30 @@ def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_to
     )
 
     assert billed == pytest.approx(reported_cost)
+
+
+_ROWS: Final = TypeAdapter(list[dict[str, object]])
+
+
+def test_perplexity_embedding_returns_base64_binary_packed_bits_without_reading_them_as_int8(
+    respx_mock: respx.MockRouter,
+) -> None:
+    packed_bits: Final = base64.b64encode(bytes([0b10110000] * 128)).decode()
+    respx_mock.post("https://api.perplexity.ai/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": packed_bits}],
+                "model": "pplx-embed-v1-0.6b",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    response: Final = litellm.embedding(
+        model="perplexity/pplx-embed-v1-0.6b", input=["hi"], api_key="test-key", encoding_format="base64_binary"
+    )
+
+    assert isinstance(response, EmbeddingResponse)
+    assert [row.get("embedding") for row in _ROWS.validate_python(response.model_dump()["data"])] == [packed_bits]
