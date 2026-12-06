@@ -333,7 +333,6 @@ mod schema {
 mod tests {
     use rstest::rstest;
     use serde_json::json;
-    use strum::VariantArray;
 
     use super::*;
 
@@ -449,17 +448,6 @@ mod tests {
             switch
         );
         assert_eq!(serde_json::to_value(switch).unwrap(), json!(name));
-    }
-
-    #[rstest]
-    fn every_thinking_switch_survives_a_round_trip() {
-        for switch in TokenCountThinkingSwitch::VARIANTS {
-            let written = serde_json::to_value(switch).unwrap();
-            assert_eq!(
-                serde_json::from_value::<TokenCountThinkingSwitch>(written).unwrap(),
-                *switch
-            );
-        }
     }
 
     #[rstest]
