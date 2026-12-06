@@ -544,7 +544,7 @@ def resolve_vertex_location_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     optional_params: Mapping[str, object] | None,
-    model: str,
+    model: str | None,
 ) -> str | None:
     """
     The Vertex AI location a request was served from, resolved the same way
@@ -556,7 +556,7 @@ def resolve_vertex_location_for_cost(
     created before the router picks a deployment, so the deployment's location
     never lands in litellm_params.
     """
-    if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
+    if model is None or custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
         return None
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
@@ -2117,6 +2117,26 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.a2a_agent_cost_per_query is not None:
             return self._a2a_agent_response_cost(self.a2a_agent_cost_per_query)
 
+        model_value: Final = litellm_model_name or self.model
+        provider_value: Final[object] = self.model_call_details.get("custom_llm_provider")
+        cost_custom_llm_provider: Final = provider_value if isinstance(provider_value, str) else None
+        litellm_params: Final = object_mapping(getattr(self, "litellm_params", None))
+        raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
+        data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
+        vertex_location: Final = resolve_vertex_location_for_cost(
+            custom_llm_provider=cost_custom_llm_provider,
+            litellm_params=litellm_params,
+            optional_params=object_mapping(getattr(self, "optional_params", None)),
+            model=model_value,
+        )
+        if isinstance(priced_result, ModelResponse) and self.scheduled_sdk_price_entry is not None:
+            priced_result.scheduled_sdk_pricing = ScheduledSdkPricing(
+                model=model_value,
+                prices=self.scheduled_sdk_price_entry,
+                data_residency=data_residency,
+                vertex_location=vertex_location,
+            )
+
         result_hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
         if isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent)) and hasattr(
             priced_result, "_hidden_params"
@@ -2152,28 +2172,9 @@ class Logging(LiteLLMLoggingBaseClass):
         cost_cache_hit: Final[bool | None] = cast(  # cast-ok: callback metadata is caller-provided
             bool | None, cost_cache_hit_value
         )
-        model_value: Final = litellm_model_name or self.model
-        provider_value: Final[object] = self.model_call_details.get("custom_llm_provider")
-        cost_custom_llm_provider: Final = provider_value if isinstance(provider_value, str) else None
         base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
 
         try:
-            litellm_params: Final = object_mapping(getattr(self, "litellm_params", None))
-            raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
-            data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
-            vertex_location: Final = resolve_vertex_location_for_cost(
-                custom_llm_provider=cost_custom_llm_provider,
-                litellm_params=litellm_params,
-                optional_params=object_mapping(getattr(self, "optional_params", None)),
-                model=model_value,
-            )
-            if isinstance(priced_result, ModelResponse) and self.scheduled_sdk_price_entry is not None:
-                priced_result.scheduled_sdk_pricing = ScheduledSdkPricing(
-                    model=model_value,
-                    prices=self.scheduled_sdk_price_entry,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
-                )
             response_cost_calculator_kwargs: Final = {
                 "response_object": priced_result,
                 "model": model_value,
