@@ -2135,6 +2135,222 @@ class TestPanwAirsPostMcpCall:
             await http_client.client.aclose()
 
 
+_TEST_SSN: Final = "123-45-6789"
+_MASKED_SSN: Final = "XXXXXXXXXXX"
+
+
+def _airs_dlp_block_with_masked_data(content_key: str, masked: str) -> httpx.MockTransport:
+    """AIRS stand-in: a DLP block with masked data for the content_key scan carrying the test SSN, allow otherwise."""
+    detected: Final = (
+        {"tool_detected": {"summary": {"detections": {"dlp": True}}}}
+        if content_key == "tool_event"
+        else {"prompt_detected": {"dlp": True}}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        scanned: Final = json.loads(request.content)["contents"][0].get(content_key)
+        if _TEST_SSN not in json.dumps(scanned):
+            return httpx.Response(200, json={"action": "allow", "category": "benign"})
+        return httpx.Response(
+            200, json={"action": "block", "category": "dlp", **detected, "prompt_masked_data": {"data": masked}}
+        )
+
+    return httpx.MockTransport(respond)
+
+
+_DURING_CALL_SSN_REQUESTS: Final = (
+    pytest.param(
+        "acompletion",
+        {"messages": [{"role": "user", "content": f"Repeat exactly: my SSN is {_TEST_SSN}"}]},
+        "prompt",
+        f"Repeat exactly: my SSN is {_MASKED_SSN}",
+        id="user_text",
+    ),
+    pytest.param(
+        "acompletion",
+        {
+            "messages": [
+                {"role": "user", "content": "Email my record to HR"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "send_email", "arguments": json.dumps({"ssn": _TEST_SSN})},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sent"},
+            ]
+        },
+        "prompt",
+        "send_email\n" + json.dumps({"ssn": _MASKED_SSN}),
+        id="assistant_tool_call",
+    ),
+    pytest.param(
+        "call_mcp_tool",
+        {
+            "messages": [{"role": "user", "content": "Save the record"}],
+            "mcp_tool_name": "save_record",
+            "mcp_arguments": {"ssn": _TEST_SSN},
+            "metadata": {},
+        },
+        "tool_event",
+        json.dumps({"ssn": _MASKED_SSN}),
+        id="mcp_tool_event",
+    ),
+)
+
+
+class TestPanwAirsDuringCallMasking:
+    """during_call scans run beside the model or MCP tool call, so a masked request never reaches it."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type,request_fields,content_key,masked", _DURING_CALL_SSN_REQUESTS)
+    async def test_pre_call_masking_still_blocks_a_block_that_carries_no_masked_text(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        call_type: str,
+        request_fields: dict[str, object],
+        content_key: str,
+        masked: str,
+    ) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
+            scanned: Final = json.loads(request.content)["contents"][0].get(content_key)
+            if _TEST_SSN not in json.dumps(scanned):
+                return httpx.Response(200, json={"action": "allow", "category": "benign"})
+            return httpx.Response(200, json={"action": "block", "category": "malicious"})
+
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+        handler: Final = make_handler(event_hook="pre_call", mask_request_content=True, http_client=http_client)
+        data: Final = {"model": "gpt-4", "litellm_call_id": "c1", **copy.deepcopy(request_fields)}
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                await handler.apply_guardrail(
+                    inputs={
+                        "texts": [message["content"] for message in data["messages"] if message.get("content")],
+                        "tool_calls": [
+                            tool_call for message in data["messages"] for tool_call in message.get("tool_calls") or ()
+                        ],
+                    },
+                    request_data=data,
+                    input_type="request",
+                )
+        finally:
+            await http_client.client.aclose()
+        error: Final = exc_info.value.detail["error"]
+        assert (exc_info.value.status_code, error["code"], error["category"]) == (
+            400,
+            "panw_prisma_airs_blocked",
+            "malicious",
+        ), exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "call_type,request_fields,content_key,masked",
+        [
+            pytest.param(
+                "acompletion",
+                {"messages": [{"role": "user", "content": f"Repeat exactly: my SSN is {_TEST_SSN}"}]},
+                "prompt",
+                f"Repeat exactly: my SSN is {_MASKED_SSN}",
+                id="user_text",
+            ),
+            pytest.param(
+                "acompletion",
+                {
+                    "messages": [
+                        {"role": "user", "content": "Email my record to HR"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "send_email", "arguments": json.dumps({"ssn": _TEST_SSN})},
+                                }
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "call_1", "content": "sent"},
+                    ]
+                },
+                "prompt",
+                "send_email\n" + json.dumps({"ssn": _MASKED_SSN}),
+                id="assistant_tool_call",
+            ),
+            pytest.param(
+                "call_mcp_tool",
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Tool: save_record\nArguments: {{'ssn': '{_TEST_SSN}'}}"}
+                    ],
+                    "mcp_tool_name": "save_record",
+                    "mcp_arguments": {"ssn": _TEST_SSN},
+                    "metadata": {},
+                },
+                "tool_event",
+                json.dumps({"ssn": _MASKED_SSN}),
+                id="mcp_tool_event",
+            ),
+        ],
+    )
+    async def test_during_call_blocks_a_dlp_block_that_masking_cannot_apply(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        call_type: str,
+        request_fields: dict[str, object],
+        content_key: str,
+        masked: str,
+    ) -> None:
+        http_client: Final = AsyncHTTPHandler(transport=_airs_dlp_block_with_masked_data(content_key, masked))
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [make_handler(event_hook="during_call", mask_request_content=True, http_client=http_client)],
+        )
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                await ProxyLogging(user_api_key_cache=DualCache()).during_call_hook(
+                    data={"model": "gpt-4", "litellm_call_id": "c1", **request_fields},
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+                    call_type=call_type,
+                )
+        finally:
+            await http_client.client.aclose()
+        error: Final = exc_info.value.detail["error"]
+        assert (exc_info.value.status_code, error["code"], error["category"]) == (
+            400,
+            "panw_prisma_airs_blocked",
+            "dlp",
+        ), exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_pre_call_masks_a_dlp_block_instead_of_blocking(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        masked: Final = f"Repeat exactly: my SSN is {_MASKED_SSN}"
+        http_client: Final = AsyncHTTPHandler(transport=_airs_dlp_block_with_masked_data("prompt", masked))
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [make_handler(event_hook="pre_call", mask_request_content=True, http_client=http_client)],
+        )
+        try:
+            guarded: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+                data={
+                    "model": "gpt-4",
+                    "litellm_call_id": "c1",
+                    "messages": [{"role": "user", "content": f"Repeat exactly: my SSN is {_TEST_SSN}"}],
+                },
+                call_type="acompletion",
+            )
+        finally:
+            await http_client.client.aclose()
+        assert guarded["messages"] == [{"role": "user", "content": masked}], guarded["messages"]
+
+
 class TestPanwAirsToolEventIsResponseFix:
     """Tests for Bug A fix: tool_event scans must not set is_response metadata."""
 

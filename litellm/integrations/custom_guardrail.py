@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -93,6 +93,24 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+_during_call_scan: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_guardrail_during_call_scan", default=False
+)
+
+
+@contextlib.contextmanager
+def during_call_scan() -> Generator[None]:
+    """Scope a during_call hook's scans. It runs beside the call it scans, so a rewritten request never reaches it."""
+    token: Final = _during_call_scan.set(True)
+    try:
+        yield
+    finally:
+        _during_call_scan.reset(token)
+
+
+def in_during_call_scan() -> bool:
+    return _during_call_scan.get()
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
