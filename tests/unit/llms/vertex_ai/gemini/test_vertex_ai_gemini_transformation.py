@@ -973,6 +973,7 @@ def test_dummy_signature_not_added_for_gemini_2_5():
             base64.b64encode(b"skip_thought_signature_validator").decode(),
         ),
         ("4944565362759827456", "vertex_ai/gemini-2.5-flash", None),
+        ("4944565362759827456", "vertex_ai/meta/llama-3.3-70b-instruct-maas", None),
         ("4944565362759827456", None, None),
         ("gemini-2.5-flash", "vertex_ai/gemini-3.8-flash", None),
     ],

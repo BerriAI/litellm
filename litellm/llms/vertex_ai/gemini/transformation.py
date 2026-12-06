@@ -1086,7 +1086,7 @@ def _assistant_text_and_image_parts(
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
-    return base_model
+    return base_model if base_model.split("/")[-1].lower().startswith("gemini-") else model
 
 
 def gemini_convert_messages_with_history(
