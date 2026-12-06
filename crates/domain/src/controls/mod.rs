@@ -70,6 +70,9 @@ pub struct RequestControls {
     pub logging: LoggingControls,
     pub search_tool: Option<String>,
     pub disable_integrations: DisabledIntegrations,
+    /// `true` asks for the names of the guardrails that ran and their verdicts in the response
+    /// (A.3.13.5); never what a guardrail found.
+    pub include_guardrail_response: Option<bool>,
     #[serde(skip)]
     pub headers: HeaderControls,
     #[serde(skip)]
@@ -911,6 +914,7 @@ fn is_set(field: ControlField, c: &RequestControls) -> bool {
         ControlField::LoggingRedactOptOut => c.logging.redact == Some(false),
         ControlField::SearchTool => c.search_tool.is_some(),
         ControlField::DisableIntegrations => !c.disable_integrations.is_empty(),
+        ControlField::IncludeGuardrailResponse => c.include_guardrail_response.is_some(),
         ControlField::MinQualityTier => c.headers.min_quality_tier.is_some(),
         ControlField::AdaptiveRouterModel => c.headers.adaptive_router_model.is_some(),
         ControlField::AgentId => c.headers.agent_id.is_some(),

@@ -194,6 +194,11 @@ fn rule_table_is_static_per_field() {
         (F::SearchTool, "search_tool", Open),
         (F::DisableIntegrations, "disable_integrations", Open),
         (
+            F::IncludeGuardrailResponse,
+            "include_guardrail_response",
+            Open,
+        ),
+        (
             F::MinQualityTier,
             "x-litellm-min-quality-tier",
             ControlRule::GroupOpt(G::SmartRoutingHints),
@@ -352,6 +357,11 @@ const LEGACY: &[(&str, &str)] = &[
     ("user_continue_message", REJECTED),
     ("assistant_continue_message", REJECTED),
     ("disable_add_transform_inline_image_block", REJECTED),
+    // 13.5
+    (
+        "include_guardrail_response",
+        "litellm.include_guardrail_response",
+    ),
     // 13.6
     ("mock_response", L_MOCK),
     ("mock_tool_calls", L_MOCK),
@@ -580,7 +590,8 @@ fn parse_accepts_every_field() {
         "credentials": { "api_key": "k", "api_base": "https://api.example.com" },
         "logging": { "redact": true },
         "search_tool": "web",
-        "disable_integrations": ["no-log"]
+        "disable_integrations": ["no-log"],
+        "include_guardrail_response": true
     });
     let parsed = parse_controls(&header_only, Some(&every)).unwrap();
     let obj = |v: Value| match v {
@@ -647,6 +658,7 @@ fn parse_accepts_every_field() {
             no_log: true,
             ..DisabledIntegrations::default()
         },
+        include_guardrail_response: Some(true),
         headers: HeaderControls {
             min_quality_tier: Some(name("2")),
             adaptive_router_model: Some(name("m")),
@@ -1951,6 +1963,41 @@ fn root_body_fields_name_their_successor_and_wire_parameters_pass() {
     assert_eq!(
         root(json!({"model": "m", "messages": [], "user": "u", "metadata": {}, "stream": true})),
         Ok(())
+    );
+}
+
+#[test]
+fn include_guardrail_response_is_an_open_boolean_control_and_its_root_form_names_it() {
+    use litellm_domain::controls::check_root_fields;
+    let asked = body(json!({"include_guardrail_response": true})).unwrap();
+    assert_eq!(asked.include_guardrail_response, Some(true));
+    assert_eq!(
+        rule_of(ControlField::IncludeGuardrailResponse),
+        ControlRule::Open
+    );
+    assert_eq!(
+        check_controls(&asked, &permissive()).unwrap(),
+        vec![UsedControl {
+            field: ControlField::IncludeGuardrailResponse,
+            rule: ControlRule::Open,
+        }]
+    );
+    assert_eq!(
+        body(json!({"include_guardrail_response": "yes"})).unwrap_err(),
+        ControlError::Invalid {
+            name: name("include_guardrail_response")
+        }
+    );
+    assert_eq!(
+        check_root_fields(
+            json!({"include_guardrail_response": true})
+                .as_object()
+                .unwrap()
+        ),
+        Err(ControlError::Unknown {
+            name: name("include_guardrail_response"),
+            replacement: Some("litellm.include_guardrail_response"),
+        })
     );
 }
 

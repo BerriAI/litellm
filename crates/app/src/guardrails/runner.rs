@@ -81,10 +81,31 @@ pub struct RunCtx<'a> {
     pub streaming: bool,
 }
 
+/// What one check decided, the only fact `include_guardrail_response` gives the caller
+/// (A.3.13.5): never what the check found, where, or what the vendor answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckVerdict {
+    Pass,
+    Rewrite,
+    Block,
+}
+
+impl CheckVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckVerdict::Pass => "pass",
+            CheckVerdict::Rewrite => "rewrite",
+            CheckVerdict::Block => "block",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuardrailResult {
     pub guardrail: GuardrailId,
     pub status: GuardrailStatus,
+    /// `None` when the check did not run.
+    pub verdict: Option<CheckVerdict>,
     pub took: Duration,
     pub detection: Option<Detection>,
     /// The units the driver reported the vendor billed for the check.
@@ -658,9 +679,18 @@ impl GuardrailRunner {
         if let Some(driver) = driver {
             self.metrics.guardrail(driver, mode, status, took);
         }
+        // A check that stops the run refused the request (a block, or a fail-closed failure); an
+        // intervention that lets the run go on changed the request (edits, or a route).
+        let verdict = match (&flow, status) {
+            (_, GuardrailStatus::NotRun) => None,
+            (Flow::Stop(_), _) => Some(CheckVerdict::Block),
+            (Flow::Continue, GuardrailStatus::Intervened) => Some(CheckVerdict::Rewrite),
+            (Flow::Continue, _) => Some(CheckVerdict::Pass),
+        };
         acc.results.push(GuardrailResult {
             guardrail,
             status,
+            verdict,
             took,
             detection,
             units,

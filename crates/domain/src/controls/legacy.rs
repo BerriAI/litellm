@@ -124,6 +124,11 @@ pub const FIELDS: &[(&str, &str)] = &[
     ("user_continue_message", R),
     ("assistant_continue_message", R),
     ("disable_add_transform_inline_image_block", R),
+    // A.3.13.5
+    (
+        "include_guardrail_response",
+        "litellm.include_guardrail_response",
+    ),
     // A.3.13.6
     ("mock_response", MOCK),
     ("mock_tool_calls", MOCK),
