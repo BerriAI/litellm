@@ -1156,3 +1156,19 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 100 补行）
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 78 与 ruling 101，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 OD-15 条（ruling 23）：passthrough JSONPath `cost` 字段结算是管理员配置的唯一例外，必须受 `max_cost_per_request` 封顶（[用户裁定 2026-12-06：ruling 78]） | Task 25（用量解析器）；`passthrough::config::validate` 的 `ConfigError::ReportedCostUncapped`，`metered` 按 `max_cost_per_request` 封顶 | 已实现（lane config-deps），待编译验证 |
+| §8.18.9 配置定义的 passthrough：解析器读 `cost` 字段而未声明 `max_cost_per_request` 时写入 422（字段 `max_cost_per_request`），存量行在路由表重载时丢弃（失败关闭）（ruling 78） | Task 24（配置端点、create/patch/reload 同一校验）；测试 `domain::passthrough::usage::jsonpath_reads_cost_only_when_the_cost_field_is_configured`、`http_identity::admin_passthrough::cost_usage_parser_without_max_cost_is_refused` | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：ruling 76 的管理 API 拒绝保持 422 `validation_failed`（字段 `params.failed_job_billing`）（[协调方按推荐裁定 2026-12-06：ruling 101] ①） | Task 19（`failed_job_billing`）；测试 `app::admin::models_admin::video_deployment_without_failed_job_billing_is_validation_error`、`http_identity::admin_models::video_deployment_without_failed_job_billing_is_refused_on_create_and_patch` | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：通配组 deployment 的适配器提供视频作业端口即视为视频类，必须声明 `failed_job_billing`（失败关闭）（ruling 101 ②） | Task 19；`ProviderDirectory::serves_video`、`litellm_domain::router::policy::check_failed_job_billing`；测试 `domain::router::p4_params::video_deployment_without_failed_job_billing_is_refused_and_any_other_passes` | 已实现（lane config-deps），待编译验证 |
+| ruling 101 末句：kryptering 0.7.0 钉住预发布 `rsa 0.10.0-rc.19` 的未结欠账 | 不在本计划内：属 P6（SAML 引擎，adr_034），由 ruling 109 在 P6 计划立任务 | 不在计划内 |
+
+### 双向审查结论（ruling 78 与 ruling 101 补行）
+
+**核对范围**：设计 §6.4 OD-15 条中 ruling 78 段、§8.18.9 配置定义的 passthrough 条中 ruling 78 段、§8.18.3 D 表 video 行中 ruling 101 段；本计划 Task 19、24、25 与 progress.md 的 config-deps 两节。
+
+**正向**：ruling 78 的两条要求（封顶例外、写入拒绝与重载丢弃）与 ruling 101 的两条要求（422 契约、通配组失败关闭）各有一行并指向实现与测试；ruling 101 的预发布依赖欠账写明归属 P6。**反向**：本节只登记 config-deps lane 已写入的实现，无新增任务，无超范围项。**不匹配清单**：ruling 106（passthrough 任一用量解析器都须声明 `max_cost_per_request > 0`）扩展了 ruling 78，其设计回写与本表补行由负责 §8.18.9 的 lane 完成，本 lane 不改 §8.18.9。
