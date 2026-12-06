@@ -1394,6 +1394,21 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
+def _bedrock_invoke_price_map_entries(model: str) -> tuple[Mapping[str, object], ...]:
+    keyed: Final = (*_bedrock_price_map_entries(model), _model_cost_entry(get_bedrock_base_model(model)))
+    return tuple(entry for entry in keyed if entry is not None)
+
+
+def bedrock_invoke_takes_messages(model: str) -> bool:
+    entries: Final = _bedrock_invoke_price_map_entries(model)
+    return not any(entry.get("supports_bedrock_invoke_messages") is False for entry in entries)
+
+
+def bedrock_invoke_takes_prompt(model: str) -> bool:
+    entries: Final = _bedrock_invoke_price_map_entries(model)
+    return any(entry.get("supports_bedrock_invoke_prompt") is True for entry in entries)
+
+
 def bedrock_model_is_openai_gpt(model: str) -> bool:
     """A GPT-5.x or GPT-6.x id, never GPT-OSS: the families whose sampling params AWS ties to reasoning being off."""
     return _openai_gpt_version(model) is not None

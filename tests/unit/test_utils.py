@@ -1297,6 +1297,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "supports_bedrock_invoke_messages": {"type": "boolean"},
+            "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
             "supports_continuation": {"type": "boolean"},
             "supports_multimodal": {"type": "boolean"},

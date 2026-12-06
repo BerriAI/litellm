@@ -56,8 +56,8 @@ def test_mistral_invoke_outputs_become_message_content(respx_mock: respx.Router)
         messages=[{"role": "user", "content": "Write a short poem about the sky"}],
         max_tokens=10,
         temperature=0.1,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -96,8 +96,8 @@ def test_mixtral_invoke_system_prompt_variants_render_into_the_prompt(
         user_continue_message={"role": "user", "content": "Be a good bot!"},
         max_tokens=100,
         temperature=0.3,
-        aws_access_key_id="AKIAMIXTRALKEY",
-        aws_secret_access_key="mixtral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -138,8 +138,8 @@ def test_chat_era_mistral_invoke_models_get_a_messages_body(respx_mock: respx.Ro
         max_tokens=10,
         temperature=0.2,
         stop=["\n"],
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -177,8 +177,8 @@ def test_text_completion_mistral_invoke_models_keep_the_instruct_prompt(
         model=f"bedrock/invoke/{model_id}",
         messages=[{"role": "user", "content": "Say hi"}],
         max_tokens=10,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -221,8 +221,8 @@ def test_chat_era_mistral_invoke_trailing_assistant_turn_gets_a_body_bedrock_ser
         model="bedrock/invoke/mistral.mistral-large-2407-v1:0",
         messages=[{"role": "user", "content": "What color is a flamingo?"}, assistant_turn],
         max_tokens=10,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -253,8 +253,8 @@ def test_chat_era_mistral_invoke_sends_a_tool_call_history_as_messages(respx_moc
             {"role": "tool", "tool_call_id": "a1b2c3d4e", "content": "18C and sunny"},
         ],
         max_tokens=10,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -324,8 +324,8 @@ def test_mistral_invoke_keeps_the_prompt_for_role_orders_the_messages_body_rejec
         model=f"bedrock/invoke/{model_id}",
         messages=messages,
         max_tokens=10,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
@@ -354,13 +354,55 @@ def test_messages_only_mistral_invoke_models_get_the_messages_body_whatever_the_
         model="bedrock/invoke/mistral.mistral-large-3-675b-instruct",
         messages=messages,
         max_tokens=10,
-        aws_access_key_id="AKIAMISTRALKEY",
-        aws_secret_access_key="mistral-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
 
     assert set(json.loads(route.calls[0].request.content)) == {"messages", "max_tokens"}
+
+
+@pytest.mark.parametrize(
+    ("flags", "messages", "body_key"),
+    [
+        ({"supports_bedrock_invoke_messages": False}, [_ASK], "prompt"),
+        ({"supports_bedrock_invoke_prompt": True}, [_ASK, {"role": "assistant", "content": "It is"}], "prompt"),
+        ({"supports_bedrock_invoke_prompt": True}, [_ASK], "messages"),
+        ({}, [_ASK, {"role": "assistant", "content": "It is"}], "messages"),
+    ],
+    ids=["prompt-only", "prompt-for-a-trailing-assistant-turn", "prompt-capable-plain-chat", "unflagged"],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_mistral_invoke_body_follows_the_cost_map_flags_of_a_model_the_code_never_names(
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: dict[str, bool],
+    messages: list[dict[str, object]],
+    body_key: str,
+) -> None:
+    model_id: Final = "mistral.mistral-from-the-cost-map-v1:0"
+    monkeypatch.setitem(litellm.model_cost, model_id, {"litellm_provider": "bedrock", "mode": "chat", **flags})
+    reply: Final = (
+        {"outputs": [{"text": "Sunny.", "stop_reason": "stop"}]}
+        if body_key == "prompt"
+        else {"choices": [{"message": {"role": "assistant", "content": "Sunny."}, "finish_reason": "stop"}]}
+    )
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model_id.replace(':', '%3A')}/invoke"
+    ).mock(return_value=httpx.Response(200, json=reply))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=messages,
+        max_tokens=10,
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert set(json.loads(route.calls[0].request.content)) == {body_key, "max_tokens"}
 
 
 _PIXTRAL_INVOKE_URL: Final = (
@@ -381,8 +423,8 @@ def _image_request(model: str, image_url: str) -> dict[str, object]:
                 ],
             }
         ],
-        "aws_access_key_id": "AKIAPIXTRALKEY",
-        "aws_secret_access_key": "pixtral-secret",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
         "aws_region_name": "us-west-2",
     }
 
