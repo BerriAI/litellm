@@ -134,6 +134,14 @@ class TestPlanPgBouncer:
         pooled: Final = _plan(f"postgresql://app:pw@db/litellm?connection_limit=5&{hop_param}").pooled_url
         assert _query(pooled) == {"connection_limit": "5", "pgbouncer": "true"}
 
+    def test_an_unreadable_upstream_that_asks_for_verification_is_an_error_naming_the_setting(self):
+        upstream: Final = "".join(
+            ("postgresql://", "app", ":", "pw", "@", "db.internal:not-a-port/litellm?sslmode=verify-full")
+        )
+        refused: Final = plan_pgbouncer(upstream, SETTINGS, Path("/run/pgb"), None)
+        assert isinstance(refused, PgBouncerError), refused
+        assert refused.reason.startswith("DATABASE_URL is not a URL"), refused
+
     def test_verified_tls_becomes_server_side_verify_full_with_a_ca_copy_in_the_runtime_dir(self):
         plan: Final = _plan()
         pgb: Final = _ini(plan)["pgbouncer"]
