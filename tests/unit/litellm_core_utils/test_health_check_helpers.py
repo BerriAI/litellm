@@ -31,6 +31,7 @@ from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import (
     LIST_BATCHES_SUPPORTED_PROVIDERS,
     AdminApiKeySecretReference,
+    CredentialItem,
     TextChoices,
     TextCompletionResponse,
     Usage,
@@ -2302,6 +2303,30 @@ async def test_ahealth_check_probes_a_tripo_deployment_with_its_key(status: int,
         assert ("error" not in result) is healthy, result
         assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
         assert server.requests[0].headers["authorization"] == "Bearer tripo-key"
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_probes_a_tripo_deployment_with_its_named_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": 0, "data": {"balance": 10}}, status=200)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name="tripo-credential",
+                    credential_values={"api_key": "stored-tripo-key", "api_base": f"{server.base_url}/v3"},
+                    credential_info={},
+                )
+            ],
+        )
+        result: Final = await ahealth_check({"model": "tripo/task", "litellm_credential_name": "tripo-credential"})
+
+        assert "error" not in result, result
+        assert [(sent.method, sent.path) for sent in server.requests] == [("GET", "/v3/account/balance")]
+        assert server.requests[0].headers["authorization"] == "Bearer stored-tripo-key"
 
 
 @pytest.mark.asyncio

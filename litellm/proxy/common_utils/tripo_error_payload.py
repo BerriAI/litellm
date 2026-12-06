@@ -23,7 +23,7 @@ from litellm.proxy.auth.auth_utils import (
     is_invalid_virtual_key_error,
     request_dispatched_to_pass_through_endpoint,
 )
-from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError, rate_limit_detail_message
 
 _AUTH_REQUIRED_MESSAGES: Final = (
     "Authentication Error, No api key passed in.",
@@ -156,7 +156,7 @@ def tripo_rate_limit_json_response(
     fault: Final = _TripoClientFault(
         http_status=exc.status_code,
         code=_RATE_LIMIT_CODE,
-        message=exc.detail,
+        message=rate_limit_detail_message(exc.detail),
         suggestion=_RATE_LIMIT_SUGGESTION,
     )
     return _answered(request, fault, headers, exc)

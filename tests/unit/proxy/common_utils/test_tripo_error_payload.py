@@ -240,6 +240,22 @@ async def test_proxy_rate_limit_on_tripo_route_drops_credential_and_framing_head
 
 
 @pytest.mark.asyncio
+async def test_proxy_rate_limit_with_a_structured_detail_on_tripo_route_still_answers_429() -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    response: Final = await otlp_http_exception_handler(
+        _request("/tripo/v3/generation/text-to-model"),
+        ProxyRateLimitError(detail={"error": "Key over available RPM=0. Model RPM=10, Active keys=2"}),
+    )
+    body: Final = json.loads(response.body)
+
+    assert response.status_code == 429
+    assert body["code"] == 1007
+    assert body["message"] == "Key over available RPM=0. Model RPM=10, Active keys=2"
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_on_other_routes_and_other_http_errors_on_tripo_keep_their_body() -> None:
     from fastapi import HTTPException
 
