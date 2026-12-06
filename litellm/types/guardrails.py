@@ -164,6 +164,7 @@ class SupportedGuardrailIntegrations(Enum):
     WINGBACK = "wingback"
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
+    TRENDAI = "trendai"
 
 
 class Role(Enum):
@@ -1256,7 +1257,7 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         default="fail_closed",
         description=(
             "Behavior when a guardrail endpoint is unreachable due to network errors. "
-            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. "
+            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. "
             "Also implemented by guardrail='decision_model'."
         ),

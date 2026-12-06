@@ -48,6 +48,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   airia: "airia.svg",
   collieai: "collieai.svg",
   reco: "reco.png",
+  trendai: "trendai.svg",
 };
 
 describe("guardrail_garden_data logos", () => {

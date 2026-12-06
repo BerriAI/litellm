@@ -11927,6 +11927,9 @@
         },
         "reco": {
           "description": "Reco AI 智能体安全服务。在调用模型前，按您的 Reco 策略检查每条提示词，拦截提示词注入并防止敏感数据泄露。"
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard。扫描每一条提示词和响应中的提示词攻击、有害内容和敏感数据，并按照您的 Vision One 策略进行脱敏或拦截。"
         }
       },
       "subcategories": {

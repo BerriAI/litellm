@@ -11959,6 +11959,9 @@
         },
         "reco": {
           "description": "Reco AI agent security. Checks every prompt against your Reco policies before the model call, blocking prompt injection and sensitive data leaks."
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard. Scans every prompt and response for prompt attacks, harmful content, and sensitive data, then masks or blocks them according to your Vision One policy."
         }
       },
       "subcategories": {
