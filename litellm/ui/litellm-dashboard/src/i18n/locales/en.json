@@ -15653,7 +15653,7 @@
         "keyHash": "Key Hash",
         "keyHashPlaceholder": "Enter key hash…",
         "sessionId": "Session ID",
-        "sessionIdPlaceholder": "Enter session ID…",
+        "sessionIdPlaceholder": "Enter the full session ID…",
         "publicModelOrSearchTool": "Public model / search tool",
         "publicModelOrSearchToolPlaceholder": "Enter public model or search tool…"
       },

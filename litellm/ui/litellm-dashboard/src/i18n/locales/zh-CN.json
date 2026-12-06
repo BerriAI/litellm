@@ -15621,7 +15621,7 @@
         "keyHash": "密钥哈希",
         "keyHashPlaceholder": "输入密钥哈希…",
         "sessionId": "会话 ID",
-        "sessionIdPlaceholder": "输入会话 ID…",
+        "sessionIdPlaceholder": "输入完整的会话 ID…",
         "publicModelOrSearchTool": "公开模型 / 搜索工具",
         "publicModelOrSearchToolPlaceholder": "输入公开模型或搜索工具…"
       },

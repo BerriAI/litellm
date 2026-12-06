@@ -340,6 +340,29 @@ describe("batch rows", () => {
   });
 });
 
+describe("Session ID column", () => {
+  it("copies the full session id without opening the session or the row", () => {
+    const onSessionClick = vi.fn();
+    const onRowClick = vi.fn();
+    const sessionId = "agent-run-2026-12-03-0123456789abcdef";
+    render(
+      <DataTable
+        data={[logEntry({ session_id: sessionId })]}
+        columns={getRequestLogsTableColumns({ ...noopDeps, onSessionClick })}
+        getRowId={(row) => row.request_id}
+        size="compact"
+        onRowClick={onRowClick}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy ID" }));
+
+    expect(copyToClipboardMock).toHaveBeenCalledWith(sessionId);
+    expect(onSessionClick).not.toHaveBeenCalled();
+    expect(onRowClick).not.toHaveBeenCalled();
+  });
+});
+
 describe("Request ID column", () => {
   it("shows only the request id in the cell and the x-litellm-call-id in its tooltip when they differ", async () => {
     const user = userEvent.setup();
