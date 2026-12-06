@@ -419,6 +419,76 @@ def test_scheduled_off_peak_reasoning_replaces_only_a_valid_window_rate(
     assert billed == (1.0, expected)
 
 
+@pytest.mark.parametrize(
+    "scheduled_rates",
+    [
+        pytest.param({"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]}, id="input-only-tier"),
+        pytest.param(
+            {
+                "tiered_pricing": [
+                    {"range": [0, 100], "input_cost_per_token": 1.0, "output_cost_per_reasoning_token": 3.0}
+                ]
+            },
+            id="reasoning-tier",
+        ),
+        pytest.param(
+            {"off_peak_pricing": {"hours_utc": "00:00-01:00", "output_cost_per_reasoning_token": 3.0}}, id="off-peak"
+        ),
+    ],
+)
+@pytest.mark.parametrize("reasoning_rate", [4.0, 0.0])
+def test_scheduled_rates_preserve_registered_reasoning(
+    scheduled_rates: Mapping[str, object], reasoning_rate: float
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", **scheduled_rates}),
+        }
+    )
+    litellm.register_model({_MODEL: {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": reasoning_rate}})
+    usage: Final = Usage(
+        prompt_tokens=1,
+        completion_tokens=2,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
+    )
+
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(_MODEL, usage, "openai", current_time=_SWITCH)
+
+    assert billed == (1.0, 8.0 + reasoning_rate)
+
+
+@pytest.mark.parametrize(("flat_rate", "rejected_rate"), [(0.0, False), (1.0, True)])
+def test_a_later_boolean_window_rate_falls_back_to_priority(flat_rate: float, rejected_rate: bool) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "00:00-02:00", "input_cost_per_token": 3.0},
+                    },
+                    {
+                        "effective_at": "2026-12-01T01:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "00:00-02:00", "input_cost_per_token": rejected_rate},
+                    },
+                ),
+                "input_cost_per_token_priority": 9.0,
+            },
+        }
+    )
+    litellm.register_model({_MODEL: {"input_cost_per_token": flat_rate}})
+
+    with time_machine.travel(_SWITCH, tick=False):
+        initial: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    with time_machine.travel(_SWITCH + timedelta(hours=1), tick=False):
+        replaced: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+
+    assert (initial, replaced) == ((flat_rate, _PROMO), (9.0, _PROMO))
+
+
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:
     publish(
         {
