@@ -50,10 +50,12 @@ class _Deployment:
     api_version: str | None = None
     aws_region_name: str | None = None
     api_base_path: str = ""
+    mode: str | None = None
 
     def register(self, scenario: Scenario, api_base: str) -> str:
         return scenario.model(
             model=self.model,
+            model_info={"mode": self.mode} if self.mode else None,
             api_base=f"{api_base}{self.api_base_path}",
             api_key=self.api_key,
             api_version=self.api_version,
@@ -67,6 +69,12 @@ _DEPLOYMENTS: Final = (
     pytest.param(
         _Deployment("azure_ai/gpt-6.2-sol", "synthetic-foundry-key", api_base_path="/api/projects/qa/openai/v1"),
         id="azure_ai",
+    ),
+    pytest.param(
+        _Deployment(
+            "bedrock/global.openai.gpt-6.2-sol", "synthetic-runtime-key", aws_region_name="us-east-1", mode="responses"
+        ),
+        id="bedrock_runtime",
     ),
     pytest.param(
         _Deployment("bedrock_mantle/openai.gpt-6.2-sol", "synthetic-mantle-key", aws_region_name="us-east-1"),

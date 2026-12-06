@@ -74,7 +74,7 @@ BACKENDS: Final = (
         "bedrock_runtime",
         "bedrock_runtime",
         Provider.BEDROCK,
-        LiteLLMParamsBody(model="bedrock/global.openai.gpt-6.2-sol", aws_region_name="us-east-1"),
+        LiteLLMParamsBody(model="bedrock/global.openai.gpt-6.2-sol", aws_region_name="us-east-1", drop_params=True),
         mode="responses",
     ),
     Backend(
