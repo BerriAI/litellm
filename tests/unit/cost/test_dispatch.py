@@ -47,6 +47,7 @@ from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
 from litellm.cost.chat.providers.together_ai import get_model_params_and_category
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
 from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
+from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIRealtimeStreamList, ResponseAPIUsage, ResponsesAPIResponse
@@ -14881,3 +14882,158 @@ def test_legacy_cost_calculator_import_path_prices_like_the_top_level_functions(
         )
         == total
     )
+
+
+def _agent_or_tool_logging(call_type: str, **model_call_details: object) -> Logging:
+    logging_obj: Final = Logging(
+        model="",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="cost-route-test",
+        function_id="cost-route-test",
+    )
+    logging_obj.model_call_details.update(model_call_details)
+    return logging_obj
+
+
+def _a2a_refusal_shaped_response() -> LiteLLMSendMessageResponse:
+    return LiteLLMSendMessageResponse(
+        id="1",
+        result={"kind": "message"},
+        usage={"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100, "cost": 9.0},
+        stop_reason="refusal",
+    )
+
+
+_A2A_USAGE: Final = Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)
+
+
+@pytest.mark.parametrize("call_type", ["send_message", "asend_message", None])
+@pytest.mark.parametrize(
+    ("model_call_details", "expected"),
+    [
+        ({"response_cost": 0.42, "litellm_params": {"cost_per_query": 0.07}}, 0.42),
+        ({"litellm_params": {"cost_per_query": 0.07, "input_cost_per_token": 0.001}, "usage": _A2A_USAGE}, 0.07),
+        (
+            {"litellm_params": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, "usage": _A2A_USAGE},
+            100 * 0.001 + 50 * 0.002,
+        ),
+        ({"litellm_params": {}}, 0.0),
+    ],
+)
+@pytest.mark.parametrize("provider", [None, "a2a_agent", "anthropic"])
+def test_a2a_call_is_priced_from_the_agent_rates_without_a_model(
+    call_type: str | None, model_call_details: dict[str, object], expected: float, provider: str | None
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_a2a_refusal_shaped_response(),
+        model=None,
+        call_type=call_type,
+        custom_llm_provider=provider,
+        litellm_logging_obj=_agent_or_tool_logging("asend_message", **model_call_details),
+    )
+
+    assert cost == pytest.approx(expected)
+
+
+_MCP_COST_INFO: Final = {"default_cost_per_query": 0.01, "tool_name_to_cost_per_query": {"search_web": 0.05}}
+
+
+@pytest.mark.parametrize(
+    ("model_call_details", "expected"),
+    [
+        ({"response_cost": 0.33, "mcp_tool_call_metadata": {"name": "search_web"}}, 0.33),
+        ({"mcp_tool_call_metadata": {"name": "search_web", "mcp_server_cost_info": _MCP_COST_INFO}}, 0.05),
+        ({"mcp_tool_call_metadata": {"name": "other_tool", "mcp_server_cost_info": _MCP_COST_INFO}}, 0.01),
+        ({"mcp_tool_call_metadata": {"name": "search_web"}}, 0.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "tool_result",
+    [
+        None,
+        {"content": [{"type": "text", "text": "hi"}], "isError": False},
+        {"usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12, "cost": 9.0}},
+    ],
+)
+@pytest.mark.parametrize("provider", [None, "anthropic"])
+def test_mcp_tool_call_is_priced_from_the_server_rates(
+    model_call_details: dict[str, object], expected: float, tool_result: object, provider: str | None
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=tool_result,
+        model="MCP: search_web",
+        call_type="call_mcp_tool",
+        custom_llm_provider=provider,
+        litellm_logging_obj=_agent_or_tool_logging("call_mcp_tool", **model_call_details),
+    )
+
+    assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "response"),
+    [
+        ("send_message", None),
+        ("asend_message", "agent reply"),
+        ("call_mcp_tool", None),
+        ("call_mcp_tool", {"content": [], "isError": False}),
+    ],
+)
+def test_a2a_and_mcp_calls_with_no_model_to_resolve_still_raise(call_type: str, response: object) -> None:
+    logging_obj: Final = _agent_or_tool_logging(call_type, response_cost=0.42)
+
+    with pytest.raises(ValueError, match="Model is None"):
+        completion_cost(completion_response=response, model=None, call_type=call_type, litellm_logging_obj=logging_obj)
+
+
+@pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
+def test_anthropic_refusal_with_no_output_stays_unbilled_on_a2a_and_mcp_calls(call_type: str) -> None:
+    refusal: Final = {
+        "stop_reason": "refusal",
+        "usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9},
+    }
+
+    cost: Final = completion_cost(
+        completion_response=refusal,
+        model="claude-sonnet-4-5",
+        call_type=call_type,
+        custom_llm_provider="anthropic",
+        litellm_logging_obj=_agent_or_tool_logging(call_type, response_cost=0.42),
+    )
+
+    assert cost == 0.0
+
+
+@pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
+def test_cache_hit_and_header_stated_cost_come_before_the_a2a_and_mcp_routes(call_type: str) -> None:
+    response: Final = _a2a_refusal_shaped_response()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": "0.9"}}
+    logging_obj: Final = _agent_or_tool_logging(call_type, response_cost=0.42)
+
+    assert completion_cost(completion_response=response, call_type=call_type, litellm_logging_obj=logging_obj) == 0.9
+    assert (
+        completion_cost(
+            completion_response=response, call_type=call_type, litellm_logging_obj=logging_obj, cache_hit=True
+        )
+        == 0.0
+    )
+
+
+def test_call_type_without_a_route_is_still_priced_by_tokens() -> None:
+    response: Final = ModelResponse(
+        model="gpt-4o", usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+    )
+    logging_obj: Final = _agent_or_tool_logging("completion", response_cost=0.42)
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="gpt-4o",
+        call_type=cast("Literal['completion']", "a_call_type_added_later"),
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert cost == completion_cost(completion_response=response, model="gpt-4o", call_type="completion")
+    assert cost > 0
