@@ -21,7 +21,7 @@ from integration._support.mcp import (
     tool_calls,
     tool_names,
 )
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
 from pydantic import BaseModel, JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
@@ -378,6 +378,64 @@ def test_config_declared_server_behaves_like_database_server_but_is_read_only(ga
             assert declared_id in _servers(candidate)
             assert call_tool(candidate, key, declared_id, declared_names["add"], ADD).status_code == 200
             assert len(tool_calls(declared_peer.drain())) == 1 and tool_calls(database_peer.drain()) == ()
+
+
+def test_yaml_mcp_kill_switch_applies_to_another_proxy_and_survives_startup(gateway: Gateway, tmp_path: Path) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = f"yaml_switch_{uuid.uuid4().hex[:8]}"
+        config: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+        config["mcp_servers"] = {
+            server_id: {
+                **peer.registration(),
+                "server_id": server_id,
+                "allowed_tools": ["add"],
+                "mcp_info": {"description": "YAML configuration stays intact"},
+            }
+        }
+        path: Final = tmp_path / "mcp.yaml"
+        original: Final = yaml.safe_dump(config)
+        path.write_text(original)
+        route: Final = f"/v1/mcp/server/{server_id}/disabled"
+
+        with owned_proxy(
+            gateway, tmp_path, {}, config=path, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
+        ) as first, first.scenario() as scenario:
+            initial_info: Final = _servers(first)[server_id]["mcp_info"]
+            assert isinstance(initial_info, dict)
+            assert initial_info["description"] == "YAML configuration stays intact"
+            key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+            names: Final = tool_names(first, key, server_id)
+            assert set(names) == {"add"}
+            with owned_proxy(
+                gateway, tmp_path, {}, config=path, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
+            ) as second:
+                assert first.request("PUT", route, {"disabled": True}, key=key).status_code == 403
+                peer.drain()
+                disabled: Final = first.request("PUT", route, {"disabled": True})
+                assert disabled.status_code == 200, disabled.text
+                assert disabled.json()["mcp_info"]["disabled"] is True
+                blocked: Final = call_tool(second, key, server_id, names["add"], ADD)
+                assert blocked.status_code == 400 and "mcp_server_disabled" in blocked.text, blocked.text
+                assert peer.drain() == ()
+
+        with owned_proxy(
+            gateway, tmp_path, {}, config=path, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
+        ) as restarted, restarted.scenario() as scenario:
+            restarted_key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+            server: Final = _servers(restarted)[server_id]
+            assert server["is_config"] is True
+            assert server["mcp_info"] == {**initial_info, "disabled": True}
+            assert server["allowed_tools"] == ["add"]
+            blocked_after_restart: Final = call_tool(restarted, restarted_key, server_id, names["add"], ADD)
+            assert blocked_after_restart.status_code == 400, blocked_after_restart.text
+            assert peer.drain() == ()
+            enabled: Final = restarted.request("PUT", route, {"disabled": False})
+            assert enabled.status_code == 200 and enabled.json()["mcp_info"]["disabled"] is False, enabled.text
+            assert tool_names(restarted, restarted_key, server_id) == names
+            allowed: Final = call_tool(restarted, restarted_key, server_id, names["add"], ADD)
+            assert allowed.status_code == 200, allowed.text
+            assert len(tool_calls(peer.drain())) == 1
+            assert path.read_text() == original
 
 
 def test_team_granted_database_server_detail_is_available_to_team_key(gateway: Gateway) -> None:

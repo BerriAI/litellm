@@ -4599,6 +4599,13 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   }
 };
 
+export const setMCPServerDisabled = async (accessToken: string, serverId: string, disabled: boolean): Promise<void> => {
+  await apiClient.put(`/v1/mcp/server/${encodeURIComponent(serverId)}/disabled`, {
+    accessToken,
+    body: { disabled },
+  });
+};
+
 export const updateMCPServer = async (accessToken: string, formValues: Record<string, any>) => {
   try {
     return await apiClient.put(`/v1/mcp/server`, { accessToken, body: formValues });

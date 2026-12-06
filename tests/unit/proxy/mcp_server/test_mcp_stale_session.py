@@ -620,7 +620,7 @@ async def test_per_user_oauth_missing_stored_token_returns_preemptive_401():
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = "test-user-id"
-    oauth_server = MagicMock()
+    oauth_server = MagicMock(disabled=False)
     oauth_server.auth_type = MCPAuth.oauth2
     oauth_server.needs_user_oauth_token = True
     oauth_server.delegate_auth_to_upstream = False
@@ -708,7 +708,7 @@ async def test_admitted_subject_missing_stored_token_challenged_with_resource_me
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = "sso-user-42"
     user_auth.mcp_admitted_user_subject = True
-    oauth_server = MagicMock()
+    oauth_server = MagicMock(disabled=False)
     oauth_server.auth_type = MCPAuth.oauth2
     oauth_server.needs_user_oauth_token = True
     oauth_server.delegate_auth_to_upstream = False
@@ -899,7 +899,7 @@ async def test_handle_streamable_http_mcp_delegated_server_surfaces_upstream_cha
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = None
-    delegated_server = MagicMock()
+    delegated_server = MagicMock(disabled=False)
     delegated_server.auth_type = MCPAuth.oauth2
     delegated_server.delegate_auth_to_upstream = True
     delegated_server.needs_user_oauth_token = True
@@ -1003,7 +1003,7 @@ async def test_per_user_oauth_with_stored_token_skips_preemptive_401():
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = "test-user-id"
-    oauth_server = MagicMock()
+    oauth_server = MagicMock(disabled=False)
     oauth_server.auth_type = MCPAuth.oauth2
     oauth_server.needs_user_oauth_token = True
     oauth_server.delegate_auth_to_upstream = False
@@ -1099,7 +1099,7 @@ async def test_handle_streamable_http_mcp_delegated_server_without_token_returns
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = None
-    delegated_server = MagicMock()
+    delegated_server = MagicMock(disabled=False)
     delegated_server.auth_type = MCPAuth.oauth2
     delegated_server.delegate_auth_to_upstream = True
     delegated_server.needs_user_oauth_token = True
@@ -1199,7 +1199,7 @@ async def test_handle_streamable_http_mcp_token_exchange_without_subject_returns
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = None
-    obo_server = MagicMock()
+    obo_server = MagicMock(disabled=False)
     obo_server.auth_type = MCPAuth.oauth2_token_exchange
     obo_server.alias = None
     obo_server.server_name = "obo_server"

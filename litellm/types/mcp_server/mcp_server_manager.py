@@ -163,6 +163,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    config_disabled_override: bool | None = Field(default=None, exclude=True)
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -366,6 +367,18 @@ class MCPServer(LiteLLMBaseModel):
         breaking regression introduced with the M2M feature.
         """
         return self.oauth2_flow == "client_credentials"
+
+    @property
+    def disabled(self) -> bool:
+        if self.config_disabled_override is not None:
+            return self.config_disabled_override
+        return (self.mcp_info or {}).get("disabled") is True
+
+    @property
+    def effective_mcp_info(self) -> MCPInfo | None:
+        if self.config_disabled_override is None:
+            return self.mcp_info
+        return {**(self.mcp_info or {}), "disabled": self.config_disabled_override}
 
     @property
     def skip_tool_output_validation(self) -> bool:

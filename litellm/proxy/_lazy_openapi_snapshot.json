@@ -46455,6 +46455,19 @@
           "title": "MCPOAuthUserCredentialStatus",
           "type": "object"
         },
+        "MCPServerDisabledRequest": {
+          "properties": {
+            "disabled": {
+              "title": "Disabled",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "disabled"
+          ],
+          "title": "MCPServerDisabledRequest",
+          "type": "object"
+        },
         "MCPServerEventsConfig": {
           "additionalProperties": false,
           "properties": {
@@ -48833,6 +48846,64 @@
             }
           ],
           "summary": "Approve Mcp Server Submission",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/disabled": {
+        "put": {
+          "description": "Disable or re-enable an MCP server without changing its configuration.",
+          "operationId": "set_mcp_server_disabled_state_v1_mcp_server__server_id__disabled_put",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPServerDisabledRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/LiteLLM_MCPServerTable"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Set Mcp Server Disabled State",
           "tags": [
             "mcp_management"
           ]

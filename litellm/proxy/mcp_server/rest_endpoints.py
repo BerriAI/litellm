@@ -36,6 +36,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPServerDisabledError,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -736,12 +737,14 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # Build allowed_mcp_servers list (only include allowed servers)
-        allowed_mcp_servers: Final[list[MCPServer]] = []
-        for allowed_server_id in allowed_server_ids_set:
-            server = global_mcp_server_manager.get_mcp_server_by_id(allowed_server_id)
-            if server is not None:
-                allowed_mcp_servers.append(server)
+        allowed_mcp_servers: Final = [
+            server
+            for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids_set)
+            if server is not None and not server.disabled
+        ]
+        target: Final = global_mcp_server_manager.get_mcp_server_by_id(canonical_server_id)
+        if target is not None and target.disabled:
+            raise MCPServerDisabledError()
 
         return allowed_mcp_servers, canonical_server_id
 
@@ -942,6 +945,8 @@ if MCP_AVAILABLE:
                 "message": f"Server with id {server_id} not found",
             }
 
+        if server.disabled:
+            raise MCPServerDisabledError()
         server_auth_header: Final = _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header)
         user_oauth_extra_headers: Final = await _get_user_oauth_extra_headers(server, user_api_key_dict)
 
@@ -1180,7 +1185,7 @@ if MCP_AVAILABLE:
                 queried_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not server.disabled
                 )
                 listings: Final = tuple([await list_server(server) for server in queried_servers])
                 list_tools_result: Final = [tool for tools, _ in listings for tool in tools]

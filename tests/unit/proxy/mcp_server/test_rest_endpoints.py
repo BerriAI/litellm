@@ -1326,6 +1326,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1414,6 +1415,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1494,6 +1496,7 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            disabled = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
             name = "toolset-server-1"
@@ -1703,6 +1706,7 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1770,6 +1774,7 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
             alias = "server-1"
             server_name = "server-1"
             name = "passthrough"
@@ -1842,6 +1847,7 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
             alias = "server-1"
             server_name = "server-1"
             name = "flaky"
@@ -1901,6 +1907,8 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            disabled = False
+
             def __init__(self, name):
                 self.alias = name
                 self.server_name = name
@@ -2287,6 +2295,7 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            disabled = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
             name = "toolset-server-1"
@@ -2510,7 +2519,7 @@ class TestCallToolRestAPI:
             raising=False,
         )
 
-        mock_server = MagicMock()
+        mock_server = MagicMock(disabled=False)
         mock_server.server_id = "server-1"
         mock_server.name = "Example server"
 
@@ -2587,6 +2596,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "math_a"
             server_name = "math_a"
@@ -2850,6 +2860,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -2928,6 +2939,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -2992,6 +3004,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3060,6 +3073,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3154,6 +3168,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3242,6 +3257,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3312,6 +3328,7 @@ class TestCallToolRestAPI:
             return ["server-1"]
 
         class StubServer:
+            disabled = False
             server_id = "server-1"
             alias = "server-1"
             server_name = "server-1"
@@ -3415,7 +3432,7 @@ class TestCallToolRestAPI:
         from litellm.proxy import proxy_server
 
         guardrail_error = HTTPException(status_code=400, detail={"error": "Content blocked"})
-        server = MagicMock()
+        server = MagicMock(disabled=False)
         server.server_id = "server-1"
         server.alias = "server-1"
         server.server_name = "server-1"
