@@ -768,6 +768,23 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [x] **Step 2: 实现测试**（只读注册表与设计抽取结果，不改生产代码），运行确认通过。无注册表访问器时登记给 P8，不新增生产 API 只为本测试。
 - [x] **Step 3: 提交** `test(app): check the 22 background jobs of appendix a3.10 one by one`。
 
+### Task 37b: PG 连接池的 RDS IAM 令牌认证与 DB 健康看门狗（[用户裁定 2026-12-06：ruling 92]）
+
+来源：附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环"行（审计 2026-12-06 D4）；契约写在设计 §8.13 回写（ruling 92）。参考 `litellm/proxy/db/prisma_client.py` 的 `_token_refresh_loop`（提前 180 s 刷新）与 `litellm/proxy/utils.py` 的 `_db_health_watchdog_loop`（30 s、5 s 探测超时、15 s 冷却、只读重建退避上限 600 s）。
+
+**Files:**
+- Modify: `crates/infra-cloud-auth/src/rds.rs`（`RdsTokenIssuer`）
+- Create: `crates/infra-postgres/src/pool_auth.rs`（`PgCredential`、`DbTokenSource`、刷新任务）、`crates/infra-postgres/src/pool_watchdog.rs`（`PoolWatchdog`）
+- Modify: `crates/infra-postgres/src/{pools,error,lib,jobs,listener,responses,snapshot}.rs`、`crates/server/src/{config,startup,p4_wiring}.rs`、`config/litellm.example.toml`
+- Test: `tests/test_suite/suite/infra_postgres/pools.rs`、`tests/test_suite/suite/infra_cloud_auth/rds.rs`、`tests/test_suite/suite/server/p3_wiring.rs`
+
+- [x] **Step 1: 令牌源与凭证**：`RdsTokenIssuer::issue(host, port, user)` 返回令牌与到期时刻；`PgCredential::{Url, RdsIam}`，`PgPools::connect_with` 每池签发一次，签发失败 `PoolError::IamToken`，不退回密码。
+- [x] **Step 2: 刷新**：池内任务在最早到期前 `refresh_before` 全部重签后 `set_connect_options`，已打开连接保留；失败记 ERROR 并按 `retry_interval` 重试；`LISTEN` 与任务锁会话每次建连取当前令牌。
+- [x] **Step 3: 看门狗**：`PoolWatchdog::check` 探测六个池，超时或连接类错误、主库会话只读时重建（冷却与加倍退避），server 监督循环 `db_watchdog` 写 ERROR 并发运维告警。
+- [x] **Step 4: 配置与启动**：`[postgres.rds_iam]`、`[postgres.watchdog]` 校验（退出码 2），解析后的 URL 经 `pools::check_iam_url`（无密码、TLS），`error_kind = postgres_rds_iam_invalid`。
+- [x] **Step 5: 用例**（编译与运行由协调方在 slot 内执行）：过滤 `infra_postgres::pools`、`infra_cloud_auth::rds`、`server::p3_wiring::rds_iam_and_watchdog_rules`；真实 RDS 为 live 用例 `infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token`（欠账，登记归 live-debt-gate 通道）。
+- [x] **Step 6: 提交** `feat(postgres): RDS IAM token authentication of the pools and a DB health watchdog`。
+
 ### Task 38: 观测与告警基线
 
 **Files:**
@@ -873,6 +890,20 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 ### Task 42f: 回填 A.4 与 A.4.1
 **Files:** `docs/parity/ledger.toml`。依据 P11（CLI、VS Code 扩展、Terraform provider、镜像、Helm、compose、Homebrew）的验收用例。`不适用` 行的理由由设计原文携带，不重复。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a4`。
+
+### Task 42g: 无路由、无处置的 A.2 与 A.3.12 行（[用户裁定 2026-12-06：ruling 91]）
+
+来源：审计 2026-12-06 D3。
+
+**Files:**
+- Modify: `crates/api-http/src/{inference,capability_switch,request_log_mw,data_plane_openapi,resources}.rs`、`crates/protocol/src/vector_stores.rs`、`crates/ports/src/provider.rs`、`crates/infra-providers-openai/src/vector_stores.rs`、`crates/app/src/resources/{vector_stores,vector_store_api}.rs`
+- Modify: `docs/parity/ledger.toml`、`tests/test_suite/fixtures/admin/parity/{g26-keys,g28-models}.toml`、设计附录 A.2 g04、g07、g26、g28 与 A.3.12 的行
+- Test: `tests/test_suite/suite/api_http/{gemini_routes,capability_switch,resources_routes}.rs`、`tests/test_suite/suite/app/resources/vector_stores.rs`、`tests/test_suite/suite/infra_providers/{openai_resources,ragflow_vector_stores}.rs`
+
+- [x] **Step 1: 无前缀 Gemini**：`POST /models/{*spec}` 挂同一个 `gemini` 处理函数与策略（`generateContent`、`streamGenerateContent`、`countTokens`），能力开关与请求日志归 Gemini 族，数据面表登记；原"已验收"的无前缀 `generateContent` 行此前并未挂载，改绑真正请求它的用例。
+- [x] **Step 2: vector store files 更新与内容**：`POST .../files/{file_id}`（只收 `attributes`）经 `ManagedResourceService::update`（可见范围 SSOT），`GET .../files/{file_id}/content` 改写 provider id 并带下载头；端口默认发送前拒绝，`OpenAiFamilies` 按参考实现；不计费（第 68 条）。
+- [x] **Step 3: 不适用**：旧 `/vector_store/{new,info,list,update,delete}`、`/key/health`、`/credentials/{name}/jwks`、A.3.12"enterprise routes"与"UI CRUD"，状态格括号内写理由并带裁定标记，不需要 waiver；g26、g28 parity fixture 同步。
+- [x] **Step 4: 提交**（三个提交，见 progress.md 的 route-dispositions 节）。
 
 ### Task 43: 阶段收尾、回写与全量验证
 
@@ -1125,3 +1156,40 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] §2.4 零 Python 范围与许可证约束 ↔ 无 `§2.4` 引用：路线图把切换门禁中的零 Python 核对列给 P12。处理：语义上由 Task 8（release-gate 编排 §11 零 Python 门禁）承担，本表该行已记为计划内并注明来源；不需要新增任务。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表（ruling 91、92 增补，2026-12-06，route-dispositions lane）
+
+上文主表与逐节表不变。下表只列本次用户裁定改动的设计条目；§8.13 与 §8.18 在逐节表中记"不在计划内"，就裁定 91、92 改动的部分而言改由本计划 Task 37b、42g 交付，其余部分归属不变。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 回写：PG 连接池的 RDS IAM 令牌认证与 DB 健康看门狗（[用户裁定 2026-12-06：ruling 92]） | `[postgres.rds_iam]` 显式配置、AWS 身份取现有凭证链、到期前刷新且已打开连接保留、签发失败拒绝新连接不退回密码、URL 无密码且要求 TLS；`[postgres.watchdog]` 探测、重建、运维告警 | 37b |
+| §8.18.3 C 表回写：vector store files 的更新与内容（[用户裁定 2026-12-06：ruling 91]） | 只收 `attributes`、可见范围 SSOT、provider id 改写、下载头、只 OpenAI 线格式实现、不计费 | 42g |
+| 附录 A.2 g04 无前缀 `/models/{m}:countTokens`、`:streamGenerateContent`、`:generateContent`（ruling 91） | 与 `/v1beta/models/{*spec}` 同一处理函数与策略，路由经数据面表登记，拒绝用例，行带用例 id | 42g |
+| 附录 A.2 g07 `POST`/`GET .../files/{file_id}[/content]`（ruling 91） | 同 §8.18.3 C 表回写行，行带用例 id | 42g |
+| 附录 A.2 g07 旧 `/vector_store/{new,info,list,update,delete}`（ruling 91） | 不适用：由 `/admin/v1/vector-stores` 取代，括号内写理由并带裁定标记 | 42g |
+| 附录 A.2 g26 `/key/health`（ruling 91） | 不适用：由 §8.26 健康检查覆盖；fixture `g26-keys.toml` 同步 | 42g |
+| 附录 A.2 g28 `/credentials/{name}/jwks`（ruling 91） | 不适用：由 P6 身份 JWKS 覆盖；fixture `g28-models.toml` 同步 | 42g |
+| 附录 A.3.12"enterprise routes"与"UI CRUD"（ruling 91） | 不适用：没有可对等的具体路由 | 42g |
+| 附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环"（ruling 92） | 行改为已验收并带用例 id，真实 RDS 记 live 欠账 | 37b |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 回写（ruling 92）、附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环" |
+| 42g | §8.18.3 C 表回写（ruling 91）、附录 A.2 g04、g07、g26、g28 与 A.3.12 的上述行 |
+
+### 双向审查结论（ruling 91、92）
+
+**核对范围**：审计 2026-12-06 的 D3、D4 两项与其证据行；用户裁定 91、92 的每一条要求；设计 §8.13、§8.18.3 C 表、附录 A.2 g04、g07、g26、g28、A.3.10、A.3.12 的对应行；本计划 Task 37b、42g。
+
+**正向（设计 → 计划）**：裁定 91 的构建项（无前缀 Gemini 两条加此前未挂载的 `generateContent`，vector store file 更新与内容）与五类不适用行都落在 Task 42g；裁定 92 的配置、令牌刷新、失败关闭、看门狗与 live 欠账都落在 Task 37b。无遗漏。
+
+**反向（计划 → 设计）**：Task 37b、42g 的每个步骤都能追溯到上表的设计条目，无超范围项。
+
+**不匹配清单与处理**：
+- [不匹配] 附录 A.2 g04 无前缀 `generateContent` 行原为"已验收" ↔ 代码无此路由（原用例只请求 `/v1beta` 形式）：处理：Task 42g Step 1 挂载 `/models/{*spec}`，行与 ledger 改绑真正请求无前缀路径的用例。
+- [不匹配] 裁定 91 要求的标记 `[用户裁定 2026-12-06：ruling 91]` ↔ parity 门禁只把 `[设计方决定` 与 `[用户决定` 识别为免 waiver 的标记（`xtask/src/parity/rows.rs` 的 `build_row`）：处理：状态格同时带两者（`[用户裁定 2026-12-06：ruling 91][用户决定]`，与裁定 45 的写法一致），不改门禁代码。
+
+结论：双向无未处理项。
