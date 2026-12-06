@@ -3462,11 +3462,7 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
-            tier_rates: Final = (
-                flat_prices
-                if scheduled_rates is None
-                else {rate: price for rate, price in flat_prices.items() if rate == "input_cost_per_token"}
-            )
+            tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
             return [
                 {**_without_overridden_rates(tier, overridden_fields), **tier_rates}
                 for tier in _RATE_TIERS.validate_python(table)
@@ -3477,19 +3473,30 @@ def _rate_table_with_flat_prices(
             if scheduled_rates is None:
                 return dict(kept)
 
-            from litellm.litellm_core_utils.llm_cost_calc.utils import parse_off_peak_rate
+            from litellm.litellm_core_utils.llm_cost_calc.utils import (
+                SERVICE_TIER_COST_KEY_SUFFIXES,
+                parse_off_peak_rate,
+            )
 
             overrides: Final = itertools.chain.from_iterable(
                 zip(_DIRECTION_RATE_FIELDS[direction], itertools.repeat(flat_price))
                 for direction, flat_price in flat_prices.items()
             )
+            active: Final = {
+                rate: scheduled_rates.get(rate, price)
+                for rate, price in overrides
+                if parse_off_peak_rate(rates.get(rate)) is not None
+            }
+            service_rates: Final = {
+                suffix.removeprefix("_"): scheduled_rates[exact_rate]
+                for suffix in SERVICE_TIER_COST_KEY_SUFFIXES
+                if "output_cost_per_reasoning_token" in active
+                and (exact_rate := "output_cost_per_reasoning_token" + suffix) in scheduled_rates
+            }
             return {
                 **kept,
-                **{
-                    rate: scheduled_rates.get(rate, price)
-                    for rate, price in overrides
-                    if parse_off_peak_rate(rates.get(rate)) is not None
-                },
+                **active,
+                **({"_registered_reasoning_by_tier": service_rates} if service_rates else {}),
             }
     except ValidationError:
         return table
@@ -3505,8 +3512,8 @@ def without_overridden_price_variants(
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead. Scheduled tiers fall back to the model's registered output rates,
-    including service-specific reasoning, and scheduled windows only replace rates that billing would apply."""
+    each tier carries the flat price instead. Scheduled tiers preserve registered service-specific output rates.
+    Scheduled windows only replace rates billing would apply and preserve exact service-specific reasoning rates."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
     )
@@ -3515,8 +3522,17 @@ def without_overridden_price_variants(
     )
     if not overridden_fields:
         return entry
+    from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+
     scheduled_rates: Final = (
-        MappingProxyType({rate: value[rate] for rate in overridden_fields if value.get(rate) is not None})
+        MappingProxyType(
+            {
+                rate: value[rate]
+                for base_rate, suffix in itertools.product(overridden_fields, ("", *SERVICE_TIER_COST_KEY_SUFFIXES))
+                if (not suffix or base_rate != "input_cost_per_token")
+                and value.get(rate := base_rate + suffix) is not None
+            }
+        )
         if preserve_scheduled_precedence
         else None
     )

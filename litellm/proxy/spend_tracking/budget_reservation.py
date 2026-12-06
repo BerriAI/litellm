@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import math
 import time
@@ -18,6 +19,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
+from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.proxy._types import (
     Litellm_EntityType,
     LiteLLM_TeamMembership,
@@ -1471,8 +1473,14 @@ def _max_cost_for_cost_info(
                 if "output_cost_per_reasoning_token" in tier or "output_cost_per_token" in tier
                 else _to_float(model_info.get("output_cost_per_reasoning_token")) or 0.0
             )
+            service_output: Final = max(
+                tier_rate(tier, f"{rate}{suffix}")
+                for rate, suffix in itertools.product(
+                    ("output_cost_per_token", "output_cost_per_reasoning_token"), SERVICE_TIER_COST_KEY_SUFFIXES
+                )
+            )
             return (estimated_input_tokens * tier_rate(tier, "input_cost_per_token")) + (
-                output_tokens * output_multiplier * max(tier_output, tier_reasoning)
+                output_tokens * output_multiplier * max(tier_output, tier_reasoning, service_output)
             )
 
     input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))

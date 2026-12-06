@@ -367,16 +367,24 @@ def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
     return tier
 
 
-def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage) -> float | None:
+def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage, service_tier: str | None) -> float | None:
     tier: Final = _select_priced_tier(model_info=model_info, usage=usage)
     if tier is None:
         return None
+    reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
+    output_key: Final = get_service_tier_cost_key("output_cost_per_token", service_tier)
+    if reasoning_key != "output_cost_per_reasoning_token" and tier.get(reasoning_key) is not None:
+        return tier_rate(tier, reasoning_key)
+    if output_key != "output_cost_per_token" and tier.get(output_key) is not None:
+        return tier_rate(tier, output_key)
     if "output_cost_per_reasoning_token" not in tier and "output_cost_per_token" not in tier:
         return None
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
 
 
-def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, float, float, float, float] | None:
+def _get_tiered_base_costs(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None
+) -> tuple[float, float, float, float, float] | None:
     """
     Resolve the base rates from a model's ``tiered_pricing`` table, if it has one.
 
@@ -393,7 +401,7 @@ def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, 
 
     cache_creation_cost: Final = tier_rate(tier, "cache_creation_input_token_cost", "input_cost_per_token")
     completion_cost: Final = (
-        tier_rate(tier, "output_cost_per_token")
+        tier_rate(tier, get_service_tier_cost_key("output_cost_per_token", service_tier), "output_cost_per_token")
         if "output_cost_per_token" in tier
         else get_cost_per_unit(model_info, "output_cost_per_token") or 0.0
     )
@@ -556,6 +564,15 @@ def parse_off_peak_rate(value: object) -> float | None:
     return None
 
 
+def _off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str | None) -> float | None:
+    standard: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    registered: Final = off_peak.get("_registered_reasoning_by_tier")
+    if standard is None or service_tier is None or not isinstance(registered, Mapping):
+        return standard
+    exact: Final = parse_off_peak_rate(registered.get(_SERVICE_TIER_TO_COST_KEY_SUFFIX.get(service_tier.lower())))
+    return standard if exact is None else exact
+
+
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
     parsed: Final = parse_off_peak_rate(off_peak.get(key))
     return standard_rate if parsed is None else parsed
@@ -648,7 +665,7 @@ def _get_token_base_cost(
     Returns:
         Tuple[float, float, float, float] - (prompt_cost, completion_cost, cache_creation_cost, cache_read_cost)
     """
-    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage)
+    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage, service_tier=service_tier)
     if tiered_base_costs is not None:
         return _apply_off_peak_to_base_costs(model_info, current_time, tiered_base_costs)
 
@@ -1372,12 +1389,12 @@ def _resolve_billed_reasoning_rate(
     current_time: datetime | None,
 ) -> float:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
-    off_peak_reasoning_rate: Final = (
-        None if off_peak is None else parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
-    )
+    off_peak_reasoning_rate: Final = None if off_peak is None else _off_peak_reasoning_rate(off_peak, service_tier)
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate
-    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(model_info=model_info, usage=usage)
+    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(
+        model_info=model_info, usage=usage, service_tier=service_tier
+    )
     if tiered_reasoning_rate is not None:
         return tiered_reasoning_rate
     return _resolve_reasoning_token_cost(
