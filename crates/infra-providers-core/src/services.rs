@@ -2695,6 +2695,10 @@ impl SearchProvider for CompatAdapter {
         self.spec().deployment_base_url(None).ok()
     }
 
+    fn accepted_search_extra(&self) -> std::collections::BTreeSet<String> {
+        self.service_accepted_extra(SpecService::Search)
+    }
+
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move {
             if !has_usable_queries(&call.request) {

@@ -33,7 +33,7 @@ impl UnknownKeys {
 }
 
 /// The keys of a request whose type keeps unknown keys at the top level only.
-pub(crate) fn top_level(extra: &Extra) -> Vec<String> {
+pub fn top_level(extra: &Extra) -> Vec<String> {
     let mut keys = UnknownKeys::default();
     keys.add("", extra);
     keys.into_keys()
