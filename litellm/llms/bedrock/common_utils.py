@@ -1142,14 +1142,19 @@ def _bedrock_invoke_price_map_keys(model: str) -> tuple[str, ...]:
     )
 
 
-def _bedrock_invoke_body_flag_entries(model: str) -> tuple[Mapping[str, object], ...]:
+@functools.lru_cache(maxsize=1)
+def _bundled_model_cost_map() -> Mapping[str, Mapping[str, object]]:
     from litellm.utils import get_bundled_model_cost_map
 
+    return get_bundled_model_cost_map()
+
+
+def _bedrock_invoke_body_flag_entries(model: str) -> tuple[Mapping[str, object], ...]:
     keys: Final = _bedrock_invoke_price_map_keys(model)
     loaded: Final = tuple(entry for entry in map(_model_cost_entry, keys) if entry is not None)
     if any(not _BEDROCK_INVOKE_BODY_FLAGS.isdisjoint(entry) for entry in loaded):
         return loaded
-    bundled: Final = get_bundled_model_cost_map()
+    bundled: Final = _bundled_model_cost_map()
     return tuple(entry for entry in map(bundled.get, keys) if entry is not None)
 
 
