@@ -539,6 +539,87 @@ async fn a_fenced_idle_leader_writes_nothing_and_is_fenced_once_rows_exist() {
     .await;
 }
 
+/// The `xmin` of the watermark row: a write changes it, a row lock does not.
+async fn watermark_xmin(h: &Harness) -> String {
+    let (_, mark) = h.row_marks().await;
+    mark.split('/').next().unwrap().to_owned()
+}
+
+/// A new leader whose plain read sees rows that another session holds locked moves nothing; its
+/// epoch still reaches the watermark, so an older leader is fenced from then on, and a second
+/// such poll at the same epoch does not write the watermark again (user ruling 2026-12-05).
+#[tokio::test]
+async fn a_new_epoch_reaches_the_watermark_when_every_outbox_row_is_locked_elsewhere() {
+    bounded(async {
+        let h = harness("event_log_locked_rows_epoch").await;
+        let lease = h.elect(1).await;
+        h.outbox("ops", json!({}), None).await;
+        let mut holder = h.pool.begin().await.unwrap();
+        sqlx::query!("SELECT created_seq FROM event_outbox FOR UPDATE")
+            .fetch_all(&mut *holder)
+            .await
+            .unwrap();
+
+        let first = h.log.sequence_batch(&lease, 100).await.unwrap();
+        assert_eq!((first.moved, first.deduplicated, first.high), (0, 0, 0));
+        assert_eq!(
+            h.watermark().await,
+            (0, 1),
+            "the new epoch is recorded although no row moved"
+        );
+        let written = watermark_xmin(&h).await;
+        let again = h.log.sequence_batch(&lease, 100).await.unwrap();
+        assert_eq!((again.moved, again.high), (0, 0));
+        assert_eq!(
+            watermark_xmin(&h).await,
+            written,
+            "the same epoch does not write the watermark again"
+        );
+
+        holder.rollback().await.unwrap();
+        assert_eq!(h.log.sequence_batch(&lease, 100).await.unwrap().moved, 1);
+        assert_eq!(h.watermark().await, (1, 1));
+        h.close().await;
+    })
+    .await;
+}
+
+/// A new leader whose batch holds only duplicates moves nothing; its epoch still reaches the
+/// watermark, and a later batch of only duplicates at the same epoch does not write it again.
+#[tokio::test]
+async fn a_new_epoch_reaches_the_watermark_with_a_batch_of_only_duplicates() {
+    bounded(async {
+        let h = harness("event_log_duplicates_epoch").await;
+        let first = h.elect(1).await;
+        let key = "budget_alert:team:1:month:2026-03-01:80";
+        let meta = json!({"period_type": "month"});
+        h.outbox("budget_alert", meta.clone(), Some(key)).await;
+        assert_eq!(h.log.sequence_batch(&first, 100).await.unwrap().moved, 1);
+        assert_eq!(h.watermark().await, (1, 1));
+
+        let second = h.elect(2).await;
+        h.outbox("budget_alert", meta.clone(), Some(key)).await;
+        let dup = h.log.sequence_batch(&second, 100).await.unwrap();
+        assert_eq!((dup.moved, dup.deduplicated, dup.high), (0, 1, 1));
+        assert_eq!(
+            h.watermark().await,
+            (1, 2),
+            "the new epoch is recorded with a batch of only duplicates"
+        );
+        let written = watermark_xmin(&h).await;
+        h.outbox("budget_alert", meta, Some(key)).await;
+        let again = h.log.sequence_batch(&second, 100).await.unwrap();
+        assert_eq!((again.moved, again.deduplicated, again.high), (0, 1, 1));
+        assert_eq!(
+            watermark_xmin(&h).await,
+            written,
+            "the same epoch does not write the watermark again"
+        );
+        h.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn duplicate_dedup_key_is_dropped_not_logged() {
     bounded(async {

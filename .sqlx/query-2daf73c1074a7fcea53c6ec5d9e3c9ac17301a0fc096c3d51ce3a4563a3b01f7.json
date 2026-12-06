@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cost_breakdown -> 'lines' AS \"lines!\",\n                      cost_breakdown -> 'price_missing' AS \"price_missing!\"\n                 FROM spend_events WHERE operation_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lines!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "price_missing!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "2daf73c1074a7fcea53c6ec5d9e3c9ac17301a0fc096c3d51ce3a4563a3b01f7"
+}

@@ -11,7 +11,7 @@ use litellm_domain::billing::{
     AttachedRole, BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis,
     SettlementContract, Slot, UsageOrigin,
 };
-use litellm_domain::cost::apply::CostBreakdown;
+use litellm_domain::cost::apply::{CostBreakdown, CostLine};
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::meter::{Meter, OutputUnit, TokenKind};
 use litellm_domain::ids::{
@@ -19,7 +19,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, BudgetPeriod, ScopeKind};
-use litellm_domain::money::{Money, Quantity};
+use litellm_domain::money::{Money, Quantity, UnitPrice};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
@@ -1624,6 +1624,48 @@ async fn an_item_with_unreadable_usage_settles_at_the_reservation_with_its_reaso
             .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
             .await;
         assert_eq!((accounts[0].1, accounts[0].2), (dec("0"), dec("0.40")));
+        l.close().await;
+    })
+    .await;
+}
+
+/// A breakdown settled at the reservation has no lines (user ruling 2026-12-05): its total is the
+/// reservation, so the priced lines of the report are not kept beside it; the unpriced meter is.
+#[tokio::test]
+async fn a_settlement_at_the_reservation_keeps_no_priced_lines() {
+    bounded(async {
+        let l = Ledger::open("billing_reserved_no_lines", 2).await;
+        let op = admit_one(&l, team_budget(&l, "1.00"), "0.40").await;
+        let lease = dispatch(&l, op.id).await;
+        let mut item = settlement(&l, op.id, money("0.15"), SettlementBasis::Authoritative);
+        item.cost.lines.push(CostLine {
+            meter: Meter::Output(OutputUnit::Token(TokenKind::Text)),
+            quantity: Quantity::from_u64(1000),
+            unit_price: UnitPrice::new(dec("0.00015")).unwrap(),
+            amount: money("0.15"),
+        });
+        item.cost.price_missing.insert(Meter::TEXT_INPUT);
+        assert_eq!(
+            settle_one(&l, Some(lease), item).await,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.40")
+            }
+        );
+        let stored = sqlx::query!(
+            r#"SELECT cost_breakdown -> 'lines' AS "lines!",
+                      cost_breakdown -> 'price_missing' AS "price_missing!"
+                 FROM spend_events WHERE operation_id = $1"#,
+            to_uuid(op.id.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.lines, serde_json::json!([]));
+        assert_eq!(
+            stored.price_missing,
+            serde_json::to_value([Meter::TEXT_INPUT]).unwrap()
+        );
         l.close().await;
     })
     .await;
