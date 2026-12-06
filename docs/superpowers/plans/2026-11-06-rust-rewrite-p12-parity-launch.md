@@ -948,7 +948,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §13 门禁 1（[用户裁定 2026-12-05：ruling 57]） | `approvers.toml` 只列用户一人；单人名单下一人可兼任提议、批准、引入提交、录制与审阅，两人以上恢复两两不同（adr_050 决定 7） | 3（`Approvers::holds_every_role`、`parse_waivers`）、5（R4）、6（作者校验）、26（`RecorderIsReviewer`、`WaiverApproverIsProposer`） |
 | §13 门禁 2 | 零 Python | 8、39 |
 | §13 门禁 3 | 严格发布模式全部通过，含压测、SDK 契约与故障注入 | 8、21、23、24、31 至 36、40b |
-| §11 Provider 与发布门禁（live-debt-gate 回写 2026-12-06） | skip 行 id 等于 libtest id（`test_id!()` 派生）；live skip 无欠账行或 id 不在测试清单即阻断（rc 与 cutover） | 8、40b（`live_skip_findings`，`live_debts.toml` 208 条） |
+| §11 Provider 与发布门禁（live-debt-gate 回写 2026-12-06） | skip 行 id 等于 libtest id（`test_id!()` 派生）；live skip 无欠账行或 id 不在测试清单即阻断（rc 与 cutover） | 8、40b（`live_skip_findings`，`live_debts.toml` 215 条（208 条加 2026-12-06 与并行 lane 对账的 +8、-1；`suite/xtask/release.rs` 断言 215）） |
 | §13 门禁 3（live-debt-gate 回写 2026-12-06） | 基准裁决须恰含 G1–G9 全部门槛（g6a、g6b、g6c 与 g6 聚合），缺少、重复或未知即不通过 | 8、21（`Verdict::gate_set_problems`、`bench_verdicts_stage`） |
 | §13 清理（[用户裁定 2026-12-06：ruling 90]） | 清理核验移出切换门禁，T-0 之后由 `post-cutover-check` 校验并阻断上线收尾 | 39（`Cutover` 九项）、41（`post_cutover_check`） |
 | §13 上线（[用户裁定 2026-12-06：ruling 90]） | 1.0.0 版本号在冻结发布候选 tip 之前提交，记录在该 tip 上产生且保持有效 | 39b、40b |

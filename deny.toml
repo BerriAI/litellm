@@ -40,6 +40,6 @@ allow = [
 multiple-versions = "warn"
 wildcards = "allow"
 skip = [
-    { crate = "rsa@0.10.0-rc.19", reason = "kryptering 0.7.0 pins rsa =0.10.0-rc.19 while the workspace uses rsa 0.9 (adr_034); the pin is not ours to change" },
+    { crate = "rsa@0.10.0-rc.19", reason = "kryptering 0.7.0 pins rsa =0.10.0-rc.19 while the workspace uses rsa 0.9 (adr_034); the pin is not ours to change. Dated pre-release exception (coordinator ruling 109, 2026-12-06): review 2027-01-15, removed when bergshamra moves to kryptering 0.8 (P6 plan Task 35)" },
     { crate = "crypto-bigint@0.7.10", reason = "pulled by rsa 0.10.0-rc.19 through kryptering; the workspace crates use crypto-bigint 0.5 (adr_034)" },
 ]

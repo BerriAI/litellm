@@ -1361,6 +1361,19 @@ CREATE TABLE invitations (
 - [ ] **Step 2:** 现有快照与重载用例不改即通过：`cargo test --release --test test_suite app::config`；`cargo deny check advisories` 在删掉五条忽略后退出码 0。
 - [ ] **Step 3: Commit**：`chore(deps): replace im with imbl for the config snapshot maps`。
 
+### Task 35: 移除预发布 `rsa 0.10.0-rc.19`（bergshamra 跟进 kryptering 0.8 之后）
+
+**来源：** [协调方按推荐裁定 2026-12-06：ruling 109]（re-audit 2026-12-06b N8 / C4）；adr_034 "2026-12-06 预发布依赖的限期例外"段；deny.toml `[bans].skip` 的 `rsa@0.10.0-rc.19` 与 `crypto-bigint@0.7.10` 两条以本任务为退出条件。复审日期 2027-01-15。
+
+**前置条件：** bergshamra 发布依赖 `kryptering 0.8`（rsa ^0.10，正式版 0.10.0 已于 2026-11-08 发布）的正式版。复审日仍未发布时，不在本任务内自行改 vendor 副本：按 adr_034 的替代路径另写 ADR，或由用户在否决例外时决定更换 SAML XML 签名引擎。
+
+**Files:** Modify: 根 `Cargo.toml`（`bergshamra-*` 精确版本）、vendor 目录（重新 `cargo vendor`）、`deny.toml`（删除上述两条 skip；rsa 统一到 0.10 后同时删除 RUSTSEC-2023-0071 的忽略项）、`crates/util`、`crates/infra-identity`、`crates/infra-cloud-auth` 与 `tests/test_suite` 的 `Cargo.toml`（rsa 0.9 升 0.10，按 Task 33 Step 6 依赖公告回写 ③）、`docs/adrs/adr_034_saml_pure_rust_xml_signature.md`（记录移除）。
+
+- [ ] **Step 1:** 在复审日（2027-01-15）或更早核对 crates.io：bergshamra 是否已发布依赖 kryptering 0.8 的版本；未发布则只在 adr_034 记录复审结果与下一复审日，本任务保持未开始。
+- [ ] **Step 2:** 已发布时升级 bergshamra 并重新 vendor，确认 `Cargo.lock` 中不再有任何预发布版本（`rsa`、`crypto-bigint` 等），rsa 只剩 0.10 正式版。
+- [ ] **Step 3:** 现有 SAML 验签与 JWS 用例不改即通过：`cargo test --release --test test_suite -- app::identity::sso infra_identity::saml util::jws`；`cargo deny check bans advisories` 在删掉两条 skip 与 RUSTSEC-2023-0071 忽略后退出码 0。
+- [ ] **Step 4: Commit**：`chore(deps): drop the pre-release rsa pinned through kryptering 0.7`。
+
 ---
 ## 设计 ↔ 计划对照表
 
@@ -1609,3 +1622,13 @@ CREATE TABLE invitations (
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 109，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.21.4 SAML 2.0 库选择（adr_034）：`kryptering 0.7.0` 经 `bergshamra =0.11.1` 精确钉入预发布 `rsa =0.10.0-rc.19`，作为有日期的例外保留，复审 2027-01-15，bergshamra 改用 kryptering 0.8 时移除（[协调方按推荐裁定 2026-12-06：ruling 109]） | Task 35（新增）；adr_034 "2026-12-06 预发布依赖的限期例外"段；deny.toml `[bans].skip` 的 `rsa@0.10.0-rc.19` 理由写明复审日与 ruling 109 | 例外已登记；Task 35 未开始（等待上游） |
+
+### 双向审查结论（ruling 109 补行）
+
+**核对范围**：设计 §8.21.4 SAML 库选择（经 adr_034）、adr_034 新增段、deny.toml `[bans].skip` 两条、ruling 101 与 ruling 75 的相关回写（Task 33 Step 6 ③）；本计划 Task 35。**正向**：ruling 109 的例外、复审日、移除条件与退路各在 adr_034、deny.toml 与 Task 35 中落地。**反向**：Task 35 的每个改动文件都追溯到本行，无超范围项。**不匹配清单**：设计正文未出现 `rc.19`，例外只记在 adr_034 与 deny.toml，设计不需要改动（ruling 109 不改变设计语义）。
