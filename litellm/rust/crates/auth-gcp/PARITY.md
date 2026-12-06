@@ -23,6 +23,7 @@ The "How common" column is an estimate, since there is no telemetry on how deplo
 | 13 | Unsupported | Metadata server in mTLS-only mode | Very rare | The SDK has no metadata mTLS | 500, likely `TransportError` |
 | 14 | Unsupported | `gdch_service_account` in an ADC file | Essentially never for Claude | Refused at login | 500 `DefaultCredentialsError` (E8) |
 | 15 | Unsupported | External account whose `service_account_impersonation_url` is plain `http` to a host other than this machine's loopback | Very rare | Refused before the source token is sent, so it never crosses the network unencrypted. google-auth sent it | 500 `RefreshError` (E9) |
+| 16 | Legacy | AWS workload identity (a credential_source with environment_id), FIPS build only | Rare | google/legacy/aws_source.rs reads the AWS region and keys as Google's Rust SDK does and signs the GetCallerIdentity request through Apache reqsign's SigV4 signer with AWS-LC as its crypto, since the SDK signs it outside the FIPS module. The SDK still makes the STS exchange and impersonates | Works. The signed request also carries x-amz-content-sha256 with the empty body's hash. On failure 500 RefreshError, OAuthError when STS refuses the exchange, TransportError when an endpoint cannot be reached (E6, E7) |
 
 ## Error texts
 

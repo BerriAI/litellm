@@ -3,6 +3,8 @@
 //! Delete each file once the SDK covers its path. The rest of the Google login reaches this module
 //! only through the functions below.
 
+#[cfg(feature = "fips")]
+mod aws_source;
 mod certificate_source;
 mod executable_source;
 mod external_account_authorized_user;
@@ -81,4 +83,23 @@ pub(crate) fn impersonated_at(
     Arc::new(token::Compat(Arc::new(
         impersonation::CustomImpersonation::new(source, url, lifetime_seconds, environment),
     )))
+}
+
+#[cfg(feature = "fips")]
+pub(crate) fn aws_subject_token(
+    sdk: &crate::identity::SdkJson,
+    environment: &Arc<dyn GoogleEnvironment>,
+) -> Option<
+    impl google_cloud_auth::credentials::subject_token::SubjectTokenProvider<Error = GoogleLoginFailure>
+    + 'static,
+> {
+    aws_source::subject_token(sdk, environment)
+}
+
+#[cfg(feature = "fips")]
+pub(crate) fn aws_source_shared(
+    configured: &serde_json::Value,
+    environment: Arc<dyn GoogleEnvironment>,
+) -> Option<Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure>> {
+    aws_source::shared(configured, environment)
 }

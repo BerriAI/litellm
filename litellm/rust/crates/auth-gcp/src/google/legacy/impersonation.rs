@@ -55,7 +55,8 @@ fn plain_http_off_this_machine(url: &str) -> bool {
 /// `_make_iam_token_request`'s body.
 #[derive(Serialize)]
 struct GenerateAccessToken<'a> {
-    delegates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegates: Option<Option<Vec<String>>>,
     scope: [&'a str; 1],
     lifetime: String,
 }
@@ -74,6 +75,8 @@ struct Generated {
 pub(super) struct CustomImpersonation {
     source: Arc<dyn GcpTokenSource>,
     url: String,
+    /// `Some(None)` sends `"delegates": null` as google-auth does, `None` leaves it out as Google's Rust SDK does
+    delegates: Option<Option<Vec<String>>>,
     lifetime_seconds: u64,
     held: HeldToken,
     environment: Arc<dyn GoogleEnvironment>,
@@ -89,9 +92,18 @@ impl CustomImpersonation {
         Self {
             source,
             url: url.to_owned(),
+            delegates: Some(None),
             lifetime_seconds: lifetime_seconds.unwrap_or(DEFAULT_LIFETIME_SECONDS),
             held: HeldToken::default(),
             environment,
+        }
+    }
+
+    #[cfg(feature = "fips")]
+    pub(super) fn with_delegates(self, delegates: Option<Vec<String>>) -> Self {
+        Self {
+            delegates: delegates.map(Some),
+            ..self
         }
     }
 
@@ -116,7 +128,7 @@ impl CustomImpersonation {
             .post(&self.url)
             .bearer_auth(bearer.expose())
             .json(&GenerateAccessToken {
-                delegates: None,
+                delegates: self.delegates.clone(),
                 scope: [CLOUD_PLATFORM_SCOPE],
                 lifetime: format!("{}s", self.lifetime_seconds),
             })
