@@ -154,6 +154,9 @@ pub struct ServerSettingsPatch {
     pub timeout: Option<Duration>,
     pub rpm: Option<Option<u64>>,
     pub max_concurrent_requests: Option<Option<u32>>,
+    /// A new default per-call price, the server's `*` price row; `None` keeps the price there is
+    /// (ruling 108).
+    pub default_price: Option<Money>,
 }
 
 /// What an update does with the two credential references of a server.
@@ -251,7 +254,6 @@ pub trait ServerFlows: Send + Sync + 'static {
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
-        default_price: Option<Money>,
         credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
@@ -547,7 +549,6 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
-        default_price: Option<Money>,
         credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
@@ -560,7 +561,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
-        let default_price = default_price.map(stated_default_price).transpose()?;
+        let default_price = patch.default_price.map(stated_default_price).transpose()?;
         let stored = current.credential_id;
         if credentials.credential.apply(stored) != stored
             && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })

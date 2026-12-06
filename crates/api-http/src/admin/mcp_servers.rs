@@ -347,6 +347,7 @@ fn settings_patch(body: SettingsBody) -> Result<ServerSettingsPatch, AdminError>
         timeout: body.timeout_ms.map(Duration::from_millis),
         rpm: body.rpm,
         max_concurrent_requests: body.max_concurrent_requests,
+        default_price: None,
     })
 }
 
@@ -684,7 +685,7 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
     let version = if_match.require()?;
     let (parts, body) = request.into_parts();
     let mut body: ServerBody = json_body(&parts.headers, body).await?;
-    let patch = body
+    let mut patch = body
         .settings
         .take()
         .map(settings_patch)
@@ -698,14 +699,13 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
         )?,
         client: body.oauth_client.take().map(linked_client).transpose()?,
     };
-    let default_price = stated_price(&mut body)?;
+    patch.default_price = stated_price(&mut body)?;
     let row = st
         .service
         .update(
             &caller.actor,
             id,
             definition(body)?,
-            default_price,
             credentials,
             patch,
             version,
