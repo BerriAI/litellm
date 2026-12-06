@@ -572,7 +572,7 @@ async def _call_summary_model(
 def _extract_response_text(response: object) -> str | None:
     try:
         choices: Final[Sequence[object] | None] = getattr(response, "choices", None)
-        if choices is None:
+        if not choices:
             return None
         choice: Final = choices[0]
         message: Final = getattr(choice, "message", None)
