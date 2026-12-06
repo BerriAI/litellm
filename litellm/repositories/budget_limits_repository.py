@@ -1,7 +1,8 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -147,3 +148,101 @@ async def _rebase_budget_duration_update(
         **data,
         "budget_reset_at": get_budget_reset_time(duration) if isinstance(duration, str) else None,
     }
+
+
+ResetRecordTable: TypeAlias = Literal["LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_UserTable"]
+
+
+class ResetRecordTransaction(BudgetLimitsTransaction, Protocol):
+    @property
+    def litellm_verificationtoken(self) -> "TableActions[prisma_models.LiteLLM_VerificationToken]": ...
+
+    @property
+    def litellm_usertable(self) -> "TableActions[prisma_models.LiteLLM_UserTable]": ...
+
+    @property
+    def litellm_teamtable(self) -> "TableActions[prisma_models.LiteLLM_TeamTable]": ...
+
+
+_RESET_RECORD_KEY: Final = "litellm_budget_reset"
+_LOCK_RESET_RECORD_SQL: Final[Mapping[ResetRecordTable, str]] = MappingProxyType(
+    {
+        "LiteLLM_VerificationToken": "SELECT metadata->'litellm_budget_reset' AS record FROM \"LiteLLM_VerificationToken\""
+        " WHERE token = $1::text FOR UPDATE",
+        "LiteLLM_TeamTable": "SELECT metadata->'litellm_budget_reset' AS record FROM \"LiteLLM_TeamTable\""
+        " WHERE team_id = $1::text FOR UPDATE",
+        "LiteLLM_UserTable": "SELECT metadata->'litellm_budget_reset' AS record FROM \"LiteLLM_UserTable\""
+        " WHERE user_id = $1::text FOR UPDATE",
+    }
+)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+
+
+def _metadata_object(value: object) -> Mapping[str, object] | None:
+    try:
+        return _JSON_OBJECT.validate_json(value) if isinstance(value, str) else _JSON_OBJECT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _stored_record(rows: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    return _metadata_object(rows[0].get("record")) if rows else None
+
+
+def without_reset_record(data: Mapping[str, object]) -> Mapping[str, object]:
+    """The payload with any caller-supplied reset record removed from its JSON-object metadata, for writes that may
+    create the row and so have no stored record to keep."""
+    requested: Final = data.get("metadata")
+    replacement: Final = _metadata_object(requested) if "metadata" in data else None
+    if replacement is None or _RESET_RECORD_KEY not in replacement:
+        return data
+    stripped: Final = {key: value for key, value in replacement.items() if key != _RESET_RECORD_KEY}
+    return {**data, "metadata": json.dumps(stripped) if isinstance(requested, str) else stripped}
+
+
+async def preserve_reset_record(
+    transaction: BudgetLimitsTransaction, table: ResetRecordTable, row_id: str, data: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Keeps the row's budget reset record through a metadata replacement written in this same transaction.
+
+    The row stays locked until the caller's write commits, so a reset can neither land between the read and the
+    write nor be overwritten by it, and a caller can never set the record itself. A replacement that is not a JSON
+    object is written as given, which drops the record and leaves later late charges billed in full.
+    """
+    if "metadata" not in data:
+        return data
+    requested: Final = data["metadata"]
+    replacement: Final = _metadata_object(requested)
+    if replacement is None:
+        return data
+    record: Final = _stored_record(await transaction.query_raw(_LOCK_RESET_RECORD_SQL[table], row_id))
+    merged: Final = {
+        **{key: value for key, value in replacement.items() if key != _RESET_RECORD_KEY},
+        **({_RESET_RECORD_KEY: record} if record is not None else {}),
+    }
+    return {**data, "metadata": json.dumps(merged) if isinstance(requested, str) else merged}
+
+
+_Written = TypeVar("_Written")
+
+
+class TransactionSource(Protocol):
+    def reset_record_tx(self) -> AbstractAsyncContextManager[ResetRecordTransaction]: ...
+
+
+async def write_preserving_reset_record(
+    prisma_client: TransactionSource,
+    table: ResetRecordTable,
+    row_id: str,
+    data: Mapping[str, object],
+    write: Callable[[ResetRecordTransaction, Mapping[str, object]], Awaitable[_Written]],
+) -> _Written:
+    """Write a key, user, or team metadata replacement in one transaction that keeps the row's reset record."""
+    async with prisma_client.reset_record_tx() as transaction:
+        return await write(transaction, await preserve_reset_record(transaction, table, row_id, data))
+
+
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
+    from litellm.repositories.prisma_protocols import TableActions

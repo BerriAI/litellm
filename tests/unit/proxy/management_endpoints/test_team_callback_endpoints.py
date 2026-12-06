@@ -1897,3 +1897,37 @@ def test_add_team_callback_rejects_non_string_destination_callback_vars(callback
     with pytest.raises(ValidationError) as exc:
         AddTeamCallback(callback_name="newrelic", callback_vars=callback_vars)
     assert f"{callback_var} must be a string, got {type(value).__name__}" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_a_callback_metadata_write_keeps_the_reset_record_the_locked_team_row_holds():
+    stored: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "a" * 64}
+    read_before_a_reset: Final = {"closed": "2029-12-01T00:00:00.000", "sig": "b" * 64}
+    mock_prisma = _patch_prisma(
+        _team_row(
+            team_id="team-1",
+            metadata={
+                "logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": {}}],
+                "litellm_budget_reset": read_before_a_reset,
+            },
+        )
+    )
+    mock_prisma.db.query_raw = AsyncMock(return_value=[{"record": stored}])
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.master_key", None),
+    ):
+        await disable_team_logging(
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        )
+
+    written = json.loads(mock_prisma.db.litellm_teamtable.update.await_args.kwargs["data"]["metadata"])
+    assert written["logging"] == []
+    assert written["litellm_budget_reset"] == stored
+    lock_query, team_id = mock_prisma.db.query_raw.await_args.args
+    assert team_id == "team-1"
+    assert lock_query.rstrip().endswith("FOR UPDATE")

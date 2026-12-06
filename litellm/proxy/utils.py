@@ -271,6 +271,7 @@ from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdat
 from litellm.proxy.db.db_url_settings import (
     DatabaseURLSettings,
     add_missing_query_params,
+    connection_params_from_url,
     token_refresh_params_from_url,
 )
 from litellm.proxy.db.exception_handler import (
@@ -366,6 +367,7 @@ from litellm.proxy.v2_proxy_fields import (
     post_call_facts,
     proxy_call_facts,
 )
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -6305,6 +6307,51 @@ _PRISMA_DEFAULT_TX_MAX_WAIT: Final = timedelta(seconds=2)
 _TEAM_DELETE_TX_BUDGET: Final = timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)
 _SPEND_LOG_READ_STATEMENT_TIMEOUT: Final = timedelta(seconds=SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS)
 _STATEMENT_TIMEOUT_TRANSACTION_GRACE: Final = timedelta(seconds=5)
+# prisma-client-py's default HTTP timeout, which bounds each statement when no HttpConfig sets one (0.11.0,
+# prisma/http_abstract.py DEFAULT_CONFIG, read 2026-12-04).
+_PRISMA_HTTP_STATEMENT_TIMEOUT: Final = timedelta(seconds=30)
+# How long Prisma's engine waits for a pooled connection when the URL sets no pool_timeout (Prisma connection URL
+# reference, read 2026-12-04).
+_PRISMA_DEFAULT_POOL_TIMEOUT: Final = timedelta(seconds=10)
+_LONGEST_STATEMENT_TIMEOUT: Final = timedelta.max - _STATEMENT_TIMEOUT_TRANSACTION_GRACE
+
+
+def _http_statement_timeout(http_client: Mapping[str, object] | None) -> timedelta:
+    """The read timeout the client's HttpConfig gives each statement. A disabled or unrepresentable one falls back to
+    the default, since an interactive transaction needs a finite timeout."""
+    if http_client is None:
+        return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    configured: Final = http_client.get("timeout")
+    seconds: Final = configured.read if isinstance(configured, httpx.Timeout) else configured
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds):
+        return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    if not 0 < seconds < _LONGEST_STATEMENT_TIMEOUT.total_seconds():
+        return _PRISMA_HTTP_STATEMENT_TIMEOUT
+    return timedelta(seconds=seconds)
+
+
+def _pool_timeout(database_url: str | None) -> timedelta | None:
+    """The URL's pool_timeout, Prisma's default when it sets none, or None when 0 turns the limit off or it is too long
+    to represent."""
+    raw: Final = str(connection_params_from_url(database_url).get("pool_timeout", "")) if database_url else ""
+    try:
+        seconds: Final = float(raw)
+    except ValueError:
+        return _PRISMA_DEFAULT_POOL_TIMEOUT
+    if not math.isfinite(seconds) or seconds < 0:
+        return _PRISMA_DEFAULT_POOL_TIMEOUT
+    return None if seconds == 0 or seconds >= _LONGEST_STATEMENT_TIMEOUT.total_seconds() else timedelta(seconds=seconds)
+
+
+def reset_record_transaction_limits(
+    database_url: str | None, statement_timeout: timedelta
+) -> tuple[timedelta, timedelta]:
+    """The (max_wait, timeout) of a transaction that replaced one standalone write, so it waits as long as that write
+    did. The write waited for a pooled connection up to the URL's pool_timeout and for its row lock up to the statement
+    timeout, while Prisma's transaction defaults would stop at 2s and 5s."""
+    pool: Final = _pool_timeout(database_url)
+    max_wait: Final = statement_timeout if pool is None else min(pool, statement_timeout)
+    return max_wait, statement_timeout + _STATEMENT_TIMEOUT_TRANSACTION_GRACE
 
 
 class _ReadTransactionClient(Protocol):
@@ -6578,6 +6625,7 @@ class PrismaClient:
     # reconnect budget an outage-hung `connect()` runs under, so a real outage
     # is never waited out.
     PLANNED_ENGINE_REPLACEMENT_SETTLE_SECONDS: ClassVar[float] = 5.0
+    http_timeout: timedelta = _PRISMA_HTTP_STATEMENT_TIMEOUT
 
     def __init__(
         self,
@@ -6592,6 +6640,7 @@ class PrismaClient:
         self.baseline_accounting_lock: Final = asyncio.Lock()
         self.baseline_accounting_recovery_due_at = 0.0
         self.proxy_logging_obj = proxy_logging_obj
+        self.http_timeout = _http_statement_timeout(http_client)
         self.token_auth: DatabaseTokenAuth | None = resolve_database_token_auth()
         verbose_proxy_logger.debug("Creating Prisma Client..")
         try:
@@ -6765,6 +6814,16 @@ class PrismaClient:
         """
         return cast(  # cast-ok: untyped __getattr__ delegate
             "TransactionManager", self.db.tx(max_wait=max_wait, timeout=timeout)
+        )
+
+    def reset_record_tx(
+        self,
+    ) -> "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]":
+        """A writer transaction typed for the budget reset record helper."""
+        max_wait, timeout = reset_record_transaction_limits(os.getenv("DATABASE_URL"), self.http_timeout)
+        return cast(  # cast-ok: Prisma's transaction implements raw queries and these table actions
+            "contextlib.AbstractAsyncContextManager[budget_limits_repository.ResetRecordTransaction]",
+            self.tx(timeout=timeout, max_wait=max_wait),
         )
 
     def get_request_status(self, payload: dict | SpendLogsPayload) -> Literal["success", "failure"]:
@@ -7466,10 +7525,22 @@ class PrismaClient:
                 token = hash_token_if_needed(token=token)
                 db_data["token"] = token
                 include_object_permission: Final[LiteLLM_VerificationTokenInclude] = {"object_permission": True}
-                response: Final = await VerificationTokenRepository(self).table.update(
-                    where={"token": token},
-                    data=with_settings_updated_at(db_data),
-                    include=include_object_permission,
+                response: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_VerificationToken",
+                        token,
+                        with_settings_updated_at(db_data),
+                        lambda tx, preserved: tx.litellm_verificationtoken.update(
+                            where={"token": token}, data=preserved, include=include_object_permission
+                        ),
+                    )
+                    if "metadata" in db_data
+                    else await VerificationTokenRepository(self).table.update(
+                        where={"token": token},
+                        data=with_settings_updated_at(db_data),
+                        include=include_object_permission,
+                    )
                 )
                 verbose_proxy_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
                 _data: Mapping[str, object] = {}
@@ -7490,12 +7561,28 @@ class PrismaClient:
                         update_key_values = update_key_values_custom_query
                     else:
                         update_key_values = db_data
-                update_user_row: Final = await UserRepository(self).table.upsert(
-                    where={"user_id": user_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                update_user_row: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_UserTable",
+                        user_id,
+                        update_key_values,
+                        lambda tx, preserved: tx.litellm_usertable.upsert(
+                            where={"user_id": user_id},
+                            data={
+                                "create": {**budget_limits_repository.without_reset_record(db_data)},
+                                "update": {**preserved},
+                            },
+                        ),
+                    )
+                    if "metadata" in update_key_values
+                    else await UserRepository(self).table.upsert(
+                        where={"user_id": user_id},
+                        data={
+                            "create": {**budget_limits_repository.without_reset_record(db_data)},
+                            "update": {**update_key_values},  # just update user-specified values, if it already exists
+                        },
+                    )
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
@@ -7517,12 +7604,28 @@ class PrismaClient:
                     update_key_values["members_with_roles"], list
                 ):
                     update_key_values["members_with_roles"] = json.dumps(update_key_values["members_with_roles"])
-                update_team_row: Final = await TeamRepository(self).table.upsert(
-                    where={"team_id": team_id},
-                    data={
-                        "create": {**db_data},
-                        "update": {**update_key_values},  # just update user-specified values, if it already exists
-                    },
+                update_team_row: Final = (
+                    await budget_limits_repository.write_preserving_reset_record(
+                        self,
+                        "LiteLLM_TeamTable",
+                        team_id,
+                        update_key_values,
+                        lambda tx, preserved: tx.litellm_teamtable.upsert(
+                            where={"team_id": team_id},
+                            data={
+                                "create": {**budget_limits_repository.without_reset_record(db_data)},
+                                "update": {**preserved},
+                            },
+                        ),
+                    )
+                    if "metadata" in update_key_values and team_id is not None
+                    else await TeamRepository(self).table.upsert(
+                        where={"team_id": team_id},
+                        data={
+                            "create": {**budget_limits_repository.without_reset_record(db_data)},
+                            "update": {**update_key_values},  # just update user-specified values, if it already exists
+                        },
+                    )
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m"
