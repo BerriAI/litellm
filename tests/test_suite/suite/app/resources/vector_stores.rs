@@ -1593,6 +1593,7 @@ async fn a_search_is_a_billable_operation_of_the_owner_and_a_foreign_search_crea
         let other = v.w.other_team().await;
         let file = v.file(&owner, "a").await;
         let store = v.store(&owner, &[&file]).await;
+        price_searches(&v).await;
         let resources = litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
             Arc::clone(&v.w.rig.svc),
             VectorStores::new(
@@ -2252,6 +2253,18 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
         c.w.close().await;
     })
     .await;
+}
+
+/// Publishes a price for the queries of the stores' deployment model: a search with no price is
+/// refused at admission under every scope (user ruling 71, 2026-12-06).
+async fn price_searches(v: &Vs) {
+    let mut content = price_content(None, None);
+    content["model_price_overrides"] = json!({ "gpt-4o": {
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "input_cost_per_query": 0.01,
+    }});
+    v.w.rig.publish_price_content(content).await;
 }
 
 #[tokio::test]

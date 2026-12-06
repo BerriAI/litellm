@@ -39,7 +39,9 @@ use litellm_domain::mcp::session::RouteScope;
 use litellm_infra_mcp::JwtSigner;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::mcp::McpRepo;
+use litellm_infra_postgres::revision::bump;
 use litellm_ports::clock::Clock;
+use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::Issued;
 use litellm_ports::mcp::ClientKey;
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
@@ -289,6 +291,16 @@ impl Rig {
         .await;
     }
 
+    /// Has the reloader confirm the snapshot at the fixture clock's now (a revision bump makes it
+    /// reload). Once the clock moves past the config deadline every authentication is `NotReady`
+    /// until a reload confirms the snapshot again.
+    async fn reconfirm(&mut self) {
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.run.caught_up(&self.fx).await;
+    }
+
     async fn close(self) {
         self.run.stop().await;
     }
@@ -509,7 +521,7 @@ async fn agent_headers_on_a_request_never_set_or_replace_the_session_agent() {
 #[tokio::test]
 async fn a_missing_unknown_expired_or_inference_only_credential_gets_no_mcp_session() {
     bounded(async {
-        let rig = Rig::open("gateway_auth_refusals").await;
+        let mut rig = Rig::open("gateway_auth_refusals").await;
         rig.layer(rig.agent, &[rig.a]).await;
         let none = HeaderMap::new();
 
@@ -544,6 +556,8 @@ async fn a_missing_unknown_expired_or_inference_only_credential_gets_no_mcp_sess
             .unwrap();
         assert_eq!(before.agent, Some(rig.agent), "usable until it expires");
         rig.fx.clock.advance(SignedDuration::from_hours(2));
+        // The snapshot was confirmed two hours ago: confirmed again, the refusal is the key's expiry.
+        rig.reconfirm().await;
         assert_eq!(
             rig.authenticate(bearer(&rig.keys.expiring_agent), [203, 0, 113, 44], &none)
                 .await

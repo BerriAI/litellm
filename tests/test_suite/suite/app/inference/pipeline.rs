@@ -344,6 +344,14 @@ async fn model_not_found_404() {
     .await;
 }
 
+/// A chat request with an output cap: a model no catalog knows has no output capacity either, so
+/// without one the output bound fails (`missing_input`) before the price is looked up.
+fn capped_chat(model: &str) -> Value {
+    let mut body = chat(model);
+    body["max_tokens"] = json!(5);
+    body
+}
+
 /// User ruling 2026-12-06: a model no catalog prices is refused at admission under every scope (no
 /// budget, a soft budget only, a hard budget), never sent upstream on a zero reservation, and a
 /// wildcard group does not serve it at all.
@@ -386,7 +394,7 @@ async fn an_unpriced_model_is_refused_under_no_soft_or_hard_budget() {
             rig.deployment(strict, "mistral", base_of(proxy.addr()), "{capture}")
                 .await;
             rig.publish().await;
-            let unpriced = rig.call(chat("exact-unpriced"), &[]).await;
+            let unpriced = rig.call(capped_chat("exact-unpriced"), &[]).await;
             assert!(
                 matches!(
                     &unpriced,
@@ -1019,7 +1027,7 @@ async fn a_group_with_an_unpriced_deployment_is_refused_whatever_the_deployment_
             .await;
         rig.publish().await;
         for group in ["stub-first", "unpriced-first"] {
-            let refused = rig.call(chat(group), &[]).await;
+            let refused = rig.call(capped_chat(group), &[]).await;
             assert!(
                 matches!(
                     &refused,

@@ -319,9 +319,14 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
                 // [用户裁定 2026-12-05] §8.23.7.1: a team admin reads and writes its own team's
                 // stored agent definitions (the target carries the team).
                 let team_agents = resource == AdminResource::Agents && role == Role::TeamAdmin;
+                // [用户裁定 2026-12-06：ruling 86] a team admin and a member read the search tools
+                // their team can see (callable fields only); writing them stays with the org.
+                let search_tools_read = resource == AdminResource::SearchTools
+                    && matches!(role, Role::TeamAdmin | Role::Member)
+                    && action == Action::Read(resource);
                 assert_eq!(
                     allowed(authorize(&subject(role), &action, &in_org(1))),
-                    prompts_read || team_agents,
+                    prompts_read || team_agents || search_tools_read,
                     "{role:?} {action:?}"
                 );
             }

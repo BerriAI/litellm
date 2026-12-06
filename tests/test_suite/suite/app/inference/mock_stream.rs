@@ -239,8 +239,14 @@ async fn a_mock_timeout_is_refused_before_a_stream_opens() {
 #[tokio::test]
 async fn completions_and_messages_mocks_stream_in_their_own_shape() {
     bounded(async {
-        let (rig, _proxy) =
-            mocked_rig("mock_stream_shapes", "text", "fireworks_ai", "any-model").await;
+        // A priced model: an unpriced one is refused at admission, a mock included (user ruling 71).
+        let (rig, _proxy) = mocked_rig(
+            "mock_stream_shapes",
+            "text",
+            "fireworks_ai",
+            "accounts/fireworks/models/deepseek-coder-v2-instruct",
+        )
+        .await;
         let group = rig.group("msgs", ModelGroupKind::Exact, quick(|_| {})).await;
         rig.deployment(
             group,

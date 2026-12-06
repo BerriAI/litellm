@@ -446,6 +446,26 @@ impl Gateway {
         policy: Option<LimitPolicy>,
         configure: impl FnOnce(&FixtureIds, &mut toml::Table),
     ) -> Gateway {
+        Gateway::start(case, seed_text, policy, None, configure).await
+    }
+
+    /// [`Gateway::open_seeded`] with the price override version `prices` written before the
+    /// server starts, so the first snapshot already prices what it names.
+    pub(crate) async fn open_seeded_priced(
+        case: &str,
+        seed_text: &str,
+        prices: serde_json::Value,
+    ) -> Gateway {
+        Gateway::start(case, seed_text, None, Some(prices), |_, _| {}).await
+    }
+
+    async fn start(
+        case: &str,
+        seed_text: &str,
+        policy: Option<LimitPolicy>,
+        prices: Option<serde_json::Value>,
+        configure: impl FnOnce(&FixtureIds, &mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
@@ -461,6 +481,20 @@ impl Gateway {
             .execute(&pool)
             .await
             .unwrap();
+        }
+        if let Some(prices) = prices {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query_scalar!(
+                r#"INSERT INTO price_override_versions (revision, content)
+               SELECT COALESCE(max(revision), 0) + 1, $1 FROM price_override_versions
+               RETURNING revision AS "revision!""#,
+                prices
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            bump(&mut tx, &ConfigScope::Global).await.unwrap();
+            tx.commit().await.unwrap();
         }
         let seed = dist_dir(&format!("{case}_seed")).unwrap().join("seed.toml");
         std::fs::write(&seed, seed_text).unwrap();

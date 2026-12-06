@@ -779,6 +779,7 @@ async fn a_team_admin_search_is_billed_to_the_owner_and_shows_files_and_scores_o
     use litellm_protocol::{Extra, Nullable};
     bounded(async {
         let w = ingesting("search_as_owner", |_| {}).await;
+        super::price_searches(&w.v).await;
         *locked(&w.v.stub.answer) = Some(SearchResponse {
             object: Some("vector_store.search_results.page".to_owned()),
             search_query: None,

@@ -137,8 +137,15 @@ credential = "aws-platform"
     )
 }
 
+/// The gateway over the platform seed. The model is priced by an override version: no catalog row
+/// names an inference profile ARN, and an unpriced model is refused at admission before any
+/// credential is resolved (user ruling 71, 2026-12-06).
 async fn open(case: &str, upstream: &Bedrock) -> Gateway {
-    Gateway::open_seeded(case, &platform_seed(&upstream.base), None, |_| {}).await
+    let prices = serde_json::json!({ "model_price_overrides": { MODEL_ARN: {
+        "input_cost_per_token": 0.000_000_06,
+        "output_cost_per_token": 0.000_000_24,
+    }}});
+    Gateway::open_seeded_priced(case, &platform_seed(&upstream.base), prices).await
 }
 
 fn chat_body(model: &str) -> String {

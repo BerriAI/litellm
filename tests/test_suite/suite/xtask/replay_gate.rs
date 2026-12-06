@@ -284,11 +284,12 @@ mod gate {
         assert_eq!(get("context_window_errors"), 2);
         assert_eq!(get("tier_coverage"), 3);
         assert_eq!(get("gateway_errors"), 8);
+        // 15 bridges under user ruling 72 (2026-12-06): the B10 a2a bridge is deleted.
         assert_eq!(get("bridges"), 88 + 2 * 2 * 15);
         assert_eq!(get("routing"), 12);
         assert_eq!(
             terms.iter().map(|(_, count)| count).sum::<u64>(),
-            23 + 2 + 2 + 6 + 2 + 3 + 8 + 160 + 12
+            23 + 2 + 2 + 6 + 2 + 3 + 8 + 148 + 12
         );
     }
 

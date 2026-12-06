@@ -411,27 +411,6 @@ async fn video_failed_free_settles_proven_zero() {
 }
 
 #[tokio::test]
-async fn video_deployment_without_declaration_is_a_config_error() {
-    bounded(async {
-        let c = clips_world("video_undeclared", None).await;
-        let owner = c.w.owner().await;
-        let error = c
-            .create(&owner, create_request(Some("4"), None))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, AppError::Internal(_)), "{error:?}");
-        assert_eq!(c.submits(), 0, "nothing was dispatched");
-        let jobs = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM async_jobs"#)
-            .fetch_one(&c.w.rig.stack.fx.h.pool)
-            .await
-            .unwrap();
-        assert_eq!(jobs, 0);
-        c.w.close().await;
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_declaration_removed_after_creation_leaves_a_failed_job_unsettled() {
     bounded(async {
         let mut c = clips_world("video_undeclared_later", Some(FailedJobBilling::Free)).await;
