@@ -1407,6 +1407,9 @@ pub struct StoredSandboxProfile {
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
     pub version: u64,
+    /// The stored row states no price: it was written before prices were required (ruling 94)
+    /// and published at 0, so `profile.price` reads 0 and the profile must be repriced.
+    pub price_unstated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

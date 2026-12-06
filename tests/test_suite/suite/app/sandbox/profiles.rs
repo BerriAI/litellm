@@ -191,9 +191,25 @@ fn base() -> SandboxProfile {
         egress: EgressPolicy::DenyAllExceptGateway,
         allowed_harnesses: BTreeSet::from([Harness::ClaudeCode, Harness::Codex]),
         price: SandboxPrice {
-            per_second: Some(dec("0.001")),
-            per_session: Some(dec("0.5")),
+            per_second: dec("0.001"),
+            per_session: dec("0.5"),
         },
+    }
+}
+
+/// A derive request that keeps every setting of the parent `base()` and restates its price.
+fn keep() -> DeriveRequest {
+    DeriveRequest {
+        image: None,
+        cpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        pids: None,
+        max_session_seconds: None,
+        max_turn_seconds: None,
+        egress: None,
+        allowed_harnesses: None,
+        price: base().price,
     }
 }
 
@@ -263,9 +279,7 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
         );
         assert!(env.svc.list(&env.admin_a).await.unwrap().is_empty());
         assert_eq!(
-            env.derive(id, "mine", DeriveRequest::default())
-                .await
-                .unwrap_err(),
+            env.derive(id, "mine", keep()).await.unwrap_err(),
             SandboxError::NotFound
         );
         assert_eq!(
@@ -329,7 +343,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
                 "loose",
                 DeriveRequest {
                     cpu: Some(dec("8")),
-                    ..DeriveRequest::default()
+                    ..keep()
                 },
             )
             .await;
@@ -344,7 +358,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
                 DeriveRequest {
                     cpu: Some(dec("2")),
                     allowed_harnesses: Some(BTreeSet::from([Harness::Codex])),
-                    ..DeriveRequest::default()
+                    ..keep()
                 },
             )
             .await
@@ -354,9 +368,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
         assert_eq!(stored.owner_org, Some(env.org_a()));
         assert_eq!(stored.profile.image, base().image);
         assert_eq!(
-            env.derive(parent, "child", DeriveRequest::default())
-                .await
-                .unwrap_err(),
+            env.derive(parent, "child", keep()).await.unwrap_err(),
             SandboxError::Duplicate
         );
 
@@ -449,7 +461,7 @@ async fn price_change_publishes_a_new_override_revision_in_the_same_transaction(
 
         let current = env.svc.get(&env.platform, id).await.unwrap();
         let mut dearer = current.profile.clone();
-        dearer.price.per_second = Some(dec("0.004"));
+        dearer.price.per_second = dec("0.004");
         let stale = env
             .svc
             .update(&env.platform, id, current.version + 1, dearer.clone())
@@ -505,8 +517,8 @@ async fn admitted_session_keeps_the_price_it_was_admitted_with() {
         let current = env.svc.get(&env.platform, id).await.unwrap();
         let mut dearer = current.profile.clone();
         dearer.price = SandboxPrice {
-            per_second: Some(dec("0.009")),
-            per_session: Some(dec("2")),
+            per_second: dec("0.009"),
+            per_session: dec("2"),
         };
         env.svc
             .update(&env.platform, id, current.version, dearer.clone())
@@ -532,11 +544,14 @@ async fn admitted_session_keeps_the_price_it_was_admitted_with() {
 }
 
 #[tokio::test]
-async fn unpriced_profile_is_published_at_zero_so_usage_is_metered_not_missing() {
+async fn an_explicit_zero_price_is_published_at_zero_so_usage_is_metered() {
     bounded(async {
-        let env = env("sandbox_unpriced").await;
+        let env = env("sandbox_explicit_zero").await;
         let mut free = base();
-        free.price = SandboxPrice::default();
+        free.price = SandboxPrice {
+            per_second: Decimal::ZERO,
+            per_session: Decimal::ZERO,
+        };
         let id = env
             .svc
             .register(
@@ -551,8 +566,50 @@ async fn unpriced_profile_is_published_at_zero_so_usage_is_metered_not_missing()
             .unwrap()
             .id;
         let admitted = env.svc.admit_price(id).await.unwrap();
-        assert_eq!(admitted.price.per_second, Some(Decimal::ZERO));
-        assert_eq!(admitted.price.per_session, Some(Decimal::ZERO));
+        assert_eq!(admitted.price.per_second, Decimal::ZERO);
+        assert_eq!(admitted.price.per_session, Decimal::ZERO);
+        let stored = env.svc.get(&env.platform, id).await.unwrap();
+        assert!(!stored.price_unstated, "an explicit 0 is a stated price");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced() {
+    bounded(async {
+        let env = env("sandbox_price_unstated").await;
+        let id = env.global("legacy").await;
+        sqlx::query!(
+            "UPDATE sandbox_profiles SET price_per_second = NULL, price_per_session = NULL WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let legacy = env.svc.get(&env.platform, id).await.unwrap();
+        assert!(
+            legacy.price_unstated,
+            "a row written without a price is flagged for repricing"
+        );
+        assert_eq!(
+            legacy.profile.price,
+            SandboxPrice {
+                per_second: Decimal::ZERO,
+                per_session: Decimal::ZERO,
+            },
+            "it reads as the 0 it was published at"
+        );
+        let mut repriced = legacy.profile.clone();
+        repriced.price = base().price;
+        env.svc
+            .update(&env.platform, id, legacy.version, repriced)
+            .await
+            .unwrap();
+        let now = env.svc.get(&env.platform, id).await.unwrap();
+        assert!(!now.price_unstated, "an explicit price clears the flag");
+        assert_eq!(now.profile.price, base().price);
+        assert_eq!(env.svc.admit_price(id).await.unwrap().price, base().price);
         env.close().await;
     })
     .await;
@@ -729,10 +786,7 @@ async fn a_profile_with_derived_profiles_cannot_be_deleted_and_its_grants_go_wit
         let env = env("sandbox_delete_rules").await;
         let parent = env.global("parent").await;
         env.grant_to_a(parent).await;
-        let child = env
-            .derive(parent, "child", DeriveRequest::default())
-            .await
-            .unwrap();
+        let child = env.derive(parent, "child", keep()).await.unwrap();
         assert_eq!(
             env.svc.delete(&env.platform, parent).await.unwrap_err(),
             SandboxError::InUse
@@ -793,14 +847,8 @@ async fn a_new_parent_image_reaches_every_derived_profile_and_a_child_cannot_pic
         let env = env("sandbox_image_rotation").await;
         let parent = env.global("base").await;
         env.grant_to_a(parent).await;
-        let child = env
-            .derive(parent, "child", DeriveRequest::default())
-            .await
-            .unwrap();
-        let grandchild = env
-            .derive(child, "grandchild", DeriveRequest::default())
-            .await
-            .unwrap();
+        let child = env.derive(parent, "child", keep()).await.unwrap();
+        let grandchild = env.derive(child, "grandchild", keep()).await.unwrap();
 
         let child_now = env.svc.get(&env.platform, child).await.unwrap();
         let mut own_image = child_now.profile.clone();
