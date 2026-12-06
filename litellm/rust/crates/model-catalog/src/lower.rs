@@ -1223,7 +1223,7 @@ mod tests {
 
     #[rstest]
     #[case::billable_window(json!(2), UnitPrice::new(4.0))]
-    #[case::invalid_window(json!(false), None)]
+    #[case::omitted_rate(Value::Null, None)]
     fn registered_reasoning_only_applies_to_billable_windows(
         #[case] scheduled_rate: Value,
         #[case] priority_rate: Option<UnitPrice>,
