@@ -1288,3 +1288,24 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
 
 **双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane extra-allowlist，ruling 122）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+| 设计条目 | 计划任务 / 交付 | 测试 |
+|---|---|---|
+| §7.2 ruling 122：app 唯一闸门（`unknown_keys`、`attempt::prepare` → `extra_gate::screen`，drop 只去顶层键） | `crates/app/src/inference/{extra_gate,attempt,mod}.rs` 与每个 `CallEndpoint` 实现 | `app::inference::extra_gate::*` |
+| §7.2 ruling 122：`Provider::accepted_extra` 来源（矩阵、规格 `nested`、chat 缓存标记、`ServiceImpl::accepted_extra`、`MESSAGES_NESTED_EXTRA`） | `ports/src/provider.rs`、`infra-providers-core/src/{spec,validate,services,adapter,params}.rs`、Anthropic、Bedrock、Vertex、azure_ai 适配器、`openai.toml` | `infra_providers::extra_allowlist::*` |
+| §7.2 ruling 122：规格 `nested` 加载校验 | `validate::nested_key_ok`、`SpecError::InvalidNestedKey` | `infra_providers::extra_allowlist::a_nested_key_below_a_field_the_type_does_not_name_fails_validation` |
+| §7.2 ruling 122：Messages count_tokens 同名单 | `inference::count_tokens::ask` | 不在本 lane 新增用例（由闸门单元用例覆盖路径名单） |
+| §7.2 ruling 122：Gemini generateContent 的 generationConfig/thinkingConfig/functionCall | `inference::gemini_native::reject_unknown_generation_config` | `app::inference::gemini_native::generate_content_unknown_generation_config_key_is_refused` |
+| §7.2 / V11 身份透传：mistral moderations | `native_services/mistral_moderations.rs` | `infra_providers::extra_allowlist::mistral_moderations_unknown_field_is_refused_and_the_body_is_built_from_typed_fields` |
+| §8.23.7 ruling 122：A2A params 白名单与 push 配置 | `agents/call.rs::{screened_params, method_params, pushes}` | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.3 ruling 122：extraction / SystemOne 嵌套键 | `domain/src/decisions/{extraction,systemone}.rs`、`app/src/platform/decisions/mod.rs` | `domain::decisions`（extraction 解析用例）、`app::platform::decisions::fields_that_name_a_resource_do_not_go_upstream` |
+| §7.2 ruling 122：搜索键 | `ports/src/search.rs::accepted_search_extra`、`search/caller.rs::serve` | `app::inference::search_call::search_unknown_field_is_refused_at_the_gateway` |
+| §7.2 ruling 122：OpenAI vector store | `infra-providers-openai/src/vector_stores.rs::no_extra` | `infra_providers::openai_resources::vector_store_create_attach_search_with_unknown_field_are_refused` |
+| §8.23.21 ruling 122：UI 插件请求头白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED` | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| ruling 123（realtime / Gemini Live 帧，V13–V15） | 不在计划内：lane realtime-frames | — |
+
+**双向审查结论**：正向——ruling 122 写回的每一条（§7.2 四项、§8.23.3、§8.23.7、§8.23.21）各有一行；反向——每个交付都回指 ruling 122 或 Appendix B 的 V 编号，无超范围项。不匹配清单：无。
