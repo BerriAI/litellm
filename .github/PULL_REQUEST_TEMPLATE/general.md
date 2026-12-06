@@ -159,7 +159,7 @@ External contributors can omit this section and share their test results under S
 
 <!-- Keep one checkbox per skill. Replace the row when a new run finishes.
      Example: - [x] /qa PASSED on <full tested SHA>
-     Nest a collapsed Details block with the evidence inside each finished checkbox item.
+     Put a collapsed Proof block immediately below each finished checkbox within Details.
      Use the commit the run tested. A passing pre-merge run must cover the latest
      production-code-changing commit or later. Leave the box unchecked until the skill passes.
      The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
