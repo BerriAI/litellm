@@ -1770,3 +1770,20 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 116 与 ruling 117，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M13、M14（T11）：两条协调方裁定此前没有设计引用与对照表行。本 lane 回写设计（§8.10.16 默认价格必填条、§8.10.15 草稿流程下的"草稿授权需要主属组织"条）并补行；未写的用例列给 lane closure-tests，不在本 lane 新造。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.10.16 默认价格必填（[协调方按推荐裁定 2026-12-06：ruling 116]）：成员提交的 `default_cost_per_query` 只是提议；pending server 不可见、不可调用 | Task 30（提交与审核）；用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review` | 已实现 |
+| §8.10.16 ruling 116：审核人（持有 `mcp-tool-prices` 写权限的组织管理员）在批准前可改写提议价格；批准的请求体不变 | Task 30（submissions）、Task 31（tool-prices）；实现为 `PUT /admin/v1/mcp-tool-prices` 对 pending server 的 `*` 行写入 | 用例未写：审核人改价后批准、批准后调用按改后的价格结算，列给 lane closure-tests |
+| §8.10.16 ruling 116：删除 server 的 `*` 价格行返回 409 `in_use` | Task 31（tool-prices）；用例 `http_mcp::admin_catalog::tool_price_write_bumps_the_scope_revision_and_reaches_the_snapshot`（`*` 行删除 409） | 已实现 |
+| §8.10.15 草稿授权需要主属组织（[协调方按推荐裁定 2026-12-06：ruling 117]）：没有 `home_org_id` 的用户（含平台管理员）授权草稿得 403，失败关闭，无平台级密封 key | Task 30（drafts）与 Task 13（授权码流程）；测试装配 `server::mcp_wiring` 的 `AuthorizationRig::home_org`（ee9f4f5d8c3） | 拒绝用例未写：无主属组织的平台管理员授权草稿得 403 且不接触上游，列给 lane closure-tests |
+
+### 双向审查结论（ruling 116、117 补行）
+
+**核对范围**：设计 §8.10.16"默认价格必填"条中 ruling 116 的三句、§8.10.15"草稿授权需要主属组织"条；本计划 Task 13、30、31。**正向**：ruling 116 的提议价格、审核改价、`*` 行删除 409 与 ruling 117 的 403 各有一行。**反向**：四行都回指上述设计句，无新增任务。**不匹配清单**：
+- [不匹配] ruling 116 审核改价 ↔ 无用例：处理：列给 lane closure-tests（`tests/test_suite/suite/http_mcp/servers.rs`）。
+- [不匹配] ruling 117 403 ↔ 无拒绝用例：处理：列给 lane closure-tests（`tests/test_suite/suite/server/mcp_wiring.rs` 或 `app::mcp::draft_oauth`）。

@@ -335,7 +335,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **实现期回写（release-gates，协调者裁定 2026-12-03）**：（a）DrillRecords 阶段读取 `docs/release/drills/<yyyy-mm-dd>.toml`（字段 `source_tip`、`environment`、`date`、`[[drills]] { case, artifact }`，文件名等于 `date`，`artifact` 须是仓库内已提交的文件，未知键拒绝，格式见 `docs/release/drills/README.md`）；`source_tip` 对 HEAD 无效（D10）的记录不覆盖任何用例；`docs/parity/required_drills.toml` 列出须被有效记录覆盖的用例（需一次性环境的三个演练：PG 故障切换、Redis 集群切换、Redis 全损）。缺覆盖在 `cutover` 下阻断、在 `rc` 下只报告；记录格式错误或 artifact 缺失在两档都失败。（b）Parity 与 LiveDebts 阶段把进行中的运行作为证据，起始时间与源码 tip 由门禁自己提供（`report.json` 要到 Report 阶段才写，之前读取它是缺陷）。（c）`xtask live-debts --list` 打印欠账清单。
 
 
-- [x] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
+- [x] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（已改名为 `xtask::release::cutover_precondition_fails_when_an_interpreter_is_on_the_path`）[closure-docs 2026-12-06，复审 2026-12-06c T15]（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
 - [x] **Step 2: 运行确认失败**。
 - [x] **Step 3: 实现** `plan`、`check_test_args`、`check_skipped`、`path_has_python` 与命令执行（`std::process::Command`，不经 shell）。
 - [x] **Step 4: 运行确认通过**。
@@ -846,7 +846,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: P11 的 `xtask release-check`（断言 `litellm-client` 主版本等于 `crates/client/openapi/admin-v1.json` 路径前缀 `/admin/v<N>` 的 `N`，`0.y.z` 阶段视为通过并打印 OD-12 提示，P11 Task 12 与 42b 相关）。
 - Produces: GA 时 `litellm-client`、`litellm-cli` 与 server 同步为 `1.0.0`。`release-gate --profile cutover` 在 Preconditions 里要求 `release-check` 不再打印"0.y.z 预发布"提示，即版本已切换。
 
-- [ ] **Step 1: 写失败测试**：`release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。
+- [ ] **Step 1: 写失败测试**：`release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。（两名不存在：主版本一致由 `xtask::release_check::the_client_major_must_equal_the_api_path_major_from_ga_on` 覆盖（`0.1.0` 报 `PreRelease`、`2.0.0` 对 `/admin/v1` 拒绝）；"客户端为 1.0 之前时 cutover 前置条件失败"没有用例，列给 lane closure-tests）[closure-docs 2026-12-06，复审 2026-12-06c T15]
 - [ ] **Step 2: 运行确认失败，切换版本，运行确认通过**（过滤 `release::cutover_precondition`，`xtask release-check` 与 `xtask deps` 各运行一次）。版本切换在 `rc` 报告之后、`cutover` 之前完成，属于源码改动，故其后需要重新运行 `release-gate`（D10）。**[用户裁定 2026-12-06：ruling 90]** 版本切换在冻结发布候选 tip 之前提交，该提交即发布候选 tip；基准、演练、预发演练与 cutover 门禁都在其上产生记录，源码 tip 有效性规则不变（用例 `xtask::release::records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale`）。
 - [ ] **Step 3: 提交** `chore(release): bump the client, cli and server to 1.0.0 for ga`。
 
@@ -873,10 +873,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 回填的规则：每个任务只为**当前设计中状态已是"已验收"**的行写 evidence，其余行不写，由 `xtask parity` 报告为 open。evidence 的 test id 必须取自各阶段计划与代码里真实存在的用例，第一步先用 `xtask`（Task 4 的 `--list` 输出）核对存在性。
 
 ### Task 42a: 回填 A.1（215 个 provider 行）
-**Files:** `docs/parity/ledger.toml`。依据 P5 的 `provider_ledger.toml` 与各批 live 用例（`e2e::p5_<batch>_live::*`），一个家族一条 evidence，`kind = "replay"`（回放）加一条 `kind = "live"`（`fresh = "hours72"`，batch、fine-tune、video 族用 `days7`）。- [ ] **Step 1** 写 `parity::ledger_covers_every_a1_row_that_the_design_marks_accepted`；- [ ] **Step 2** 回填并运行；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a1`。
+**Files:** `docs/parity/ledger.toml`。依据 P5 的 `provider_ledger.toml` 与各批 live 用例（`e2e::p5_<batch>_live::*`），一个家族一条 evidence，`kind = "replay"`（回放）加一条 `kind = "live"`（`fresh = "hours72"`，batch、fine-tune、video 族用 `days7`）。- [ ] **Step 1** 写 `parity::ledger_covers_every_a1_row_that_the_design_marks_accepted`（不存在：同一规则由通用用例 `xtask::parity::accepted_row_without_evidence_fails` 断言，门禁对已验收而无 evidence 的行报 R3）[closure-docs 2026-12-06，复审 2026-12-06c T15]；- [ ] **Step 2** 回填并运行；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a1`。
 
 ### Task 42b: 回填 A.2 的 g01 至 g12
-**Files:** `docs/parity/ledger.toml`。覆盖 Chat、Responses 与 Realtime、Messages、Google 原生、Images 与 Audio 与 Video 与 OCR、Files 与 Batches 与 Fine-tuning、Vector stores、Assistants 与 Containers 与 Evals、Skills、utils、Passthrough、Claude Code 网关。P3、P4、P5 的验收用例，`p4_exit.rs` 中的具名用例（如 `responses_cache_returns_distinct_ids`）。- [ ] **Step 1** 测试 `parity::ledger_covers_every_a2_g01_to_g12_row_marked_accepted`；- [ ] **Step 2** 回填；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a2 g01 to g12`。
+**Files:** `docs/parity/ledger.toml`。覆盖 Chat、Responses 与 Realtime、Messages、Google 原生、Images 与 Audio 与 Video 与 OCR、Files 与 Batches 与 Fine-tuning、Vector stores、Assistants 与 Containers 与 Evals、Skills、utils、Passthrough、Claude Code 网关。P3、P4、P5 的验收用例，`p4_exit.rs` 中的具名用例（如 `responses_cache_returns_distinct_ids`）。- [ ] **Step 1** 测试 `parity::ledger_covers_every_a2_g01_to_g12_row_marked_accepted`（不存在：同一规则由通用用例 `xtask::parity::accepted_row_without_evidence_fails` 断言，门禁对已验收而无 evidence 的行报 R3）[closure-docs 2026-12-06，复审 2026-12-06c T15]；- [ ] **Step 2** 回填；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a2 g01 to g12`。
 
 ### Task 42c: 回填 A.2 的 g13 至 g25
 **Files:** `docs/parity/ledger.toml`。覆盖 Claude Code 插件市场、MCP（93 行，P7）、A2A、Agent traces、Workflows、Memory、Decisions、Guardrails（P8）、Policies、Prompts、Tool 管理、SSO 与 SCIM（P6）、Onboarding。其中 MCP 互操作矩阵（5 个协议版本乘 3 种传输）的用例用域选择器时必须带 `reviewer`。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a2 g13 to g25`。
@@ -1211,7 +1211,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §8.13 宿主身份规则、附录 A.3.5 Azure AD 行（N19） | `infra-cloud-auth/src/azure.rs` 的 `default_chain` 读环境服务主体与 workload identity 文件，只服务平台全局凭证；登记（1 行） | 7 |
 | §8.14 与云 SDK 的边界：GCP ADC 只取环境变量指向的文件与元数据服务器（N19） | `infra-cloud-auth/src/gcp.rs` 的 `application_default_provider`；登记（1 行） | 7 |
 | §8.27.1 CLI 存储、P11 计划 S2 与 Task 14（N19） | `cli/src/store/mod.rs` 的 `ProcessEnv` 是 CLI 唯一的 `EnvSource`；登记（1 行） | 7 |
-| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行） | 7 |
+| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写；[协调方按推荐裁定 2026-12-06：ruling 115]） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行）；用例 `infra_telemetry::platform_otel::legacy_otel_variables_are_reported_by_name_and_never_by_value`、`xtask::strict_scan::crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons` | 7 |
 | §11 测试策略的 strict scan 的 DirectEnvRead 规则扩到 `crates/`（N19） | needle 加 `env::vars(`、`env::vars_os(`；`crates/` 按 `CRATE_ENV_READS`（路径、行数、理由）放行，同一文件多出一行即全部报出；`infra-postgres/build.rs` 的 cargo 变量（2 行）；`tests/test_suite/bin/stdio_mcp_fixture.rs` 加入 `ENV_ALLOWLIST` | 7 |
 
 ## 设计 ↔ 计划对照表（parity-ledger lane 增补，2026-12-06）
@@ -1345,3 +1345,65 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §2（对外契约）`litellm-client` 主版本与 `/admin/v<N>` 绑定：切换门禁 Preconditions 在 llvm-cov 与 rustup 主机检查之前拒绝 `0.y.z` 预发布与主版本不等的客户端 | Task 39b 补丁：`xtask::release::client_follows_admin_api`（复用 `release_check::check_client_major`、`api_path_major`），`preconditions` 在 cutover profile 下先调用；测试 `xtask::release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`xtask::release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major` | 已实现，待编译验证 |
 
 **双向审查结论**：核对范围为设计 §2 对外契约段的 ruling 138 注与 P11 OD-12。正向一行覆盖预发布、主版本不等与检查次序；反向改动文件（`xtask/src/release.rs`）追溯到本行。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（ruling 105，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M11（T11）：ruling 105 只在 Task 37b 的步骤里出现，没有对照表行。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 RDS IAM 回写（[协调方按推荐裁定 2026-12-06：ruling 105]）①：不改 parity 门禁，裁定 91 的不适用行保持双标记 | 文档约束，无代码 | 42g |
+| §8.13 ruling 105 ②：测试库保持 `trust`，错误令牌被拒由真实 RDS 的 live 用例覆盖 | live 欠账（route-dispositions lane 登记的 RDS id） | 37b |
+| §8.13 ruling 105 ③：最后一个 `PgPools` 句柄被丢弃时令牌刷新任务停止 | 用例 `infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh` | 37b |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 ruling 105 ②③ |
+| 42g | §8.13 ruling 105 ① |
+
+### 双向审查结论（ruling 105 补行）
+
+**核对范围**：设计 §8.13 ruling 105 条的三点；本计划 Task 37b、42g。**正向**：三点各一行。**反向**：两个任务都回指该条。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表（closure-docs lane 增补，2026-12-06）
+
+来源：复审 2026-12-06c（`reaudit-2026-12-06c-closure.md`）T1、T2、T3、T7、T9、T10、T12 与协调方裁定 115-117、127-129。上文各表不变；下表只列本 lane 改动状态格、标记或台账的设计条目。翻转规则：只有用例在仓库记录的最近全量运行（`e4bbc59ed1`，12919 passed）的树中、且读过用例体确认覆盖本行时才改"已验收"并同提交写 evidence（ruling 128）。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.2 E-T21-5 ruling 100 标记、B7 字符串数组 prompt 流式合并的 UD-36 标记（T2、T3） | 改为 `[协调方按推荐裁定 …]`（ruling 129） | 42e |
+| 附录 A.3.1 `vector_store_pre_call_hook`、A.3.4 redis batch、A.3.6 `responses_api_deployment`、A.3.3.1 D-T5（T1） | 无记录的运行：状态格回到"实现中"（ruling 128） | 42e |
+| 附录 A.3.3.1 D-T5 状态格（T10） | 改指 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named` | 42e |
+| 附录 A.1 a2a、soniox（T12） | 改正陈旧文字，状态不变 | 42a |
+| 附录 A.2 g14 `POST /v1/mcp/server/{id}/oauth-user-credential`（T7） | 映射改为 `POST /authorize/connect`，fixture `g14-mcp.toml` 同步，状态不变 | 42c |
+| 附录 A.2 g07、g10、g14、g25 的 4 个陈旧行（T9） | 改"已验收"并绑定 `stale-*` evidence | 42b、42c |
+| 附录 A.3.1、A.3.2、A.3.3、A.3.6、A.3.8、A.3.9、A.3.12、A.3.13.1、A.3.13.3、A.3.13.5、A.3.13.7 的 44 个陈旧行（T9） | 同上 | 42e |
+| 附录 A.4 的 4 个陈旧行（T9） | 同上 | 42f |
+| 附录 A.2 g01、g03、g04 agents、A.3.6 `continuation_prefill`、A.4.1 completion 行（T5，ruling 127） | 状态格写明 lane closure-tests 的 live 欠账 id，状态不变 | 42b、42e、42f |
+| 附录 A.2 g04、g05、g21、g33、g46，A.3.7、A.3.10、A.3.13.1 的 14 个 C-test 行 | 状态格写明 lane closure-tests 的专用用例，无记录的运行，状态不变 | 42b、42c、42d1、42d2、42e |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 42a | 附录 A.1 a2a、soniox |
+| 42b | 附录 A.2 g01、g03、g04、g05、g07、g10 的上述行 |
+| 42c | 附录 A.2 g14、g21、g25 的上述行 |
+| 42d1 | 附录 A.2 g33 的上述行 |
+| 42d2 | 附录 A.2 g46 的上述行 |
+| 42e | §8.2 与 B7 标记，附录 A.3.x 的上述行 |
+| 42f | 附录 A.4、A.4.1 的上述行 |
+
+### 双向审查结论（closure-docs lane）
+
+**核对范围**：复审 T1、T2、T3、T7、T9（95 个 S 行逐行读用例体）、T10、T12 与 ruling 127 的 T5 行、C-test 行；`xtask/src/parity/{gate,rows,ledger}.rs` 的 R2、R3、R5、R9、R10。
+
+**正向（设计 → 计划）**：上表每个设计条目都落在 Part F 的回填任务上。**反向（计划 → 设计）**：本 lane 只改状态格、标记、fixture `g14-mcp.toml` 与 `docs/parity/ledger.toml`，每个 `stale-*` evidence 块都追溯到上表一行。
+
+**不匹配清单与处理**：
+- [不匹配] 95 个 S 行中 43 行的用例不覆盖本行要求（ENT 行无授权门控用例、只测拒绝不测效果、只有 live 登记无用例 id、用例晚于记录的运行）：处理：保持"实现中"，逐行理由见 progress.md 本 lane 一节，缺的用例列给 lane closure-tests。
+- [不匹配] A.2 g14 `POST .../oauth-user-credential` 映射到只有 DELETE 的管理路由 ↔ 用户 token 由授权流程存入：处理：映射改为 `POST /authorize/connect`；路由级用例缺失，保持"实现中"。
+
+结论：双向无未处理项。

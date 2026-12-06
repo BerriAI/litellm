@@ -881,7 +881,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 **Files:** Create: `tests/test_suite/fixtures/replay/README.md`（批次流程：窗口、静默期、`manifest.toml` 字段、O2 导出放置、审阅签字）、`tests/test_suite/suite/e2e/record_plan.rs`（record 模式下按 adr_010 §2 的格与最少数驱动 live 用例的清单）
 - [ ] **Step 1**：`record_plan::cells_cover_minimums`（本地可测：由附录 A.1 15 行 × P3 端点 × 模式计算 `N_min` 下限并与 `record_plan` 清单比对，缺格即失败）。
 - [ ] **Step 2**：每批：`LITELLM_TEST_MODE=record cargo test … e2e::recorded::<provider>` → `xtask replay-import` → 审阅 `expect.toml` → `xtask replay-scan` → 提交 `test(fixtures): record <provider> batch <id>`。
-- [ ] **Step 3**：≥ 72 小时后用户放入 O2 导出，`manifest.toml` 补对账记录（adr_010 §5 阈值），提交。
+- [ ] **Step 3**：≥ 72 小时后用户放入 O2 导出，`manifest.toml` 补对账记录（adr_010 §5 阈值），提交。**[协调方按推荐裁定 2026-12-06：ruling 127]** live 欠账 id：`xtask::replay_gate::every_recorded_batch_is_reconciled_with_the_providers_own_export`（`docs/parity/live_debts.toml`，G17，lane closure-tests）。
 
 ### Task 34: openai 与 azure（OpenAI）适配器（§7.3.8 #1–2，`infra-providers-openai`）
 
@@ -1258,7 +1258,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 **核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。
 
-## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|

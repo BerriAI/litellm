@@ -1176,3 +1176,17 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 ### 双向审查结论（ruling 138 补行）
 
 **核对范围**：本节六行与设计附录 A.4.1 引言与 token_counter、encode/decode、completion_cost、supported_params、transform_request 各行，以及附录 A.2 g10 三行的 ruling 138 注。**正向**：路由形态、tokenize/detokenize、cost、计费规则、验收与生成产物各一行。**反向**：改动文件（`ports/tokenizer.rs`、`infra-tokenizer/{tiktoken,hf}.rs`、`app/inference/utils.rs`、`api-http/{inference,data_plane_openapi}.rs`、`server/p4_wiring.rs`、控制台两处、上述测试）都追溯到上表。**不匹配清单**：`app::admin::public_catalog` 的 `count_tokens` 端点标签仍写参考实现的 `/utils/token_counter`（目录展示用词，不是挂载声明），不在本计划内改动，报告中列出待裁定。
+
+## 设计 ↔ 计划对照表补行（ruling 103 的 statusline 与 release-check，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M8（T11）：ruling 103 只有 A.3.9 拆行一行（P7），Codex statusline 与 release-check 两部分没有行。设计 §8.27.3 本 lane 补写"版本"条。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.27.1 Codex Stop hook（[协调方按推荐裁定 2026-12-06：ruling 103]）：hook 输入取 Python 参考形状；成功只输出 `{"systemMessage":...}`，任何失败什么都不输出，退出码恒为 0 | Task 23（`statusline`）；用例 `cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down` | 已实现 |
+| §8.27.3 版本（ruling 103）：provider 不设版本文件；`xtask release-check versions --tag` 断言 tag 为 `v<workspace 版本>` | Task 42b；`xtask/src/release_check.rs` 的 `check_release_tag`；用例 `xtask::release_check::versions::the_release_tag_must_be_v_followed_by_the_workspace_version` | 已实现 |
+| §8.27.3 验收（ruling 103）：testcontainers 变体与 `client::terraform::acceptance_against_a_containerized_gateway` 删除 | Task 31；provider 验收由 `client::terraform::acceptance_against_a_real_gateway`（live 欠账）承担 | 已实现 |
+
+### 双向审查结论（ruling 103 补行）
+
+**核对范围**：设计 §8.27.1 Codex Stop hook 条与 §8.27.3 验收、版本两条中 ruling 103 段；本计划 Task 23、31、42b。**正向**：三部分各一行。**反向**：三行都回指上述段落。**不匹配清单**：无。

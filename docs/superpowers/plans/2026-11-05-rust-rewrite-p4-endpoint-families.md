@@ -693,7 +693,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - Consumes: Task 27；P3 Task 29 的 `sdk.rs`（`npm ci --ignore-scripts`、锁定的 `openai` 与 `@anthropic-ai/sdk`，不新增 SDK 依赖）。
 - Produces：SDK 用例（依赖真实上游或录制的用例按 E-LIVE-1 skip）：Responses create、retrieve、delete、流式、续接、`background` 轮询与 `starting_after` 续传、错误形态被官方 SDK 正确解析，files 与 batches 创建与轮询，realtime 的 SDK 连接与错误。§11 P4 行的端到端用例，各自在 `p4_exit.rs` 命名：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`legacy_response_id_is_404`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`realtime_turn_billing_matrix`、`background_responses_poll_resume_cancel_and_kill_9`、`async_jobs_create_poll_cancel_deadline_and_stale_poller`、`managed_files_three_deployments_partial_failure_and_delete`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`（以 `pg_stat_database.xact_commit` 差值断言，P3 Task 23 已有 fan-out 行为用例，本用例补事务次数，已存在同名断言则只引用）。G3 完整混合负载：`g3_hot_account.js` 增加 Background Responses、Resource、AsyncJob 与并行 realtime 会话场景（占 adr_007 G3 规定的 16.5% 份额），并保留 E-T31-2 ② 的背景负载与 outbox 注入器，本机冒烟标 `non_conforming`，正式运行由用户在 adr_007 §2 环境执行，结论取代 P3 的临时结论。
 
-- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（断言 k6 脚本含四个新场景并占 16.5% 份额）。
+- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（该用例在 `bench_g3` 模块：`bench_g3::g3_mix_scenarios_are_declared`）[closure-docs 2026-12-06，复审 2026-12-06c T15]（断言 k6 脚本含四个新场景并占 16.5% 份额）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 编写 Node 用例与端到端用例，更新 k6 脚本**，不新增 npm 依赖。
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p4_exit sdk_p4 bench::g3`，期望本机可运行部分 PASS，需上游的用例 skipped，列出被跳过用例名。
@@ -1147,7 +1147,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
 
-## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|
@@ -1266,3 +1266,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 130 补行）
 
 **核对范围**：本节一行与设计 §8.18.6.8 第 2 点的 ruling 130 注。**正向**：进行中列表、读取、删除与提交 tool outputs 的拒绝由一行覆盖。**反向**：改动文件（`domain/state/async_job.rs`、`app/jobs/{async_jobs,runs}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 76 seed 与 check-config 半，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M3（T11）：上文 ruling 78 与 ruling 101 补行只登记了管理 API 的 422 一半，seed 文件与启动校验一半没有行。代码与用例已在树中，本节只补行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.3 D 表 video 行（[用户裁定 2026-12-06：ruling 76]）：seed 文件中未声明 `failed_job_billing` 的视频类 deployment 由 `check-config --seed` 以退出码 2 拒绝 | Task 19（`failed_job_billing`）；用例 `server::seed::check_config_refuses_seed_video_deployment_without_failed_job_billing` | 已实现，待 RC 运行 |
+| §8.18.3 D 表 video 行（ruling 76）：启动时在 `bootstrap_config` 步骤以退出码 2 拒绝同样的 seed；seed 判定用内嵌目录 | Task 19；用例 `server::seed::seed_video_deployment_without_failed_job_billing_refuses_to_start`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused` | 已实现，待 RC 运行 |
+
+### 双向审查结论（ruling 76 seed 补行）
+
+**核对范围**：设计 §8.18.3 D 表 video 行 ruling 76 段中"seed 文件由 `check-config --seed` 以退出码 2 拒绝，启动时在 `bootstrap_config` 步骤以退出码 2 拒绝"一句；本计划 Task 19。**正向**：check-config 与启动两条各有一行与用例。**反向**：两行都回指该句，无新增任务。**不匹配清单**：无。

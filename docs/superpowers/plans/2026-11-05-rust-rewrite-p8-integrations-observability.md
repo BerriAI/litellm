@@ -2165,3 +2165,16 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 ### 双向审查结论（ruling 138 补行）
 
 **核对范围**：本节四行与设计 §A.3.13.5 退出行的 ruling 138 注。**正向**：审计、不可退出范围、失败路径与装配各一行。**反向**：改动文件（`app/guardrails/resolver.rs`、`server/p8_wiring.rs`、上述测试装配）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 104 的 guardrail 判据，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M9（T11）：billing-controls lane 的上表行没有引用 ruling 104，`include_guardrail_response` 的两处判据没有用例。本节补行，用例列给 lane closure-tests。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| 附录 A.3.13.5 `include_guardrail_response`（[协调方按推荐裁定 2026-12-06：ruling 104] ①）：`Route` 判定报告为 `rewrite` | Task 16b 补丁（lane billing-controls）；`crates/app/src/guardrails/runner.rs` 的判定映射 | 用例未写：一个返回 `Route` 的 guardrail 在 guardrail 信息中报告 `rewrite`，列给 lane closure-tests（`tests/test_suite/suite/app/guardrails/plugin.rs`） |
+| 附录 A.3.13.5 ruling 104 ②：每个运行过的 guardrail 只列一项，`verdict` 取各模式中最重者（`block` > `rewrite` > `pass`） | Task 16b 补丁（lane billing-controls） | 用例未写：同一 guardrail 在两个模式给出不同判定时只列一项且取最重者，列给 lane closure-tests |
+
+### 双向审查结论（ruling 104 补行）
+
+**核对范围**：设计附录 A.3.13.5 ruling 104 段的 ①②；本计划 Task 16b（lane billing-controls 补丁）。ruling 104 的 sandbox 派生价格与存量提示两句属 P9（sandbox 定价由 ruling 121 的 lane 处理），不在本节。**正向**：①②各一行。**反向**：两行都回指该段。**不匹配清单**：①②都没有用例，列给 lane closure-tests。

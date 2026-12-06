@@ -12147,3 +12147,548 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "fails until the gateway serves the /v1/utils paths the client and design use (crates/api-http/src/inference.rs:360-368 serves /utils/* and has no tokenize, detokenize or cost route)"
+
+[[evidence]]
+id = "stale-g07-rag-query"
+rows = [
+  "A2-g07:POST [/v1]/rag/query",
+]
+tests = [
+  "api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths",
+  "api_http::rag_routes::a_body_that_is_not_a_retrieval_query_is_400_on_both_paths_before_the_pipeline_runs",
+  "app::resources::vector_stores::rag_retrieval::search_rerank_and_embedding_are_attached_operations_admitted_in_one_transaction",
+  "app::resources::vector_stores::rag_retrieval::search_cost_is_part_of_the_total_and_equals_the_sum_of_events_by_request_id",
+  "app::resources::vector_stores::rag_retrieval::vector_store_of_another_team_is_404",
+]
+kind = "local"
+fresh = "hours72"
+note = "the route tests request POST on both paths; the retrieval, billing and visibility of a query are asserted by the rag_retrieval service tests"
+
+[[evidence]]
+id = "stale-g10-transform-request"
+rows = [
+  "A2-g10:POST /utils/transform_request",
+]
+tests = [
+  "api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes",
+  "app::inference::utils::utils_transform_request_previews_chat_and_bridged_requests_without_secrets",
+  "app::inference::utils::utils_transform_request_is_refused_without_the_transform_debug_capability",
+]
+kind = "local"
+fresh = "hours72"
+note = "the route test requests POST /utils/transform_request (401 without a key); the preview and the transform_debug gate are asserted by the service tests"
+
+[[evidence]]
+id = "stale-g14-registry-json"
+rows = [
+  "A2-g14:GET /v1/mcp/registry.json",
+]
+tests = [
+  "http_mcp::admin_me::public_registry_is_off_by_default_and_gated_by_the_platform_setting",
+  "http_mcp::admin_me::public_registry_ip_rate_limited_and_no_credentials",
+]
+kind = "local"
+fresh = "hours72"
+note = "both tests request GET /registry.json, the new path the cell names"
+
+[[evidence]]
+id = "stale-g25-invitation-new"
+rows = [
+  "A2-g25:POST /invitation/new",
+]
+tests = [
+  "http_identity::admin_invitations::legacy_invitation_routes_parity",
+  "app::identity::onboarding::invitations_are_rate_limited_per_actor",
+]
+kind = "local"
+fresh = "hours72"
+note = "the parity test requests POST /admin/v1/invitations; the per-actor creation limit the cell requires is asserted by the onboarding service test"
+
+[[evidence]]
+id = "stale-a3-1-anthropic-cache-control-hook"
+rows = [
+  "A3.1:anthropic_cache_control_hook",
+]
+tests = [
+  "domain::cache_control_injection::a_role_point_marks_every_message_with_that_role_and_text_becomes_a_block",
+  "app::inference::cache_control::an_attempt_served_by_anthropic_carries_the_groups_cache_control",
+  "app::inference::cache_control::a_messages_request_served_by_anthropic_carries_the_groups_cache_control",
+  "app::inference::cache_control::a_group_with_no_injection_policy_is_left_unmarked_on_both_providers",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-1-dynamic-rate-limiter"
+rows = [
+  "A3.1:dynamic_rate_limiter",
+  "A3.1:dynamic_rate_limiter_v3",
+]
+tests = [
+  "app::admission::d_p4_unlicensed_priority_reservation_falls_back_to_fair_share",
+  "app::admission::e2e::ptu_and_priority_shares_are_enforced_by_admission",
+  "app::admission::e2e::low_class_key_cannot_use_the_default_share",
+]
+kind = "local"
+fresh = "hours72"
+note = "the legacy callback names map to the priority admission of A.3.3 (dynamic_rate_limiter rows, evidence a3-3-04)"
+
+[[evidence]]
+id = "stale-a3-1-wandb"
+rows = [
+  "A3.1:wandb",
+]
+tests = [
+  "infra_integrations::otlp_presets::every_preset_resolves_to_the_otlp_driver",
+  "xtask::gen_integrations::every_legacy_name_maps_to_a_driver_or_an_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "wandb resolves to the weave_otel preset"
+
+[[evidence]]
+id = "stale-a3-1-rubrik"
+rows = [
+  "A3.1:rubrik",
+]
+tests = [
+  "infra_integrations::generic_api::a_stored_template_name_alone_resolves_to_the_presets_values",
+  "xtask::gen_integrations::every_legacy_name_maps_to_a_driver_or_an_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "rubrik is a generic API template that needs its endpoint"
+
+[[evidence]]
+id = "stale-a3-1-shadow-eval-logger"
+rows = [
+  "A3.1:shadow_eval_logger",
+]
+tests = [
+  "app::inference::shadow_staging::a_chat_call_of_a_shadowed_target_stages_its_request_and_its_real_reply",
+  "app::inference::shadow_staging::a_call_no_leg_targets_is_not_staged",
+  "app::router::shadow_eval_runtime::the_swap_is_unmasked_so_a_vote_for_a_is_a_vote_for_the_shadow",
+  "xtask::gen_integrations::every_legacy_name_maps_to_a_driver_or_an_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "the legacy name is owned by the §8.24.7 shadow eval (legacy_owners.toml)"
+
+[[evidence]]
+id = "stale-a3-2-mcp-end-user-permission"
+rows = [
+  "A3.2:mcp_end_user_permission",
+]
+tests = [
+  "app::mcp::authz::permission_layers_intersect_and_user_layer_applies_only_without_a_key",
+]
+kind = "local"
+fresh = "hours72"
+note = "the name is reserved in the guardrail manifest; the end-user layer is part of the MCP permission intersection"
+
+[[evidence]]
+id = "stale-a3-3-mcp-semantic-filter"
+rows = [
+  "A3.3:mcp_semantic_filter",
+]
+tests = [
+  "app::mcp::semantic_filter::semantic_filter_keeps_top_k_above_threshold_and_only_over_min_tools",
+  "app::mcp::semantic_filter::semantic_filter_embedding_is_an_attached_operation_billed_to_embedding_group",
+  "app::mcp::semantic_filter::semantic_filter_embedding_group_without_a_price_refuses_the_request",
+  "app::mcp::semantic_filter::semantic_filter_index_keys_are_scoped_to_the_organization_and_embedding_group",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-6-search-api-router"
+rows = [
+  "A3.6:search_api_router",
+]
+tests = [
+  "app::inference::search_call::a_search_that_never_left_is_retried_and_billed_once",
+  "app::inference::search_call::a_failure_that_may_have_been_billed_is_not_retried",
+  "app::inference::search_call::an_unsent_failure_switches_to_the_fallback_and_each_tool_settles_on_its_own",
+  "app::inference::search_call::an_unpriced_fallback_is_refused_at_admission_and_never_called",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-6-deployment-metrics"
+rows = [
+  "A3.6:deployment metrics",
+]
+tests = [
+  "infra_telemetry::deployment_state::label_set_is_exactly_deployment_group_provider",
+  "infra_telemetry::deployment_state::gauge_follows_the_redis_breaker_not_a_cached_write",
+  "infra_telemetry::deployment_state::the_registry_exposes_the_state_gauge_on_every_scrape",
+  "infra_telemetry::deployment_state::org_private_deployments_fold_into_one_series",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-llm-requests-hanging"
+rows = [
+  "A3.8:llm_requests_hanging",
+]
+tests = [
+  "infra_postgres::billing::p8_events::hanging_detector_alerts_each_stuck_operation_once",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-budget-alerts"
+rows = [
+  "A3.8:budget_alerts",
+]
+tests = [
+  "app::alerting::detectors_b::projected_limit_alert_extrapolates_current_period",
+  "infra_alerting::gated::disabled_event_email_is_not_sent_and_budget_alerts_still_route",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-db-exceptions"
+rows = [
+  "A3.8:db_exceptions",
+]
+tests = [
+  "app::alerting::sidecar::pg_down_still_delivers_one_alert_per_window_across_instances",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-lifecycle-alerts"
+rows = [
+  "A3.8:new_model_added",
+  "A3.8:new_virtual_key_created",
+  "A3.8:virtual_key_updated",
+  "A3.8:virtual_key_deleted",
+  "A3.8:new_team_created",
+  "A3.8:team_updated",
+  "A3.8:team_deleted",
+  "A3.8:new_internal_user_created",
+  "A3.8:internal_user_updated",
+  "A3.8:internal_user_deleted",
+  "A3.8:break_glass_used",
+]
+tests = [
+  "app::alerting::router::key_team_user_model_and_break_glass_rows_are_delivered_as_their_alerts_and_other_audit_rows_are_not",
+  "domain::alerting_types::admin_audit_rows_stand_for_team_user_model_and_break_glass_alerts_and_nothing_else",
+  "domain::alerting_types::key_lifecycle_rows_stand_for_the_four_key_alerts",
+]
+kind = "local"
+fresh = "hours72"
+note = "key lifecycle and admin audit rows are delivered as these alert types by the router (router.rs consumes domain alert_of)"
+
+[[evidence]]
+id = "stale-a3-8-guardrail-unavailable"
+rows = [
+  "A3.8:guardrail_unavailable",
+]
+tests = [
+  "app::guardrails::runner::breaker_open_skips_the_vendor_call",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-request-log-write-failing"
+rows = [
+  "A3.8:request_log_write_failing",
+]
+tests = [
+  "infra_postgres::request_log_writer::a_locked_table_retries_then_drops_counts_and_alerts_once_per_window",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-8-ops-alert-channel-down"
+rows = [
+  "A3.8:ops_alert_channel_down",
+]
+tests = [
+  "app::alerting::router::open_channel_breaker_reroutes_and_raises_channel_down",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-9-prompt-management"
+rows = [
+  "A3.9:prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）",
+]
+tests = [
+  "app::prompts::sources::a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token",
+  "app::prompts::sources::a_bitbucket_custom_base_url_is_honored_and_the_token_is_a_bearer",
+  "app::prompts::sources::sync_inserts_a_version_only_when_the_content_hash_changes",
+  "infra_prompt_sources::template::import_include_and_file_access_are_rejected_at_compile",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-9-a2a-protocol"
+rows = [
+  "A3.9:A2A 协议",
+]
+tests = [
+  "infra_a2a::client::card_url_to_a_metadata_address_or_private_range_is_refused",
+  "api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway",
+  "app::agents::call::definition_a2a_send_and_stream_answer_through_the_callers_pipeline",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-9-search-tools"
+rows = [
+  "A3.9:search tools",
+]
+tests = [
+  "http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential",
+  "app::inference::search_call::a_search_is_billed_per_query_at_the_catalog_price",
+  "app::inference::search_call::a_tool_outside_the_principals_allowance_does_not_exist_for_it",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-9-public-catalog"
+rows = [
+  "A3.9:公共目录",
+]
+tests = [
+  "http_identity::public_catalog::every_reference_route_is_off_until_the_hub_settings_switch_the_catalog_on",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-12-custom-sso-handler"
+rows = [
+  "A3.12:custom SSO handler",
+]
+tests = [
+  "infra_identity::webhook::request_and_response_are_signed",
+]
+kind = "local"
+fresh = "hours72"
+note = "replaced by custom_sso_webhook (§8.21.8)"
+
+[[evidence]]
+id = "stale-a3-12-vector-store-management"
+rows = [
+  "A3.12:vector store 管理",
+]
+tests = [
+  "app::resources::vector_stores::every_vector_store_entry_point_enforces_ownership",
+  "app::resources::vector_stores::an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization",
+  "app::resources::vector_stores::an_administrator_outside_the_owners_scope_sees_and_deletes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-1-keepalive"
+rows = [
+  "A3.13.1:keepalive_seconds、x-litellm-keepalive-seconds",
+]
+tests = [
+  "app::inference::stream::keepalive_below_the_floor_is_refused",
+  "app::inference::stream::keepalive_lines_keep_a_silent_stream_open",
+  "app::inference::stream::no_keepalive_lines_unless_the_client_asked",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-1-fastest-response"
+rows = [
+  "A3.13.1:fastest_response",
+]
+tests = [
+  "app::inference::hedge::a_request_that_turns_hedging_off_runs_one_attempt",
+  "app::inference::hedge::later_attempt_that_commits_first_wins_and_the_loser_is_dropped_then_settled",
+  "app::inference::hedge::a_pinned_deployment_is_never_hedged_onto_another",
+  "app::inference::hedge::a_group_the_key_may_not_use_is_not_hedged",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-1-tags"
+rows = [
+  "A3.13.1:tags、x-litellm-tags",
+]
+tests = [
+  "domain::policy::tags_empty_means_no_check_nonempty_needs_one_hit",
+  "app::inference::request_control_rows::a_header_and_the_body_with_different_values_conflict_per_row",
+  "app::router::tag_routing::a_deployment_the_caller_may_not_use_never_widens_the_tag_pool",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-1-smart-routing-hints"
+rows = [
+  "A3.13.1:x-litellm-min-quality-tier、x-litellm-adaptive-router-model",
+]
+tests = [
+  "app::inference::request_control_effects::header_only_hints_are_parsed_and_semantic_filter_headers_are_keyed",
+  "app::inference::smart_adaptive::the_callers_tier_floor_leaves_only_the_models_that_reach_it",
+  "app::inference::smart_adaptive::a_model_the_caller_may_not_use_is_never_a_candidate",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-1-semantic-filter-headers"
+rows = [
+  "A3.13.1:x-litellm-semantic-filter、x-litellm-semantic-filter-tools",
+]
+tests = [
+  "app::inference::request_control_effects::header_only_hints_are_parsed_and_semantic_filter_headers_are_keyed",
+  "app::mcp::semantic_filter::semantic_filter_header_off_requires_permission",
+  "app::mcp::semantic_filter::semantic_filter_keeps_top_k_above_threshold_and_only_over_min_tools",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-3-openai-organization"
+rows = [
+  "A3.13.3:openai-organization 头",
+]
+tests = [
+  "domain::controls::upstream_headers_never_carry_auth_or_framing",
+]
+kind = "local"
+fresh = "hours72"
+note = "openai-organization is refused as an upstream header and never forwarded"
+
+[[evidence]]
+id = "stale-a3-13-3-x-litellm-api-key"
+rows = [
+  "A3.13.3:x-litellm-api-key",
+]
+tests = [
+  "api_http::inference::errors_follow_the_request_protocol",
+  "app::identity::api_auth::standard_mode_still_rejects_conflicting_key_headers",
+  "app::identity::api_auth::authenticate_mcp_carries_the_upstream_credential_and_the_consumed_headers",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-5-guardrails"
+rows = [
+  "A3.13.5:guardrails、guardrail_config",
+]
+tests = [
+  "app::guardrails::resolver::request_param_can_reference_only_visible_instances",
+  "app::guardrails::resolver::request_cannot_disable_enforced_or_default_on",
+  "app::guardrails::binder::a_litellm_guardrail_config_is_refused_naming_the_field_and_reaches_no_upstream",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-5-policies"
+rows = [
+  "A3.13.5:policies",
+]
+tests = [
+  "app::guardrails::resolver::modification_without_team_permission_is_403",
+  "app::policy::resolver::request_uuid_policy_requires_policy_test_permission",
+  "app::policy::direct::a_key_refuses_policy_names_a_request_could_not_carry",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-5-guardrail-facts"
+rows = [
+  "A3.13.5:standard_logging_guardrail_information、applied_guardrails 等",
+]
+tests = [
+  "domain::controls::reserved_metadata_keys_rejected",
+  "app::inference::request_control_rows::reserved_gateway_metadata_keys_are_refused_in_the_metadata_container",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a3-13-7-api-version"
+rows = [
+  "A3.13.7:api_version（请求体）",
+]
+tests = [
+  "app::inference::request_control_rows::legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_call",
+  "api_http::inference::the_api_version_query_and_the_beta_header_reach_the_provider_call",
+]
+kind = "local"
+fresh = "hours72"
+note = "the body field is refused naming its successor, the api-version query (A.3.13.4)"
+
+[[evidence]]
+id = "stale-a4-lite-cli"
+rows = [
+  "A4:lite CLI（Python）",
+]
+tests = [
+  "cli::surface::command_tree_matches_design_8_27_1",
+  "cli::surface::argv0_lite_behaves_like_litellm",
+  "cli::keys::create_prints_plaintext_once_to_stdout_only",
+  "cli::login_e2e::pkce_login_then_whoami_then_logout_against_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+note = "cli::login_e2e runs the CLI against a gateway process of the test suite, with no skip"
+
+[[evidence]]
+id = "stale-a4-cli-pkce-login"
+rows = [
+  "A4:CLI PKCE 登录与 /.well-known/litellm-cli-auth",
+]
+tests = [
+  "cli::login_e2e::pkce_login_then_whoami_then_logout_against_real_gateway",
+  "cli::login::pkce_challenge_matches_rfc7636_vector",
+  "cli::login::loopback_login_exchanges_the_code_with_the_verifier",
+  "cli::login::device_flow_handles_pending_slow_down_expired_and_denied",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a4-encryption-migrate"
+rows = [
+  "A4:lite encryption migrate",
+]
+tests = [
+  "cli::admin::kek_rotate_requires_confirmation_and_surfaces_missing_instances",
+  "cli::admin::kek_status_prints_phase_and_instances_without_key_material",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "stale-a4-homebrew"
+rows = [
+  "A4:Homebrew formula",
+]
+tests = [
+  "deploy::homebrew::formula_installs_litellm_and_lite_symlink_only",
+  "deploy::homebrew::formula_has_no_python_or_pypi_references",
+  "deploy::homebrew::formula_sha256_matches_release_checksums_file",
+  "deploy::homebrew::template_placeholders_are_rejected_by_the_release_check",
+]
+kind = "local"
+fresh = "hours72"
+note = "the formula is filled and verified against the checksums file of the release in the tree"
