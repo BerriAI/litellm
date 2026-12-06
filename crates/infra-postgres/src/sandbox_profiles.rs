@@ -117,8 +117,8 @@ struct ProfileDbRow {
     max_turn_seconds: i32,
     egress_policy: Value,
     allowed_harnesses: Vec<String>,
-    price_per_second: Option<Decimal>,
-    price_per_session: Option<Decimal>,
+    price_per_second: Decimal,
+    price_per_session: Decimal,
     created_us: i64,
     updated_us: i64,
     version: i64,
@@ -133,16 +133,6 @@ impl ProfileDbRow {
             .collect::<Result<BTreeSet<_>, _>>()
             .map_err(|()| db("unreadable allowed_harnesses value"))?;
         let id = SandboxProfileId::new(from_uuid(self.id));
-        // A NULL price was written before prices were required (ruling 94): the profile was
-        // published at 0 then, so it bills 0 until an explicit price is set, and says so.
-        let price_unstated = self.price_per_second.is_none() || self.price_per_session.is_none();
-        if price_unstated {
-            tracing::warn!(
-                event = "sandbox_profile_price_unstated",
-                profile = %id,
-                "the sandbox profile was written without a price and bills 0; set an explicit price"
-            );
-        }
         let profile = SandboxProfile {
             backend: self.backend.parse().map_err(db)?,
             image: self
@@ -160,8 +150,8 @@ impl ProfileDbRow {
             egress: EgressPolicy::from_json(&self.egress_policy).map_err(db)?,
             allowed_harnesses: harnesses,
             price: SandboxPrice {
-                per_second: self.price_per_second.unwrap_or(Decimal::ZERO),
-                per_session: self.price_per_session.unwrap_or(Decimal::ZERO),
+                per_second: self.price_per_second,
+                per_session: self.price_per_session,
             },
         };
         Ok(StoredSandboxProfile {
@@ -175,7 +165,6 @@ impl ProfileDbRow {
             created_at: ts_from_micros(self.created_us).map_err(db)?,
             updated_at: ts_from_micros(self.updated_us).map_err(db)?,
             version: u64::try_from(self.version).map_err(db)?,
-            price_unstated,
         })
     }
 }

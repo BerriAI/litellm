@@ -143,7 +143,6 @@ fn profile_json(stored: &StoredSandboxProfile) -> Value {
             .collect(),
         price_per_second: profile.price.per_second.normalize().to_string(),
         price_per_session: profile.price.per_session.normalize().to_string(),
-        price_unstated: stored.price_unstated,
         created_at: stored.created_at.to_string(),
         updated_at: stored.updated_at.to_string(),
         version: stored.version,
@@ -694,8 +693,6 @@ pub struct SandboxProfileView {
     pub allowed_harnesses: Vec<String>,
     pub price_per_second: String,
     pub price_per_session: String,
-    /// The profile was written before prices were required and bills 0 until it is repriced.
-    pub price_unstated: bool,
     pub created_at: String,
     pub updated_at: String,
     pub version: u64,

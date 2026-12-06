@@ -166,7 +166,7 @@ async fn profiles_are_registered_granted_derived_and_shown() {
         assert_eq!(created["cpu"], "4");
         assert_eq!(created["price_per_second"], "0.001");
         assert_eq!(created["price_per_session"], "0");
-        assert_eq!(created["price_unstated"], false);
+        assert!(created.get("price_unstated").is_none(), "no row is unpriced (ruling 121)");
         assert_eq!(created["allowed_harnesses"], json!(["claude_code", "codex"]));
         assert_eq!(created["version"], 1);
 
@@ -327,7 +327,10 @@ async fn a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_z
         let created = body_json(created).await;
         assert_eq!(created["price_per_second"], "0", "an explicit 0 is stored");
         assert_eq!(created["price_per_session"], "0");
-        assert_eq!(created["price_unstated"], false);
+        assert!(
+            created.get("price_unstated").is_none(),
+            "no row is unpriced (ruling 121)"
+        );
         let id = created["id"].as_str().unwrap().to_owned();
 
         let grant = Req::post(&format!("/admin/v1/sandbox-profiles/{id}/grants"))

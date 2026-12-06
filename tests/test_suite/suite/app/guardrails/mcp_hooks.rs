@@ -25,7 +25,8 @@ use litellm_domain::mcp::permission::Effective;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, Metering, ModeSet,
+    ResolvedGuardrail, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
@@ -115,15 +116,21 @@ impl GuardrailDriver for Handle {
         }
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        self.0.metered.then(|| Metering {
-            provider: "gateway".to_owned(),
-            model: "model_call".to_owned(),
-            units: Vec::new(),
-            in_spend: true,
-            free_on_failure: false,
-            unit_prices: Default::default(),
-        })
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        self.0
+            .metered
+            .then(|| Metering {
+                provider: "gateway".to_owned(),
+                model: "model_call".to_owned(),
+                units: Vec::new(),
+                in_spend: true,
+                free_on_failure: false,
+                unit_prices: Default::default(),
+            })
+            .map_or(
+                DriverMetering::Unmetered(Unmetered::InProcess),
+                DriverMetering::Metered,
+            )
     }
 
     fn check<'a>(

@@ -568,47 +568,49 @@ async fn an_explicit_zero_price_is_published_at_zero_so_usage_is_metered() {
         let admitted = env.svc.admit_price(id).await.unwrap();
         assert_eq!(admitted.price.per_second, Decimal::ZERO);
         assert_eq!(admitted.price.per_session, Decimal::ZERO);
-        let stored = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(!stored.price_unstated, "an explicit 0 is a stated price");
         env.close().await;
     })
     .await;
 }
 
+/// Ruling 121: a profile row without a price cannot be stored, so no profile is ever read as a 0
+/// it never stated; the database refuses a NULL price on insert and on update.
 #[tokio::test]
-async fn a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced() {
+async fn a_profile_row_without_a_price_is_refused_by_the_database() {
     bounded(async {
-        let env = env("sandbox_price_unstated").await;
-        let id = env.global("legacy").await;
-        sqlx::query!(
+        let env = env("sandbox_price_not_null").await;
+        let id = env.global("priced").await;
+        let cleared = sqlx::query!(
             "UPDATE sandbox_profiles SET price_per_second = NULL, price_per_session = NULL WHERE id = $1",
             to_uuid(id.ulid())
         )
         .execute(&env.pool)
         .await
-        .unwrap();
-        let legacy = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(
-            legacy.price_unstated,
-            "a row written without a price is flagged for repricing"
-        );
+        .unwrap_err();
         assert_eq!(
-            legacy.profile.price,
-            SandboxPrice {
-                per_second: Decimal::ZERO,
-                per_session: Decimal::ZERO,
-            },
-            "it reads as the 0 it was published at"
+            cleared
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a NULL price is a not-null violation: {cleared}"
         );
-        let mut repriced = legacy.profile.clone();
-        repriced.price = base().price;
-        env.svc
-            .update(&env.platform, id, legacy.version, repriced)
-            .await
-            .unwrap();
-        let now = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(!now.price_unstated, "an explicit price clears the flag");
-        assert_eq!(now.profile.price, base().price);
+        let unpriced = sqlx::query!(
+            "INSERT INTO sandbox_profiles (id, name, backend, max_session_seconds, max_turn_seconds)
+             VALUES ($1, 'unpriced', 'docker', 60, 30)",
+            to_uuid(Ulid::new())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unpriced
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a row that states no price is a not-null violation: {unpriced}"
+        );
         assert_eq!(env.svc.admit_price(id).await.unwrap().price, base().price);
         env.close().await;
     })

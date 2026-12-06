@@ -16,7 +16,8 @@ use litellm_domain::guardrails::verdict::{
     BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, GuardrailEdits, Verdict,
 };
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use regex::{Regex, RegexBuilder};
@@ -205,6 +206,11 @@ impl GuardrailDriver for ToolPermissionDriver {
             modify: true,
             ..Capabilities::default()
         }
+    }
+
+    /// Runs inside the gateway; no vendor is called (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

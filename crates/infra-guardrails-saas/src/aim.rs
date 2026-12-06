@@ -20,7 +20,8 @@ use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 
@@ -59,6 +60,11 @@ impl GuardrailDriver for AimDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// The vendor's charge is the operator's, under its own contract or deployment (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::OperatorBorne)
     }
 
     fn check<'a>(

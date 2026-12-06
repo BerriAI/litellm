@@ -1813,12 +1813,14 @@ mod driver {
         let driver = ContentFilterDriver::new();
         let metering = driver
             .metering(&cfg(vision_config()))
+            .metered()
             .expect("describing images calls a model");
         assert!(metering.units.is_empty() && metering.in_spend);
-        assert!(driver.metering(&cfg(patterns())).is_none());
+        assert!(driver.metering(&cfg(patterns())).metered().is_none());
         assert!(
             driver
                 .metering(&cfg(json!({"image_model": null})))
+                .metered()
                 .is_none()
         );
     }

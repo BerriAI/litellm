@@ -433,6 +433,15 @@ impl litellm_ports::guardrail::GuardrailDriver for BlockMarker {
         litellm_ports::guardrail::Capabilities::default()
     }
 
+    fn metering(
+        &self,
+        _cfg: &litellm_ports::guardrail::ResolvedGuardrail,
+    ) -> litellm_ports::guardrail::DriverMetering {
+        litellm_ports::guardrail::DriverMetering::Unmetered(
+            litellm_ports::guardrail::Unmetered::InProcess,
+        )
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a litellm_ports::guardrail::GuardrailCx<'a>,

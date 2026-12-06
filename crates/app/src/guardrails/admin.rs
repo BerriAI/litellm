@@ -486,12 +486,14 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         if prices.is_empty() {
             return Ok(());
         }
-        let metering = driver.metering(&ResolvedGuardrail {
-            id: row.id,
-            driver: row.driver.clone(),
-            config: driver_params(&row.params),
-            secrets: Default::default(),
-        });
+        let metering = driver
+            .metering(&ResolvedGuardrail {
+                id: row.id,
+                driver: row.driver.clone(),
+                config: driver_params(&row.params),
+                secrets: Default::default(),
+            })
+            .metered();
         let metered = |unit: &GuardrailUnitName| {
             metering
                 .as_ref()

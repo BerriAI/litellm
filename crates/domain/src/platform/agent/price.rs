@@ -1,6 +1,5 @@
 //! Cost of one agent call (§8.23.7, `A2ACostCalculator`).
 
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::money::{Money, MoneyError, Quantity, UnitPrice};
@@ -23,24 +22,48 @@ pub struct Estimate {
     pub output_tokens: u64,
 }
 
-/// A custom `response_cost` wins, then `cost_per_query`, then token prices times the estimate when
-/// either token price is set, then zero. A negative custom cost is not a credit and counts as zero.
-pub fn cost(
-    price: &AgentPrice,
-    custom: Option<Decimal>,
-    estimate: &Estimate,
-) -> Result<Money, MoneyError> {
-    if let Some(custom) = custom {
-        return Ok(Money::new(custom.max(Decimal::ZERO)));
-    }
+/// The rate an agent call is billed at: a flat price per call, or a price for each token side.
+/// Only [`rate`] builds one, so a rate always prices every unit the call is metered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRate {
+    PerQuery(UnitPrice),
+    Tokens { input: UnitPrice, output: UnitPrice },
+}
+
+/// Why an agent price leaves a unit the call is metered by without a rate (ruling 71). A free
+/// agent states `cost_per_query` 0; a missing price is never read as a free one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PriceGap {
+    #[error("`price` is required; state `cost_per_query` 0 for a free agent")]
+    Missing,
+    #[error(
+        "a token price states both `input_cost_per_token` and `output_cost_per_token`; state 0 for a free side"
+    )]
+    TokenSide,
+}
+
+/// The rate of a price: `cost_per_query` when stated (it outranks token prices), else both token
+/// prices. No price, a price with no rate, or a token price with one side missing is a gap.
+pub fn rate(price: Option<&AgentPrice>) -> Result<AgentRate, PriceGap> {
+    let price = price.ok_or(PriceGap::Missing)?;
     if let Some(per_query) = price.cost_per_query {
-        return Ok(Money::new(per_query.per_unit()));
+        return Ok(AgentRate::PerQuery(per_query));
     }
-    if price.input_cost_per_token.is_none() && price.output_cost_per_token.is_none() {
-        return Ok(Money::ZERO);
+    match (price.input_cost_per_token, price.output_cost_per_token) {
+        (Some(input), Some(output)) => Ok(AgentRate::Tokens { input, output }),
+        (None, None) => Err(PriceGap::Missing),
+        (Some(_), None) | (None, Some(_)) => Err(PriceGap::TokenSide),
     }
-    side(price.input_cost_per_token, estimate.input_tokens)?
-        .checked_add(side(price.output_cost_per_token, estimate.output_tokens)?)
+}
+
+/// The cost of a call: the flat price, or each token price times its side of the estimate.
+pub fn cost(rate: &AgentRate, estimate: &Estimate) -> Result<Money, MoneyError> {
+    match *rate {
+        AgentRate::PerQuery(per_query) => Ok(Money::new(per_query.per_unit())),
+        AgentRate::Tokens { input, output } => input
+            .times(Quantity::from_u64(estimate.input_tokens))?
+            .checked_add(output.times(Quantity::from_u64(estimate.output_tokens))?),
+    }
 }
 
 const CHARS_PER_TOKEN: u64 = 4;
@@ -52,41 +75,20 @@ pub fn estimate_tokens(text: &str) -> u64 {
     chars.div_ceil(CHARS_PER_TOKEN)
 }
 
-impl AgentPrice {
-    /// Whether a call is charged by the token and no flat price overrides it.
-    pub fn is_token_priced(&self) -> bool {
-        self.cost_per_query.is_none()
-            && (self.input_cost_per_token.is_some() || self.output_cost_per_token.is_some())
-    }
-}
-
-fn side(unit: Option<UnitPrice>, tokens: u64) -> Result<Money, MoneyError> {
-    match unit {
-        Some(unit) => unit.times(Quantity::from_u64(tokens)),
-        None => Ok(Money::ZERO),
-    }
-}
-
 /// The most a call can cost: the flat price, or the token prices times the request's input and
 /// the output cap. `None` when the call is charged by output tokens and no cap bounds them, so a
 /// hard budget cannot hold a reservation for it.
 pub fn upper_bound(
-    price: &AgentPrice,
+    rate: &AgentRate,
     input_tokens: u64,
     max_output_tokens: Option<u64>,
 ) -> Result<Option<Money>, MoneyError> {
-    if let Some(per_query) = price.cost_per_query {
-        return Ok(Some(Money::new(per_query.per_unit())));
+    match (*rate, max_output_tokens) {
+        (AgentRate::PerQuery(per_query), _) => Ok(Some(Money::new(per_query.per_unit()))),
+        (AgentRate::Tokens { .. }, None) => Ok(None),
+        (AgentRate::Tokens { input, output }, Some(cap)) => input
+            .times(Quantity::from_u64(input_tokens))?
+            .checked_add(output.times(Quantity::from_u64(cap))?)
+            .map(Some),
     }
-    if !price.is_token_priced() {
-        return Ok(Some(Money::ZERO));
-    }
-    let output = match (price.output_cost_per_token, max_output_tokens) {
-        (None, _) => Money::ZERO,
-        (Some(unit), Some(cap)) => unit.times(Quantity::from_u64(cap))?,
-        (Some(_), None) => return Ok(None),
-    };
-    side(price.input_cost_per_token, input_tokens)?
-        .checked_add(output)
-        .map(Some)
 }

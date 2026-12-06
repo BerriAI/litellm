@@ -27,7 +27,8 @@ use litellm_infra_guardrails_core::native::{
 };
 use litellm_infra_guardrails_core::vendor_http::{endpoint, secret_header_value};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -102,6 +103,11 @@ impl GuardrailDriver for PanwPrismaAirsDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// The vendor's charge is the operator's, under its own contract or deployment (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::OperatorBorne)
     }
 
     fn check<'a>(

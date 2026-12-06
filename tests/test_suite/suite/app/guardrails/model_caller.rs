@@ -16,8 +16,9 @@ use litellm_domain::guardrails::input::InlineImage;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::guardrail::{
-    Capabilities, DecideReply, EmbedReply, GuardrailCx, GuardrailDriver, ImageCallRequest,
-    Metering, ModeSet, ModelCallError, ModelCallReply, PredicateQuestion, ResolvedGuardrail,
+    Capabilities, DecideReply, DriverMetering, EmbedReply, GuardrailCx, GuardrailDriver,
+    ImageCallRequest, Metering, ModeSet, ModelCallError, ModelCallReply, PredicateQuestion,
+    ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
@@ -66,8 +67,8 @@ impl GuardrailDriver for ModelProbe {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "gateway".to_owned(),
             model: "model_call".to_owned(),
             units: Vec::new(),

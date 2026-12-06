@@ -361,7 +361,7 @@ async fn text_records_are_reported_on_the_free_and_the_paid_tier() {
 
     let driver = AzurePromptShieldDriver::new();
     assert!(
-        !driver.metering(&free).unwrap().in_spend,
+        !driver.metering(&free).metered().unwrap().in_spend,
         "a shield check is not charged unless the instance opts in"
     );
 }
@@ -395,7 +395,10 @@ async fn a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_th
     let vendor = FakeGuardrailVendor::start().await.unwrap();
     let driver = AzurePromptShieldDriver::new();
     let record = GuardrailUnitName::new("text_records");
-    let free = driver.metering(&keyed(config(&vendor, json!({})))).unwrap();
+    let free = driver
+        .metering(&keyed(config(&vendor, json!({}))))
+        .metered()
+        .unwrap();
     assert_eq!(
         free.units.iter().map(|rule| &rule.unit).collect::<Vec<_>>(),
         vec![&record],
@@ -408,6 +411,7 @@ async fn a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_th
     );
     let paid = driver
         .metering(&keyed(config(&vendor, json!({ "cost_tier": "paid" }))))
+        .metered()
         .unwrap();
     assert_eq!(paid.units.len(), 1);
     assert!(
@@ -421,8 +425,9 @@ async fn a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_th
     assert!(
         driver
             .metering(&keyed(config(&vendor, json!({ "cost_tier": "premium" }))))
-            .is_none(),
-        "an unknown tier is not metered as something else"
+            .metered()
+            .is_some_and(|metering| metering.unit_prices.is_empty()),
+        "an unknown tier is priced by the catalog like the paid one, never stated free"
     );
 }
 

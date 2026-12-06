@@ -19,7 +19,7 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ModelCallError,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, Metering, ModeSet, ModelCallError,
     ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
@@ -248,8 +248,8 @@ impl GuardrailDriver for SemanticGuardDriver {
         Some(DEFAULT_MAX_INPUT_CHARS)
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "gateway".to_owned(),
             model: "model_call".to_owned(),
             units: Vec::new(),

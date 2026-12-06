@@ -22,7 +22,7 @@ use litellm_domain::billing::{
     Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, CostLine};
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
@@ -32,7 +32,7 @@ use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::price::{
-    AgentPrice, Estimate, cost, estimate_tokens, upper_bound,
+    AgentRate, Estimate, cost, estimate_tokens, rate, upper_bound,
 };
 use litellm_domain::platform::agent::record::{
     A2A_BACKEND, Agent, AgentMcpTool, CardVersion, MODEL_GROUP_BACKEND, ModelGroupRef,
@@ -89,6 +89,12 @@ const STREAM_BROKEN: &str = "the agent stream was interrupted";
 const UNBOUNDABLE: Unboundable = Unboundable {
     unit: "agent_query",
     reason: "max_output_tokens_missing",
+};
+/// An agent whose price leaves a unit a call is metered by without a rate: refused under every
+/// scope (ruling 71), never billed as 0.
+const UNPRICED: Unboundable = Unboundable {
+    unit: "agent_query",
+    reason: PRICE_MISSING,
 };
 
 /// A call to an agent is counted in the request and token rates and takes a concurrency permit;
@@ -590,6 +596,11 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             rpc_request.method,
             Method::MessageSend | Method::MessageStream
         );
+        let rate = if sends {
+            Some(agent_rate(&agent)?)
+        } else {
+            None
+        };
         if sends && let Some(refusal) = self.guarded(principal, &agent, &rpc_request).await {
             return Ok(plain(refusal));
         }
@@ -605,9 +616,15 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let upstream = self
             .prepare(principal, &agent, &request, &rpc_request)
             .await?;
-        if sends {
+        if let Some(rate) = rate {
             return self
-                .billed(principal, (&agent, actor), &request, rpc_request, upstream)
+                .billed(
+                    principal,
+                    (&agent, actor, rate),
+                    &request,
+                    rpc_request,
+                    upstream,
+                )
                 .await;
         }
         self.forwarded(principal, &agent, &request, rpc_request, upstream)
@@ -705,8 +722,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .find(|bridge| bridge.kind() == agent.spec.backend_kind)
     }
 
-    /// Why a bridged agent cannot be served: a registration the bridge cannot call with, or a price
-    /// that leaves a metered unit without one. Both are refused before anything is admitted.
+    /// Why a bridged agent cannot be served: a registration the bridge cannot call with, refused
+    /// before anything is admitted. A price gap is refused by [`agent_rate`] for every backend.
     fn bridge_refusal(
         &self,
         agent: &Agent,
@@ -725,18 +742,6 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 id,
                 ErrorCode::Server,
                 "the backend of this agent is not configured",
-            ));
-        }
-        let price = agent.spec.price.unwrap_or_default();
-        if price.is_token_priced()
-            && (price.input_cost_per_token.is_none() || price.output_cost_per_token.is_none())
-        {
-            tracing::error!(event = "agent_bridge_price_missing", agent = %agent.id);
-            return Some(rpc(
-                503,
-                id,
-                ErrorCode::Server,
-                "the price of this agent has no price for a unit it is metered by",
             ));
         }
         None
@@ -1146,13 +1151,23 @@ struct Ledger {
     agent: AgentId,
     /// The agent a key of an agent identity acts as, when the call is made by one.
     actor: Option<AgentId>,
-    price: AgentPrice,
+    rate: AgentRate,
     bound: Option<Money>,
     retries: u32,
     input_tokens: u64,
     /// The endpoint is the platform operator's: what it reports is believed. An organization's
     /// endpoint is its own, and it could report fewer tokens than it moved.
     platform_owned: bool,
+}
+
+/// The rate a sent message is billed at. An agent with no price, a price with no rate, or a token
+/// price with one side missing is refused at admission under every scope (ruling 71), before its
+/// guardrails or its backend are called; a free agent states `cost_per_query` 0.
+fn agent_rate(agent: &Agent) -> Result<AgentRate, AppError> {
+    rate(agent.spec.price.as_ref()).map_err(|gap| {
+        tracing::error!(event = "agent_price_missing", agent = %agent.id, %gap);
+        AppError::Admission(crate::admission::AdmissionFailure::Unboundable(UNPRICED))
+    })
 }
 
 fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
@@ -1278,7 +1293,7 @@ impl Ledger {
             },
             output_tokens: tally.output_tokens,
         };
-        let amount = cost(&self.price, None, &estimate).unwrap_or_else(|error| {
+        let amount = cost(&self.rate, &estimate).unwrap_or_else(|error| {
             tracing::error!(event = "a2a_cost_overflow", %error);
             self.bound.unwrap_or(Money::ZERO)
         });
@@ -1441,7 +1456,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn admit(
         &self,
         principal: &Principal,
-        (agent, actor): (&Agent, Option<AgentId>),
+        (agent, actor, rate): (&Agent, Option<AgentId>, AgentRate),
         request: &AgentRequest,
         rpc_request: &RpcRequest,
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
@@ -1454,8 +1469,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         };
         let input_tokens = estimate_tokens(&input_text(rpc_request));
         let max_output = policy_number(agent, MAX_OUTPUT_KEY);
-        let price = agent.spec.price.unwrap_or_default();
-        let bound = upper_bound(&price, input_tokens, max_output).map_err(|error| {
+        let bound = upper_bound(&rate, input_tokens, max_output).map_err(|error| {
             tracing::error!(event = "a2a_bound_overflow", %error);
             AppError::Internal("the agent price cannot be bounded")
         })?;
@@ -1501,7 +1515,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 version,
                 agent: agent.id,
                 actor,
-                price,
+                rate,
                 bound,
                 retries: self.p.cfg.settle_retries,
                 input_tokens,
@@ -1514,13 +1528,13 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn billed(
         &self,
         principal: &Principal,
-        (agent, actor): (&Agent, Option<AgentId>),
+        (agent, actor, rate): (&Agent, Option<AgentId>, AgentRate),
         request: &AgentRequest,
         rpc_request: RpcRequest,
         upstream: Upstream,
     ) -> Result<AgentResponse, AppError> {
         let (ledger, headers) = self
-            .admit(principal, (agent, actor), request, &rpc_request)
+            .admit(principal, (agent, actor, rate), request, &rpc_request)
             .await?;
         let call = self.call_for(agent, &rpc_request);
         let answered = if rpc_request.method == Method::MessageStream {

@@ -26,6 +26,7 @@ use litellm_app::error::AppError;
 use litellm_app::platform::error::PlatformError;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
+use litellm_domain::cost::bound::PRICE_MISSING;
 use litellm_domain::ids::{
     AgentId, ApiKeyId, CredentialId, GrantId, McpServerId, OrgId, RequestId, TeamId, UserId,
 };
@@ -278,6 +279,7 @@ impl World {
             backend_url: Some(url.clone()),
             card_version: CardVersion::V0_3,
             card: json!({"name": name, "url": url, "protocolVersion": "0.3"}),
+            price: Some(flat("0")),
             ..spec(None, name)
         }
     }
@@ -734,9 +736,59 @@ async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_re
 
 fn metered_price() -> Option<AgentPrice> {
     Some(AgentPrice {
+        input_cost_per_token: Some(UnitPrice::ZERO),
         output_cost_per_token: Some(UnitPrice::new(dec("0.000001")).unwrap()),
         ..AgentPrice::default()
     })
+}
+
+#[tokio::test]
+async fn an_agent_without_a_full_price_is_refused_price_missing_without_a_budget_and_nothing_is_sent()
+ {
+    bounded(async {
+        let w = world("a2a_unpriced").await;
+        let one_side = |input: bool| AgentPrice {
+            input_cost_per_token: input.then(|| UnitPrice::new(dec("0.001")).unwrap()),
+            output_cost_per_token: (!input).then(|| UnitPrice::new(dec("0.001")).unwrap()),
+            ..AgentPrice::default()
+        };
+        let cases = [
+            ("unpriced", None),
+            ("rateless", Some(AgentPrice::default())),
+            ("input-only", Some(one_side(true))),
+            ("output-only", Some(one_side(false))),
+        ];
+        for (name, price) in cases {
+            let mut agent = w.spec_of(name);
+            agent.price = price;
+            w.add(agent).await;
+            for method in ["message/send", "message/stream"] {
+                let refused = w.call(name, &message(method), &[]).await.unwrap_err();
+                assert!(
+                    matches!(
+                        refused,
+                        AppError::Admission(AdmissionFailure::Unboundable(reason))
+                            if reason.reason == PRICE_MISSING
+                    ),
+                    "{name} {method}: {refused:?}"
+                );
+            }
+        }
+        assert!(w.server.requests().is_empty(), "nothing reached an agent");
+        assert!(w.settled().is_empty(), "nothing was admitted or settled");
+
+        let mut free = w.spec_of("free");
+        free.price = Some(flat("0"));
+        w.add(free).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(w.call("free", &message("message/send"), &[]).await.unwrap());
+        assert_eq!(status, 200, "a free agent states 0 and is served");
+        let items = w.settled();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cost.total, Money::ZERO);
+        w.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]

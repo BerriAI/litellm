@@ -31,8 +31,8 @@ use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, PiiVault, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError,
+    ModelCallReply, ModelCallRequest, ModelCaller, PiiVault, ResolvedGuardrail, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::{
@@ -78,6 +78,10 @@ impl GuardrailDriver for Compressing {
 
     fn retrieve_tool(&self, _cfg: &ResolvedGuardrail) -> Option<RetrieveTool> {
         Some(RetrieveTool::Headroom)
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

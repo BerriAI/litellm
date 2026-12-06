@@ -214,6 +214,35 @@ pub struct Metering {
     pub unit_prices: BTreeMap<GuardrailUnitName, litellm_domain::money::UnitPrice>,
 }
 
+/// Why a driver states that its checks cost the tenant nothing (ruling 120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmetered {
+    /// The check runs inside the gateway; no vendor is called.
+    InProcess,
+    /// The vendor does not charge for the call (a free API, stated by its pricing page).
+    FreeVendorApi,
+    /// The operator bears the vendor's charge under its own contract or its own deployment of the
+    /// vendor's service, as ruling 68 is for vector-store ingest; nothing is billed to tenants.
+    OperatorBorne,
+}
+
+/// What a driver states a check costs: metered catalog units, or why it is unmetered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverMetering {
+    Metered(Metering),
+    Unmetered(Unmetered),
+}
+
+impl DriverMetering {
+    /// The metering of a check that costs money; `None` for one stated unmetered.
+    pub fn metered(self) -> Option<Metering> {
+        match self {
+            DriverMetering::Metered(metering) => Some(metering),
+            DriverMetering::Unmetered(_) => None,
+        }
+    }
+}
+
 /// The units one check was billed, reported by the driver from the vendor's answer, and whether
 /// the runner handed the check to the driver at all.
 #[derive(Debug, Default)]
@@ -407,10 +436,10 @@ pub trait GuardrailDriver: Send + Sync {
         None
     }
 
-    /// `None` for a driver that costs nothing.
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        None
-    }
+    /// What a check of the instance costs. Every driver states it, there is no default, so a new
+    /// driver is never silently unbilled (ruling 120): a per-unit priced vendor meters catalog
+    /// units, any other driver says why it is unmetered.
+    fn metering(&self, cfg: &ResolvedGuardrail) -> DriverMetering;
 
     /// Whether the instance masks the request into the request's [`PiiVault`] and puts the values
     /// back in the response, instead of checking the response.
