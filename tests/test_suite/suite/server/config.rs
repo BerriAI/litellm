@@ -1220,3 +1220,36 @@ async fn lease_ttl_above_the_reconciliation_sla_is_refused_and_equal_to_it_is_ac
         assert!(!stderr.contains(lease_ttl), "{name}: {stderr}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn reconciliation_sla_above_1200_months_is_refused_and_1200_months_is_accepted() {
+    let fx = Fixture::new("server_config_reconciliation_sla_cap");
+    let case = |name: &str, sla: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "billing.retention.reconciliation_sla",
+            toml::Value::String(sla.to_owned()),
+        );
+        check_config(
+            &format!("server_config_reconciliation_sla_cap_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    let (code, stderr) = case("max", "1200months");
+    assert_eq!(code, Some(0), "{stderr}");
+    for (name, sla) in [("above", "1201months"), ("huge", "1000000years")] {
+        let (code, stderr) = case(name, sla);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(
+            stderr.contains("billing.retention.reconciliation_sla"),
+            "{name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("must be at most 1200 months"),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains(sla), "{name}: {stderr}");
+    }
+}

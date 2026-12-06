@@ -1602,4 +1602,4 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 | §8.12 实现期回写（P2）未关闭事项 S4 | G19：`billing.lease_ttl ≤ billing.retention.reconciliation_sla`，超出以退出码 2 拒绝（`lease_ttl_above_reconciliation_sla`），推导见设计同节新增条目（§8.7 恢复、§8.7.1 墓碑围栏） | 用例 `server::config::lease_ttl_above_the_reconciliation_sla_is_refused_and_equal_to_it_is_accepted` |
 | §8.2 covers 规则（用户裁定 35）与 §5.2 分层 | G22：规则只在 `domain::limits::LimitScope::covers`；`infra-postgres` 的 `billing/admit.rs` 校验与 `billing/settle.rs` 计提调用它，infra 副本删除 | 用例 `domain::limits::owner_scope_covers_every_operation_and_resource_scope_covers_its_own_and_child_operations`；既有准入用例 `app::admission` 的 ruling 35 用例回归 |
 
-**双向审查结论**（2026-12-06）：正向——G11、G19 两项、G22 各有一行交付与用例；反向——本节每行都回指上列设计条目，无超范围项。不匹配清单：无。
+**双向审查结论**（2026-12-06）：正向——G11、G19 两项、ruling 102 的 SLA 上界、G22 各有一行交付与用例；反向——本节每行都回指上列设计条目，无超范围项。不匹配清单：无。

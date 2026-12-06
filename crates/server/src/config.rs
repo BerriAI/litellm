@@ -1459,6 +1459,14 @@ const BILLING_PARTITION_LOCK_TIMEOUT: &str = "billing.partition_lock_timeout";
 const PG_MAX_LOCK_TIMEOUT_MS: u128 = 2_147_483_647;
 /// Largest `billing.retention.spend_events`: 100 years.
 const MAX_RETENTION_MONTHS: u32 = 1200;
+/// Largest `billing.retention.reconciliation_sla`: [`MAX_RETENTION_MONTHS`] humantime months of
+/// 30.44 days (2 630 016 s) each, about 100 years. With `lease_ttl` at most this value the fence
+/// age `2 × lease_ttl + reconciliation_sla` stays far inside the microsecond range of the SQL
+/// interval maths.
+const MAX_RECONCILIATION_SLA: Duration =
+    Duration::from_secs(MAX_RETENTION_MONTHS as u64 * HUMANTIME_MONTH_SECS);
+/// One month as humantime parses `"1month"`.
+const HUMANTIME_MONTH_SECS: u64 = 2_630_016;
 
 /// `[billing]` (design §8.7, §8.7.1, §8.16; plan D7–D9, D23, E-T12-1, E-T22-1).
 ///
@@ -1509,7 +1517,8 @@ impl Default for BillingSection {
 }
 
 impl BillingSection {
-    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7), `lease_ttl` at most
+    /// `retention.reconciliation_sla` at most [`MAX_RECONCILIATION_SLA`], and the cross-key rules:
+    /// `lease_ttl > pg_failover_rto` (D7), `lease_ttl` at most
     /// `retention.reconciliation_sla` (§8.7: the operations of a crashed holder reach `uncertain`
     /// only when its lease expires, and §8.7.1 sizes the fence on the reconciliation SLA, so a
     /// lease past the SLA would hide them from reconciliation longer than the SLA itself), an
@@ -1532,6 +1541,12 @@ impl BillingSection {
                 "lease_ttl_not_above_rto: must exceed billing.pg_failover_rto",
             ),
         })?;
+        if self.retention.reconciliation_sla > MAX_RECONCILIATION_SLA {
+            return Err(invalid(
+                BILLING_RECONCILIATION_SLA,
+                "must be at most 1200 months",
+            ));
+        }
         if self.lease_ttl > self.retention.reconciliation_sla {
             return Err(invalid(
                 BILLING_LEASE_TTL,

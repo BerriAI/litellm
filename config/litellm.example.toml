@@ -289,8 +289,8 @@ refresh = "10s"
 [billing.retention]
 # spend_events detail retention, in whole months (1 to 1200).
 spend_events = "13 months"
-# Reconciliation SLA; final operations are archived 2 × lease_ttl + reconciliation_sla after
-# they end (the tombstone fence).
+# Reconciliation SLA, at most 1200 months; final operations are archived
+# 2 × lease_ttl + reconciliation_sla after they end (the tombstone fence).
 reconciliation_sla = "30d"
 # Optional size cap of spend_events: the oldest months are dropped while it is exceeded, never
 # the current month, a month with open operations, or the previous month within month_margin of
