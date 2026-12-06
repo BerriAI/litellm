@@ -8939,16 +8939,31 @@ def test_a_tool_output_with_an_int_call_id_converts_like_its_string_form() -> No
     assert converted(7) == converted("7")
 
 
-def test_a_non_string_role_still_converts_for_a_target_that_judges_it_itself() -> None:
-    history: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
-
-    shared: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=cast(ResponseInputParam, history), responses_api_request={}
+def test_a_non_string_call_id_still_bridges_for_a_target_that_judges_it_itself() -> None:
+    bridged: Final = _bridge_to(
+        "gemini/gemini-3.8-flash", [_WEATHER_ASK, _weather_call(call_id={"id": "call_weather"})]
     )
-    bridged: Final = _bridge_to("gemini/gemini-3.8-flash", history)
 
-    assert [message_field(message, "role") for message in shared] == ["user", ["user"]]
-    assert [message_field(message, "role") for message in bridged["messages"]] == ["user", ["user"]]
+    assert bridged["messages"][1]["tool_calls"][0]["id"] == {"id": "call_weather"}
+
+
+@pytest.mark.parametrize("model", ["gemini/gemini-3.8-flash", "ollama/llama3.1"])
+def test_a_non_string_role_bridged_to_any_provider_is_a_400_naming_its_input_item(model: str) -> None:
+    history: Final = [
+        _WEATHER_ASK,
+        _weather_call(call_id="call_paris"),
+        _weather_call(call_id="call_lyon"),
+        {"type": "function_call_output", "call_id": "call_paris", "output": "sunny"},
+        {"type": "function_call_output", "call_id": "call_lyon", "output": "rainy"},
+        {"role": ["user"], "content": "And Nice?"},
+    ]
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _bridge_to(model, history, instructions="Be terse.")
+
+    assert raised.value.message == (
+        "litellm.BadRequestError: Invalid type for 'input[5].role': expected a string, got list"
+    )
 
 
 @pytest.mark.parametrize(

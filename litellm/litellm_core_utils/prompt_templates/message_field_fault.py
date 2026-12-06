@@ -5,6 +5,7 @@ from typing import Final
 
 from typing_extensions import Self
 
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -105,7 +106,27 @@ class MessageFieldError(BaseLLMException):
         return type(self)(self.fault.located_in(caller_messages))
 
 
+class DescribedMessageError(BadRequestError):
+    def __init__(self, fault: MessageFieldFault, detail: str, model: str, llm_provider: str) -> None:
+        super().__init__(
+            message=f"Invalid Message the {fault.role} message at index {fault.index} {detail}",
+            model=model,
+            llm_provider=llm_provider,
+        )
+        self.fault: Final = fault
+        self.detail: Final = detail
+        self.described_model: Final = model
+        self.described_provider: Final = llm_provider
+
+    def located_in(self, caller_messages: Sequence[object]) -> Self:
+        return type(self)(
+            self.fault.located_in(caller_messages), self.detail, self.described_model, self.described_provider
+        )
+
+
 def named_for_caller(error: Exception, caller_messages: Sequence[object]) -> Exception:
-    if isinstance(error, MessageFieldError):
-        return error.located_in(caller_messages)
-    return error
+    match error:
+        case MessageFieldError() | DescribedMessageError():
+            return error.located_in(caller_messages)
+        case _:
+            return error

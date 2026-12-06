@@ -8694,6 +8694,17 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
     {"role": "assistant", "content": "Hello"},
     {"role": ["user"], "content": "Go on"},
 )
+_LOOKUP_TOOL_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+}
+_A_LIST_TOOL_CALL_ID_AFTER_A_TOOL_CALL: Final = (
+    {"role": "user", "content": "Find it"},
+    _LOOKUP_TOOL_CALL,
+    {"role": "tool", "tool_call_id": ["call_1"], "content": "found"},
+    {"role": "user", "content": "Thanks"},
+)
 
 
 @pytest.mark.asyncio
@@ -8776,6 +8787,16 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
             },
             "messages[1].role",
             id="gemini-system-prompt-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_TOOL_CALL_ID_AFTER_A_TOOL_CALL),
+            },
+            "messages[2].tool_call_id",
+            id="gemini-unnamed-tool-result-with-a-list-id",
         ),
         pytest.param(
             {
@@ -8929,6 +8950,41 @@ async def test_a_400_for_a_malformed_message_field_names_the_callers_message_ind
         await _call_completion(is_async, max_tokens=16, **request_fields)
 
     assert f"Invalid type for '{named_field}'" in str(raised.value)
+
+
+def test_a_gemini_tool_result_that_carries_its_name_is_sent_whatever_its_tool_call_id(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        api_key="<API_KEY>",
+        messages=[
+            {"role": "user", "content": "Find it"},
+            _LOOKUP_TOOL_CALL,
+            {"role": "tool", "tool_call_id": 7, "name": "lookup", "content": "found"},
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][2]["parts"][0]["function_response"]["name"] == "lookup"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_an_ollama_bad_message_error_names_the_callers_message_index(is_async: bool) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_completion(
+            is_async,
+            model="ollama/llama3.1",
+            api_base="http://127.0.0.1:9",
+            litellm_system_prompt="Be brief.",
+            messages=[{"role": "assistant", "content": "Hello"}, {"role": "user", "content": [{"type": "text", "text": 5}]}],
+        )
+
+    assert "the user message at index 1 has a int text part" in str(raised.value)
 
 
 @pytest.mark.asyncio
