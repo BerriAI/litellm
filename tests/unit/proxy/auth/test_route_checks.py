@@ -5426,6 +5426,32 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
     [
         ("GET", "/v1/models", "model"),
         ("POST", "/v1/chat/completions", "model"),
+        ("POST", "/v1/messages/count_tokens", "model"),
+        ("POST", "/claude_code_gateway/v1/messages/count_tokens", "model"),
+        ("POST", "/v1/embeddings", "model"),
+        ("POST", "/engines/deployment/embeddings", "model"),
+        ("POST", "/v1/audio/transcriptions", "model"),
+        ("POST", "/v1/images/generations", "model"),
+        ("POST", "/v2/rerank", "model"),
+        ("GET", "/v1/responses/previous/input_items", "model"),
+        ("POST", "/v1beta/models/publishers/google/models/example:countTokens", "model"),
+        ("POST", "/anthropic/v1/messages/count_tokens", "model"),
+        ("POST", "/nvidia_nim/nim-page-elements/v1/infer", "model"),
+        ("POST", "/eu_jev/v1/systemone", "model"),
+        ("POST", "/deepgram/v1/listen", "model"),
+        ("POST", "/bedrock/model/selected/converse", "model"),
+        ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", "model"),
+        ("POST", "/cohere/v2/embed", "model"),
+        ("GET", "/openai/v1/organization/projects", "denied"),
+        ("GET", "/v1/embeddings", "denied"),
+        ("GET", "/v1beta/agents", "denied"),
+        ("GET", "/model_group/info", "model"),
+        ("GET", "/auto_router/session", "model"),
+        ("POST", "/auto_router/session", "denied"),
+        ("GET", "/claude-code/plugins", "denied"),
+        ("POST", "/v1/skills", "denied"),
+        ("GET", "/v1/mcp/server", "denied"),
+        ("GET", "/v1/traces", "denied"),
         ("POST", "/v1/messages", "model"),
         ("GET", "/v1/messages", "denied"),
         ("POST", "/messages", "denied"),
@@ -5459,3 +5485,15 @@ def test_hosted_login_only_permits_the_consented_operations(role, resource_conse
         with pytest.raises(HTTPException) as denied:
             RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
         assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("scope", ["hosted_model_routes", "moyai.resources"])
+def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant(scope: str) -> None:
+    path: Final = "/watsonx/ml/v1/text/generation"
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+    caller: Final = UserAPIKeyAuth(allowed_routes=[scope])
+    with pytest.raises(HTTPException) as denied:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request)
+    assert denied.value.status_code == 403
+    allowed: Final = caller.model_copy(update={"team_metadata": {"allowed_passthrough_routes": ["/watsonx"]}})
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(path, allowed, request)

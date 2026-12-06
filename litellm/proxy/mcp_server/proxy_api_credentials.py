@@ -8,12 +8,14 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.hosted_grant import HostedGrant, require_hosted_model_request
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
     fetch_cli_sso_team_details,
@@ -124,12 +126,17 @@ async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserT
 
 
 async def authorize_hosted_request(
-    caller: UserAPIKeyAuth, method: str, route: str, body: Mapping[str, object]
+    caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
 ) -> UserAPIKeyAuth:
     # Previously issued DPoP sessions carry only the legacy inference route group.
     grant: Final = HostedGrant.from_credential(caller) or HostedGrant.MODELS
-    if grant.require_operation(method, route) == "model":
-        require_hosted_model_request(route, body)
+    if RouteChecks.require_hosted_operation(grant, get_request_route(request), caller, request) == "model":
+        require_hosted_model_request(
+            body,
+            request.path_params.get("model")
+            or request.path_params.get("model_name")
+            or request.query_params.get("model"),
+        )
         return caller
     return await _current_resource_caller(caller)
 
