@@ -1481,7 +1481,7 @@ waived_by = ""
 # branches; the tests land when they merge). Lane credential-live-bodies: the two workload identity cases, and
 # the reasons of the P5 token, OCI and device debts above name the variables those cases require. Lane
 # test-debt (ruling 95): the Docker and Kubernetes sandbox backend cases are waived by the A.3 sandbox waiver
-# row that lane adds (row id reconciled at merge); the Linux resource-limit case is not waived.
+# row that lane adds (`A3.9:sandbox docker 与 kubernetes 后端`); the Linux resource-limit case is not waived.
 # `client::terraform::acceptance_against_a_containerized_gateway` was deleted by lane test-debt; its row is gone.
 
 [[debt]]
@@ -1503,28 +1503,28 @@ test = "sandbox_runner::backends::docker_container_has_limits_readonly_rootfs_no
 group = "G18"
 owner = "aidenpan"
 reason = "needs a Docker daemon for the sandbox-runner docker backend, which ruling 95 waives for this release"
-waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+waived_by = "A3.9:sandbox docker 与 kubernetes 后端"
 
 [[debt]]
 test = "sandbox_runner::backends::docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked"
 group = "G18"
 owner = "aidenpan"
 reason = "needs a Docker daemon for the sandbox-runner docker backend, which ruling 95 waives for this release"
-waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+waived_by = "A3.9:sandbox docker 与 kubernetes 后端"
 
 [[debt]]
 test = "sandbox_runner::backends::kubernetes_pod_security_context_and_network_policy_are_applied"
 group = "G19"
 owner = "aidenpan"
 reason = "needs a disposable Kubernetes namespace for the sandbox-runner kubernetes backend, which ruling 95 waives for this release"
-waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+waived_by = "A3.9:sandbox docker 与 kubernetes 后端"
 
 [[debt]]
 test = "sandbox_runner::backends::kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed"
 group = "G19"
 owner = "aidenpan"
 reason = "needs a disposable Kubernetes namespace for the sandbox-runner kubernetes backend, which ruling 95 waives for this release"
-waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+waived_by = "A3.9:sandbox docker 与 kubernetes 后端"
 
 [[debt]]
 test = "sandbox_runner::backends::resource_limits_are_enforced_on_linux"
