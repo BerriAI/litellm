@@ -6181,6 +6181,28 @@ async def test_a_read_of_a_proxy_issued_response_id_is_marked_managed(
 
 
 @pytest.mark.asyncio
+async def test_an_untracked_background_response_row_keeps_the_callers_project() -> None:
+    """A JWT or custom auth caller has no key row, so the row the cost poll bills from is the
+    only place the caller's project survives until the response finishes."""
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_managedobjecttable.create = AsyncMock()
+    response_id: Final = _proxy_issued_response_id(encrypted=False)
+    managed_files: Final = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma)
+
+    tracked: Final = await managed_files.track_untracked_background_response(
+        response_id=response_id,
+        response=ResponsesAPIResponse(id=response_id, created_at=1, output=[], status="queued"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-jwt-alice", user_id="alice", project_id="project-1"),
+    )
+
+    assert tracked is True
+    assert prisma.db.litellm_managedobjecttable.create.await_args.kwargs["data"]["project_id"] == "project-1"
+
+
+@pytest.mark.asyncio
 async def test_a_read_of_a_raw_provider_response_id_is_not_marked_managed() -> None:
     """A raw provider id names no deployment, so the proxy never stored that response and its read
     keeps pricing normally."""
