@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import require_attributes, str_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
@@ -25,6 +25,8 @@ from litellm.litellm_core_utils.logging_utils import (
     speech_request_body,
     track_llm_api_timing,
 )
+from litellm.llms.azure_ai.image_generation import AzureFoundryFluxImageGenerationConfig
+from litellm.llms.base_llm.image_generation.transformation import BaseImageGenerationConfig
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -953,11 +955,6 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         model: str | None,
         base_model: str | None = None,
     ) -> str:
-        from litellm.llms.azure_ai.image_generation import (
-            AzureFoundryFluxImageGenerationConfig,
-            AzureFoundryMAIImageGenerationConfig,
-        )
-
         # deployment-scoped endpoints are moved to "base_url" by select_azure_base_url_or_endpoint
         api_base: str = (azure_client_params.get("azure_endpoint") or azure_client_params.get("base_url") or "").rstrip(
             "/"
@@ -1011,6 +1008,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         client: object = None,
         timeout: float | httpx.Timeout | None = None,
         model: str | None = None,
+        image_generation_config: BaseImageGenerationConfig | None = None,
     ) -> ImageResponse:
         try:
             # response = await azure_client.images.generate(**data, timeout=timeout)
@@ -1045,7 +1043,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 deployment_name=model,
             )
 
-            provider_config: Final = get_azure_image_generation_config(data.get("model", ""))
+            provider_config: Final = image_generation_config or get_azure_image_generation_config(data.get("model", ""))
             if provider_config is not None:
                 return provider_config.transform_image_generation_response(
                     model=data.get("model", ""),
@@ -1099,6 +1097,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         client: object = None,
         aimg_generation: object = None,
         litellm_params: dict | None = None,
+        image_generation_config: BaseImageGenerationConfig | None = None,
     ) -> ImageResponse:
         try:
             if model and len(model) > 0:
@@ -1118,7 +1117,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             flattened_params: Final = {**optional_params, **extra_body}
 
             base_model: Final = litellm_params.get("base_model", None) if litellm_params else None
-            data: Final = {"model": base_model or model, "prompt": prompt, **flattened_params}
+            data: Final[dict[str, object]] = {  # mutable-ok: max_retries is removed before sending the request
+                "model": base_model or model,
+                "prompt": prompt,
+                **flattened_params,
+            }
             max_retries: Final = data.pop("max_retries", 2)
             if not isinstance(max_retries, int):
                 raise AzureOpenAIError(status_code=422, message="max retries must be an int")
@@ -1154,6 +1157,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     timeout=timeout,
                     headers=request_headers,
                     model=model,
+                    image_generation_config=image_generation_config,
                 )
 
             img_gen_api_base: Final = self.create_azure_base_url(
@@ -1182,7 +1186,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 headers=request_headers,
                 deployment_name=model,
             )
-            provider_config: Final = get_azure_image_generation_config(data.get("model", ""))
+            provider_config: Final = image_generation_config or get_azure_image_generation_config(data.get("model", ""))
             if isinstance(provider_config, AzureFoundryMAIImageGenerationConfig):
                 return provider_config.transform_image_generation_response(
                     model=data.get("model", ""),
@@ -1195,7 +1199,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     encoding=litellm.encoding,
                 )
 
-            response: Final = decoded_json(httpx_response)
+            response: Final = (
+                provider_config.parse_image_generation_response(str_param(data, "model") or "", httpx_response)
+                if isinstance(provider_config, AzureFoundryFluxImageGenerationConfig)
+                else decoded_json(httpx_response)
+            )
 
             ## LOGGING
             logging_obj.post_call(
@@ -1210,8 +1218,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 model_response_object=model_response,
                 response_type="image_generation",
             )
-        except AzureOpenAIError as e:
-            raise e
+        except (AzureOpenAIError, litellm.ContentPolicyViolationError):
+            raise
         except Exception as e:
             error_code: Final[object] = getattr(e, "status_code", None)
             if isinstance(error_code, int):
