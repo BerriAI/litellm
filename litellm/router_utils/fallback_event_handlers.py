@@ -348,11 +348,11 @@ PROVIDER_SCOPED_RESOURCE_FUNCTION_NAMES: Final = frozenset(
     }
 )
 PROVIDER_SCOPED_CREATION_FUNCTION_NAMES: Final = frozenset({"_acreate_file"})
-NON_IDEMPOTENT_CREATE_FUNCTION_NAMES: Final = frozenset({"_acreate_file", "_acreate_batch"})
+NON_IDEMPOTENT_CREATE_FUNCTION_NAMES: Final = frozenset({"_acreate_file", "_acreate_batch", "acreate_fine_tuning_job"})
 
 
-def is_create_that_may_already_exist(function_name: str, error: BaseException) -> bool:
-    return function_name in NON_IDEMPOTENT_CREATE_FUNCTION_NAMES and create_may_already_exist(error)
+def is_create_that_may_already_exist(function_names: tuple[str, ...], error: BaseException) -> bool:
+    return not NON_IDEMPOTENT_CREATE_FUNCTION_NAMES.isdisjoint(function_names) and create_may_already_exist(error)
 
 
 def log_create_not_resent(model_group: str | None) -> None:

@@ -736,9 +736,14 @@ def test_an_error_body_that_is_not_a_json_object_keeps_the_upstream_status(upstr
     assert upstream_body in raised.value.message
 
 
+@pytest.mark.parametrize("status_code", [504, 524], ids=["gateway-timeout", "cloudflare-origin-timeout"])
 @pytest.mark.parametrize(("method", "may_exist"), [("GET", False), ("POST", True)])
-def test_a_gateway_timeout_says_a_create_may_exist_only_when_it_answered_a_write(method: str, may_exist: bool) -> None:
-    response: Final = httpx.Response(504, request=httpx.Request(method, "https://files.example.invalid/v1/files"))
+def test_a_gateway_timeout_says_a_create_may_exist_only_when_it_answered_a_write(
+    status_code: int, method: str, may_exist: bool
+) -> None:
+    response: Final = httpx.Response(
+        status_code, request=httpx.Request(method, "https://files.example.invalid/v1/files")
+    )
 
     assert create_may_already_exist(openai.APIStatusError("Gateway Timeout", response=response, body=None)) is may_exist
 

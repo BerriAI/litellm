@@ -5406,7 +5406,7 @@ class _Driver:
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
         from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
 
-        return is_create_that_may_already_exist(python_handler_name(self._plan), error)
+        return is_create_that_may_already_exist((python_handler_name(self._plan), self._plan.host_op), error)
 
     def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
         from litellm.router_utils.fallback_event_handlers import log_create_not_resent

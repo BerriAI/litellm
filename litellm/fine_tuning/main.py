@@ -28,7 +28,7 @@ from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import FineTuningJobCreate, Hyperparameters
+from litellm.types.llms.openai import CreateFineTuningJobRequest, FineTuningJobCreate, Hyperparameters
 from litellm.types.router import *
 from litellm.types.utils import CallTypes, LiteLLMFineTuningJob
 from litellm.utils import client, load_credentials_from_list, supports_httpx_timeout
@@ -39,6 +39,7 @@ azure_fine_tuning_apis_instance: Final = AzureOpenAIFineTuningAPI()
 vertex_fine_tuning_apis_instance: Final = VertexFineTuningAPI()
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _CALLER_TIMEOUT_AND_RETRIES: Final = frozenset({"timeout", "max_retries"})
+_CREATE_FINE_TUNING_JOB_REQUEST: Final = TypeAdapter(CreateFineTuningJobRequest)
 #################################################
 
 
@@ -148,6 +149,14 @@ def _build_fine_tuning_job_data(
     )
 
 
+def _fine_tuning_job_request(
+    job: FineTuningJobCreate, extra_body: Mapping[str, object] = MappingProxyType({})
+) -> CreateFineTuningJobRequest:
+    return _CREATE_FINE_TUNING_JOB_REQUEST.validate_python(
+        {**job.model_dump(exclude_none=True), **({"extra_body": extra_body} if extra_body else {})}
+    )
+
+
 def _openai_client_of(value: object) -> OpenAI | None:
     return None if value is None else require_attributes(value, OpenAI, "fine_tuning")
 
@@ -231,22 +240,22 @@ def create_fine_tuning_job(
                 or os.getenv("OPENAI_API_KEY")
             )
 
-            create_fine_tuning_job_data_dict = _build_fine_tuning_job_data(
-                provider_model,
-                training_file,
-                _oai_hyperparameters,
-                suffix,
-                validation_file,
-                integrations,
-                seed,
-            ).model_dump(exclude_none=True)
-
             response = openai_fine_tuning_apis_instance.create_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=optional_params.api_version,
                 organization=organization,
-                create_fine_tuning_job_data=create_fine_tuning_job_data_dict,
+                create_fine_tuning_job_data=_fine_tuning_job_request(
+                    _build_fine_tuning_job_data(
+                        provider_model,
+                        training_file,
+                        _oai_hyperparameters,
+                        suffix,
+                        validation_file,
+                        integrations,
+                        seed,
+                    )
+                ),
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
@@ -278,25 +287,22 @@ def create_fine_tuning_job(
                 as_str_mapping(stored_extra_body), kwargs, azure_specific_hyperparams
             )
 
-            create_fine_tuning_job_data_dict = _build_fine_tuning_job_data(
-                provider_model,
-                training_file,
-                _oai_hyperparameters,
-                suffix,
-                validation_file,
-                integrations,
-                seed,
-            ).model_dump(exclude_none=True)
-
-            # Add extra_body if it has Azure-specific parameters
-            if azure_extra_body:
-                create_fine_tuning_job_data_dict["extra_body"] = azure_extra_body
-
             response = azure_fine_tuning_apis_instance.create_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=api_version,
-                create_fine_tuning_job_data=create_fine_tuning_job_data_dict,
+                create_fine_tuning_job_data=_fine_tuning_job_request(
+                    _build_fine_tuning_job_data(
+                        provider_model,
+                        training_file,
+                        _oai_hyperparameters,
+                        suffix,
+                        validation_file,
+                        integrations,
+                        seed,
+                    ),
+                    azure_extra_body,
+                ),
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,

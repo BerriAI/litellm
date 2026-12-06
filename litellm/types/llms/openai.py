@@ -641,6 +641,22 @@ class LiteLLMBatchCreateRequest(CreateBatchRequest, total=False):
     disable_fallbacks: ReadOnly[bool]
 
 
+class CreateFineTuningJobRequest(TypedDict, total=False):
+    model: Required[ReadOnly[str]]
+    training_file: Required[ReadOnly[str]]
+    hyperparameters: ReadOnly[Mapping[str, object]]
+    suffix: ReadOnly[str]
+    validation_file: ReadOnly[str]
+    integrations: ReadOnly[Sequence[str]]
+    metadata: ReadOnly[Mapping[str, str] | None]
+    method: ReadOnly[Mapping[str, object]]
+    seed: ReadOnly[int]
+    extra_body: ReadOnly[Mapping[str, object] | None]
+    extra_query: ReadOnly[Mapping[str, object]]
+    timeout: ReadOnly[float | None]
+    extra_headers: Mapping[str, str] | None  # writable-ok: each resend numbers its own copy's headers
+
+
 class RetrieveBatchRequest(TypedDict, total=False):
     """
     RetrieveBatchRequest
