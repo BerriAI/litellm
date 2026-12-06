@@ -5,6 +5,7 @@ from gunicorn.arbiter import Arbiter
 from uvicorn.workers import UvicornWorker
 
 from litellm.constants import DEFAULT_MAX_REQUEST_HEADER_SIZE
+from litellm.proxy.middleware.guard_middleware import server_proxy_header_overrides
 from litellm.proxy.pipelined_request_guard import http_protocol
 from litellm.proxy.shutdown.recycling_uvicorn_server import RecyclingUvicornServer
 
@@ -32,6 +33,7 @@ def build_graceful_shutdown_uvicorn_worker(
                 "h11_max_incomplete_event_size": (
                     max_request_header_size if max_request_header_size is not None else DEFAULT_MAX_REQUEST_HEADER_SIZE
                 ),
+                **server_proxy_header_overrides(),
             }
             super().__init__(*args)
 
