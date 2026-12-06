@@ -538,6 +538,14 @@ def test_logging_only_monitor_counts_only_the_observed_direction(
         delete_scenario(upstream_handle)
 
 
+def _cache_hit_body(endpoint: Endpoint, miss_body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if endpoint != "responses":
+        return miss_body
+    usage: Final = miss_body["usage"]
+    assert isinstance(usage, dict) and isinstance(usage["cost"], float) and usage["cost"] > 0, miss_body
+    return {**miss_body, "usage": {**usage, "cost": None}}
+
+
 @pytest.mark.parametrize(
     ("row_id", "endpoint", "scope", "expected_direction"),
     (
@@ -620,7 +628,7 @@ def test_cache_hit_directional_scope_uses_measured_base_default(
                     )
                     assert (second.status, _response_body_without_ids(second.body)) == (
                         first.status,
-                        _response_body_without_ids(first.body),
+                        _response_body_without_ids(_cache_hit_body(endpoint, first.body)),
                     ), (second, first)
                     assert _upstream_requests(gateway.upstream_url) == (), "The identical second request must hit Redis"
                     rows: Final = _spend_rows(model, 3)

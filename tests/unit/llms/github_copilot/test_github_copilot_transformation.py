@@ -20,6 +20,103 @@ from litellm.llms.github_copilot.common_utils import (
 from litellm.types.llms.openai import AllMessageValues
 
 
+def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys() -> None:
+    unicode_pattern: Final = r"^\p{Cc}+$"
+    preserved_properties: Final = {
+        "slug": {"type": "string", "pattern": r"^(?!__)[a-z]+$"},
+        "ascii": {"type": "string", "pattern": r"^[a-z]+$"},
+        "literal": {"type": "string", "pattern": r"^\\p{Cc}$"},
+        "common_escapes": {"type": "string", "pattern": r"^\w+\s\d+$"},
+    }
+    rejected_properties: Final = {
+        "code_point": {"type": "string", "pattern": r"\u{1F600}"},
+        "uppercase_property": {"type": "string", "pattern": r"^\P{Cc}+$"},
+        "short_property": {"type": "string", "pattern": r"^\pL+$"},
+    }
+    preserved_keys: Final = {r"^[a-z]+$": {"type": "integer"}}
+    parameters: Final = {
+        "type": "object",
+        "additionalProperties": False,
+        "patternProperties": {**preserved_keys, unicode_pattern: {"type": "string"}},
+        "required": ["names"],
+    }
+    names: Final = {"type": "array", "default": [{"pattern": unicode_pattern}]}
+    function: Final = {"name": "Artifact", "description": "Create an artifact"}
+    tool: Final = {
+        "type": "function",
+        "function": {
+            **function,
+            "parameters": {
+                **parameters,
+                "properties": {
+                    **preserved_properties,
+                    **rejected_properties,
+                    "names": {**names, "items": {"type": "string", "pattern": unicode_pattern}},
+                },
+            },
+        },
+    }
+    caller_tool: Final = json.dumps(tool)
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [tool]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    assert result["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                **function,
+                "parameters": {
+                    **parameters,
+                    "additionalProperties": {"type": "string"},
+                    "patternProperties": preserved_keys,
+                    "properties": {
+                        **preserved_properties,
+                        **{name: {"type": "string"} for name in rejected_properties},
+                        "names": {**names, "items": {"type": "string"}},
+                    },
+                },
+            },
+        }
+    ]
+    assert json.dumps(tool) == caller_tool
+
+
+_LETTER_PATTERN: Final = r"^\p{L}+$"
+_LETTER_STRING: Final = {"type": "string", "pattern": _LETTER_PATTERN}
+
+
+@pytest.mark.parametrize(
+    "protected",
+    (
+        {"oneOf": [_LETTER_STRING, {"type": "string"}]},
+        {"not": _LETTER_STRING},
+        {"if": _LETTER_STRING, "then": False, "else": True},
+        {"if": True, "then": _LETTER_STRING, "else": _LETTER_STRING},
+        {"patternProperties": {_LETTER_PATTERN: {"type": "string"}}, "additionalProperties": {"type": "integer"}},
+        {"$defs": {"letters": _LETTER_STRING}, "anyOf": [{"$ref": "#/properties/protected/$defs/letters"}]},
+    ),
+    ids=("one-of", "not", "condition", "conditional-branches", "typed-fallback", "reference"),
+)
+def test_copilot_chat_preserves_the_whole_protected_tool(protected: Mapping[str, object]) -> None:
+    function: Final = {"name": "Artifact", "description": "Create an artifact"}
+    parameters: Final = {"type": "object", "properties": {"protected": protected, "name": _LETTER_STRING}}
+    tool: Final = {"type": "function", "function": {**function, "parameters": parameters}}
+    original: Final = json.dumps(tool)
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [tool]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    assert result["tools"] == [json.loads(original)]
+    assert parameters["properties"]["name"] == {"type": "string", "pattern": _LETTER_PATTERN}
+
+
 def test_github_copilot_config_get_openai_compatible_provider_info():
     """Test the GitHub Copilot configuration provider info retrieval."""
 

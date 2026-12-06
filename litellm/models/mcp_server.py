@@ -111,6 +111,7 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
