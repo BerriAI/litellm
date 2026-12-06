@@ -39,6 +39,10 @@ from litellm.proxy.auth.auth_checks import (
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,
 )
+from litellm.proxy.auth.auth_utils import (
+    request_dispatched_to_pass_through_endpoint,
+    request_dispatched_to_provider_pass_through,
+)
 from litellm.proxy.auth.host.facts import with_owner
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
@@ -48,8 +52,8 @@ from litellm.proxy.auth.user_api_key_auth import (
     enforce_user_model_budget,
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
-    get_model_names_for_budget_checks,
 )
+from litellm.proxy.common_utils.model_listing_utils import resolve_claude_picker_model
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.spend_tracking.native_budgets import native_budget_decision
@@ -65,6 +69,14 @@ if TYPE_CHECKING:
     from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.router import Router
+
+
+def _budget_model_names(model: str | Sequence[str] | None) -> Sequence[str]:
+    if model is None:
+        return ()
+    if isinstance(model, str):
+        return (model,)
+    return model
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +102,38 @@ class BudgetChecks:
             team_id=team_id,
         )
 
+    def _resolve_picker_model(
+        self,
+        model: str | Sequence[str] | None,
+        *,
+        team_id: str | None,
+        alias_maps: tuple[object, ...] = (),
+    ) -> str | Sequence[str] | None:
+        if request_dispatched_to_pass_through_endpoint(self.request) or request_dispatched_to_provider_pass_through(
+            self.request
+        ):
+            return model
+        if isinstance(model, str):
+            return resolve_claude_picker_model(
+                model,
+                route=self.route,
+                team_id=team_id,
+                llm_router=self.llm_router,
+                alias_maps=alias_maps,
+            )
+        if isinstance(model, Sequence):
+            return [
+                resolve_claude_picker_model(
+                    item,
+                    route=self.route,
+                    team_id=team_id,
+                    llm_router=self.llm_router,
+                    alias_maps=alias_maps,
+                )
+                for item in model
+            ]
+        return model
+
     def _skips_budget_checks_for(self, model: str | Sequence[str] | None) -> bool:
         return request_skips_budget_checks(
             route=self.route,
@@ -99,15 +143,23 @@ class BudgetChecks:
             http_method=RouteChecks.get_request_method(self.request),
         )
 
+    def _resolved_key_model(self, token: UserAPIKeyAuth) -> str | Sequence[str] | None:
+        alias_maps: Final[tuple[object, ...]] = tuple(
+            m for m in (attribute_or_none(token, "aliases"), attribute_or_none(token, "team_model_aliases")) if m
+        )
+        return self._resolve_picker_model(
+            self._requested_model(token.team_id), team_id=token.team_id, alias_maps=alias_maps
+        )
+
     async def _key_skips_budget_checks(self, token: UserAPIKeyAuth) -> bool:
         return self._skips_budget_checks_for(
             await budget_served_model(
-                self._requested_model(token.team_id), self.request_data, self.request, self.llm_router, token
+                self._resolved_key_model(token), self.request_data, self.request, self.llm_router, token
             )
         )
 
     def _request_models(self, token: UserAPIKeyAuth) -> Sequence[str]:
-        return get_model_names_for_budget_checks(model=self._requested_model(token.team_id))
+        return _budget_model_names(self._resolved_key_model(token))
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def _team_membership(
@@ -209,9 +261,18 @@ class BudgetChecks:
             return
         await self._user_model(token, models)
 
-    async def jwt_user_model(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
+    async def jwt_user_model(
+        self,
+        user: LiteLLM_UserTable,
+        user_id: str,
+        team_id: str | None,
+        *,
+        alias_maps: tuple[object, ...] = (),
+    ) -> None:
         """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path."""
-        model: Final = self._requested_model(team_id)
+        model: Final = self._resolve_picker_model(
+            self._requested_model(team_id), team_id=team_id, alias_maps=alias_maps
+        )
         if self._skips_budget_checks_for(model):
             return
         await enforce_user_model_budget(
@@ -219,7 +280,7 @@ class BudgetChecks:
             user_model_max_budget=_MODEL_MAX_BUDGET.validate_python(attribute_or_none(user, "model_max_budget")),
             team_id=team_id,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=get_model_names_for_budget_checks(model=model),
+            models=_budget_model_names(model),
         )
 
     async def _user_model(self, token: UserAPIKeyAuth, models: Sequence[str]) -> None:

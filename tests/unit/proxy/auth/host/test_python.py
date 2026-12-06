@@ -22,6 +22,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
+from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
@@ -809,3 +810,257 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
         return
     projected: Final = await auth_identity.project(outcome, host)
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
+
+
+@pytest.mark.asyncio
+async def test_team_model_access_normalizes_claude_picker_hex_id_on_messages_route() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+            }
+        ]
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team-1", models=["gpt-4o"])
+    picker_id: Final = f"claude-router-{b'gpt-4o'.hex()}"
+    host: Final = replace(_host(route="/v1/messages"), llm_router=router)
+
+    assert await host.team_model_access(team, picker_id) is True
+
+
+@pytest.mark.asyncio
+async def test_team_model_access_normalizes_claude_1m_suffix_with_team_alias() -> None:
+    from litellm.proxy._types import LiteLLM_ModelTable
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-sonnet-4-6",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "api_key": "sk-test"},
+                "model_info": {"max_input_tokens": 1_000_000},
+            }
+        ]
+    )
+    team: Final = LiteLLM_TeamTable(
+        team_id="team-1",
+        models=["claude-sonnet-4-6"],
+        litellm_model_table=LiteLLM_ModelTable(
+            model_aliases={"sonnet": "claude-sonnet-4-6"},
+            created_by="test",
+            updated_by="test",
+        ),
+    )
+    host: Final = replace(_host(route="/v1/messages"), llm_router=router)
+
+    assert await host.team_model_access(team, "sonnet[1m]") is True
+
+
+@pytest.mark.asyncio
+async def test_team_model_access_and_normalize_skip_provider_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _normalize_claude_model
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    team: Final = LiteLLM_TeamTable(team_id="team-1", models=["gpt-4o"])
+    picker_id: Final = f"claude-router-{b'gpt-4o'.hex()}"
+    passthrough_req: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages",
+            "headers": [],
+            "query_string": b"",
+            "path_params": {"endpoint": "v1/messages"},
+        }
+    )
+    request_data: dict[str, object] = {"model": picker_id}
+    host: Final = replace(
+        _host(route="/v1/messages"),
+        llm_router=router,
+        http=HttpCall(
+            request=passthrough_req,
+            request_data=request_data,
+            start_time=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        ),
+    )
+
+    assert await host.team_model_access(team, picker_id) is False
+    await _normalize_claude_model(
+        request_data,
+        UserAPIKeyAuth(token="t", team_id="team-1"),
+        passthrough_req,
+        "/v1/messages",
+    )
+    assert request_data["model"] == picker_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spend,refused", [(5.0, True), (0.25, False)], ids=["over_budget", "within_budget"])
+async def test_jwt_user_model_budget_normalizes_claude_picker_hex_id(
+    rust_auth_stores: RustAuthStores, spend: float, refused: bool
+) -> None:
+    from litellm.proxy._types import LiteLLM_ModelTable
+
+    cache: Final = UserApiKeyCache()
+    team_id: Final = "team-1"
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id=team_id,
+        models=["gpt-4o"],
+        members_with_roles=[Member(user_id="u1", role="user")],
+        litellm_model_table=LiteLLM_ModelTable(model_aliases={}, created_by="test", updated_by="test"),
+    )
+    await cache.async_set_cache(key=AuthObject.team(team_id), value=team, model_type=LiteLLM_TeamTableCachedObj)
+    await cache.async_set_cache(
+        key=AuthObject.team_membership(team_id=team_id, user_id="u1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id=team_id),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(
+            user_id="u1",
+            user_role="internal_user",
+            teams=[team_id],
+            model_max_budget={"gpt-4o": {"budget_limit": 1.0, "time_period": "1mo"}},
+        ),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "gpt-4o", "1mo"), value=spend, ttl=600
+    )
+    picker_id: Final = f"claude-router-{b'gpt-4o'.hex()}"
+    token: Final = _token({"sub": "u1", "team_id": team_id})
+    host: Final = replace(
+        _host(
+            route="/v1/messages",
+            request_data={"model": picker_id},
+            cache=cache,
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+            prisma_client=MagicMock(spec=PrismaClient),
+        ),
+        model_max_budget_limiter=limiter,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4o",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "input_cost_per_token": 1e-6,
+                        "output_cost_per_token": 1e-6,
+                    },
+                }
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub", team_id_jwt_field="team_id", enforce_rbac=True),
+        core.HostFacts(master_key=None, premium=True, has_db=True),
+    )
+
+    outcome: Final = await core.drive(
+        RustAuth.authenticate_jwt(
+            core.request(token, "/v1/messages", "POST", model=picker_id),
+            settings,
+        ),
+        host,
+    )
+
+    if refused:
+        assert isinstance(outcome.denial, RustDenial.BudgetExceeded)
+        assert (outcome.denial.entity_type, outcome.denial.entity_id) == ("user", "u1")
+    else:
+        assert not outcome.is_denied
+
+
+@pytest.mark.asyncio
+async def test_jwt_user_model_budget_normalizes_claude_1m_suffix_with_team_alias(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ModelTable
+
+    cache: Final = UserApiKeyCache()
+    team_id: Final = "team-1"
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id=team_id,
+        models=["claude-sonnet-4-6"],
+        members_with_roles=[Member(user_id="u1", role="user")],
+        litellm_model_table=LiteLLM_ModelTable(
+            model_aliases={"sonnet": "claude-sonnet-4-6"},
+            created_by="test",
+            updated_by="test",
+        ),
+    )
+    await cache.async_set_cache(key=AuthObject.team(team_id), value=team, model_type=LiteLLM_TeamTableCachedObj)
+    await cache.async_set_cache(
+        key=AuthObject.team_membership(team_id=team_id, user_id="u1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id=team_id),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(
+            user_id="u1",
+            user_role="internal_user",
+            teams=[team_id],
+            model_max_budget={"sonnet": {"budget_limit": 1.0, "time_period": "1mo"}},
+        ),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "sonnet", "1mo"), value=5.0, ttl=600
+    )
+    token: Final = _token({"sub": "u1", "team_id": team_id})
+    host: Final = replace(
+        _host(
+            route="/v1/messages",
+            request_data={"model": "sonnet[1m]"},
+            cache=cache,
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+            prisma_client=MagicMock(spec=PrismaClient),
+        ),
+        model_max_budget_limiter=limiter,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "claude-sonnet-4-6",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-4-6",
+                        "input_cost_per_token": 1e-6,
+                        "output_cost_per_token": 1e-6,
+                    },
+                    "model_info": {"max_input_tokens": 1_000_000},
+                }
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub", team_id_jwt_field="team_id", enforce_rbac=True),
+        core.HostFacts(master_key=None, premium=True, has_db=True),
+    )
+
+    outcome: Final = await core.drive(
+        RustAuth.authenticate_jwt(
+            core.request(token, "/v1/messages", "POST", model="sonnet[1m]"),
+            settings,
+        ),
+        host,
+    )
+
+    assert isinstance(outcome.denial, RustDenial.BudgetExceeded)
+    assert (outcome.denial.entity_type, outcome.denial.entity_id) == ("user", "u1")
