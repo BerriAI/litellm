@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use litellm_test_suite::server::ServerProcess;
 use rand::RngCore as _;
 use serde_json::Value;
 use serial_test::serial;
@@ -17,15 +16,13 @@ use crate::server::p6_wiring::{MASTER, with_master_key};
 use crate::server::{Fixture, STARTUP, set};
 
 const MASTER_KEY: &[(&str, &str)] = &[("LITELLM_API_KEY", MASTER)];
-const SECOND_KEK_ENV: &str = "LITELLM_KEK_K2";
+/// The fixture's secret file of the material of the second KEK `k2`.
+const SECOND_KEK_SECRET: &str = "litellm_kek_k2";
 
-fn kek_entry(id: &str, variable: &str) -> toml::Value {
+fn kek_entry(id: &str, source: String) -> toml::Value {
     let mut entry = toml::Table::new();
     entry.insert("id".to_owned(), id.into());
-    entry.insert(
-        "source".to_owned(),
-        format!("secret://env/{variable}").into(),
-    );
+    entry.insert("source".to_owned(), source.into());
     toml::Value::Table(entry)
 }
 
@@ -97,20 +94,11 @@ async fn kek_rotate_requires_confirmation_and_surfaces_missing_instances() {
         &mut config,
         "kek",
         toml::Value::Array(vec![
-            kek_entry("k1", "LITELLM_KEK_K1"),
-            kek_entry("k2", SECOND_KEK_ENV),
+            kek_entry("k1", fx.kek_ref()),
+            kek_entry("k2", fx.secret_file(SECOND_KEK_SECRET, &second)),
         ]),
     );
-    let mut env = fx.env();
-    env.push((SECOND_KEK_ENV, second));
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let both = ServerProcess::spawn(
-        "cli_admin_kek_rotate_both",
-        &toml::to_string(&config).unwrap(),
-        &[],
-        &env,
-    )
-    .unwrap();
+    let both = fx.spawn("cli_admin_kek_rotate_both", &config, &[]);
     both.wait_ready(STARTUP).await.unwrap();
     let base = url::Url::parse(&both.base_url()).unwrap();
     let gateway = Gateway {

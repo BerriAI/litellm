@@ -106,8 +106,6 @@ fn run_gate(fx: &Fixture, case: &str, maintenance: bool, file: &Path, actor: &st
         toml::to_string(&with_maintenance(fx, maintenance)).unwrap(),
     )
     .unwrap();
-    let env = fx.env();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     run(
         &[
             "--config",
@@ -118,7 +116,7 @@ fn run_gate(fx: &Fixture, case: &str, maintenance: bool, file: &Path, actor: &st
             "--actor",
             actor,
         ],
-        &env,
+        &[],
     )
     .unwrap()
 }
@@ -495,15 +493,13 @@ async fn restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resourc
     );
 }
 
-/// `run_gate` for a gateway fixture: its servers' configuration and environment, maintenance on.
+/// `run_gate` for a gateway fixture: its servers' configuration, maintenance on.
 fn run_gate_on(gateway: &Gateway, case: &str, file: &Path) -> Output {
     let config = dist_dir(case).unwrap().join("litellm.toml");
     let table = gateway.config_with(|config| {
         set(config, "billing.maintenance", toml::Value::Boolean(true));
     });
     std::fs::write(&config, toml::to_string(&table).unwrap()).unwrap();
-    let env = gateway.env();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     run(
         &[
             "--config",
@@ -514,7 +510,7 @@ fn run_gate_on(gateway: &Gateway, case: &str, file: &Path) -> Output {
             "--actor",
             ADMIN_EMAIL,
         ],
-        &env,
+        &[],
     )
     .unwrap()
 }

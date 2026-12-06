@@ -141,6 +141,48 @@ fn config() -> McpAuthzConfig {
     }
 }
 
+/// Writes (or replaces) the stored permission row of one subject (`kind` is the `subject_kind`).
+pub(super) async fn put_permissions(
+    pool: &PgPool,
+    kind: &str,
+    subject: Ulid,
+    permissions: &McpPermissionSet,
+) {
+    let servers: Vec<_> = permissions
+        .servers
+        .iter()
+        .flatten()
+        .map(|id| to_uuid(id.ulid()))
+        .collect();
+    let toolsets: Vec<_> = permissions
+        .toolsets
+        .iter()
+        .flatten()
+        .map(|id| to_uuid(id.ulid()))
+        .collect();
+    let blocked: Vec<_> = permissions
+        .tool_block
+        .iter()
+        .map(|(server, tool)| serde_json::json!({"server": server, "tool": tool}))
+        .collect();
+    sqlx::query!(
+        "INSERT INTO mcp_permissions (id, subject_kind, subject_id, servers, toolsets, tool_block)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (subject_kind, subject_id) DO UPDATE
+                SET servers = EXCLUDED.servers, toolsets = EXCLUDED.toolsets,
+                    tool_block = EXCLUDED.tool_block, version = mcp_permissions.version + 1",
+        to_uuid(Ulid::new()),
+        kind,
+        to_uuid(subject),
+        &servers,
+        &toolsets,
+        serde_json::Value::Array(blocked),
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 struct Rig {
     authz: McpAuthorizer<McpRepo>,
     principal: Principal,
@@ -215,39 +257,7 @@ impl Rig {
     }
 
     async fn put(&self, kind: &str, subject: Ulid, permissions: &McpPermissionSet) {
-        let servers: Vec<_> = permissions
-            .servers
-            .iter()
-            .flatten()
-            .map(|id| to_uuid(id.ulid()))
-            .collect();
-        let toolsets: Vec<_> = permissions
-            .toolsets
-            .iter()
-            .flatten()
-            .map(|id| to_uuid(id.ulid()))
-            .collect();
-        let blocked: Vec<_> = permissions
-            .tool_block
-            .iter()
-            .map(|(server, tool)| serde_json::json!({"server": server, "tool": tool}))
-            .collect();
-        sqlx::query!(
-            "INSERT INTO mcp_permissions (id, subject_kind, subject_id, servers, toolsets, tool_block)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (subject_kind, subject_id) DO UPDATE
-                SET servers = EXCLUDED.servers, toolsets = EXCLUDED.toolsets,
-                    tool_block = EXCLUDED.tool_block, version = mcp_permissions.version + 1",
-            to_uuid(Ulid::new()),
-            kind,
-            to_uuid(subject),
-            &servers,
-            &toolsets,
-            serde_json::Value::Array(blocked),
-        )
-        .execute(&self.pool)
-        .await
-        .unwrap();
+        put_permissions(&self.pool, kind, subject, permissions).await;
     }
 
     async fn remove(&self, kind: &str, subject: Ulid) {
