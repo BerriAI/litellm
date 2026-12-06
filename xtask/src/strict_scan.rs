@@ -10,6 +10,18 @@ pub enum ScanRule {
     LiveTestWithoutGate,
     SelectStar,
     RetypedRefusalReason,
+    /// `.min(`/`.clamp(` on a line that names a client-derived limit, outside `CLAMP_ALLOWLIST`:
+    /// a cap refuses, never clamps (ruling 125).
+    ClampedClientValue,
+    /// An `_actor` parameter inside an `impl ... *Flows for ...`: an admin service method that
+    /// ignores its caller has no authorization check (I76).
+    UnusedActorInFlows,
+    /// Another copy of `fn actor_orgs`/`fn actor_teams` outside `ACTOR_SCOPE_HELPER_ALLOWLIST`:
+    /// the admin reach comes from one helper (visible-scope SSOT).
+    ActorScopeHelperCopy,
+    /// An `AdminResource` variant that no authz matrix row names, outside
+    /// `MATRIX_ROW_PENDING`.
+    AdminResourceWithoutMatrixRow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,8 +32,9 @@ pub struct Violation {
 }
 
 const SCAN_ROOTS: [&str; 2] = ["tests/test_suite", "xtask"];
-/// Roots scanned only for star projections in SQL, direct environment reads and retyped refusal
-/// reasons; `SCAN_ROOTS` get every other rule.
+/// Production roots: scanned for star projections in SQL, direct environment reads, retyped
+/// refusal reasons, clamped client limits, unused actors in admin flows and copies of the actor
+/// scope helpers; `SCAN_ROOTS` get the test rules.
 const SQL_ONLY_ROOTS: [&str; 1] = ["crates"];
 /// Macros whose first string literal is SQL checked at compile time; spelled in two halves so
 /// this file does not match itself. `true` marks the macros whose first argument is a type.
@@ -73,6 +86,256 @@ pub const REFUSAL_REASON_ALLOWLIST: [(&str, &str); 3] = [
         "evidence key of the meters a settlement reported unpriced",
     ),
 ];
+
+const CLAMP_CALLS: [&str; 2] = [".min(", ".clamp("];
+/// Words that mark a line as handling a limit the client may have set (reaudit 2026-12-06c
+/// appendix A); `max_turn` also covers `max_turn_secs`.
+const CLIENT_LIMIT_NEEDLES: [&str; 15] = [
+    "asked",
+    "body.",
+    "request.",
+    "req.",
+    "input.",
+    "budget",
+    "timeout_secs",
+    "max_turn",
+    "top_k",
+    "top_n",
+    "limit",
+    "count",
+    "max_results",
+    "maxOutputTokens",
+    "max_tokens",
+];
+
+/// Clamps under `crates` that the scan accepts: `(file, text on the line, reason)`. The text
+/// keeps an entry on its line when other lines of the file move. Each reason says why the value
+/// is not a client limit lowered in silence (reaudit 2026-12-06c appendix A, OK rows).
+pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 26] = [
+    (
+        "crates/api-http/src/inbound.rs",
+        "limit.max_bytes.min(length)",
+        "a declared Content-Length above the maximum is refused first; this only picks the read bound",
+    ),
+    (
+        "crates/app/src/bridge/b1.rs",
+        "budget.min(max_tokens - 1)",
+        "the effort-table budget of a reasoning_effort tier is a server value; a budget the client states at or above max_tokens is refused (ruling 125)",
+    ),
+    (
+        "crates/app/src/identity/scim.rs",
+        "query.count.unwrap_or(DEFAULT_PAGE).clamp(0, MAX_PAGE)",
+        "SCIM `count` is truncated by the server (RFC 7644 3.4.2.4), the pagination exception of design 5227",
+    ),
+    (
+        "crates/app/src/inference/audio.rs",
+        "body.saturating_add(size).min(data.len())",
+        "index arithmetic inside an audio container",
+    ),
+    (
+        "crates/app/src/inference/controls.rs",
+        "(*count).min(max_retries)",
+        "operator retry counts narrowed to the accepted num_retries; a wider num_retries is refused in domain controls",
+    ),
+    (
+        "crates/app/src/inference/rag/query.rs",
+        "self.limits.rerank_timeout",
+        "deadline: the earlier of the parent deadline and the operator rerank timeout",
+    ),
+    (
+        "crates/app/src/integrations/payloads.rs",
+        "let messages_budget = ",
+        "logging payload cut to the policy max_content_bytes (stored log content, not a request)",
+    ),
+    (
+        "crates/app/src/integrations/payloads.rs",
+        "let response_budget = ",
+        "logging payload cut to the policy max_content_bytes (stored log content, not a request)",
+    ),
+    (
+        "crates/app/src/mcp/call.rs",
+        "asked.max(Money::ZERO).min(reserved)",
+        "a guardrail cost override settles at no more than the reservation; the excess is logged",
+    ),
+    (
+        "crates/app/src/passthrough/mod.rs",
+        "target.body_limit.min(MAX_BODY_BYTES)",
+        "internal memory bound for reading a batch-create response; a larger one fails, it is not cut",
+    ),
+    (
+        "crates/app/src/platform/decisions/mod.rs",
+        "self.limits.max_image_bytes.min(remaining)",
+        "fetch budget from two operator limits; an image over it is refused",
+    ),
+    (
+        "crates/app/src/resources/files.rs",
+        "declared.min(limit.file_bytes)",
+        "upload reservation size; bytes past the limit are refused with 413, not cut",
+    ),
+    (
+        "crates/app/src/router/queue.rs",
+        "self.limits.poll.min(left)",
+        "poll pause bounded by the remaining deadline",
+    ),
+    (
+        "crates/app/src/session/engine.rs",
+        "self.cfg.limits.max_turn_window",
+        "billing observation bounded by the operator turn window, which closes there",
+    ),
+    (
+        "crates/app/src/session/realtime.rs",
+        "asked.min(cap)",
+        "fixed by lane realtime-frames (ruling 123: Gemini Live maxOutputTokens above the cap is refused); remove after merge",
+    ),
+    (
+        "crates/client/src/request.rs",
+        "w.min(MAX_RETRY_AFTER)",
+        "the SDK bounds the server's Retry-After",
+    ),
+    (
+        "crates/domain/src/guardrails/cel_cost.rs",
+        "list_len)",
+        "static CEL cost estimate bounded by the configured list length",
+    ),
+    (
+        "crates/domain/src/identity/session.rs",
+        "left.min(limit)",
+        "session lifetime: the earlier of the idle and the absolute expiry",
+    ),
+    (
+        "crates/domain/src/mcp/semantic.rs",
+        "k.min(self.top_k)",
+        "the MCP semantic-filter top_k override narrows the platform setting (design 5227 exception)",
+    ),
+    (
+        "crates/domain/src/smart_routing/complexity/post.rs",
+        "asked.min(ceiling)",
+        "ruling 10: the smaller of the caller's cap and the tier cap",
+    ),
+    (
+        "crates/infra-providers-anthropic/src/chat.rs",
+        "budget.min(max_tokens.saturating_sub(1))",
+        "the thinking budget comes from the server's reasoning_effort table; below the minimum it is refused",
+    ),
+    (
+        "crates/infra-providers-anthropic/src/lib.rs",
+        "counted.min(window)",
+        "input bound held to the context window (a bound, it limits nothing sent)",
+    ),
+    (
+        "crates/infra-providers-aws/src/nova_sonic.rs",
+        "cap.min(DEFAULT_MAX_TOKENS)",
+        "server default when the client sent none; a client value above the cap is refused by RealtimeEndpoint::refuse_client",
+    ),
+    (
+        "crates/infra-providers-core/src/deadline.rs",
+        "end.min(request_budget)",
+        "connect deadline bounded by the total deadline",
+    ),
+    (
+        "crates/infra-redis/src/mcp.rs",
+        "limit.min(MAX_INDEX_READ)",
+        "internal owner-index read bound; callers pass internal limits",
+    ),
+    (
+        "crates/infra-redis/src/mcp.rs",
+        "limit.min(MAX_PAGE)",
+        "an mcp-sessions limit outside 1..=200 is refused earlier (app mcp/sessions.rs LimitOutOfRange); defensive",
+    ),
+];
+
+/// `_actor` parameters inside an `impl ... *Flows for ...` that the scan accepts:
+/// `(file, text on the line, reason)`.
+pub const UNUSED_ACTOR_ALLOWLIST: [(&str, &str, &str); 1] = [(
+    "crates/app/src/admin/system.rs",
+    "fn egress_ips(",
+    "fixed by lane visible-scope-sweep (I76: egress ips take the system read check); remove after merge",
+)];
+
+const ACTOR_SCOPE_HELPERS: [&str; 2] = ["fn actor_orgs(", "fn actor_teams("];
+
+/// Files under `crates` that may define `fn actor_orgs`/`fn actor_teams`.
+pub const ACTOR_SCOPE_HELPER_ALLOWLIST: [(&str, &str); 5] = [
+    (
+        "crates/app/src/platform/mod.rs",
+        "the one admin reach helper of the platform resources",
+    ),
+    (
+        "crates/app/src/agents/service.rs",
+        "fixed by lane visible-scope-sweep (agent lists read the visible scope); remove after merge",
+    ),
+    (
+        "crates/app/src/policy/admin.rs",
+        "fixed by lane visible-scope-sweep (policy lists reach organizations through admin_reach); remove after merge",
+    ),
+    (
+        "crates/app/src/policy/preview.rs",
+        "fixed by lane visible-scope-sweep; remove after merge",
+    ),
+    (
+        "crates/app/src/policy/templates.rs",
+        "fixed by lane visible-scope-sweep; remove after merge",
+    ),
+];
+
+const ADMIN_RESOURCE_FILE: &str = "crates/domain/src/authz.rs";
+const ADMIN_RESOURCE_ENUM: &str = "pub enum AdminResource {";
+const AUTHZ_MATRIX_FILE: &str = "tests/test_suite/fixtures/admin/authz_matrix.toml";
+
+/// `AdminResource` variants that no authz matrix row names yet, each with the reason. A new
+/// variant needs rows; an entry leaves this list when its rows are written.
+pub const MATRIX_ROW_PENDING: [(&str, &str); 42] = [
+    ("Users", MATRIX_ROWS_NOT_WRITTEN),
+    ("Memberships", MATRIX_ROWS_NOT_WRITTEN),
+    ("Tags", MATRIX_ROWS_NOT_WRITTEN),
+    ("ModelGroups", MATRIX_ROWS_NOT_WRITTEN),
+    ("Deployments", MATRIX_ROWS_NOT_WRITTEN),
+    ("Plugins", MATRIX_ROWS_NOT_WRITTEN),
+    ("AuditLogs", MATRIX_ROWS_NOT_WRITTEN),
+    ("IdentityProviders", MATRIX_ROWS_NOT_WRITTEN),
+    ("RoleMappings", MATRIX_ROWS_NOT_WRITTEN),
+    ("ScimTokens", MATRIX_ROWS_NOT_WRITTEN),
+    ("ScimGuard", MATRIX_ROWS_NOT_WRITTEN),
+    ("EmailDomains", MATRIX_ROWS_NOT_WRITTEN),
+    ("JwtKeyMappings", MATRIX_ROWS_NOT_WRITTEN),
+    ("UserIdentities", MATRIX_ROWS_NOT_WRITTEN),
+    ("AuthSettings", MATRIX_ROWS_NOT_WRITTEN),
+    ("AuthPolicy", MATRIX_ROWS_NOT_WRITTEN),
+    ("Sessions", MATRIX_ROWS_NOT_WRITTEN),
+    ("Invitations", MATRIX_ROWS_NOT_WRITTEN),
+    ("License", MATRIX_ROWS_NOT_WRITTEN),
+    ("DeploymentIdentity", MATRIX_ROWS_NOT_WRITTEN),
+    ("GatedConfigs", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpOpenapiSpecs", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpStdioSpecs", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpToolsets", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpGrants", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpSubmissions", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpSessions", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpUserCredentials", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpPermissions", MATRIX_ROWS_NOT_WRITTEN),
+    (
+        "McpToolPrices",
+        "fixed by lane visible-scope-sweep (I75 matrix rows); remove after merge",
+    ),
+    ("McpSettings", MATRIX_ROWS_NOT_WRITTEN),
+    ("McpCatalog", MATRIX_ROWS_NOT_WRITTEN),
+    ("Tools", MATRIX_ROWS_NOT_WRITTEN),
+    ("OauthClients", MATRIX_ROWS_NOT_WRITTEN),
+    (
+        "System",
+        "fixed by lane visible-scope-sweep (I76 matrix rows); remove after merge",
+    ),
+    ("EndUsers", MATRIX_ROWS_NOT_WRITTEN),
+    ("AccessGroups", MATRIX_ROWS_NOT_WRITTEN),
+    ("Grants", MATRIX_ROWS_NOT_WRITTEN),
+    ("TenantDefaults", MATRIX_ROWS_NOT_WRITTEN),
+    ("ProviderSpecs", MATRIX_ROWS_NOT_WRITTEN),
+    ("Cache", MATRIX_ROWS_NOT_WRITTEN),
+    ("JobRuns", MATRIX_ROWS_NOT_WRITTEN),
+];
+const MATRIX_ROWS_NOT_WRITTEN: &str =
+    "gap found when the check was added: no matrix row written yet (reaudit 2026-12-06c)";
 
 pub const ENV_ALLOWLIST: [(&str, &str); 24] = [
     (
@@ -368,6 +631,152 @@ fn crate_env_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
         .collect()
 }
 
+fn listed(allowlist: &[(&str, &str, &str)], rel: &str, line: &str) -> bool {
+    allowlist
+        .iter()
+        .any(|(file, text, _)| *file == rel && line.contains(text))
+}
+
+/// Clamps of a client-derived limit in production code outside `CLAMP_ALLOWLIST`.
+fn clamp_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line)
+                && CLAMP_CALLS.iter().any(|call| line.contains(call))
+                && CLIENT_LIMIT_NEEDLES
+                    .iter()
+                    .any(|needle| line.contains(needle))
+                && !listed(&CLAMP_ALLOWLIST, rel, line)
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::ClampedClientValue,
+        })
+        .collect()
+}
+
+/// The byte ranges of the bodies of `impl ... *Flows for ...` blocks, the `flows!` form
+/// included: from the first `{` after the header to its matching brace.
+fn flows_impl_bodies(text: &str) -> Vec<(usize, usize)> {
+    let mut bodies = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let header = !is_pure_comment(line)
+            && line.find("Flows for ").is_some_and(|at| {
+                at > 0
+                    && line
+                        .as_bytes()
+                        .get(at - 1)
+                        .copied()
+                        .is_some_and(is_ident_byte)
+            });
+        if header
+            && let Some(open) = next_open_brace(text, offset)
+            && let Some(close) = matching_brace(text, open)
+        {
+            bodies.push((open, close));
+        }
+        offset += line.len();
+    }
+    bodies
+}
+
+/// `_actor` parameters inside admin flow implementations outside `UNUSED_ACTOR_ALLOWLIST`.
+fn unused_actor_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    let bodies = flows_impl_bodies(text);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let inside = bodies
+            .iter()
+            .any(|(open, close)| offset > *open && offset < *close);
+        if inside
+            && !is_pure_comment(line)
+            && line.contains("_actor:")
+            && !listed(&UNUSED_ACTOR_ALLOWLIST, rel, line)
+        {
+            out.push(Violation {
+                path: path.to_path_buf(),
+                line: index + 1,
+                rule: ScanRule::UnusedActorInFlows,
+            });
+        }
+        offset += line.len();
+    }
+    out
+}
+
+/// Definitions of `actor_orgs`/`actor_teams` outside `ACTOR_SCOPE_HELPER_ALLOWLIST`.
+fn actor_helper_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    if ACTOR_SCOPE_HELPER_ALLOWLIST
+        .iter()
+        .any(|(allowed, _)| *allowed == rel)
+    {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line) && ACTOR_SCOPE_HELPERS.iter().any(|fun| line.contains(fun))
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::ActorScopeHelperCopy,
+        })
+        .collect()
+}
+
+/// The variants of `AdminResource` with their lines: the identifiers of the enum body, doc
+/// comments and attributes skipped.
+fn admin_resource_variants(text: &str) -> Vec<(usize, &str)> {
+    let Some(start) = text.find(ADMIN_RESOURCE_ENUM) else {
+        return Vec::new();
+    };
+    let open = start + ADMIN_RESOURCE_ENUM.len() - 1;
+    let Some(body) = matching_brace(text, open).and_then(|close| text.get(open + 1..close)) else {
+        return Vec::new();
+    };
+    let first_line = line_of(text, open + 1);
+    body.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let trimmed = line.trim();
+            let name = trimmed.strip_suffix(',').unwrap_or(trimmed);
+            let variant = !name.is_empty() && name.bytes().all(is_ident_byte);
+            variant.then_some((first_line + index, name))
+        })
+        .collect()
+}
+
+/// `AdminResource` variants that no row of the authz matrix names, outside
+/// `MATRIX_ROW_PENDING`. A row names its resource as its third string.
+fn matrix_row_violations(root: &Path) -> Result<Vec<Violation>, XtaskError> {
+    let enum_path = root.join(ADMIN_RESOURCE_FILE);
+    let matrix_path = root.join(AUTHZ_MATRIX_FILE);
+    if !enum_path.is_file() || !matrix_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let source = std::fs::read_to_string(&enum_path)?;
+    let matrix = std::fs::read_to_string(&matrix_path)?;
+    Ok(admin_resource_variants(&source)
+        .into_iter()
+        .filter(|(_, name)| {
+            !matrix.contains(&format!("\", \"{name}\", \""))
+                && !MATRIX_ROW_PENDING
+                    .iter()
+                    .any(|(pending, _)| pending == name)
+        })
+        .map(|(line, _)| Violation {
+            path: enum_path.clone(),
+            line,
+            rule: ScanRule::AdminResourceWithoutMatrixRow,
+        })
+        .collect())
+}
+
 struct TestFn<'a> {
     name: &'a str,
     offset: usize,
@@ -622,13 +1031,14 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     }
     for file in sql_only {
         let text = std::fs::read_to_string(&file)?;
+        let rel = relative(root, &file);
         violations.extend(sql_violations(&text, &file));
-        violations.extend(refusal_reason_violations(
-            &relative(root, &file),
-            &text,
-            &file,
-        ));
-        violations.extend(crate_env_violations(&relative(root, &file), &text, &file));
+        violations.extend(refusal_reason_violations(&rel, &text, &file));
+        violations.extend(crate_env_violations(&rel, &text, &file));
+        violations.extend(clamp_violations(&rel, &text, &file));
+        violations.extend(unused_actor_violations(&rel, &text, &file));
+        violations.extend(actor_helper_violations(&rel, &text, &file));
     }
+    violations.extend(matrix_row_violations(root)?);
     Ok(violations)
 }
