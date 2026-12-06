@@ -2859,14 +2859,41 @@ def _attach_debug_info(exception: Exception, request_debug_info: _RequestDebugIn
         setattr(exception, _DEBUG_INFO_CALL_ID_ATTRIBUTE, request_debug_info.call_id)
 
 
+_TIMEOUT_SECONDS: Final = TypeAdapter(float)
+
+
+def _read_timeout_seconds(timeout: object) -> float | None:
+    read: Final = timeout.read if isinstance(timeout, httpx.Timeout) else timeout
+    try:
+        return _TIMEOUT_SECONDS.validate_python(read)
+    except ValidationError:
+        return None
+
+
+def _stalled_stream_read_timeout(error: httpx.ReadTimeout, litellm_params: object) -> httpx.ReadTimeout:
+    params: Final = as_str_mapping(litellm_params) or _NO_LITELLM_PARAMS
+    seconds: Final = _read_timeout_seconds(params.get("timeout"))
+    window: Final = "read timeout" if seconds is None else f"{seconds}s read timeout"
+    return httpx.ReadTimeout(
+        f"Stream read timed out: the provider sent no data within the {window} and did not close the "
+        "connection. If the model needs longer between chunks, for example while thinking, raise stream_timeout. "
+        f"Transport error: {str(error) or type(error).__name__}"
+    )
+
+
 def mapped_stream_exception(
-    original_exception: Exception, model: str, custom_llm_provider: str, litellm_params: object
+    original_exception: Exception, model: str | None, custom_llm_provider: str | None, litellm_params: object
 ) -> Exception:
+    mappable: Final = (
+        _stalled_stream_read_timeout(original_exception, litellm_params)
+        if isinstance(original_exception, httpx.ReadTimeout)
+        else original_exception
+    )
     try:
         return exception_type(
             model=model,
             custom_llm_provider=custom_llm_provider,
-            original_exception=original_exception,
+            original_exception=mappable,
             completion_kwargs={},
             extra_kwargs=with_deployment_api_base(litellm_params),
         )

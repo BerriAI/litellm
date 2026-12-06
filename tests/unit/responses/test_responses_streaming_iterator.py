@@ -329,6 +329,35 @@ async def _failure_payload_after_mid_stream_timeout(
 
 
 @pytest.mark.asyncio
+async def test_a_stalled_responses_stream_says_it_hit_the_read_timeout_and_names_stream_timeout() -> None:
+    logging_obj: Final = _make_logging_obj()
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-nano",
+        optional_params={"stream": True},
+        litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+    )
+    logging_obj.record_applied_timeout(httpx.Timeout(600.0, read=0.5))
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=cast(httpx.Response, _UpstreamThatTimesOutAfterThreeDeltas()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+        request_data={"model": "gpt-5.4-nano", "input": _SEA_PROMPT, "stream": True},
+    )
+
+    with pytest.raises(litellm.Timeout) as excinfo:
+        await _ChunkRecorder().drain(iterator)
+
+    assert excinfo.value.status_code == 408
+    assert "the provider sent no data within the 0.5s read timeout and did not close the connection" in str(
+        excinfo.value
+    )
+    assert "raise stream_timeout" in str(excinfo.value)
+    assert "Transport error: Timeout on reading data from socket" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
 async def test_mid_stream_read_timeout_logs_failure_with_partial_usage_and_no_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

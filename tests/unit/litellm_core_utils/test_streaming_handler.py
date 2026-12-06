@@ -2574,6 +2574,50 @@ async def test_async_streaming_read_timeout_after_first_chunk_surfaces_timeout(
     assert excinfo.value.original_exception.status_code == 408
 
 
+async def _one_chunk_then(stall: httpx.ReadTimeout) -> AsyncIterator[ModelResponseStream]:
+    yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+    raise stall
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport_text", "reported_transport"),
+    (("Timeout on reading data from socket", "Timeout on reading data from socket"), ("", "ReadTimeout")),
+    ids=("aiohttp", "httpx"),
+)
+@pytest.mark.parametrize(
+    ("applied_timeout", "window"),
+    ((0.5, "0.5s read timeout"), (httpx.Timeout(10.0, read=0.5), "0.5s read timeout"), (None, "read timeout")),
+    ids=("seconds", "httpx_timeout", "unrecorded"),
+)
+async def test_a_stalled_stream_says_it_hit_the_read_timeout_and_names_stream_timeout(
+    logging_obj: Logging,
+    transport_text: str,
+    reported_transport: str,
+    applied_timeout: float | httpx.Timeout | None,
+    window: str,
+) -> None:
+    if applied_timeout is not None:
+        logging_obj.record_applied_timeout(applied_timeout)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_one_chunk_then(httpx.ReadTimeout(transport_text)),
+        model="claude-sonnet-5-5",
+        logging_obj=logging_obj,
+        custom_llm_provider="bedrock",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    mapped: Final = excinfo.value.original_exception
+    assert isinstance(mapped, litellm.Timeout)
+    assert mapped.status_code == 408
+    assert f"the provider sent no data within the {window} and did not close the connection" in str(mapped)
+    assert "raise stream_timeout" in str(mapped)
+    assert f"Transport error: {reported_transport}" in str(mapped)
+
+
 def _stall_before_the_answer(request: httpx.Request) -> NoReturn:
     raise httpx.ReadTimeout("no answer in time", request=request)
 
@@ -8319,7 +8363,7 @@ def test_handle_stream_fallback_error_restores_context_only_after_exception_mapp
             captured_ids["session_id"] = session_id_var.get()
             return ValueError("mapped boom")
 
-        monkeypatch.setattr("litellm.litellm_core_utils.streaming_handler.exception_type", fake_exception_type)
+        monkeypatch.setattr("litellm.litellm_core_utils.exception_mapping_utils.exception_type", fake_exception_type)
 
         from litellm.exceptions import MidStreamFallbackError
 

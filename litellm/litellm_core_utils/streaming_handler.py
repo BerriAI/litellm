@@ -98,7 +98,7 @@ from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError, Timeout
 from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
-from .exception_mapping_utils import exception_type, with_deployment_api_base
+from .exception_mapping_utils import mapped_stream_exception
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
 
@@ -3390,11 +3390,11 @@ class CustomStreamWrapper:
             raise mapped from error
 
     def _map_stream_exception(self, original_exception: Exception) -> Exception:
-        return exception_type(
-            model=self.model,
-            custom_llm_provider=self.custom_llm_provider,
-            original_exception=original_exception,
-            extra_kwargs=with_deployment_api_base(self.logging_obj.model_call_details.get("litellm_params")),
+        return mapped_stream_exception(
+            original_exception,
+            self.model if isinstance(self.model, str) else None,
+            self.custom_llm_provider,
+            self.logging_obj.model_call_details.get("litellm_params"),
         )
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
