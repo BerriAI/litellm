@@ -67,6 +67,7 @@ HEALTH_DISPLAY_PARAMS: Final = (
             "tpm",
             "rpm",
             "error",
+            "response_time_ms",
             "raw_request_typed_dict",
             "x-ratelimit-remaining-requests",
             "x-ratelimit-remaining-tokens",
@@ -705,7 +706,8 @@ async def _run_model_health_check(model: dict):
         {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
     )
 
-    return await run_with_timeout(
+    start: Final = time.monotonic()
+    result: Final = await run_with_timeout(
         litellm.ahealth_check(
             probe_params,
             mode=mode,
@@ -714,6 +716,9 @@ async def _run_model_health_check(model: dict):
         ),
         timeout,
     )
+    if isinstance(result, dict) and not isinstance(result.get("exception"), litellm.Timeout):
+        return {**result, "response_time_ms": (time.monotonic() - start) * 1000}
+    return result
 
 
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
