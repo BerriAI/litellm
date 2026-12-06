@@ -1477,6 +1477,7 @@ from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the o
     _resolve_openai_api_base as _resolve_openai_api_base,  # pyright: ignore[reportPrivateUsage]  # noqa: PLC0414  # re-export of moved helper
 )
 from litellm.responses.bridge_check import (
+    bridge_params_without_strings_openai_responses_refuses,
     bridge_reasoning_effort,
     drop_refused_extra_body_reasoning,
     serves_only_responses,
@@ -5914,14 +5915,19 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        mapped_params,
-        streams_upstream=streams_upstream,
-        routing_kwargs=routing_kwargs,
-        model=model,
+    optional_params: Final = bridge_params_without_strings_openai_responses_refuses(
+        _bridge_params_without_unretrievable_background_run(
+            mapped_params,
+            streams_upstream=streams_upstream,
+            routing_kwargs=routing_kwargs,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            api_base=reached_api_base,
+            deployment_model_info=deployment_model_info,
+        ),
         custom_llm_provider=custom_llm_provider,
-        api_base=reached_api_base,
-        deployment_model_info=deployment_model_info,
+        api_base=reached_api_base or api_base,
+        drop_params=drop_params,
     )
     if isinstance(requested, dict):
         from litellm.responses.utils import (
@@ -6857,6 +6863,10 @@ def completion(
                 api_base=api_base,
                 deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
+                drop_params=drop_unsupported_reasoning,
+                additional_drop_params=routing_kwargs.get("additional_drop_params"),
+                chat_params=optional_params,
+                reached_api_base=reached_api_base,
             )
             if (
                 responses_api_model_info.get("mode") == "responses"
