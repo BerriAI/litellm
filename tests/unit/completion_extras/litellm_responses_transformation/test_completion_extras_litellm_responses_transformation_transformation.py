@@ -7610,7 +7610,8 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
     ("model", "base_model", "native"),
     [
         ("qa-native", None, True),
-        ("deployment-alias", "qa-native", True),
+        ("chat_completions/qa-native", None, True),
+        ("qa-chat-only", "qa-native", False),
         ("qa-chat-only", None, False),
     ],
 )

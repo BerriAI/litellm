@@ -1564,11 +1564,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
         supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
             provider == LlmProviders.BEDROCK.value
-            and any(
-                bedrock_supports_openai_responses(
-                    name.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX), litellm.model_cost
-                )
-                for name in named_models
+            and bedrock_supports_openai_responses(
+                model.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX), litellm.model_cost
             )
         )
         supports_prompt_cache_breakpoint: Final = any(
