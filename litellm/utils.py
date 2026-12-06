@@ -39,7 +39,7 @@ from inspect import iscoroutine
 from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
-from types import MappingProxyType
+from types import MappingProxyType, UnionType
 
 import dotenv
 import httpx
@@ -359,7 +359,20 @@ from collections.abc import (
     Sequence,
     Sized,
 )
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    runtime_checkable,
+)
 
 from typing_extensions import assert_never
 
@@ -8610,13 +8623,19 @@ def _has_no_default(param: _SignatureParameterDefault) -> bool:
     return param.default == param.empty
 
 
-class _NamedAnnotation(Protocol):
-    @property
-    def __name__(self) -> str: ...
+def _optional_member(annotation: object) -> object:
+    """``X`` for an ``Optional[X]`` or ``X | None`` annotation, the annotation itself otherwise."""
+    if get_origin(annotation) not in (Union, UnionType):
+        return annotation
+    args: Final[tuple[object, ...]] = get_args(annotation)
+    members: Final = tuple(arg for arg in args if arg is not type(None))
+    return members[0] if len(members) == 1 else annotation
 
 
 def _annotation_name(param: object) -> str:
-    return require_attributes(attribute_or_none(param, "annotation"), _NamedAnnotation, "__name__").__name__
+    annotation: Final = _optional_member(attribute_or_none(param, "annotation"))
+    name: Final = attribute_or_none(annotation, "__name__")
+    return name if isinstance(name, str) else ""
 
 
 def function_to_dict(input_function: Callable[..., object]) -> dict:
