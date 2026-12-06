@@ -2006,9 +2006,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 )
 
 
-async def _native_first_pass(
-    side: Side, request: Request, data: dict[str, object]
-) -> "ParallelRequestLimiterState":
+async def _native_first_pass(side: Side, request: Request, data: dict[str, object]) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2920,7 +2918,7 @@ class _FailingStart:
     def __getattr__(self, name: str) -> object:
         return getattr(self._bridge, name)
 
-    def start(self, *_: object, **__: object) -> object:
+    def start_pre_call(self, *_: object, **__: object) -> object:
         raise RuntimeError("the native pre-call failed")
 
 
