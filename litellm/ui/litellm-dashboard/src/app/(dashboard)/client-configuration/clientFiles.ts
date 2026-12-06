@@ -29,7 +29,10 @@ export async function verifiedPersonalModels(accessToken: string, userId: string
     return null;
 
   const activeTeams = teams.filter((team) => !team.blocked && user.teams?.includes(team.team_id));
-  const team = activeTeams.find((team) => grants.every((id) => team.models?.includes(id))) ?? activeTeams[0];
+  const team =
+    activeTeams.find((team) => grants.every((id) => team.models?.includes(id))) ??
+    activeTeams.find((team) => team.models?.length === 0) ??
+    activeTeams[0];
   if (!team) return null;
 
   const options = { accessToken, signal };

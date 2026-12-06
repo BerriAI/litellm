@@ -21,12 +21,13 @@ function serveDashboard(
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
     if (url.pathname.endsWith("/.well-known/litellm-ui-config")) return Response.json({ admin_ui_disabled: false });
     if (url.pathname === "/management/v1/users/me") return Response.json({ user_id: "member", user_role: role });
-    if (url.pathname === "/v2/user/info") return Response.json({ user_id: "member", models: grants, teams: ["a"] });
+    if (url.pathname === "/v2/user/info")
+      return Response.json({ user_id: "member", models: grants, teams: ["a", "b"] });
     if (url.pathname === "/v2/team/list")
       return Response.json({
         teams: [
-          { team_id: "a", team_alias: "Alpha" },
-          { team_id: "b", team_alias: "Beta" },
+          { team_id: "a", team_alias: "Alpha", models: ["unrelated"] },
+          { team_id: "b", team_alias: "Beta", models: [] },
         ],
         total_pages: 1,
       });
@@ -114,7 +115,7 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
   expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
 });
 
-it("exports only verified personal assignments across all four clients", async () => {
+it("exports only verified personal assignments when an unrestricted team follows a restricted team", async () => {
   const user = userEvent.setup();
   const personal = { slug: "personal-assistant", base_instructions: "Retain original instructions" };
   const extra = { slug: "claude-team-only" };
@@ -122,6 +123,7 @@ it("exports only verified personal assignments across all four clients", async (
     (url) => {
       if (url.searchParams.has("only_model_access_groups")) return Response.json({ data: [] });
       if (url.searchParams.has("client_version")) return Response.json({ models: [personal, extra] });
+      if (url.searchParams.get("team_id") === "a") return Response.json({ data: [{ id: "unrelated" }] });
       return Response.json({ data: [personal, extra].map(({ slug }) => ({ id: slug })) });
     },
     true,
