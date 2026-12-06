@@ -68778,6 +68778,31 @@
         "supports_vision": true,
         "supports_web_search": true
     },
+    "stepfun/step-5": {
+        "cache_read_input_token_cost": 1e-7,
+        "input_cost_per_token": 1e-6,
+        "litellm_provider": "stepfun",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-6,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://platform.stepfun.ai/docs/en/guides/models/step-5",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "streamlake/deepseek-v4-flash-0731": {
         "cache_read_input_token_cost": 1.4e-08,
         "input_cost_per_token": 4.4e-07,
