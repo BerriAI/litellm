@@ -19,8 +19,17 @@ use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
 async fn open(case: &str, profile: Value, granted: &[(&str, bool)]) -> Rig {
+    let groups: Vec<(&str, bool, &str)> = granted
+        .iter()
+        .map(|(name, granted)| (*name, *granted, PRICED_MODEL))
+        .collect();
+    open_on(case, profile, &groups).await
+}
+
+/// [`open`] with each group's deployment on its own catalog model.
+async fn open_on(case: &str, profile: Value, groups: &[(&str, bool, &str)]) -> Rig {
     let mut rig = Rig::open(case, Setup::default()).await;
-    for (name, granted) in granted {
+    for (name, granted, model) in groups {
         let group = rig
             .group_granted(
                 name,
@@ -29,8 +38,7 @@ async fn open(case: &str, profile: Value, granted: &[(&str, bool)]) -> Rig {
                 *granted,
             )
             .await;
-        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
-            .await;
+        rig.deployment(group, STUB, closed_base(), model).await;
     }
     rig.smart_router_group_of("auto", "complexity", profile)
         .await;
@@ -437,6 +445,41 @@ async fn without_tier_caps_the_reservation_stays_at_the_callers_cap() {
 
         assert_eq!(sent, asked);
         assert_eq!(output_cap(&reserved), asked);
+    })
+    .await;
+}
+
+/// User rulings 2026-12-06 (97, 100): the strategy chooses among the tiers whose models can
+/// produce the caller's output cap. A SIMPLE pool of a small model (gpt-3.5-turbo, 4096 output
+/// tokens) and a big one (gpt-4.1, 32768) serves a caller asking 8000 from the big one with the cap
+/// unchanged; without a cap the small one, first in the pool, serves.
+#[tokio::test]
+async fn a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_it_unchanged() {
+    bounded(async {
+        let rig = open_on(
+            "inf_complexity_cap_eligible",
+            json!({"tiers": {
+                "SIMPLE": ["small", "big"], "MEDIUM": "small",
+                "COMPLEX": "small", "REASONING": "small"
+            }}),
+            &[("small", true, "gpt-3.5-turbo"), ("big", true, "gpt-4.1")],
+        )
+        .await;
+        let mut capped = hello();
+        capped["max_tokens"] = json!(8000);
+
+        let served = rig.call(capped, &[]).await.unwrap();
+
+        assert_eq!(served.headers.model_group, "big", "the small tier is skipped");
+        assert_eq!(
+            rig.stub.seen.lock().unwrap()[0].max_tokens,
+            Some(8000),
+            "the big tier receives the caller's cap unchanged"
+        );
+
+        let uncapped = rig.call(hello(), &[]).await.unwrap();
+        assert_eq!(uncapped.headers.model_group, "small", "no cap: the pool's first tier");
+        rig.close().await;
     })
     .await;
 }
