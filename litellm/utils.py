@@ -3462,7 +3462,11 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
-            tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
+            tier_rates: Final = (
+                flat_prices
+                if scheduled_rates is None
+                else {rate: price for rate, price in flat_prices.items() if rate == "input_cost_per_token"}
+            )
             return [
                 {**_without_overridden_rates(tier, overridden_fields), **tier_rates}
                 for tier in _RATE_TIERS.validate_python(table)
@@ -3501,8 +3505,8 @@ def without_overridden_price_variants(
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead. Scheduled tables keep a more specific registered rate when set.
-    Scheduled windows only carry rates that billing would apply in that window."""
+    each tier carries the flat price instead. Scheduled tiers fall back to the model's registered output rates,
+    including service-specific reasoning, and scheduled windows only replace rates that billing would apply."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
     )

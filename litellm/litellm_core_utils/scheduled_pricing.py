@@ -74,7 +74,17 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
 
 
 def _differs(row: Mapping[str, object], key: str, value: object) -> bool:
-    return key in row if value is None else row.get(key) != value
+    if value is None:
+        return key in row
+    previous: Final = row.get(key)
+    if previous != value:
+        return True
+    if key != "off_peak_pricing" or not isinstance(previous, Mapping) or not isinstance(value, Mapping):
+        return False
+    # Dict equality treats booleans like 0 and 1, but off-peak billing rejects booleans.
+    before: Final = cast(Mapping[object, object], previous)  # cast-ok: mapping checked above
+    after: Final = cast(Mapping[object, object], value)  # cast-ok: mapping checked above
+    return any(isinstance(before.get(field), bool) != isinstance(rate, bool) for field, rate in after.items())
 
 
 class ScheduledPrices:

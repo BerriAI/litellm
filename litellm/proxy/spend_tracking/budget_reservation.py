@@ -1461,12 +1461,18 @@ def _max_cost_for_cost_info(
     if isinstance(tiered_pricing, list) and tiered_pricing:
         tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
         if tier is not None:
-            output_rate = max(
-                tier_rate(tier, "output_cost_per_token"),
-                tier_rate(tier, "output_cost_per_reasoning_token"),
+            tier_output: Final = (
+                tier_rate(tier, "output_cost_per_token")
+                if "output_cost_per_token" in tier
+                else _to_float(model_info.get("output_cost_per_token")) or 0.0
+            )
+            tier_reasoning: Final = (
+                tier_rate(tier, "output_cost_per_reasoning_token")
+                if "output_cost_per_reasoning_token" in tier or "output_cost_per_token" in tier
+                else _to_float(model_info.get("output_cost_per_reasoning_token")) or 0.0
             )
             return (estimated_input_tokens * tier_rate(tier, "input_cost_per_token")) + (
-                output_tokens * output_multiplier * output_rate
+                output_tokens * output_multiplier * max(tier_output, tier_reasoning)
             )
 
     input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))

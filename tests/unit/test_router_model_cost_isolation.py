@@ -386,25 +386,46 @@ def test_catalog_schedule_off_peak_keeps_registered_flat_prices(
 
 
 @pytest.mark.parametrize(
-    ("rates", "registration", "expected_output_cost"),
+    ("rates", "registration", "service_tier", "expected_output_cost"),
     [
         pytest.param(
             {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]},
             {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 4.0},
+            None,
             12.0,
             id="input-only-tier",
         ),
         pytest.param(
-            {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}},
-            {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 4.0},
+            {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]},
+            {
+                "output_cost_per_token": 8.0,
+                "output_cost_per_reasoning_token": 2.0,
+                "output_cost_per_reasoning_token_priority": 4.0,
+            },
+            "priority",
             12.0,
+            id="input-only-tier-priority",
+        ),
+        pytest.param(
+            {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}},
+            {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 5.0},
+            None,
+            13.0,
             id="off-peak-explicit-reasoning",
         ),
         pytest.param(
             {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}},
             {"output_cost_per_token": 8.0},
+            None,
             16.0,
             id="off-peak-flat-output",
+        ),
+        pytest.param(
+            {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": None}},
+            {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token_priority": 11.0},
+            "priority",
+            19.0,
+            id="off-peak-null-reasoning",
         ),
     ],
 )
@@ -413,6 +434,7 @@ def test_scheduled_tables_keep_registered_reasoning_prices(
     schedule_epoch: Mock,
     rates: Mapping[str, object],
     registration: Mapping[str, float],
+    service_tier: str | None,
     expected_output_cost: float,
 ) -> None:
     model: Final = "scheduled-reasoning"
@@ -438,17 +460,23 @@ def test_scheduled_tables_keep_registered_reasoning_prices(
     )
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
-        assert litellm.cost_per_token(model, custom_llm_provider="openai", usage_object=usage) == (
-            1.0,
-            expected_output_cost,
+        cost: Final = litellm.cost_per_token(
+            model, custom_llm_provider="openai", usage_object=usage, service_tier=service_tier
         )
+    assert cost == (1.0, expected_output_cost)
 
 
 @pytest.mark.parametrize(("registered", "invalid"), [(0.0, False), (1.0, True)])
+@pytest.mark.parametrize("overridden_direction", ["input", "output"])
 def test_later_invalid_off_peak_price_restores_priority(
-    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, registered: float, invalid: bool
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    registered: float,
+    invalid: bool,
+    overridden_direction: str,
 ) -> None:
     model: Final = "scheduled-invalid-rollover"
+    rate: Final = 3.0 if overridden_direction == "input" else registered
     monkeypatch.setattr(
         litellm,
         "model_cost",
@@ -462,17 +490,36 @@ def test_later_invalid_off_peak_price_restores_priority(
                 "scheduled_pricing": [
                     {
                         "effective_at": "2028-01-01T01:00:00Z",
-                        "off_peak_pricing": {"hours_utc": "01:00-03:00", "input_cost_per_token": 3.0},
+                        "off_peak_pricing": {
+                            "hours_utc": "01:00-04:00",
+                            "input_cost_per_token": rate,
+                            "output_cost_per_token": 3.0,
+                        },
                     },
                     {
                         "effective_at": "2028-01-01T02:00:00Z",
-                        "off_peak_pricing": {"hours_utc": "01:00-03:00", "input_cost_per_token": invalid},
+                        "off_peak_pricing": {
+                            "hours_utc": "01:00-04:00",
+                            "input_cost_per_token": invalid,
+                            "output_cost_per_token": 4.0,
+                        },
+                    },
+                    {
+                        "effective_at": "2028-01-01T03:00:00Z",
+                        "off_peak_pricing": {
+                            "hours_utc": "01:00-04:00",
+                            "input_cost_per_token": rate,
+                            "output_cost_per_token": 5.0,
+                        },
                     },
                 ],
             }
         },
     )
-    litellm.register_model({model: {"input_cost_per_token": registered}}, persist_across_reloads=False)
+    registration: Final = (
+        {"input_cost_per_token": registered} if overridden_direction == "input" else {"output_cost_per_token": 8.0}
+    )
+    litellm.register_model({model: registration}, persist_across_reloads=False)
     price: Final = partial(litellm.cost_per_token, model, 1, 1, custom_llm_provider="openai", service_tier="priority")
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
@@ -480,8 +527,14 @@ def test_later_invalid_off_peak_price_restores_priority(
     schedule_epoch.return_value = _SCHEDULE_HOUR + 7200
     with pinned_billing_time(datetime(2028, 1, 1, 2, tzinfo=timezone.utc)):
         during: Final = price()
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 10800
+    with pinned_billing_time(datetime(2028, 1, 1, 3, tzinfo=timezone.utc)):
+        after: Final = price()
 
-    assert (before, during) == ((registered, 2.0), (9.0, 2.0))
+    output_prices: Final = (3.0, 4.0, 5.0) if overridden_direction == "input" else (8.0, 8.0, 8.0)
+    assert (before, during, after) == (
+        (registered, output_prices[0]), (9.0, output_prices[1]), (registered, output_prices[2]),
+    )
 
 
 def test_schedule_checked_pricing_caches_keep_lru_attributes(scheduled_backend: str, schedule_epoch: Mock) -> None:
