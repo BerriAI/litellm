@@ -1692,6 +1692,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type=call_type,
         )
         self._completed_response_cache_hit = True
+        self.logging_obj.model_call_details["cache_hit"] = True
         self._persist_completed_response_before_logging = False
         self._events: list[ResponsesAPIStreamingResponse] = []
         self._idx = 0

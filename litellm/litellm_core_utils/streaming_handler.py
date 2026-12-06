@@ -3296,10 +3296,11 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
-    def record_streamed_usage_for_failure(self) -> None:
-        if self.has_dispatched_failure_logging:
-            return
+    def record_streamed_usage_for_failure(self) -> bool:
+        if self.has_dispatched_failure_logging or not self.chunks:
+            return False
         self._record_partial_usage_for_failure()
+        return True
 
     def _record_partial_usage_for_failure(self) -> None:
         """

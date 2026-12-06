@@ -384,7 +384,5 @@ class OpenAITextCompletionStream:
             if self._serving is not None:
                 await self._serving.aclose()
 
-    def record_streamed_usage_for_failure(self) -> None:
-        if self._serving is None:
-            return
-        self._serving.record_streamed_usage_for_failure()
+    def record_streamed_usage_for_failure(self) -> bool:
+        return self._serving is not None and self._serving.record_streamed_usage_for_failure()

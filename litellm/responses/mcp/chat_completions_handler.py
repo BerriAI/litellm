@@ -627,9 +627,11 @@ async def acompletion_with_mcp(
                 self._custom_iterator.release_abandoned()
                 await super().aclose()
 
-            def record_streamed_usage_for_failure(self) -> None:
-                if self._custom_iterator.follow_up_stream is None:
-                    self._original_wrapper.record_streamed_usage_for_failure()
+            def record_streamed_usage_for_failure(self) -> bool:
+                return (
+                    self._custom_iterator.follow_up_stream is None
+                    and self._original_wrapper.record_streamed_usage_for_failure()
+                )
 
             def __iter__(self):
                 # For synchronous iteration, create a sync wrapper

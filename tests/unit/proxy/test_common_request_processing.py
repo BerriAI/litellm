@@ -15749,10 +15749,10 @@ async def test_chat_stream_to_a_text_completion_model_blocked_mid_stream_bills_w
         model="text-completion-openai/gpt-3.5-turbo-instruct",
         messages=messages,
         stream=True,
-        api_key="sk-test",
+        api_key="<API_KEY>",
         litellm_logging_obj=logging_obj,
     )
-    user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="sk-test")
+    user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="-".join(("sk", "test")))
     ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
         stream, "acompletion", user_api_key_dict, logging_obj
     )

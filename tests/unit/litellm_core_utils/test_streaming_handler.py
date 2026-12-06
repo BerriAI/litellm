@@ -7349,7 +7349,7 @@ async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_
     stream: Final = await litellm.acompletion(
         model="openai/responses/gpt-6-luna",
         api_base=api_base,
-        api_key="sk-bridged-tool-stream-cut",
+        api_key="<API_KEY>",
         messages=messages,
         tools=[_ORCHARD_FACT_TOOL, *hosted_tools],
         stream=True,

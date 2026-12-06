@@ -2046,6 +2046,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_w
     assert failed["response_cost"] == pytest.approx(
         _priced_on_gpt_5_6(failed["prompt_tokens"], failed["completion_tokens"])
     )
+    assert failed["api_base"] == "https://mcp-chat-rounds.example.com/v1"
 
 
 @pytest.mark.asyncio
@@ -2191,7 +2192,7 @@ async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes
         ]
     )
     router: Final = litellm.Router(
-        model_list=[{"model_name": "bridged", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-bridged"}}]
+        model_list=[{"model_name": "bridged", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "<API_KEY>"}}]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
     recorder: Final = _ChatRoundRecorder()
