@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use litellm_circuit_breaker::{Admission, Breaker, Failure};
 use redis::{Cmd, ErrorKind, RedisError, ServerErrorKind, Value};
 
@@ -13,7 +13,7 @@ use crate::{
     RedisBatch, RedisConfig, RedisEvents,
     commands::{self, Op, Plan, Trips},
     connection::Connection,
-    pubsub::Subscriber,
+    pubsub::{self, Subscriber, Subscription},
 };
 
 /// One Redis client. Clones share the connection, the breaker and the subscriber.
@@ -77,7 +77,7 @@ impl RedisClient {
     }
 
     pub async fn ping(&self) -> Result<(), Error> {
-        self.guarded(Operation::Command("PING"), async {
+        self.run_guarded(Operation::Command("PING"), async {
             commands::ping()
                 .query_async(&mut self.0.connection.clone())
                 .await
@@ -95,7 +95,7 @@ impl RedisClient {
         let Op {
             operation, plan, ..
         } = op;
-        self.guarded(operation, async {
+        self.run_guarded(operation, async {
             let mut connection = self.0.connection.clone();
             match plan {
                 Plan::Reply(value) => Ok(value),
@@ -152,14 +152,49 @@ impl RedisClient {
     /// Messages published on `channel`, on a connection of its own. After the connection is lost
     /// it reconnects and resubscribes, and messages published meanwhile are not delivered.
     pub fn subscribe(&self, channel: &str) -> BoxStream<'static, Vec<u8>> {
-        self.0.subscriber.clone().messages(channel.to_owned())
+        self.subscription(channel)
+            .filter_map(|event| {
+                std::future::ready(match event {
+                    Subscription::Message(payload) => Some(payload),
+                    Subscription::Subscribed | Subscription::Lost => None,
+                })
+            })
+            .boxed()
+    }
+
+    /// [`Self::subscribe`] with every subscribe and every lost connection reported too, for a
+    /// subscriber that has to catch up on what it missed while it was not subscribed.
+    pub fn subscription(&self, channel: &str) -> BoxStream<'static, Subscription> {
+        self.0.subscriber.clone().events(channel.to_owned())
+    }
+
+    /// `PUBLISH`es every payload on `channel`, sent as given, without the namespace: one alone and
+    /// several as one pipeline. The circuit breaker neither refuses nor counts a publish, like the
+    /// redis-py pub/sub client Python published through, so one goes out the moment Redis is back.
+    pub async fn publish(&self, channel: &str, payloads: &[Vec<u8>]) -> Result<(), Error> {
+        let operation = match payloads {
+            [] => return Ok(()),
+            [_] => Operation::Command("PUBLISH"),
+            _ => Operation::Pipeline {
+                ops: payloads.len(),
+            },
+        };
+        let started = Instant::now();
+        self.check_health().await;
+        let result = pubsub::publish(&self.0.connection, channel, payloads)
+            .await
+            .map_err(|error| Error::classify(error, self.0.connection.deployment()));
+        self.observe(operation, started, Outcome::of(&result));
+        result
     }
 
     pub fn pipeline(&self) -> Pipeline {
         Pipeline::new(self.0.namespace.clone())
     }
 
-    pub(crate) fn namespace(&self) -> &Namespace {
+    /// The prefix this client puts on every key, which a pub/sub channel shared with other
+    /// processes is prefixed with by hand.
+    pub fn namespace(&self) -> &Namespace {
         &self.0.namespace
     }
 
@@ -214,7 +249,7 @@ impl RedisClient {
         results
     }
 
-    async fn guarded<T>(
+    async fn run_guarded<T>(
         &self,
         operation: Operation,
         call: impl Future<Output = Result<T, RedisError>>,
@@ -291,18 +326,18 @@ fn settle(admission: Option<Admission>, error: Option<&Error>) {
         return;
     };
     match error {
-        None => admission.succeeded(),
+        None => admission.record_success(),
         Some(Error::Transport(error)) if error.is_timeout() => {
-            admission.failed(Failure::Timeout, Instant::now())
+            admission.record_failure(Failure::Timeout, Instant::now())
         }
-        Some(Error::Transport(_)) => admission.failed(Failure::Hard, Instant::now()),
-        Some(Error::Server(error)) if proves_redis_answers(error) => admission.succeeded(),
+        Some(Error::Transport(_)) => admission.record_failure(Failure::Hard, Instant::now()),
+        Some(Error::Server(error)) if proves_redis_responds(error) => admission.record_success(),
         Some(Error::Server(_) | Error::Decode(_) | Error::BreakerOpen) => drop(admission),
     }
 }
 
 // A replica refusing a write is the old primary mid-failover, which must not reset a run of failures
-fn proves_redis_answers(error: &RedisError) -> bool {
+fn proves_redis_responds(error: &RedisError) -> bool {
     !matches!(
         error.kind(),
         ErrorKind::InvalidClientConfig | ErrorKind::Server(ServerErrorKind::ReadOnly)

@@ -393,6 +393,232 @@ def test_completion_posts_runtime_chat_completions(local_cost_map, fake_aws_env)
     assert "inferenceConfig" not in body
 
 
+EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
+PROMPT_CACHE_OPTIONS: Final = {"mode": "explicit", "ttl": "30m"}
+
+
+def _messages_with_a_marked_prefix(breakpoint):
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "stable prefix", "prompt_cache_breakpoint": breakpoint},
+                {"type": "text", "text": "variable suffix"},
+            ],
+        }
+    ]
+
+
+async def _transformed_body(model, messages, litellm_params, is_async, optional_params=None):
+    cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    request: Final = {
+        "model": model,
+        "messages": messages,
+        "optional_params": dict(optional_params or {}),
+        "litellm_params": litellm_params,
+        "headers": {},
+    }
+    return await cfg.async_transform_request(**request) if is_async else cfg.transform_request(**request)
+
+
+@pytest.mark.parametrize("model", ["global.openai.gpt-6.1-sol", "global.openai.gpt-6.2-sol"])
+@pytest.mark.parametrize("options_via", ["top_level", "extra_body"])
+def test_native_chat_sends_a_content_part_cache_breakpoint_under_drop_params(
+    local_cost_map, fake_aws_env, model, options_via
+):
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    options: Final = (
+        {"prompt_cache_options": PROMPT_CACHE_OPTIONS}
+        if options_via == "top_level"
+        else {"extra_body": {"prompt_cache_options": PROMPT_CACHE_OPTIONS}}
+    )
+
+    litellm.completion(
+        model=f"bedrock/{model}",
+        messages=_messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT),
+        drop_params=True,
+        client=client,
+        **options,
+    )
+
+    (request,) = requests
+    assert request.url.path == "/openai/v1/chat/completions"
+    body: Final = json.loads(request.content)
+    assert body["prompt_cache_options"] == PROMPT_CACHE_OPTIONS
+    assert body["messages"][0]["content"] == _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT)[0]["content"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["global.openai.gpt-6.2-sol", "chat_completions/openai.gpt-oss-20b-1:0", "chat_completions/us.xai.grok-4.6"],
+)
+def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_params(
+    local_cost_map, fake_aws_env, model
+):
+    requests, client = _recording_client(json=_chat_completion_json("ok", model.removeprefix("chat_completions/")))
+    breakpoint_with_ttl: Final = {"mode": "explicit", "ttl": "30m"}
+
+    litellm.completion(
+        model=f"bedrock/{model}",
+        messages=_messages_with_a_marked_prefix(breakpoint_with_ttl),
+        drop_params=False,
+        client=client,
+    )
+
+    (request,) = requests
+    body: Final = json.loads(request.content)
+    assert body["messages"][0]["content"][0]["prompt_cache_breakpoint"] == breakpoint_with_ttl
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "model, model_info, keeps_breakpoint",
+    [
+        ("global.openai.gpt-6.2-sol", None, True),
+        ("global.openai.gpt-7-sol", None, False),
+        ("vendor.native-model-v1:0", {"supports_openai_prompt_cache_breakpoint": True}, True),
+        ("global.openai.gpt-6.2-sol", {"supports_openai_prompt_cache_breakpoint": False}, False),
+        ("global.openai.gpt-5.5", None, False),
+        ("openai.gpt-oss-20b-1:0", None, False),
+        ("us.xai.grok-4.6", None, False),
+        ("us.xai.grok-4.6", {"supports_openai_prompt_cache_breakpoint": True}, True),
+    ],
+)
+async def test_native_chat_keeps_a_cache_breakpoint_under_drop_params_only_where_the_model_reads_it(
+    local_cost_map, model, model_info, keeps_breakpoint, is_async
+):
+    litellm_params: Final = {"drop_params": True, **({"model_info": model_info} if model_info is not None else {})}
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), litellm_params, is_async
+    )
+
+    marker: Final = {"prompt_cache_breakpoint": EXPLICIT_BREAKPOINT} if keeps_breakpoint else {}
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix", **marker},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("supported", [True, False])
+async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_model_name(
+    local_cost_map, supported, is_async
+):
+    model: Final = "vendor.native-model-v1:0"
+    litellm.register_model(
+        {model: {"litellm_provider": "bedrock", "supports_openai_prompt_cache_breakpoint": supported}}
+    )
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), {"drop_params": True}, is_async
+    )
+
+    marker: Final = {"prompt_cache_breakpoint": EXPLICIT_BREAKPOINT} if supported else {}
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix", **marker},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "breakpoint, sent",
+    [
+        ({"mode": "explicit", "ttl": "30m"}, EXPLICIT_BREAKPOINT),
+        ({"mode": "implicit"}, None),
+    ],
+)
+async def test_native_chat_cuts_a_kept_cache_breakpoint_down_to_the_chat_completions_shape(
+    local_cost_map, breakpoint, sent
+):
+    body: Final = await _transformed_body(
+        "global.openai.gpt-6.2-sol", _messages_with_a_marked_prefix(breakpoint), {"drop_params": True}, False
+    )
+
+    assert body["messages"][0]["content"][0].get("prompt_cache_breakpoint") == sent
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_native_chat_keeping_content_part_breakpoints_still_strips_every_other_cache_mark(
+    local_cost_map, is_async
+):
+    messages: Final = [
+        {
+            "role": "user",
+            "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            "content": [
+                {"type": "text", "text": "question", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT},
+                {"type": "text", "text": "anthropic marked", "cache_control": {"type": "ephemeral"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                    "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": "result", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT}],
+        },
+    ]
+    tools: Final = [
+        {
+            "type": "function",
+            "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            "function": {
+                "name": "lookup",
+                "parameters": {"type": "object"},
+                "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            },
+        }
+    ]
+
+    body: Final = await _transformed_body(
+        "global.openai.gpt-6.2-sol", messages, {"drop_params": True}, is_async, optional_params={"tools": tools}
+    )
+
+    user, *rest = body["messages"]
+    assert user["content"] == [
+        {"type": "text", "text": "question", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT},
+        {"type": "text", "text": "anthropic marked"},
+    ]
+    assert "prompt_cache_breakpoint" not in user
+    assert "prompt_cache_breakpoint" not in json.dumps(rest)
+    assert "prompt_cache_breakpoint" not in json.dumps(body["tools"])
+    assert body["tools"][0]["function"]["name"] == "lookup"
+
+
+@pytest.mark.parametrize(
+    "model, extra",
+    [
+        ("bedrock/converse/global.openai.gpt-6.2-sol", {}),
+        ("bedrock/global.openai.gpt-6.2-sol", {"top_k": 5}),
+    ],
+)
+def test_converse_served_gpt_requests_still_send_no_prompt_cache_breakpoint(local_cost_map, fake_aws_env, model, extra):
+    requests, client = _recording_client(json=CONVERSE_JSON)
+
+    litellm.completion(
+        model=model,
+        messages=_messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT),
+        drop_params=True,
+        client=client,
+        **extra,
+    )
+
+    (request,) = requests
+    assert request.url.raw_path == b"/model/global.openai.gpt-6.2-sol/converse"
+    assert b"prompt_cache_breakpoint" not in request.content
+
+
 def test_completion_keeps_the_aws_request_id_as_a_provider_header(local_cost_map, fake_aws_env):
     _, client = _recording_client(
         json=_chat_completion_json("ok", "us.xai.grok-4.6"), headers={"x-amzn-requestid": "req-native-1"}
@@ -926,6 +1152,31 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "logprobs", "reasoning_effort"),
         ),
+        (
+            "qwen.qwen3-32b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.mistral-large-3-675b-instruct",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "us.qwen.qwen3-coder-30b-a3b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "qwen.qwen3-235b-a22b-2507-v1:0",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.devstral-2-123b",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
     ],
 )
 def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, model, refused, kept):
@@ -939,6 +1190,8 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/qwen.qwen3-32b-v1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/mistral.mistral-large-3-675b-instruct", {"logit_bias": {"1": 1}}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )
@@ -1039,6 +1292,7 @@ def test_split_reasoning_tag_drops_an_empty_tag():
         "<reas",
         "Hello <reasoning>later</reasoning>",
         "<reasoning></reasoning>",
+        "<reasoning>91 is 7</reasoning><reasoning> times 1</reasoning>\n<reasoning>3</reasoning>\n\nNo.",
     ],
 )
 @pytest.mark.parametrize("chunk_size", [1, 3, 7])
@@ -1072,6 +1326,11 @@ def _run_splitter(chunks):
 
 def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
     assert _run_splitter(["<reas", "oning>I think", " so</reas", "oning>\n\nHel", "lo"]) == ("I think so", "Hello")
+
+
+def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
+    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
+    assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 
 def test_reasoning_tag_splitter_passes_plain_content_through():
@@ -1823,3 +2082,19 @@ def test_positional_tool_call_ids_are_minted_for_gpt_too(local_cost_map, fake_aw
     ids = [tool_call.id for tool_call in response.choices[0].message.tool_calls]
     assert len(set(ids)) == 2
     assert all(re.fullmatch(r"call_[0-9a-f]{32}", tool_call_id) for tool_call_id in ids)
+
+
+def test_native_chat_completions_keeps_default_service_tier(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "default"},
+        optional_params={},
+        model="us.openai.gpt-5.6-terra",
+        drop_params=False,
+    )
+
+    assert result["service_tier"] == "default"

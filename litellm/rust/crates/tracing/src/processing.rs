@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use fancy_regex::Result;
 use percent_encoding::percent_decode_str;
 
-use crate::{REDACTED, SecretRedactor};
+use litellm_redaction::{REDACTED, SecretRedactor};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
@@ -38,7 +40,7 @@ impl Processor {
         }
     }
 
-    pub fn redact_text(&self, text: &str) -> Result<String> {
+    pub fn redact_text<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
         self.redactor.try_redact(text)
     }
 
@@ -66,7 +68,7 @@ impl Processor {
             .as_deref()
             .map(|text| {
                 if policy.redact {
-                    self.redact_text(text)
+                    self.redact_text(text).map(Cow::into_owned)
                 } else {
                     Ok(text.to_owned())
                 }
@@ -113,7 +115,11 @@ impl Processor {
             text.to_owned()
         };
         let redacted = if policy.redact {
-            self.redact_text(&collapsed)?
+            let redacted = match self.redact_text(&collapsed)? {
+                Cow::Owned(redacted) => Some(redacted),
+                Cow::Borrowed(_) => None,
+            };
+            redacted.unwrap_or(collapsed)
         } else {
             collapsed
         };
@@ -141,15 +147,13 @@ impl Processor {
         let scrubbed = self.redact_text(scanned)?;
         let (path, query) = scrubbed
             .split_once('?')
-            .map_or((scrubbed.as_str(), None), |(path, query)| {
-                (path, Some(query))
-            });
+            .map_or((&*scrubbed, None), |(path, query)| (path, Some(query)));
         let safe = if self.hides_encoded_credential(path)? {
             REDACTED.to_owned()
         } else if query.is_some() && self.hides_encoded_credential(&scrubbed)? {
             format!("{path}?{REDACTED}")
         } else {
-            scrubbed
+            scrubbed.into_owned()
         };
         Ok(if length > 512 {
             format!(

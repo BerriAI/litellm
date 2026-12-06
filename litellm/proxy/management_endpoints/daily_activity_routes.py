@@ -1,5 +1,3 @@
-import csv
-import io
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import asdict, fields, replace
@@ -7,7 +5,7 @@ from datetime import date, datetime
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
@@ -15,11 +13,13 @@ from litellm import constants
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.csv_export import csv_row
 from litellm.proxy.management_endpoints.common_daily_activity import (
     InvalidDateRange,
     ScopeDenied,
     daily_activity_repository,
     get_daily_activity_aggregated,
+    get_user_daily_report,
     parse_canonical_date_range,
     raise_public,
     spend_logs_window,
@@ -225,20 +225,6 @@ def _search_rows(keys: Sequence[str], response: SpendAnalyticsPaginatedResponse)
     return [row for key in keys if (row := _fold_key_metrics(api_key_bucket(key), response)) is not None]
 
 
-def _csv_cell(value: object) -> object:
-    if isinstance(value, Mapping):
-        return json.dumps(value, separators=(",", ":"))
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
-        return f"'{value}"
-    return value
-
-
-def _csv_row(values: Sequence[object]) -> bytes:
-    output: Final[io.StringIO] = io.StringIO(newline="")
-    csv.writer(output, lineterminator="\r\n").writerow(tuple(_csv_cell(value) for value in values))
-    return output.getvalue().encode()
-
-
 _EXPORT_METADATA_COLUMNS: Final = frozenset({"key_metadata", "user_metadata"})
 
 
@@ -267,11 +253,11 @@ def _stream_export_rows(
 
     async def stream() -> AsyncIterator[bytes]:
         if file_format == "csv":
-            yield _csv_row(columns)
+            yield csv_row(columns)
             if first_row is not None:
-                yield _csv_row(tuple(_export_values(first_row, columns).values()))
+                yield csv_row(tuple(_export_values(first_row, columns).values()))
             async for row in rows:
-                yield _csv_row(tuple(_export_values(row, columns).values()))
+                yield csv_row(tuple(_export_values(row, columns).values()))
             return
 
         if first_row is None:
@@ -297,7 +283,7 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
             int, Query(ge=1, le=constants.USAGE_TOP_API_KEYS_MAX)
         ] = constants.USAGE_TOP_API_KEYS_DEFAULT,
         include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
-    ) -> SpendAnalyticsPaginatedResponse:
+    ) -> SpendAnalyticsPaginatedResponse | Response:
         try:
             resolved: ResolvedScope = await _resolved_scope(
                 resolver,
@@ -306,6 +292,19 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 prisma_client,
                 user_aggregated=resolver.entity == "user",
             )
+            if (
+                resolver.entity == "user"
+                and (date.fromisoformat(resolved.scope.end_date) - date.fromisoformat(resolved.scope.start_date)).days
+                >= 30
+            ):
+                return await get_user_daily_report(
+                    repository,
+                    resolved.scope,
+                    entity_metadata_field=resolved.entity_metadata,
+                    include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
+                    include_guardrail_breakdown=resolver.include_guardrail_breakdown,
+                    api_key_limit=api_key_limit,
+                )
             activity: Final = await get_daily_activity_aggregated(
                 repository,
                 resolved.scope,

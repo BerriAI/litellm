@@ -14,7 +14,8 @@ pub use callback::{Callback, CallbackError, ErasedCallback, HookOutput};
 pub use field::{BY_REFERENCE, DERIVED_ONLY, Field, FieldSet, FieldTier, TypedField, typed};
 pub use hook::{Hook, OutcomeKind};
 pub use host::{
-    Host, HostCall, HostCallError, HostException, HostFault, HostReply, HostRequest, Hosted, hosted,
+    Host, HostCall, HostCallError, HostException, HostFault, HostReply, HostRequest, Hosted,
+    hosted_coroutine,
 };
 pub use input::{
     CallFacts, CallIds, CallKind, CallTarget, CallTiming, FieldError, FieldValues, HookInput,
@@ -22,6 +23,7 @@ pub use input::{
 };
 pub use manifest::{
     Activation, Manifest, ManifestError, OptOutBy, Selection, Subscription, SubscriptionProblem,
+    Violation,
 };
 pub use payload::{PayloadHost, PayloadRef, RenderOptions, Rendered, render_all};
 pub use record::{

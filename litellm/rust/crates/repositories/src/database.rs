@@ -77,20 +77,30 @@ impl Database {
         &self,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.session(Side::Writer).await?;
+        let mut session = self.open_session(Side::Writer).await?;
         in_transaction(&mut session.connection, session.named, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
-    pub(crate) async fn session(&self, side: Side) -> Result<Session, litellm_db::Error> {
+    pub(crate) async fn open_session(&self, side: Side) -> Result<Session, litellm_db::Error> {
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
         };
-        Ok(Session {
+        Ok(self.session_on(connection))
+    }
+
+    /// A connection from the writer, or from the read replica while the writer is marked down, for a read that must
+    /// see the latest commit yet keep working through a writer outage, as Python's `WriterPinnedClient` does.
+    pub(crate) async fn writer_preferred_session(&self) -> Result<Session, litellm_db::Error> {
+        Ok(self.session_on(self.pools.read_after_write().await?))
+    }
+
+    fn session_on(&self, connection: PoolConnection<Postgres>) -> Session {
+        Session {
             connection,
             named: self.names_statements,
-        })
+        }
     }
 }
 
@@ -134,7 +144,7 @@ impl Connections for &Database {
         side: Side,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.session(side).await?;
+        let mut session = self.open_session(side).await?;
         step(session.executor()).await
     }
 }

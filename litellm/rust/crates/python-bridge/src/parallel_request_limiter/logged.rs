@@ -21,8 +21,9 @@ use pyo3::{
 use serde_json::{Map, Value};
 
 /// The standard logging metadata members a settlement reads.
-const METADATA_MEMBERS: [&str; 13] = [
+const METADATA_MEMBERS: [&str; 14] = [
     "user_api_key_app_id",
+    "user_api_key_app_group_id",
     "user_api_key_hash",
     "user_api_key_user_id",
     "user_api_key_team_id",
@@ -230,7 +231,7 @@ fn logged_object<'py>(
     }
     if object.is_instance(&classes.extraction)? {
         let usage = py
-            .import("litellm.cost_calculator")?
+            .import("litellm.cost.shared.response_usage")?
             .getattr("get_usage_object")?
             .call1((&object,))
             .ok();
@@ -320,6 +321,7 @@ pub(super) fn logged_call<'py>(
         metadata,
         response: logged_object(&classes, response.cloned(), Some(kwargs))?,
         combined: logged_object(&classes, member(kwargs, "combined_usage_object"), None)?,
+        provider_billed: false,
         ended_before_slot_reuse: false,
     })
 }
@@ -347,7 +349,7 @@ pub(super) fn ended_before_slot_reuse<'py>(
 }
 
 /// What the proxy resolved for the settlement: its models and the live policy.
-pub(super) fn resolved(value: &Bound<'_, PyAny>) -> PyResult<Resolved> {
+pub(super) fn parse_resolved(value: &Bound<'_, PyAny>) -> PyResult<Resolved> {
     serde_json::from_value(json_from_py(value)?)
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }

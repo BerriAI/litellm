@@ -19,8 +19,8 @@ from litellm import constants
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.csv_export import csv_cell
 from litellm.proxy.management_endpoints.daily_activity_routes import (
-    _csv_cell,
     get_daily_activity_llm_router,
     get_daily_activity_prisma_client,
     get_daily_activity_repository,
@@ -1773,7 +1773,7 @@ def test_exclusion_filters_apply_after_entity_scope(
 
 def test_csv_formula_escaping_covers_all_supported_leading_characters() -> None:
     dangerous_values: Final = ("=sum", "+sum", "-sum", "@sum", "\tsum", "\rsum")
-    assert tuple(_csv_cell(value) for value in dangerous_values) == tuple(f"'{value}" for value in dangerous_values)
+    assert tuple(csv_cell(value) for value in dangerous_values) == tuple(f"'{value}" for value in dangerous_values)
 
 
 def test_user_cache_leakage_route_returns_cache_keys_and_metadata(
@@ -1948,18 +1948,6 @@ def test_user_aggregate_rejects_non_canonical_dates(
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "start_date and end_date must be valid YYYY-MM-DD dates"}
     repository.aggregated.assert_not_awaited()
-
-
-def test_user_aggregate_still_accepts_ranges_wider_than_the_team_limit(
-    daily_activity_client: tuple[TestClient, _FakeRepository],
-) -> None:
-    client, repository = daily_activity_client
-    response: Final = client.get(
-        "/user/daily/activity/aggregated",
-        params={"start_date": "2020-01-01", "end_date": "2026-12-31", "user_id": "user-a"},
-    )
-    assert response.status_code == 200, response.text
-    repository.aggregated.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)

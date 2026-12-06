@@ -8,9 +8,9 @@ import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -48,6 +48,7 @@ from litellm.constants import (
     TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TOKEN_COUNTER_MAX_EXACT_CHARS,
+    TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
@@ -58,11 +59,12 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.url_utils import safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
@@ -100,6 +102,8 @@ def get_modified_max_tokens(
     user_max_tokens: int | None,
     buffer_perc: float | None,
     buffer_num: float | None,
+    api_base: str | None = None,
+    api_key: str | None = None,
 ) -> int | None:
     """
     Params:
@@ -112,14 +116,15 @@ def get_modified_max_tokens(
         if user_max_tokens is None:
             return None
 
-        ## MODEL INFO
-        _model_info: Final = litellm.get_model_info(model=model)
+        from litellm.utils import get_model_info_for_call
 
         max_output_tokens: Final = litellm.get_max_tokens(model=base_model)  # assume min context window is 4k tokens
 
         ## UNKNOWN MAX OUTPUT TOKENS - return user defined amount
         if max_output_tokens is None:
             return user_max_tokens
+
+        _model_info: Final = get_model_info_for_call(model, None, api_base, api_key)
 
         input_tokens = litellm.token_counter(model=base_model, messages=messages)
 
@@ -617,7 +622,7 @@ def estimate_image_tokens(
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
-_EmbeddingInputT: Final = TypeVar("_EmbeddingInputT")
+_EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
 def _max_input_tokens(model: str) -> int | None:
@@ -673,7 +678,7 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
 
 
 def _bedrock_data_uri_media_scope(
-    resolved_model: str, media: Sequence[Mapping[str, object]]
+    resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None
 ) -> _DataUriMediaScope | None:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
@@ -686,14 +691,16 @@ def _bedrock_data_uri_media_scope(
         case "cohere":
             return "whole_batch"
         case "twelvelabs":
-            return None
+            return "per_item" if input_type == "image" else None
         case "nova" if any(map(_is_pdf_block, media)):
             return None
         case _:
             return "per_item"
 
 
-def _data_uri_media_scope(model: str, media: Sequence[Mapping[str, object]]) -> _DataUriMediaScope | None:
+def _data_uri_media_scope(
+    model: str, media: Sequence[Mapping[str, object]], input_type: str | None
+) -> _DataUriMediaScope | None:
     from litellm.utils import supports_embedding_image_input
 
     try:
@@ -701,7 +708,7 @@ def _data_uri_media_scope(model: str, media: Sequence[Mapping[str, object]]) -> 
     except litellm.exceptions.BadRequestError:
         return None
     if provider == "bedrock":
-        return _bedrock_data_uri_media_scope(resolved_model, media)
+        return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
     if not supports_embedding_image_input(model):
         return None
     if provider == "cohere":
@@ -709,32 +716,80 @@ def _data_uri_media_scope(model: str, media: Sequence[Mapping[str, object]]) -> 
     return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
 
 
-def split_embedding_input_tokens(
-    value: _EmbeddingInputT, media_models: Callable[[], Sequence[str]], fallback_model: str | None = None
-) -> tuple[_EmbeddingInputT, int]:
+def count_embedding_input_tokens(
+    value: _EmbeddingInputT,
+    media_models: Callable[[], Sequence[str]],
+    fallback_model: str | None = None,
+    input_type: str | None = None,
+) -> tuple[_EmbeddingInputT, int, bool]:
+    """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
+    no deployment prices, which stays in the text."""
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
-        embedding_input_is_all_media,
+        embedding_input_holds_media_read_as_text,
         split_embedding_media_for_tpm,
     )
 
+    if embedding_input_holds_media_read_as_text(value, input_type):
+        return value, 0, True
     text, media = split_embedding_media_for_tpm(value)
     if not media:
-        return value, 0
+        return value, 0, False
     models: Final = tuple(media_models())
-    scopes: Final = frozenset(_data_uri_media_scope(model, media) for model in models)
-    if not models or None in scopes or ("whole_batch" in scopes and not embedding_input_is_all_media(value)):
-        return value, 0
+    if not _prices_embedding_media(value, media, models, input_type):
+        return value, 0, True
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
-    return cast(_EmbeddingInputT, text), media_tokens  # cast-ok: the projection keeps the input's container shape
+    return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
 
 
-def embedding_aware_token_count(
+def split_embedding_input_tokens(
+    value: _EmbeddingInputT,
+    media_models: Callable[[], Sequence[str]],
+    fallback_model: str | None = None,
+    input_type: str | None = None,
+) -> tuple[_EmbeddingInputT, int]:
+    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type)
+    return text, media_tokens
+
+
+def _prices_embedding_media(
+    value: object, media: Sequence[Mapping[str, object]], models: Sequence[str], input_type: str | None
+) -> bool:
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
+
+    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type) for model in models)
+    return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
+
+
+def deployment_input_tokens(
     messages: Sequence[Mapping[str, str]] | None,
     text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
-    media_models: Callable[[], Sequence[str]],
-) -> int:
-    embedding_text, media_tokens = split_embedding_input_tokens(text, media_models)
-    return litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    try:
+        embedding_text, media_tokens = split_embedding_input_tokens(
+            text, partial(deployment_backend_models, deployments)
+        )
+        shared: Final = litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+        clips: Final = input_audio_durations(messages)
+    except Exception:
+        return _no_input_tokens
+    if not clips:
+        return lambda _deployment: shared
+    return lambda deployment: shared + input_audio_rate_delta(clips, deployment_pricing_models(deployment))
+
+
+async def deployment_input_tokens_async(
+    messages: Sequence[Mapping[str, str]] | None,
+    text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    if messages_contain_input_audio_content_blocks(messages):
+        return await offload_token_count(deployment_input_tokens)(messages, text, deployments)
+    return deployment_input_tokens(messages, text, deployments)
+
+
+def _no_input_tokens(_deployment: object) -> int:
+    return 0
 
 
 TokenCounterFunction = Callable[[str], int]
@@ -743,6 +798,7 @@ Type for a function that counts tokens in a string.
 """
 
 PdfPagePricing: TypeAlias = Literal["openai", "claude"]
+PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
 class _PdfBox(Protocol):
@@ -772,11 +828,21 @@ class _PdfReader(Protocol):
 
 
 EXTRAPOLATION_SAMPLES: Final = 16
-T_ParamSpec: Final = ParamSpec("T_ParamSpec")
+T_ParamSpec = ParamSpec("T_ParamSpec")
 T_Retval = TypeVar("T_Retval")
 _COUNT_OFFLOAD_LIMITER: Final = anyio.lowlevel.RunVar[anyio.CapacityLimiter]("litellm_count_offload_limiter")
 _ANTHROPIC_TOOL_KEYS_MAPPED_BY_BRIDGE: Final = frozenset(
-    ("name", "input_schema", "description", "cache_control", "strict", "type", "eager_input_streaming", "custom")
+    (
+        "name",
+        "input_schema",
+        "description",
+        "cache_control",
+        "strict",
+        "type",
+        "eager_input_streaming",
+        "custom",
+        "defer_loading",
+    )
 )
 
 
@@ -819,7 +885,7 @@ class _MessageCountParams:
     def __init__(
         self,
         model: str,
-        custom_tokenizer: dict | SelectTokenizerResponse | None,
+        custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None,
     ):
         from litellm.utils import huggingface_tokenizer_kind, print_verbose
 
@@ -847,6 +913,10 @@ class _MessageCountParams:
     @cached_property
     def pdf_pricing(self) -> PdfPagePricing:
         return pdf_page_pricing(self._model)
+
+    @cached_property
+    def media_models(self) -> tuple[str, ...]:
+        return (self._model,) if self._model else ()
 
 
 def _tool_choice_tokens(
@@ -904,6 +974,21 @@ def pdf_page_pricing(model: str | None) -> PdfPagePricing:
     return "openai" if _is_openai_or_azure_model(model or "") else "claude"
 
 
+@dataclass(frozen=True, slots=True)
+class MessageCountFraming:
+    legacy_message_accounting: bool
+    tool_section: ChatTemplateToolSection | None
+    pdf_pricing: PdfPagePricing
+
+
+def message_count_framing(model: str) -> MessageCountFraming:
+    return MessageCountFraming(
+        legacy_message_accounting=uses_legacy_message_accounting(model),
+        tool_section=chat_template_tool_section(model),
+        pdf_pricing=pdf_page_pricing(model),
+    )
+
+
 def reads_pdf_pages(model: str) -> bool:
     segments: Final = model.split("/")
     names: Final = ("/".join(segments[start:]) for start in range(len(segments)))
@@ -912,10 +997,10 @@ def reads_pdf_pages(model: str) -> bool:
 
 
 def token_counter(
-    model="",
-    custom_tokenizer: dict | SelectTokenizerResponse | None = None,
+    model: str = "",
+    custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None = None,
     text: str | list[str] | None = None,
-    messages: Sequence[AllMessageValues | Message] | None = None,
+    messages: Sequence[AllMessageValues | Message | Mapping[str, object]] | None = None,
     count_response_tokens: bool | None = False,
     tools: list[ChatCompletionToolParam] | None = None,
     tool_choice: str | Mapping[str, object] | None = None,
@@ -1076,6 +1161,8 @@ def _count_messages(
                 pass
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
+            elif key == "tool_call_id" and isinstance(value, str):
+                num_tokens += params.count_function(value.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0])
             elif isinstance(value, str):
                 num_tokens += params.count_function(value)
                 if key == "name":
@@ -1087,6 +1174,7 @@ def _count_messages(
                     use_default_image_token_count,
                     default_token_count,
                     params.pdf_pricing,
+                    media_models=params.media_models,
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1105,6 +1193,7 @@ def _count_messages(
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+REPLY_PRIMER_TOKENS: Final = 3
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -1140,9 +1229,8 @@ def _count_extra(
         tool_section (Optional[ChatTemplateToolSection]): How the model's chat template renders tools, if known.
         tool_choice_tokens (Optional[ToolChoiceTokens]): What the model's chat template adds per tool choice, if any.
     """
-    reply_primer_tokens: Final = 3
     return (
-        reply_primer_tokens
+        REPLY_PRIMER_TOKENS
         + _count_tool_definitions(count_function, tools, includes_system_message, tool_section)
         + (_count_tool_choice(count_function, tool_choice, tool_choice_tokens) if tools else 0)
     )
@@ -1180,6 +1268,12 @@ def _count_tool_choice(
             return 0
 
 
+def chat_template_tool_choice_count(model: str, tool_choice: str | Mapping[str, object] | None) -> int:
+    tool_section: Final = chat_template_tool_section(model)
+    choice_tokens: Final = None if tool_section is None else chat_template_tool_choice_tokens(model, tool_section)
+    return _count_tool_choice(_get_count_function(model), tool_choice, choice_tokens)
+
+
 def _named_function_definitions(tools: Sequence[object]) -> Iterable[Mapping[str, object]]:
     return (function for function in _function_definitions(_tools_sent_as_functions(tools)) if function.get("name"))
 
@@ -1192,22 +1286,26 @@ def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object
     return {key: value for key, value in function.items() if key != "strict" or value}
 
 
-def _count_chat_template_tools(
-    count_function: TokenCounterFunction,
-    tools: Sequence[object],
-    includes_system_message: bool,
-    tool_section: ChatTemplateToolSection,
-) -> int:
+def chat_template_tool_schemas(tools: Sequence[object], tool_section: ChatTemplateToolSection) -> str | None:
     named_functions: Final = tuple(_named_function_definitions(tools))
     functions: Final = (
         tuple(map(_without_false_strict, named_functions))
         if tool_section.renders_strict_only_when_true
         else named_functions
     )
-    if not functions:
+    return tool_section.render_tool_schemas(functions) if functions else None
+
+
+def _count_chat_template_tools(
+    count_function: TokenCounterFunction,
+    tools: Sequence[object],
+    includes_system_message: bool,
+    tool_section: ChatTemplateToolSection,
+) -> int:
+    schemas: Final = chat_template_tool_schemas(tools, tool_section)
+    if schemas is None:
         return 0
     system_turn_tokens: Final = 0 if includes_system_message else tool_section.implicit_system_turn_tokens
-    schemas: Final = tool_section.render_tool_schemas(functions)
     return tool_section.preamble_tokens + system_turn_tokens + count_function(schemas)
 
 
@@ -1278,11 +1376,12 @@ _TOKEN_COUNT_MEMO: Final = TokenCountMemo()
 
 def _get_count_function(
     model: str | None,
-    custom_tokenizer: dict | SelectTokenizerResponse | None = None,
+    custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None = None,
 ) -> TokenCounterFunction:
     exact: Final = _resolve_exact_count(model, custom_tokenizer)
     count: Final = _get_extrapolating_count_function(exact.count)
-    return count if custom_tokenizer is not None else _TOKEN_COUNT_MEMO.wrap(exact.tokenizer, count)
+    memoizable: Final = custom_tokenizer is None or isinstance(exact.tokenizer, tiktoken.Encoding | OpenAIEncoding)
+    return _TOKEN_COUNT_MEMO.wrap(exact.tokenizer, count) if memoizable else count
 
 
 @dataclass(frozen=True, slots=True)
@@ -1293,7 +1392,7 @@ class _ExactCount:
 
 def _resolve_exact_count(
     model: str | None,
-    custom_tokenizer: dict | SelectTokenizerResponse | None = None,
+    custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None = None,
 ) -> _ExactCount:
     """The tokenizer and the exact count function for the model and custom tokenizer."""
     from litellm.utils import select_tokenizer
@@ -1317,7 +1416,13 @@ def _resolve_exact_count(
 
         return _ExactCount(tokenizer, count_tokens)
     if tokenizer_json["type"] == "openai_tokenizer":
-        encoding: Final = openai_tokenizer_encoding(model or "")
+        encoding: Final = (
+            tokenizer_json["tokenizer"]
+            if custom_tokenizer is not None
+            and isinstance(tokenizer_json["tokenizer"], tiktoken.Encoding | OpenAIEncoding)
+            and not is_openai_model(model or "")
+            else openai_tokenizer_encoding(model or "")
+        )
 
         def encode_length(text: str) -> int:
             return _encoding_count(encoding, text)
@@ -1405,15 +1510,6 @@ def _served_model(deployment: object) -> str | None:
 
 def _as_openai_model(model: str | None) -> str | None:
     return model if model is not None and is_openai_model(model) else None
-
-
-def single_encoding_openai_model(served: Sequence[str | None]) -> str | None:
-    """An OpenAI model to count a request with, when every `served_openai_models` entry is an OpenAI model on the same
-    encoding, else None."""
-    if not served or None in served:
-        return None
-    encodings: Final = frozenset(openai_tokenizer_encoding_name(model) for model in served if model is not None)
-    return served[0] if len(encodings) == 1 else None
 
 
 def _openai_model_name(model: str) -> str | None:
@@ -1750,35 +1846,111 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
 
 
-def _count_inline_pdf_tokens(
-    data_url: str,
-    count_function: TokenCounterFunction,
-    pdf_pricing: PdfPagePricing = "claude",
-) -> int | None:
-    if not data_url.startswith(PDF_DATA_URL_PREFIX):
+def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
+    """`operation`'s result, or None when pypdf or the page pricing fails, which prices the document like one image."""
+    try:
+        return operation()
+    except Exception as e:
+        verbose_logger.debug("Could not read the PDF document's pages (%s), so it is priced like one image", e)
+        return None
+
+
+def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
+    if not data_url.startswith(PDF_DATA_URL_PREFIX) or data_url.startswith(
+        TRUNCATED_BASE64_MARKER, len(PDF_DATA_URL_PREFIX)
+    ):
         return None
     try:
         from pypdf import PdfReader
     except ImportError:
         verbose_logger.debug("pypdf is not installed, so the PDF document is priced like one image")
         return None
-    try:
-        reader: Final = cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
+    return _pdf_or_none(
+        lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
             _PdfReader, PdfReader(io.BytesIO(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
         )
-        return sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
-    except Exception as e:
-        verbose_logger.debug("Could not read the PDF document's pages (%s), so it is priced like one image", e)
+    )
+
+
+def _count_inline_pdf_tokens(
+    data_url: str,
+    count_function: TokenCounterFunction,
+    pdf_pricing: PdfPagePricing = "claude",
+) -> int | None:
+    reader: Final = _inline_pdf_reader(data_url)
+    if reader is None:
         return None
+    return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadPdfPage:
+    page: _PdfPage
+    has_text: bool
+    text_tokens: int
+
+
+def _read_pdf_page(page: _PdfPage, count_function: TokenCounterFunction) -> _ReadPdfPage:
+    text: Final = page.extract_text() or ""
+    return _ReadPdfPage(page, bool(text.strip()), count_function(text))
+
+
+def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tuple[_ReadPdfPage, ...] | None:
+    """Every page of an inline PDF with its extracted text counted once, or None where `_count_inline_pdf_tokens`
+    would price the document like one image for any page pricing."""
+    reader: Final = _inline_pdf_reader(data_url)
+    if reader is None:
+        return None
+    return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
+
+
+def _read_claude_page_tokens(page: _ReadPdfPage) -> int:
+    return page.text_tokens + _anthropic_rendered_page_image_tokens(
+        float(page.page.mediabox.width), float(page.page.mediabox.height)
+    )
+
+
+def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
+    match pdf_pricing:
+        case "openai" if not _pdf_page_draws_raster_image(page.page):
+            return page.text_tokens + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.has_text else 0
+        case "openai" | "claude":
+            return _read_claude_page_tokens(page)
+
+
+def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
+    if pages is None or pdf_pricing == "single_image":
+        return None
+    return _pdf_or_none(lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages))
+
+
+def _inline_pdf_prices(
+    data_url: str, count_function: TokenCounterFunction, pdf_pricings: tuple[PdfDocumentPricing, ...]
+) -> Mapping[PdfDocumentPricing, int]:
+    """What `_count_opaque_document_tokens` prices one inline PDF at under each pricing, reading it once."""
+    pages: Final = _read_pdf_pages(data_url, count_function)
+    priced: Final[tuple[tuple[PdfDocumentPricing, int | None], ...]] = tuple(
+        (pricing, _read_pdf_tokens(pages, pricing)) for pricing in pdf_pricings
+    )
+    as_image: Final = (
+        calculate_img_tokens(data=data_url, mode="auto", use_default_image_token_count=False)
+        if any(tokens is None for _, tokens in priced)
+        else 0
+    )
+    return MappingProxyType[PdfDocumentPricing, int](
+        {pricing: as_image if tokens is None else tokens for pricing, tokens in priced}
+    )
 
 
 def _count_opaque_document_tokens(
     data_url: str,
     count_function: TokenCounterFunction,
     use_default_image_token_count: bool,
-    pdf_pricing: PdfPagePricing = "claude",
+    pdf_pricing: PdfDocumentPricing = "claude",
 ) -> int:
-    pdf_tokens: Final = _count_inline_pdf_tokens(data_url, count_function, pdf_pricing)
+    pdf_tokens: Final = (
+        None if pdf_pricing == "single_image" else _count_inline_pdf_tokens(data_url, count_function, pdf_pricing)
+    )
     if pdf_tokens is not None:
         return pdf_tokens
     return calculate_img_tokens(
@@ -1788,12 +1960,170 @@ def _count_opaque_document_tokens(
     )
 
 
+def inline_pdf_token_deltas(
+    model: str,
+    messages: object,
+    pdf_pricings: Iterable[PdfDocumentPricing],
+    custom_tokenizer: SelectTokenizerResponse | None = None,
+) -> Mapping[PdfDocumentPricing, int]:
+    """How much `token_counter(model=model, messages=messages, custom_tokenizer=custom_tokenizer)` changes when every
+    inline PDF it reads is priced with each of `pdf_pricings`. Only the PDF documents are priced, so no other content
+    is counted or fetched again, and each distinct PDF is read once to calculate all prices."""
+    count_function: Final = _get_count_function(model, custom_tokenizer)
+    counted_pricing: Final = pdf_page_pricing(model)
+    asked: Final = tuple(dict.fromkeys(pdf_pricings))
+    occurrences: Final = tuple(_inline_pdf_data_urls(messages))
+    prices: Final = MappingProxyType(
+        {
+            data_url: _inline_pdf_prices(data_url, count_function, (counted_pricing, *asked))
+            for data_url in dict.fromkeys(occurrences)
+        }
+    )
+    return MappingProxyType(
+        {
+            pricing: sum(prices[data_url][pricing] - prices[data_url][counted_pricing] for data_url in occurrences)
+            for pricing in asked
+        }
+    )
+
+
+def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumentPricing) -> int:
+    """`inline_pdf_token_deltas` for one pricing."""
+    return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
+
+
+def without_input_audio(messages: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """``messages`` as a provider that sends only their text receives them, for its prompt token estimate."""
+    return tuple(map(_message_without_input_audio, messages))
+
+
+def _message_without_input_audio(message: Mapping[str, object]) -> Mapping[str, object]:
+    parts: Final = as_object_list(message.get("content"))
+    if parts is None:
+        return message
+    return {**message, "content": [part for part in parts if (as_str_mapping(part) or {}).get("type") != "input_audio"]}
+
+
+def input_audio_durations(messages: object) -> tuple[float, ...]:
+    from litellm.litellm_core_utils.audio_utils.utils import audio_duration_seconds
+
+    if litellm.disable_token_counter is True:
+        return ()
+    clips: Final = (_block_str_field(block, "input_audio", "data") for block in _input_audio_blocks(messages))
+    durations: Final = (audio_duration_seconds(clip) for clip in clips if clip)
+    return tuple(seconds for seconds in durations if seconds is not None)
+
+
+def input_audio_tokens(model: str | None, messages: object) -> int:
+    """The part of ``token_counter(model=model, messages=messages)`` that counts the messages' ``input_audio`` clips."""
+    if litellm.disable_token_counter is True:
+        return 0
+    models: Final = (model,) if model else ()
+    return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
+
+
+def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) -> int:
+    """The tokens clips this long add at the models' audio rate over the rate ``token_counter`` counts them at with
+    no model."""
+    from litellm.litellm_core_utils.audio_utils.utils import (
+        AUDIO_TOKENS_PER_SECOND,
+        audio_seconds_tokens,
+        audio_token_rate,
+    )
+
+    rate: Final = audio_token_rate(models, None)
+    return sum(
+        audio_seconds_tokens(seconds, rate) - audio_seconds_tokens(seconds, AUDIO_TOKENS_PER_SECOND)
+        for seconds in durations
+    )
+
+
+_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
+
+
+def message_has_media(message: object) -> bool:
+    return any(block.get("type") in _MEDIA_BLOCK_TYPES for block in _counted_blocks((message,)))
+
+
+def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
+    return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
+
+
+def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
+    """Each inline PDF the message counter prices, once per occurrence, read through the content the counter reads.
+    A container inside itself is skipped, and the same document repeated elsewhere counts every time."""
+    data_urls: Final = map(_inline_pdf_data_url, _counted_blocks(messages))
+    return (data_url for data_url in data_urls if data_url is not None)
+
+
+def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
+    pending: Final[list[tuple[object, frozenset[int]]]] = list(  # mutable-ok: traversal stack, recursion is banned
+        chain.from_iterable(map(_message_parts, _message_sequence(messages)))
+    )
+    while pending:
+        node, ancestors = pending.pop()
+        block, children = _counted_visit(node, ancestors)
+        if block is not None:
+            yield block
+        pending.extend(children)
+
+
+def _message_sequence(messages: object) -> Sequence[object]:
+    return _OBJECT_LIST.validate_python(messages) if isinstance(messages, (list, tuple)) else ()
+
+
+def _counted_visit(
+    node: object, ancestors: frozenset[int]
+) -> tuple[Mapping[str, object] | None, tuple[tuple[object, frozenset[int]], ...]]:
+    fields: Final = as_str_mapping(node)
+    if fields is None or id(node) in ancestors:
+        return None, ()
+    lineage: Final = ancestors | {id(node)}
+    return fields, tuple((child, lineage) for child in _counted_children(fields))
+
+
+def _message_parts(message: object) -> Iterator[tuple[object, frozenset[int]]]:
+    fields: Final = as_str_mapping(message.model_dump(exclude_none=True) if isinstance(message, BaseModel) else message)
+    content: Final = (fields or {}).get("content")
+    return ((part, frozenset({id(message)})) for part in as_object_list(content) or ())
+
+
+def _inline_pdf_data_url(block: Mapping[str, object]) -> str | None:
+    match block:
+        case {"type": "file", "file": {"file_data": str() as data}} | {
+            "type": "document",
+            "source": {"type": "url", "url": str() as data},
+        } if data.startswith(PDF_DATA_URL_PREFIX):
+            return data
+        case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
+            return f"{PDF_DATA_URL_PREFIX}{data}"
+        case _:
+            return None
+
+
+def _counted_children(block: Mapping[str, object]) -> Sequence[object]:
+    block_type: Final = block.get("type")
+    content: Final = block.get("content")
+    if block_type == "tool_result":
+        return as_object_list(content) or ()
+    if block_type == "document":
+        source: Final = as_str_mapping(block.get("source")) or {}
+        nested: Final = source.get("content") if source.get("type") == "content" else None
+        return as_object_list(nested) or ()
+    if isinstance(block_type, str) and "content" in _ANTHROPIC_SERVER_TOOL_FIELDS.get(block_type, ()):
+        mapped_content: Final = as_str_mapping(content)
+        return (mapped_content,) if mapped_content is not None else as_object_list(content) or ()
+    return ()
+
+
 def _count_document_tokens(
     document: ChatCompletionDocumentObject | AnthropicMessagesDocumentParam,
     count_function: TokenCounterFunction,
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     source: Final = document["source"]
     metadata_tokens: Final = sum(
@@ -1806,7 +2136,12 @@ def _count_document_tokens(
         if isinstance(content, str):
             return metadata_tokens + count_function(content)
         return metadata_tokens + _count_content_list(
-            count_function, content, use_default_image_token_count, default_token_count, pdf_pricing
+            count_function,
+            content,
+            use_default_image_token_count,
+            default_token_count,
+            pdf_pricing,
+            media_models=media_models,
         )
     return metadata_tokens + _count_opaque_document_tokens(
         _anthropic_image_source_data(source), count_function, use_default_image_token_count, pdf_pricing
@@ -1870,6 +2205,7 @@ def _count_anthropic_content(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     _content_depth: int = 0,
+    media_models: Sequence[str] = (),
 ) -> int:
     """
     Count tokens in Anthropic-specific content blocks (tool_use, tool_result, etc.).
@@ -1886,6 +2222,7 @@ def _count_anthropic_content(
             use_default_image_token_count,
             default_token_count,
             pdf_pricing,
+            media_models=media_models,
         )
     server_fields: Final = _ANTHROPIC_SERVER_TOOL_FIELDS.get(content_type) if isinstance(content_type, str) else None
     fields: Final[Mapping[str, object]] = (
@@ -1914,6 +2251,7 @@ def _count_anthropic_content(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif isinstance(field_value, dict):
                 if (
@@ -1928,23 +2266,50 @@ def _count_anthropic_content(
                         default_token_count,
                         pdf_pricing,
                         _content_depth=_content_depth + 1,
+                        media_models=media_models,
                     )
                 else:
                     tokens += count_function(str(field_value))
         except Exception as e:
             if default_token_count is not None:
                 return default_token_count
+            if isinstance(e, UnsupportedContentTypeError):
+                raise
             raise (
-                UnsupportedContentTypeError
-                if server_fields is not None or isinstance(e, UnsupportedContentTypeError)
-                else ValueError
-            )(f"Error counting field '{field_name}': {e}")
+                UnsupportedContentTypeError(
+                    f"The token counter can't read the {field_name} field of a {content_type} block: {e}"
+                )
+                if server_fields is not None
+                else ValueError(f"Error counting field '{field_name}': {e}")
+            )
     return tokens
 
 
 _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
-    {"text": "text", "thinking": "thinking", "redacted_thinking": "thinking", "compaction": "content"}
+    {
+        "text": "text",
+        "thinking": "thinking",
+        "redacted_thinking": "thinking",
+        "compaction": "content",
+        "fallback": "text",
+    }
 )
+
+
+def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
+    tool_name: Final = str(c.get("tool_name") or "")
+    return count_function(tool_name) if tool_name else 0
+
+
+def messages_contain_input_audio_content_blocks(messages: object) -> bool:
+    return next(_input_audio_blocks(messages), None) is not None
+
+
+def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
+    """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
+    body: Final = as_str_mapping(entry.get("body"))
+    return body is not None and messages_contain_input_audio_content_blocks(body.get("messages"))
 
 
 def _is_text_block(block: object) -> bool:
@@ -1986,6 +2351,8 @@ def _count_content_list(
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2013,6 +2380,7 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "file":
                 num_tokens += _count_file_tokens(
@@ -2030,36 +2398,29 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "tool_reference":
-                # Anthropic tool-search reference block: a lightweight pointer to
-                # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
-                # The full tool definition is counted via the `tools` param, so we
-                # only count the referenced name here. Without this branch,
-                # token_counter raises on tool-search traffic; on the streaming
-                # anthropic_messages path that nulls response_cost and causes the
-                # proxy to drop the SpendLogs row entirely (silent cost undercount).
-                tool_name = str(c.get("tool_name") or "")
-                if tool_name:
-                    num_tokens += count_function(tool_name)
+                num_tokens += _count_tool_reference_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
+            elif c["type"] == "input_audio":
+                num_tokens += estimate_media_block_tokens(c, media_models, None)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
                 raise UnsupportedContentTypeError(
-                    f"Invalid content item type: {content_type}. "
-                    f"Expected str or dict with 'type' field "
-                    f"(text, image_url, image, document, file, tool_use, tool_result, thinking, redacted_thinking, "
-                    f"compaction, tool_reference, tool_addition, tool_removal, search_result, "
-                    f"or Anthropic server tool blocks)."
+                    f"The token counter can't count content blocks of type {content_type}"
                 )
         return num_tokens
     except Exception as e:
         if default_token_count is not None:
             return default_token_count
-        error_type: Final = UnsupportedContentTypeError if isinstance(e, UnsupportedContentTypeError) else ValueError
-        raise error_type(
-            f"Error getting number of tokens from content list: {e}, default_token_count={default_token_count}"
+        raise (
+            e
+            if isinstance(e, UnsupportedContentTypeError)
+            else ValueError(
+                f"Error getting number of tokens from content list: {e}, default_token_count={default_token_count}"
+            )
         )
 
 
@@ -2077,7 +2438,8 @@ def _tool_change_tokens(count_function: TokenCounterFunction, tool: Mapping[str,
             return count_function(server_name)
         case _:
             raise UnsupportedContentTypeError(
-                f"Invalid tool change target type: {None if tool is None else tool.get('type')}"
+                f"The token counter can't count tool changes whose target type is "
+                f"{None if tool is None else tool.get('type')}"
             )
 
 
@@ -2085,7 +2447,7 @@ def _format_function_definitions(tools: Sequence[object]) -> str:
     """Formats tool definitions in the format that OpenAI appears to use.
     Based on https://github.com/forestwanglin/openai-java/blob/main/jtokkit/src/main/java/xyz/felh/openai/jtokkit/utils/TikTokenUtils.java
     """
-    lines: Final = []
+    lines: Final[list[str]] = []
     lines.append("namespace functions {")
     lines.append("")
     for function in _function_definitions(tools):
@@ -2147,8 +2509,8 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     if not function_name:
         return ()
     function_description: Final = function.get("description")
-    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema") or {}
-    parameters: Final = parameters_value if isinstance(parameters_value, Mapping) else {}
+    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema")
+    parameters: Final = as_str_mapping(parameters_value) or {}
     properties: Final = parameters.get("properties")
     if isinstance(properties, Mapping) and properties:
         return (
@@ -2165,13 +2527,13 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     )
 
 
-def _format_object_parameters(parameters, indent):
+def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> str:
     properties: Final = parameters.get("properties")
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(required) if isinstance(required, list) else ()
-    lines: Final = []
+    required_params: Final = tuple(as_object_list(required) or ())
+    lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None
         if description:
@@ -2183,7 +2545,7 @@ def _format_object_parameters(parameters, indent):
     return "\n".join([" " * max(0, indent) + line for line in lines])
 
 
-def _format_type(props, indent):
+def _format_type(props: object, indent: int) -> str:
     if not isinstance(props, Mapping):
         return "any"
     type: Final = props.get("type")

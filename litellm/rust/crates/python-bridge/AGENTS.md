@@ -8,17 +8,17 @@ The bridge supplies the Python lifecycle binding and public stream construction 
 
 `src/callable.rs::wrap_failure` owns callable exception policy here. Resolved-Future construction uses `litellm-host-python::ready_future`, passing an already constructed Python value. Keep cache-specific serialization and disabled-cache results here
 
-Implement the migration in separate steps that preserve public API contracts: first defer route resource setup until prepared arguments and preflight are available, then supply the lifecycle binding and separate public stream construction, then relocate the two helpers. Change the host interface and its consumers together in each step. The `native.rs` rename is optional and comes last
+Implement the migration in separate steps that preserve public API contracts: first defer route resource setup until prepared arguments and preflight are available, then supply the lifecycle binding and separate public stream construction, then relocate the two helpers. Change the host interface and its consumers together in each step. The `rust.rs` rename is optional and comes last
 
-Each step needs focused regression tests in the owning crate and Python integration coverage where the public contract crosses crates. Verify deferred setup and setup failure ordering, caller task and context identity, sync and async streams, exception provenance, cancellation and GC. Use a fresh installed extension to verify Python behavior and update `_native.pyi` when public signatures change. Do not treat these instructions as evidence that the migration is complete
+Each step needs focused regression tests in the owning crate and Python integration coverage where the public contract crosses crates. Verify deferred setup and setup failure ordering, caller task and context identity, sync and async streams, exception provenance, cancellation and GC. Use a fresh installed extension to verify Python behavior and update `_rust.pyi` when public signatures change. Do not treat these instructions as evidence that the migration is complete
 
 ## Existing bridge invariants
 
 - Keep this crate the product-specific PyO3 consumer of `litellm-host-python`
   - Own registration, input projection, the route host and the caller callables it answers operations with (file readers, token providers), public response/error construction and the per-call composition of machine, route host and callback contract
   - Legacy callback sharing (the caller's args, kwargs and request object, body/header roots, re-aliasing unchanged body keys) lives in `litellm-callbacks-legacy-python` behind `PublicCall` and `LegacyLogging`. The bridge hands the public call over and keeps no copy
-  - Value-oriented execution, sync waiting, nested-runtime checks, signal polling and panic containment live in `litellm-host-python`. Native async work uses `pyo3-async-runtimes`, Serde output uses `Pythonized<T>`
-  - Core owns typed native state, the route machine, provider preparation/I/O and normalization. The host driver owns terminal events. The legacy adapter in `litellm-callbacks-legacy-python` owns `Logging` dispatch policy
+  - Value-oriented execution, sync waiting, nested-runtime checks, signal polling and panic containment live in `litellm-host-python`. Rust async work uses `pyo3-async-runtimes`, Serde output uses `Pythonized<T>`
+  - Core owns typed Rust state, the route machine, provider preparation/I/O and normalization. The host driver owns terminal events. The legacy adapter in `litellm-callbacks-legacy-python` owns `Logging` dispatch policy
   - Python, Rust SDK and gateway use one lifecycle-bearing core route entrypoint. Provider helpers stay private, never bridge-accessible transport drivers
   - Built-in provider/config/secret/auth/document preparation stays in Rust. Caller-authored callbacks and focused Python-file reads run only at core-selected points
 - Target GIL-enabled CPython explicitly with `#[pymodule(gil_used = true)]`. Detach Rust-only work
@@ -47,8 +47,8 @@ Each step needs focused regression tests in the owning crate and Python integrat
   - Project only consumed fields at reference read points. No eager whole-graph serialization or equality-based alias reconstruction
   - Preserve provider-specific upload/submission/poll observation and encoding boundaries. Signed/build-captured bytes must not be silently reserialized
 - Conversion errors and every failure after the call starts are terminal
-  - Disabled/unavailable native execution may select legacy once. Callback exceptions never authorize fallback or replay
-- Use one ordinary inline `async def` driver in `litellm/rust_bridge/execution.py`, with the native handle and call driver in `litellm-host-python`
+  - Disabled/unavailable Rust execution may select legacy once. Callback exceptions never authorize fallback or replay
+- Use one ordinary inline `async def` driver in `litellm/rust_bridge/execution.py`, with the Rust handle and call driver in `litellm-host-python`
   - Contract: generator-style `send` (`send(None)` starts), `throw`, idempotent `close`. Explicitly tagged `Await`/`Complete` preserve awaitable final values
   - Validate Created/Running/Suspended/Closed protocol states. The machine yields ops, the driver emits one terminal event, the adapter chooses dispatch policy
   - Defer effectful setup/context reads/timestamps until start. Unstarted-handle destruction releases inputs independently of Python `finally`
@@ -56,18 +56,18 @@ Each step needs focused regression tests in the owning crate and Python integrat
   - Inline hooks preserve caller task/thread/loop and context writes. `into_future` creates a separate task and cannot satisfy this contract
 - Finalize fallible public response/error construction, replacements and metadata before terminal dispatch
 - Make ownership safe across suspension, re-entry, cancellation and GC
-  - Keep native provider state typed in core. Do not shuttle it through opaque Python transport/response classes
+  - Keep Rust provider state typed in core. Do not shuttle it through opaque Python transport/response classes
   - Prefer one retained `Py<PyBaseException>` via `PyErr::into_value(py)`. Reconstruct transient `PyErr`s, preserving identity, traceback, cause and context
   - Traverse every owned Python edge, including duplicate references. Traversal cannot call Python
   - Take state out and mark Running under a short borrow, release borrows/locks before Python invocation, publish terminal state before finalizer-capable drops
   - Close/GC/deferred release are idempotent and re-entry-safe, including during Rust unwinding. Release only owned references, never clear caller containers or mask the selected error
   - The machine owns its in-flight provider future. `interrupt` drops it synchronously, so provider captures are released before the driver returns and no task outlives the call
-- Verify behavior through a fresh, provenance-checked installed extension and positive native execution evidence before replacing the custom coroutine
+- Verify behavior through a fresh, provenance-checked installed extension and positive Rust execution evidence before replacing the custom coroutine
   - Cover admitted provider workflows, binding/read-point/identity behavior, failure continuation, finalization, no replay, deferred gates, re-entry, GC and cancellation termination
   - Measure real conversion/copy costs before optimizing. Preserve input contracts and capture lifetimes with `PyBackedBytes`, and lookup timing when interning names
-  - Ship accurate `_native.pyi` declarations and typing markers. Distinguish Future-returning bindings from coroutine-returning bindings
+  - Ship accurate `_rust.pyi` declarations and typing markers. Distinguish Future-returning bindings from coroutine-returning bindings
 - References: [ownership](https://pyo3.rs/v0.29.2/types.html), [GC](https://pyo3.rs/v0.29.2/class/protocols.html#garbage-collector-integration), [exception transfer](https://docs.rs/pyo3/0.29.2/pyo3/struct.PyErr.html#method.into_value), [re-entry](https://pyo3.rs/v0.29.2/class/call.html)
-  - [GIL policy](https://pyo3.rs/v0.29.2/free-threading.html), [experimental async limits](https://pyo3.rs/v0.29.2/async-await.html), [task conversion](https://docs.rs/pyo3-async-runtimes/0.29.0/pyo3_async_runtimes/fn.into_future_with_locals.html), [native cancellation/delivery](https://docs.rs/pyo3-async-runtimes/0.29.0/pyo3_async_runtimes/tokio/fn.future_into_py.html)
+  - [GIL policy](https://pyo3.rs/v0.29.2/free-threading.html), [experimental async limits](https://pyo3.rs/v0.29.2/async-await.html), [task conversion](https://docs.rs/pyo3-async-runtimes/0.29.0/pyo3_async_runtimes/fn.into_future_with_locals.html), [Rust cancellation/delivery](https://docs.rs/pyo3-async-runtimes/0.29.0/pyo3_async_runtimes/tokio/fn.future_into_py.html)
   - [performance](https://pyo3.rs/v0.29.2/performance.html), [PyBackedBytes](https://docs.rs/pyo3/0.29.2/pyo3/pybacked/struct.PyBackedBytes.html), [typing](https://pyo3.rs/v0.29.2/python-typing-hints.html)
 
 Rules for `litellm/rust/crates/python-bridge`.
@@ -97,7 +97,7 @@ GIL handling to `litellm-host-python`.
     callable that raises, and give every context of it a `RUST_REQUIRED`
     catalog rule
   - Any other decision, an unprojectable call, or a bypass raises
-    `NoPythonImplementationError` before native runs, so a misdeclared route
+    `NoPythonImplementationError` before Rust runs, so a misdeclared route
     fails in tests instead of reaching deleted code. When deleting a route's
     Python implementation, switch its dispatch to `NO_PYTHON` in the same change
 - Keep the Python interface minimal (well under 100 lines per route): it only
@@ -129,6 +129,18 @@ GIL handling to `litellm-host-python`.
   body reaches Python intact as the `RustUpstreamError` args for provider error
   mapping. The 256-character cap applies only to HTTP error diagnostics, not
   response bodies. Do not log those args.
+
+## Pricing
+
+- `src/cost/` is the whole pricing bridge. `RustPrices` lowers one row with `billed_prices` when it is built and holds no Python object after that
+- `src/cost/query.rs` answers `ModelCostMap.price`, `bound`, `rates` and `adjust` over one call's `CostLookup` of the cost snapshot. Python hands it the raw facts of a call as a document, which deserializes into litellm-cost's `TokenCall`, and litellm-cost does the rest (which names to try, the service tier and residency spellings, the rows and the price). What stays here is Python-shaped: reading the document and Python rows, the discount and margin config as Python's `float()` reads it, and the PyO3 answers
+  - A call the core does not price answers `None`, and Python prices it the old way. That covers `NotPorted`, a deferred candidate list and a call no row prices, so main's own error is still the one raised
+- `RustTokenUsage` is the core's `TokenUsage` document, billed through `TokenUsage::billed`, the one conversion from counts to meters
+  - It asks `BilledPrices::for_prompt` for the prices on every `calculate` and `quote`, because an empty prompt on a tiered row reads the flat prices
+- Python hands it quantities, never a `Usage`. Reading the provider's usage into counts stays in `litellm_core_utils/llm_cost_calc/utils.py`, and every rate rule stays in `litellm-cost`
+- `RoutePricing` is the Messages route's `Pricing`, over the snapshot taken when the call is set up. Each price it answers reads that snapshot through one call's `CostLookup`, so the rows are the ones the table holds when the call finishes. It hands the route's call to `litellm_inference_messages::price_call`, which reads it into litellm-cost's `TokenCall` and prices it through the same `candidates::priced` as `ModelCostMap.price`, so a finished `/v1/messages` call resolves its candidates, rows and discount and margin exactly as the Python document does. The pricing identity comes from `host/routes/messages.py` `settings`, which reads it where `Logging.response_cost_calculator` reads it
+- A row crosses as the mapping Python holds. A value JSON cannot hold, such as a `datetime` in router `model_info`, is skipped with its key
+- The call's provider replaces the row's `litellm_provider` before lowering, because the band edge and the Fireworks cache-read default follow the call
 
 ## Tests
 
