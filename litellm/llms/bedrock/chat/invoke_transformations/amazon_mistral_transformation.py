@@ -13,21 +13,16 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
-from litellm.llms.bedrock.common_utils import BedrockError, get_bedrock_base_model
+from litellm.llms.bedrock.common_utils import (
+    BedrockError,
+    bedrock_invoke_takes_messages,
+    bedrock_invoke_takes_prompt,
+)
 from litellm.types.llms.openai import AllMessageValues
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse
 
-_PROMPT_ONLY_MODELS: Final = frozenset(
-    (
-        "mistral.mistral-7b-instruct-v0:2",
-        "mistral.mixtral-8x7b-instruct-v0:1",
-        "mistral.mistral-large-2402-v1:0",
-        "mistral.mistral-small-2402-v1:0",
-    )
-)
-_PROMPT_FALLBACK_MODELS: Final = frozenset(("mistral.mistral-large-2407-v1:0", "mistral.pixtral-large-2502-v1:0"))
 _ROLES_ALLOWED_AFTER: Final = types.MappingProxyType(
     {
         "system": frozenset(("system", "user", "assistant")),
@@ -140,10 +135,9 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
 
     @staticmethod
     def sends_messages(model: str, messages: Sequence[Mapping[str, object]], has_custom_prompt: bool) -> bool:
-        base_model: Final = get_bedrock_base_model(model)
-        if has_custom_prompt or base_model in _PROMPT_ONLY_MODELS:
+        if has_custom_prompt or not bedrock_invoke_takes_messages(model):
             return False
-        return base_model not in _PROMPT_FALLBACK_MODELS or not (
+        return not bedrock_invoke_takes_prompt(model) or not (
             AmazonMistralConfig._ends_with_unprefixed_assistant_turn(messages)
             or AmazonMistralConfig._has_role_order_messages_body_rejects(messages)
         )
