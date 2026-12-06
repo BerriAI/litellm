@@ -85,11 +85,13 @@ _SCHEMA_KEYWORDS_COHERE_REJECTS: Final = frozenset(
         "maxProperties",
     }
 )
-_STRICT_TOOL_KEYWORDS_COHERE_REJECTS: Final = (_SCHEMA_KEYWORDS_COHERE_REJECTS - {"not"}) | {"definitions"}
+_STRICT_TOOL_KEYWORDS_COHERE_REJECTS: Final = (_SCHEMA_KEYWORDS_COHERE_REJECTS - {"not"}) | frozenset(
+    {"definitions", "example", "examples", "deprecated", "readOnly", "writeOnly", "nullable", "$comment"}
+)
 _SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS: Final = frozenset(
     {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
 )
-_SCHEMA_KEYWORDS_HOLDING_DATA: Final = frozenset({"const", "default", "enum", "examples"})
+_SCHEMA_KEYWORDS_HOLDING_DATA: Final = frozenset({"const", "default", "enum", "example", "examples"})
 _DEFINITION_KEYWORDS: Final = frozenset({"$defs", "definitions"})
 _INLINED_REF_KEYS: Final = JSON_SCHEMA_KEPT_REF_SIBLINGS | {"$ref"}
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
@@ -170,6 +172,14 @@ def _is_root_definition_ref(ref: object, parameters: Mapping[str, object]) -> bo
             return False
 
 
+def _is_remote_ref(ref: object) -> bool:
+    return isinstance(ref, str) and not ref.startswith("#")
+
+
+def _holds_data(keyword: str) -> bool:
+    return keyword in _SCHEMA_KEYWORDS_HOLDING_DATA or keyword.startswith("x-")
+
+
 def _data_holds_ref(value: object, depth: int = 0) -> bool:
     if depth > _SCHEMA_DEPTH_CHECKED:
         return True
@@ -182,10 +192,12 @@ def _data_holds_ref(value: object, depth: int = 0) -> bool:
 def _inlines_exactly(node: Mapping[str, object], depth: int, parameters: Mapping[str, object]) -> bool:
     if depth > _SCHEMA_DEPTH_CHECKED or (depth > 0 and node.keys() & _DEFINITION_KEYWORDS):
         return False
-    if any(_data_holds_ref(node[keyword]) for keyword in node.keys() & _SCHEMA_KEYWORDS_HOLDING_DATA):
+    if any(_data_holds_ref(value) for keyword, value in node.items() if _holds_data(keyword)):
         return False
-    return "$ref" not in node or (
-        node.keys() <= _INLINED_REF_KEYS and _is_root_definition_ref(node["$ref"], parameters)
+    return (
+        "$ref" not in node
+        or _is_remote_ref(node["$ref"])
+        or (node.keys() <= _INLINED_REF_KEYS and _is_root_definition_ref(node["$ref"], parameters))
     )
 
 
@@ -204,7 +216,9 @@ def _with_definitions_inlined(tool: object) -> object:
     if not parameters.keys() & _DEFINITION_KEYWORDS or not _is_inlinable(parameters):
         return tool
     try:
-        inlined: Final = defs_unpacked(parameters, keep_ref_siblings=True)
+        inlined: Final = defs_unpacked(
+            parameters, keep_ref_siblings=True, keeps_ref=lambda ref, _definitions: _is_remote_ref(ref)
+        )
     except (ValueError, DefsRefTargetNotASchemaError, RecursionError):
         return tool
     return {**fields, "function": {**function, "parameters": inlined}}
@@ -374,7 +388,7 @@ def _subschemas(schema: Mapping[str, object]) -> Iterator[object]:
 
 
 def _keyword_subschemas(keyword: str, value: object) -> Sequence[object]:
-    if keyword in _SCHEMA_KEYWORDS_HOLDING_DATA:
+    if _holds_data(keyword):
         return ()
     if keyword in _SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS:
         return tuple((as_str_mapping(value) or _NOTHING).values())
@@ -414,7 +428,9 @@ def _response_format_schema_node_rejection(fields: Mapping[str, object]) -> str 
 
 
 def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | None:
-    keyword: Final = next((key for key in fields if key in _STRICT_TOOL_KEYWORDS_COHERE_REJECTS), None)
+    keyword: Final = next(
+        (key for key in fields if key in _STRICT_TOOL_KEYWORDS_COHERE_REJECTS or key.startswith("x-")), None
+    )
     if keyword is not None:
         return f"Cohere's strict tool schema does not support '{keyword}'."
     if _pattern_cohere_rejects(fields.get("pattern")):
@@ -430,7 +446,7 @@ def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | No
 
 def _ref_node_rejection(fields: Mapping[str, object]) -> str | None:
     ref: Final = fields.get("$ref")
-    if not isinstance(ref, str) or not ref.startswith("#"):
+    if not isinstance(ref, str) or _is_remote_ref(ref):
         return None
     return "Cohere's strict tool schema does not support a local '$ref' that LiteLLM cannot inline."
 
