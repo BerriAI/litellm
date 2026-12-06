@@ -13368,7 +13368,10 @@ def test_an_undeclared_sibling_of_a_declaring_deployment_gets_the_request_untouc
 
 
 def _anthropic_chat_body_sent(
-    respx_mock: respx.MockRouter, model_info: Mapping[str, object] | None, **params: object
+    respx_mock: respx.MockRouter,
+    model_info: Mapping[str, object] | None,
+    model: str = "anthropic/claude-opus-5-5",
+    **params: object,
 ) -> Mapping[str, object]:
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(
@@ -13384,8 +13387,274 @@ def _anthropic_chat_body_sent(
             },
         )
     )
-    completion(model="anthropic/claude-opus-5-5", messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
+    completion(model=model, messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
     return json.loads(route.calls.last.request.content)
+
+
+@pytest.fixture
+def thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, str]:
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "supports_reasoning": True,
+    }
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    local_map: Final = GetModelCostMap.load_local_model_cost_map()
+    default_thinker_on_every_route: Final = {
+        key.replace("claude-opus-5", "claude-thinks-by-default"): {
+            **value,
+            "thinking_on_by_default": True,
+            "thinking_always_on": False,
+        }
+        for key, value in local_map.items()
+        if key.endswith("claude-opus-5")
+    }
+    catalog: Final = {
+        **local_map,
+        **default_thinker_on_every_route,
+        "claude-thinks-by-default": {**row, "thinking_on_by_default": True},
+        "claude-thinks-on-request": row,
+        "openrouter/anthropic/claude-thinks-by-default": {
+            **row,
+            "litellm_provider": "openrouter",
+            "thinking_on_by_default": True,
+        },
+        "openrouter/anthropic/claude-thinks-on-request": {**row, "litellm_provider": "openrouter"},
+        "databricks/databricks-always-thinks": {
+            **row,
+            "litellm_provider": "databricks",
+            "thinking_always_on": True,
+            "thinking_on_by_default": True,
+        },
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    return "claude-thinks-by-default", "claude-thinks-on-request", "databricks-always-thinks"
+
+
+def test_thinking_false_turns_off_the_thinking_a_claude_model_does_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[0]}"
+
+    turned_off: Final = _anthropic_chat_body_sent(respx_mock, None, model, thinking=False)
+
+    assert turned_off["thinking"] == {"type": "disabled"}
+    assert turned_off == _anthropic_chat_body_sent(respx_mock, None, model, thinking={"type": "disabled"})
+
+
+def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_request(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[1]}"
+
+    assert _anthropic_chat_body_sent(respx_mock, None, model, thinking=False) == _anthropic_chat_body_sent(
+        respx_mock, None, model
+    )
+
+
+def test_thinking_false_sends_no_thinking_where_the_route_has_no_way_to_turn_it_off(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openai/{thinking_rows[0]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
+
+
+def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_effort_none(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    turned_off: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False)
+
+    assert turned_off["reasoning_effort"] == "none"
+    assert turned_off == _chat_body_sent(respx_mock, model, "none", None)
+
+
+@pytest.mark.parametrize(
+    "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
+)
+def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, row: int, reasoning_effort: str | None
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[row]}"
+
+    assert _chat_body_sent(respx_mock, model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, reasoning_effort, None
+    )
+
+
+def test_thinking_false_reaches_a_downstream_litellm_proxy_as_disabled_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"litellm_proxy/{thinking_rows[0]}"
+
+    turned_off: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False)
+
+    assert turned_off["thinking"] == {"type": "disabled"}
+    assert turned_off == _chat_body_sent(respx_mock, model, None, None, thinking={"type": "disabled"})
+
+
+@pytest.mark.parametrize(
+    "model, reasoning_effort",
+    [("claude-thinks-on-request", None), ("claude-thinks-by-default", "high"), ("an-alias-only-the-proxy-knows", None)],
+    ids=["model-thinks-only-on-request", "level-set", "unmapped-alias"],
+)
+def test_thinking_false_never_reaches_a_downstream_litellm_proxy_as_false(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, model: str, reasoning_effort: str | None
+) -> None:
+    proxy_model: Final = f"litellm_proxy/{model}"
+
+    assert _chat_body_sent(respx_mock, proxy_model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, proxy_model, reasoning_effort, None
+    )
+
+
+def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_model_that_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[0]}"
+
+    assert _anthropic_chat_body_sent(
+        respx_mock, None, model, thinking=False, reasoning_effort="high"
+    ) == _anthropic_chat_body_sent(respx_mock, None, model, reasoning_effort="high")
+
+
+@pytest.mark.parametrize(
+    "deployed, base_row",
+    [("my-deployment", 0), ("claude-thinks-by-default", 1)],
+    ids=["unmapped-deployment-uses-base-model", "mapped-model-overrides-base-model"],
+)
+def test_thinking_false_turns_off_thinking_when_the_model_that_runs_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, deployed: str, base_row: int
+) -> None:
+    sent: Final = _anthropic_chat_body_sent(
+        respx_mock, {"base_model": thinking_rows[base_row]}, f"anthropic/{deployed}", thinking=False
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_sends_no_thinking_when_a_mapped_model_does_not_think_by_default_but_its_base_model_does(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    base_model_thinks_by_default: Final = {"base_model": thinking_rows[0]}
+    on_request: Final = f"anthropic/{thinking_rows[1]}"
+    always_thinks: Final = f"databricks/{thinking_rows[2]}"
+
+    assert _anthropic_chat_body_sent(
+        respx_mock, base_model_thinks_by_default, on_request, thinking=False
+    ) == _anthropic_chat_body_sent(respx_mock, base_model_thinks_by_default, on_request)
+    assert _chat_body_sent(
+        respx_mock, always_thinks, None, base_model_thinks_by_default, thinking=False
+    ) == _chat_body_sent(respx_mock, always_thinks, None, base_model_thinks_by_default)
+
+
+def test_thinking_false_turns_off_default_thinking_on_a_router_deployment_known_only_by_its_base_model(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    from litellm.router import Router
+
+    route: Final = respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(
+        return_value=_mocked_openai_chat_response("an-alias-only-the-proxy-knows")
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chained-opus",
+                "litellm_params": {
+                    "model": "litellm_proxy/an-alias-only-the-proxy-knows",
+                    "api_base": _VLLM_API_BASE,
+                    "api_key": "fake-key",
+                },
+                "model_info": {"base_model": thinking_rows[0]},
+            }
+        ]
+    )
+
+    router.completion(model="chained-opus", messages=_HELLO, thinking=False)
+
+    assert json.loads(route.calls.last.request.content)["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_beside_an_output_config_effort_still_turns_off_default_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    sent: Final = _anthropic_chat_body_sent(
+        respx_mock, None, f"anthropic/{thinking_rows[0]}", thinking=False, output_config={"effort": "high"}
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"databricks/{thinking_rows[2]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
+
+
+_AWS_TEST_CREDENTIALS: Final = MappingProxyType(
+    {"aws_access_key_id": "test-key-id", "aws_secret_access_key": "test-secret", "aws_region_name": "us-east-1"}
+)
+_FAKE_ENDPOINT: Final = MappingProxyType({"api_base": "https://thinking-route.example.com", "api_key": "fake-key"})
+
+
+def _thinking_sent_on_route(respx_mock: respx.MockRouter, model: str, **params: object) -> object:
+    route: Final = respx_mock.route(method="POST").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "request captured"}})
+    )
+    with pytest.raises(litellm.BadRequestError):
+        completion(model=model, messages=_HELLO, max_tokens=4096, num_retries=0, thinking=False, **params)
+    body: Final = json.loads(route.calls.last.request.content)
+    return body.get("thinking", body.get("additionalModelRequestFields", {}).get("thinking"))
+
+
+@pytest.mark.parametrize(
+    "route, params",
+    [
+        ("anthropic/{}", {"api_key": "fake-key"}),
+        ("azure_ai/{}", _FAKE_ENDPOINT),
+        ("bedrock/converse/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock/invoke/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock_mantle/anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("databricks/databricks-{}", _FAKE_ENDPOINT),
+        ("litellm_proxy/{}", _FAKE_ENDPOINT),
+        ("snowflake/{}", _FAKE_ENDPOINT),
+    ],
+)
+def test_thinking_false_turns_off_default_thinking_on_every_route_that_builds_anthropic_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, route: str, params: Mapping[str, object]
+) -> None:
+    assert _thinking_sent_on_route(respx_mock, route.format(thinking_rows[0]), **params) == {"type": "disabled"}
+
+
+def test_thinking_false_turns_off_default_thinking_on_vertex_ai(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    with patch.object(
+        litellm_main.vertex_partner_models_chat_completion,
+        "_ensure_access_token",
+        return_value=("test-token", "test-project"),
+    ):
+        sent: Final = _thinking_sent_on_route(
+            respx_mock, f"vertex_ai/{thinking_rows[0]}", vertex_project="test-project", vertex_location="global"
+        )
+
+    assert sent == {"type": "disabled"}
 
 
 _OPUS_DECLARING_LOW_AND_HIGH: Final = {"id": "opus-1", "reasoning_effort_levels": ["low", "high"]}

@@ -10473,20 +10473,18 @@ def validate_and_fix_openai_tools(tools: list | None) -> list[dict[str, object]]
 
 def validate_and_fix_thinking_param(
     thinking: AnthropicThinkingParam | bool | None,
-) -> AnthropicThinkingParam | None:
+) -> AnthropicThinkingParam | Literal[False] | None:
     """
-    Coerces bool thinking values (True becomes enabled with the default medium budget, False becomes None)
-    and normalizes camelCase keys in the thinking param to snake_case.
-    Handles clients that send budgetTokens instead of budget_tokens.
+    Coerces thinking=True to enabled with the default medium budget, keeps thinking=False for
+    completion() to resolve once the provider is known, and normalizes camelCase keys in the
+    thinking param to snake_case. Handles clients that send budgetTokens instead of budget_tokens.
     """
     if thinking is True:
         return cast(
             "AnthropicThinkingParam",
             {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
         )
-    if thinking is False:
-        return None
-    if thinking is None or not isinstance(thinking, dict):
+    if thinking is None or thinking is False or not isinstance(thinking, dict):
         return thinking
     normalized: Final = dict(thinking)
     if "budgetTokens" in normalized and "budget_tokens" not in normalized:
