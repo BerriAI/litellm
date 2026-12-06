@@ -579,3 +579,12 @@ def as_wav_base64(media_type: str, audio_base64: str) -> str:
         wav.setframerate(_media_type_count(media_type, "rate", default_rate))
         wav.writeframes(frames)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def parse_google_duration_seconds(offset: str | None) -> float | None:
+    if offset is None or not offset.endswith("s"):
+        return None
+    try:
+        return float(offset[:-1])
+    except ValueError:
+        return None

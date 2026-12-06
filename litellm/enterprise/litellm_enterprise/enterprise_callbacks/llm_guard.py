@@ -222,11 +222,9 @@ class _ENTERPRISE_LLMGuard(CustomLogger):
 
     async def async_post_call_streaming_hook(
         self, user_api_key_dict: UserAPIKeyAuth, response: str
-    ):
+    ) -> None:
         if response is not None:
             await self.moderation_check(text=response)
-
-        return response
 
 
 # llm_guard = _ENTERPRISE_LLMGuard()

@@ -370,6 +370,25 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
     search_tool: SearchTool
 
 
+def _keep_stored_api_key_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+
+    sent_params: Final = sent["litellm_params"]
+    stored_params: Final = stored["litellm_params"]
+    stored_key: Final = stored_params.get("api_key")
+    if stored_key is None:
+        return sent
+    if (sent_params.get("search_provider"), sent_params.get("api_base")) != (
+        stored_params.get("search_provider"),
+        stored_params.get("api_base"),
+    ):
+        return sent
+    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
+    if sent_params.get("api_key") != masked_stored_key["api_key"]:
+        return sent
+    return {**sent, "litellm_params": {**sent_params, "api_key": stored_key}}
+
+
 @router.put(
     "/search_tools/{search_tool_id}",
     tags=["Search Tools"],
@@ -434,7 +453,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
 
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
             search_tool_id=search_tool_id,
-            search_tool=request.search_tool,
+            search_tool=_keep_stored_api_key_sent_back_masked(request.search_tool, existing_tool),
             prisma_client=prisma_client,
         )
 
@@ -445,7 +464,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
             result.get("search_tool_name"),
         )
 
-        return result
+        return {**result, "litellm_params": request.search_tool["litellm_params"]}
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -651,6 +670,7 @@ async def test_search_tool_connection(request: TestSearchToolConnectionRequest):
             search_provider=search_provider,
             api_key=api_key,
             api_base=api_base,
+            search_tool_name=litellm_params.get("search_tool_name"),
             max_results=1,  # Minimize results to reduce cost
             timeout=10.0,  # 10 second timeout for test
         )
@@ -722,7 +742,7 @@ async def get_available_search_providers():
                 # Get the config class for this provider
                 config = ProviderConfigManager.get_provider_search_config(provider=provider)
 
-                if config is not None:
+                if config is not None and config.dashboard_configurable():
                     # Get the UI-friendly name from the config class
                     ui_name = config.ui_friendly_name()
 

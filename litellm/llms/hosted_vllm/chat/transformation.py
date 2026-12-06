@@ -7,8 +7,11 @@ import json
 from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
 from typing import Final, Literal, cast, overload
 
-from litellm.constants import VLLM_STREAM_PROMPT_FIELDS
+from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    fill_empty_content_on_reasoning_only_assistant_messages,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
@@ -164,7 +167,7 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
-            passthrough_top_level_fields=VLLM_STREAM_PROMPT_FIELDS,
+            passthrough_top_level_fields=(*VLLM_STREAM_PROMPT_FIELDS, STREAM_USAGE_METRICS_FIELD),
         )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
@@ -271,7 +274,8 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         - thinking_blocks and non-string reasoning_content on assistant messages
           are removed, and content lists are converted to strings for vLLM compatibility
         """
-        vllm_messages: Final = [self._vllm_message(message) for message in messages]
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(messages)
+        vllm_messages: Final = [self._vllm_message(message) for message in filled_messages]
         if is_async:
             return super()._transform_messages(vllm_messages, model, is_async=True)
         return super()._transform_messages(vllm_messages, model, is_async=False)

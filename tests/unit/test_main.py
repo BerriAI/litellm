@@ -14031,6 +14031,106 @@ def _mock_pdf_chat_route(respx_mock: respx.MockRouter, api_base: str) -> respx.R
     )
 
 
+_AUDIO_FILE: Final = {"file_data": "data:audio/mpeg;base64,SUQz"}
+_AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_gemini_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12361/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="openai/qa-audio-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    sent_file: Final = _sent_messages(respx_mock)[0]["content"][1]["file"]
+    assert (sent_file["file_data"], sent_file.get("audio_metadata")) == (
+        _AUDIO_FILE["file_data"],
+        None if drop_params else _AUDIO_SLICE,
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_video_url_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    video_url: Final = {"url": "https://example.com/clip.mp4"}
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s", "content_layers": ["FRAMES"]}
+
+    litellm.completion(
+        model="openai/qa-video-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    _SUMMARIZE_TEXT_PART,
+                    {"type": "video_url", "video_url": {**video_url, "video_metadata": video_slice}},
+                ],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["video_url"] == (
+        video_url if drop_params else {**video_url, "video_metadata": video_slice}
+    )
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(respx_mock: respx.MockRouter) -> None:
+    api_base: Final = "http://localhost:12362"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    sliced_file: Final = {
+        **_AUDIO_FILE,
+        "audio_metadata": _AUDIO_SLICE,
+        "document_metadata": {"start_page": 2, "end_page": 3},
+        "video_metadata": {"start_offset": "0s", "end_offset": "10s", "content_layers": ["VISUAL"]},
+    }
+
+    litellm.completion(
+        model="litellm_proxy/my-gemini",
+        messages=[{"role": "user", "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": sliced_file}]}],
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["file"] == sliced_file
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-4-argon",
+        messages=[{"role": "user", "content": [{"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}]}],
+        api_key="fake_gemini_api_key",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][0]["parts"][0]["audio_metadata"] == {
+        "startOffset": "60s",
+        "endOffset": "90s",
+    }
+
+
 def test_drop_params_drops_a_pdf_the_model_cannot_read(respx_mock: respx.MockRouter) -> None:
     api_base: Final = "http://localhost:12347/v1"
     _mock_pdf_chat_route(respx_mock, api_base)
@@ -14567,6 +14667,96 @@ async def test_bedrock_strict_tools_limit_rejection_is_not_sent_again_when_no_to
 
     assert error is not None and "Too many strict tools" in str(error)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "tier_field", "rejection", "stream"),
+    [
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", False),
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", True),
+        ("chat_completions/global.openai.gpt-5.6-terra", "service_tier", "native", False),
+        ("invoke/us.amazon.nova-2-lite-v1:0", "X-Amzn-Bedrock-Service-Tier", "converse", True),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("drop_params", [False, True], ids=["preserve", "drop"])
+async def test_bedrock_retries_rejected_service_tier_only_when_dropping_params(
+    model: str,
+    tier_field: str,
+    rejection: str,
+    stream: bool,
+    asynchronous: bool,
+    drop_params: bool,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_rate: Final = 0.001
+    if not stream and rejection == "converse":
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model.removeprefix("converse/"),
+            {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "input_cost_per_token": base_rate,
+                "output_cost_per_token": base_rate,
+                "input_cost_per_token_priority": 0.01,
+                "output_cost_per_token_priority": 0.01,
+            },
+        )
+    sent: Final[list[object]] = []  # mutable-ok: capture requests at the transport boundary
+    error_body: Final = (
+        {"error": {"message": "'priority' is not supported for 'service_tier' on this model"}}
+        if rejection == "native"
+        else {"message": "The provided service tier is not supported for this model."}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            request.headers.get(tier_field)
+            if model.startswith("invoke/")
+            else json.loads(request.content).get(tier_field)
+        )
+        if len(sent) == 1:
+            return httpx.Response(400, json=error_body)
+        if rejection == "native":
+            return httpx.Response(200, json={**_openai_chat_answer().json(), "service_tier": "default"})
+        return httpx.Response(200, content=b"" if stream else CONVERSE_ANSWER)
+
+    kwargs: Final = {
+        "model": f"bedrock/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-west-2",
+        "num_retries": 0,
+        "drop_params": drop_params,
+        "service_tier": "PrIoRiTy",
+        "stream": stream,
+    }
+    transport: Final = httpx.MockTransport(respond)
+
+    async def complete() -> object:
+        if asynchronous:
+            return await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        return litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+
+    expected_tier: Final = {"type": "priority"} if tier_field == "serviceTier" else "priority"
+    if not drop_params:
+        with pytest.raises(litellm.BadRequestError, match="not supported"):
+            await complete()
+        assert sent == [expected_tier]
+        return
+
+    response: Final = await complete()
+    assert sent == [expected_tier, None]
+    if rejection == "native":
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.service_tier == "default"
+    elif not stream:
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.choices[0].message.content == "hi"
+        assert response._hidden_params["response_cost"] == pytest.approx(2 * base_rate)
 
 
 def test_supplied_openai_client_base_url_decides_data_residency(monkeypatch: pytest.MonkeyPatch) -> None:

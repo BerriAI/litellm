@@ -196,6 +196,24 @@ async def test_token_counting_model_not_in_model_list():
     assert response.model_used == "special-alias"
 
 
+@pytest.mark.asyncio
+async def test_token_counting_runs_a_model_name_holding_a_newline_on_no_deployment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]),
+    )
+    messages: Final = [{"role": "user", "content": "hello"}]
+
+    routed: Final = await count_request_tokens(request=TokenCountRequest(model="openai/gpt-4o", messages=messages))
+    newline: Final = await count_request_tokens(
+        request=TokenCountRequest(model="openai/gpt-4o\nfoo", messages=messages)
+    )
+
+    assert routed.model_used == "gpt-4o"
+    assert newline.model_used == "openai/gpt-4o\nfoo"
+
+
 def _team_scoped_router() -> Router:
     return Router(
         model_list=[

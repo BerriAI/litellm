@@ -18,7 +18,7 @@ type RememberSentCallId = MapRequestLayer<fn(Request) -> Request>;
 
 /// `resolve_litellm_call_id`: a client's `x-litellm-call-id` of 1 to 256 characters is kept,
 /// anything else is replaced by a fresh UUID, and the response echoes the id. The id the client
-/// sent is kept as [`SentCallId`] for the logged request headers.
+/// sent is kept as [`SentCallId`] for the logged and forwarded request headers.
 pub(super) fn layer() -> (
     RememberSentCallId,
     DropUnusableCallId,
@@ -51,11 +51,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CallId {
 }
 
 fn remember_sent_call_id(mut request: Request) -> Request {
-    let sent = request
-        .headers()
-        .get(CALL_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let sent = request.headers().get_all(CALL_ID).iter().cloned().collect();
     request.extensions_mut().insert(SentCallId(sent));
     request
 }
@@ -119,7 +115,9 @@ mod tests {
                 "/",
                 get(
                     |axum::Extension(SentCallId(sent)): axum::Extension<SentCallId>| async move {
-                        sent.unwrap_or_else(|| "none".to_owned())
+                        sent.first()
+                            .map_or("none", |value| value.to_str().unwrap())
+                            .to_owned()
                     },
                 ),
             )

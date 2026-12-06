@@ -452,11 +452,11 @@ class OpenAIFileObject(LiteLLMBaseModel):
     `fine-tune`, `fine-tune-results`, `vision`, and `user_data`.
     """
 
-    status: Literal["uploaded", "processed", "error", "pending"] | None = None
+    status: Literal["uploaded", "processed", "error", "pending", "running", "deleting", "deleted"] | None = None
     """Deprecated.
 
     The current status of the file, which can be either `uploaded`, `processed`,
-    `error`, or `pending` (Azure may return `pending` immediately after upload).
+    or `error`. Azure also returns `pending`, `running`, `deleting`, and `deleted`.
     """
 
     expires_at: int | None = None
@@ -869,6 +869,7 @@ class ChatCompletionImageUrlObject(TypedDict, total=False):
     detail: str
     format: str
     video_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
 
 
 class ChatCompletionImageObject(TypedDict):
@@ -889,11 +890,13 @@ class ChatCompletionVideoObject(TypedDict):
 class ChatCompletionInputAudio(TypedDict):
     data: ReadOnly[str]
     format: ReadOnly[str]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
 
 
 class ChatCompletionAudioObject(TypedDict):
     type: ReadOnly[Literal["input_audio"]]
     input_audio: ReadOnly[ChatCompletionInputAudio]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
     cache_control: NotRequired[ChatCompletionCachedContent]  # writable-ok: [LIT012] cache hook mutates blocks
 
 
