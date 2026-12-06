@@ -30,7 +30,11 @@ from litellm.constants import (
     BEDROCK_MAX_POLICY_SIZE,
     STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS,
 )
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    contains_bedrock_arn,
+    get_aws_dns_suffix,
+    get_aws_region_from_host,
+)
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.secret_managers.main import get_secret, get_secret_str
@@ -54,8 +58,6 @@ _VALID_AWS_REGION_PATTERN: Final = re.compile(r"\A[a-z0-9-]+\Z")
 _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
     r"(?:^|\.)sts(?:-fips)?\.([a-z0-9-]+)\.(?:amazonaws\.com(?:\.cn)?|vpce\.amazonaws\.com)"
 )
-
-_AWS_HOST_REGION_PATTERN: Final = re.compile(r"\.([a-z]{2}(?:-[a-z]+)+-\d+)\.(?:vpce\.)?amazonaws\.com(?:\.cn)?\Z")
 
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
 
@@ -870,11 +872,6 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         return match.group(1) if match else None
 
     @staticmethod
-    def _parse_aws_region_from_url(url: str) -> str | None:
-        match: Final = _AWS_HOST_REGION_PATTERN.search(urllib.parse.urlparse(url).hostname or "")
-        return match.group(1) if match else None
-
-    @staticmethod
     def _resolve_sts_region(
         aws_sts_endpoint: str | None = None,
         aws_region_name: str | None = None,
@@ -1657,9 +1654,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(
-                credentials, "bedrock", self._parse_aws_region_from_url(endpoint_url) or aws_region_name
-            )
+            sigv4: Final = SigV4Auth(credentials, "bedrock", get_aws_region_from_host(endpoint_url) or aws_region_name)
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1750,7 +1745,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = self._parse_aws_region_from_url(api_base) or self._get_aws_region_name(
+        aws_region_name: Final = get_aws_region_from_host(api_base) or self._get_aws_region_name(
             optional_params=optional_params, model=model
         )
         credentials: Final[Credentials] = self.resolve_credentials(auth_params, aws_region_name)

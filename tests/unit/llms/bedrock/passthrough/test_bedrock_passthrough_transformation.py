@@ -133,6 +133,44 @@ async def test_bedrock_passthrough_router_sends_region_path_models_to_their_regi
     assert f"/{expected_region}/bedrock/aws4_request" in request.headers["Authorization"]
 
 
+@pytest.mark.asyncio
+async def test_bedrock_passthrough_plain_model_id_keeps_the_model_path_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"generation": "ok", "stop_reason": "stop"}, request=request)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "eu-model",
+                "litellm_params": {
+                    "model": "bedrock/eu-central-1/eu.anthropic.claude-sonnet-5-5",
+                    "model_id": "eu.anthropic.claude-sonnet-5-5",
+                    "aws_access_key_id": "AKIAROUTERKEY",
+                    "aws_secret_access_key": "router-secret",
+                },
+            }
+        ]
+    )
+    response: Final = await router.allm_passthrough_route(
+        model="eu-model",
+        method="POST",
+        endpoint="/model/eu-model/invoke",
+        data={"prompt": "Hey"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    assert response.status_code == 200
+    assert (requests[0].url.host, requests[0].url.raw_path) == (
+        "bedrock-runtime.eu-central-1.amazonaws.com",
+        b"/model/eu.anthropic.claude-sonnet-5-5/invoke",
+    )
+
+
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [

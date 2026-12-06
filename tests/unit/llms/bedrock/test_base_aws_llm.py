@@ -4291,6 +4291,7 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
         ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
         ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
         ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
     ],
 )
 def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
@@ -4381,6 +4382,28 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
 
     assert response.choices[0].message.content == "signed"
     assert f"/{signing_region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_is_priced_for_its_aws_host_region(respx_mock: respx.Router) -> None:
+    respx_mock.post(re.compile(r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/minimax.minimax-m2.5",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
+        aws_region_name="eu-central-1",
+        aws_access_key_id="AKIAHOSTKEY",
+        aws_secret_access_key="host-secret",
+        client=HTTPHandler(),
+    )
+    host_price: Final = litellm.model_cost["bedrock/us-east-1/minimax.minimax-m2.5"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        host_price["input_cost_per_token"] + host_price["output_cost_per_token"]
+    )
 
 
 @pytest.mark.respx(assert_all_called=True)

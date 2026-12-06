@@ -11,6 +11,7 @@ from httpx import Response
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig, PassthroughStreamCollector
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_array, as_json_object
@@ -375,7 +376,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         aws_region_name: Final = self._get_aws_region_name(
             optional_params=optional_params,
             model=model,
-            model_id=model_id,
+            model_id=model_id if isinstance(model_id, str) and contains_bedrock_arn(model_id) else None,
         )
 
         aws_bedrock_runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
