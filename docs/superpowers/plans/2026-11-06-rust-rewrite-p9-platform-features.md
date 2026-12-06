@@ -1310,7 +1310,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.8 vector store pre-call（裁定 89）：上限 | 整个请求的块数与字节数超 `[rag]` 上限 400，不丢块不切块，已执行的检索照常结算 | 34b（用例 `retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it`） |
 | §8.23.8 vector store pre-call（裁定 89）：不放宽上游 | `vector_store_ids` 与命名 store 的 `file_search` 工具被消费，不发往上游 | 34b（`consumed`；用例 `a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream`） |
 | §8.23.8 vector store pre-call（裁定 89）：与参考的偏差 | 检索失败拒绝（非 annotate）、未知 id 404、最后一条须为 user 文本 | 34b（记录于设计；失败路径复用 `refused_run`） |
-| §8.23.8 vector store pre-call（裁定 89）：响应回写 `search_results` | 参考写入 `provider_specific_fields` | 不在计划内：DESIGN-GAP，待用户裁定 |
+| §8.23.8 vector store pre-call（裁定 89）：响应回写 `search_results` | 参考写入 `provider_specific_fields` | 不在计划内：[协调方按推荐裁定 2026-12-06：ruling 99] 豁免（不适用，结果在注入上下文与账本中），DESIGN-GAP 已关闭 |
 | A.3.1 vector_store_pre_call_hook 行（裁定 89） | 状态由"未开始"改为"实现中"，待编译验收 | 34b |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
@@ -1462,7 +1462,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 - 正向：设计 §8.23、§8.24 及上表其余行均有任务或 lane 承接；§8.23.7.1（用户裁定 2026-12-05，存储的 agent 定义）按小节逐条登记到 lane agent-definitions 的提交；全局与其他阶段的小节逐节列为"不在计划内"并写明归属。
 - 反向：lane agent-definitions 的每个提交都能追溯到 §8.23.7.1 的条目（数据模型、授权、可见范围 SSOT、写入、计费、调用解析、错误路径、审计、呈现），没有超范围的改动；实现期裁定（收窄放在领域函数而非 `list_visible` SQL、A2A 走文本契约、整段流、省略 owner_org 时取 team 所在组织）已回写设计 §8.23.7.1。2026-12-05 跟进项（`require_approval = "always"` 核实与 A2A 501、定义调用的 spend 归因、管理面路由层用例、控制台替换用例、agent analytics 拆分）各有对应行与用例，设计回写带 `[用户裁定 2026-12-05：…]` 标记。
 - 不匹配项：无未处理项。原有任务的结论见下节"核对范围与结论"。
-- 裁定 89（2026-12-06，lane vector-precall）：正向，设计 §8.23.8 新增的 pre-call 条目（触发、解析与错误路径、可见范围、计费、注入、上限、不放宽上游、偏差）逐行对应 Task 34b，响应回写 `search_results` 记"不在计划内"（DESIGN-GAP）；反向，Task 34b 的每个改动文件都追溯到该条目或 A.3.1 行，`query.rs` 的改动只是共用 helper 的可见性与抽出 `fence`，无超范围改动。
+- 裁定 89（2026-12-06，lane vector-precall）：正向，设计 §8.23.8 新增的 pre-call 条目（触发、解析与错误路径、可见范围、计费、注入、上限、不放宽上游、偏差）逐行对应 Task 34b，响应回写 `search_results` 按 ruling 99 豁免并记"不在计划内"（DESIGN-GAP 已关闭），store 数上限沿用 `query_context_max_chunks`（ruling 99）；反向，Task 34b 的每个改动文件都追溯到该条目或 A.3.1 行，`query.rs` 的改动只是共用 helper 的可见性与抽出 `fence`，无超范围改动。
 
 ## 核对范围与结论
 
