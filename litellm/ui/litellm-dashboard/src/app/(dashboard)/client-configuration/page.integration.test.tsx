@@ -5,7 +5,12 @@ import ClientConfigurationPage from "./page";
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 
-function serveDashboard(list: (url: URL) => Promise<Response> | Response, individual = true) {
+function serveDashboard(
+  list: (url: URL) => Promise<Response> | Response,
+  individual = true,
+  role = "proxy_admin",
+  grants = ["claude-personal"],
+) {
   const claims = {
     key: "ui-session-secret",
     exp: Date.now() / 1000 + 3600,
@@ -15,8 +20,8 @@ function serveDashboard(list: (url: URL) => Promise<Response> | Response, indivi
   vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
     if (url.pathname.endsWith("/.well-known/litellm-ui-config")) return Response.json({ admin_ui_disabled: false });
-    if (url.pathname === "/management/v1/users/me")
-      return Response.json({ user_id: "member", user_role: "internal_user" });
+    if (url.pathname === "/management/v1/users/me") return Response.json({ user_id: "member", user_role: role });
+    if (url.pathname === "/v2/user/info") return Response.json({ user_id: "member", models: grants, teams: ["a"] });
     if (url.pathname === "/v2/team/list")
       return Response.json({
         teams: [
@@ -81,6 +86,7 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
         ],
       }),
     false,
+    "internal_user",
   );
   renderWithProviders(<ClientConfigurationPage />, { searchParams: { client: "claudeCode" } });
   await user.click(await screen.findByRole("button", { name: "claude-alias" }));
@@ -106,3 +112,78 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
   expect(await screen.findByRole("option", { name: "Beta" })).toBeInTheDocument();
   expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
 });
+
+it("exports only verified personal assignments across all four clients", async () => {
+  const user = userEvent.setup();
+  const personal = { slug: "claude-personal", base_instructions: "Retain original instructions" };
+  const extra = { slug: "claude-team-only" };
+  serveDashboard(
+    (url) => {
+      if (url.searchParams.has("only_model_access_groups")) return Response.json({ data: [] });
+      if (url.searchParams.has("client_version")) return Response.json({ models: [personal, extra] });
+      return Response.json({ data: [personal, extra].map(({ slug }) => ({ id: slug })) });
+    },
+    true,
+    "internal_user",
+  );
+  renderWithProviders(<ClientConfigurationPage />);
+  const scope = await screen.findByRole("combobox", { name: "Team or individual" });
+  await screen.findByRole("button", { name: "Copy catalog" });
+  await chooseSelectOption(user, scope, "Individual");
+  for (const tab of ["Codex", "Codex Desktop", "Claude Code", "Claude Desktop"]) {
+    await user.click(screen.getByRole("tab", { name: tab }));
+    await user.click(await screen.findByRole("button", { name: "Copy file" }));
+    const config = await navigator.clipboard.readText();
+    expect(screen.queryByText(extra.slug)).not.toBeInTheDocument();
+    if (tab.startsWith("Codex")) {
+      expect(config).toContain('model_catalog_json = "litellm-models.json"');
+      expect(config).not.toContain("model_catalog_url");
+      await user.click(screen.getByRole("button", { name: "Copy catalog" }));
+      expect(JSON.parse(await navigator.clipboard.readText())).toEqual({ models: [personal] });
+    } else if (tab === "Claude Code") {
+      expect(JSON.parse(config)).toMatchObject({
+        availableModels: [personal.slug],
+        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" },
+      });
+    } else {
+      expect(JSON.parse(config).models).toEqual({ discoveryEnabled: false, list: [personal.slug] });
+    }
+  }
+});
+
+it.each<[string, string[]]>([
+  ["internal_user", ["only-individual"]],
+  ["proxy_admin_viewer", ["only-individual"]],
+  ["internal_user", ["claude-*"]],
+  ["internal_user", ["group"]],
+  ["internal_user", []],
+])(
+  "withholds Individual for %s when the complete personal assignment cannot be verified (%j)",
+  async (role, grants) => {
+    const user = userEvent.setup();
+    serveDashboard(
+      (url) => {
+        if (url.searchParams.has("client_version")) return Response.json({ models: [{ slug: "team-model" }] });
+        return Response.json({
+          data: (url.searchParams.has("only_model_access_groups")
+            ? ["group"]
+            : ["group", "claude-*", "team-model"]
+          ).map((id) => ({ id })),
+        });
+      },
+      true,
+      role,
+      grants,
+    );
+    renderWithProviders(<ClientConfigurationPage />, { searchParams: { scope: "individual" } });
+    await screen.findByRole("button", { name: "Copy catalog" });
+    await screen.findByText(
+      role === "proxy_admin_viewer"
+        ? "Personal keys are disabled for this account."
+        : "Individual is available when your personal model assignments can be verified.",
+    );
+    await user.click(screen.getByRole("combobox", { name: "Team or individual" }));
+    expect(await screen.findByRole("option", { name: "Beta" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
+  },
+);

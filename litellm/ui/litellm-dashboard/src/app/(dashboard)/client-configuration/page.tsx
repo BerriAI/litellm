@@ -14,7 +14,15 @@ import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Page, PageTabs, PageTabsList, PageTabsTrigger, PageTabsContent } from "@/components/shared/Page";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { isProxyAdminRole } from "@/utils/roles";
-import { catalogFilename, clients, configurationFile, listClientModels, setupGuide } from "./clientFiles";
+import {
+  catalogFilename,
+  clients,
+  type Client,
+  configurationFile,
+  listClientModels,
+  setupGuide,
+  verifiedPersonalModels,
+} from "./clientFiles";
 
 function modelsStatus(teams: QueryStatus, hasScope: boolean, models: QueryStatus, model?: string) {
   if (teams === "error") return "teamsError";
@@ -37,33 +45,95 @@ function scopeOptions(teams: ReturnType<typeof useAllTeams>["data"], individual:
   ];
 }
 
+function usePersonalScope(
+  auth: ReturnType<typeof useAuthorized>,
+  teams: ReturnType<typeof useAllTeams>,
+  canList: boolean,
+  label: string,
+) {
+  const { accessToken, userId } = auth;
+  const gateway = getGatewayBaseUrl();
+  const admin = !auth.isViewOnly && isProxyAdminRole(auth.userRole);
+  const allowPersonal = !admin && !auth.disabledPersonalKeyCreation && !auth.isViewOnly;
+  const verifyPersonal = canList && allowPersonal && !!teams.data?.length;
+  const options = {
+    queryKey: ["client-configuration-personal", gateway, accessToken, userId, teams.dataUpdatedAt],
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      verifiedPersonalModels(accessToken!, userId!, teams.data!, signal),
+    enabled: verifyPersonal,
+    retry: false,
+  };
+  const personal = useQuery(options);
+  const verified = verifyPersonal && personal.isSuccess ? personal.data : null;
+  const scopes = scopeOptions(teams.data, admin || !!verified, label);
+  const verifying = verifyPersonal && personal.isPending;
+  const showUnavailable = canList && teams.isSuccess && !(admin || verified || verifying);
+  const reason =
+    auth.disabledPersonalKeyCreation || auth.isViewOnly
+      ? "clientConfiguration.personalDisabled"
+      : "clientConfiguration.personalUnverified";
+  const unavailable = showUnavailable ? reason : null;
+  return { scopes, verified, verifying, unavailable } as const;
+}
 const clientParam = parseAsStringLiteral(clients).withDefault("codex");
+
+function useClientConfiguration(client: Client, selectedScope: string | null, selectedModel: string | null) {
+  const { t } = useTranslation();
+  const auth = useAuthorized();
+  const { accessToken, userId, isAuthorized } = auth;
+  const teams = useAllTeams();
+  const gateway = getGatewayBaseUrl();
+  const canList = Boolean(isAuthorized && userId && accessToken);
+  const { scopes, verified, verifying, unavailable } = usePersonalScope(
+    auth,
+    teams,
+    canList,
+    t("clientConfiguration.individual"),
+  );
+  const scope =
+    scopes.find((item) => item.value === selectedScope) ??
+    (selectedScope === "individual" && verifying ? undefined : scopes[0]);
+  const personalGrants = scope?.value === "individual" && verified ? verified : undefined;
+  const hasScope = Boolean(teams.isSuccess && scope);
+  const models = useQuery({
+    queryKey: ["client-configuration", gateway, accessToken, client, scope?.value, personalGrants],
+    queryFn: ({ signal }) =>
+      listClientModels(client, accessToken!, { teamId: scope?.teamId, personal: personalGrants }, signal),
+    enabled: canList && hasScope,
+  });
+  const { names = [], catalog } = models.data ?? {};
+  const model = names.find((name) => name === selectedModel) ?? names[0];
+  const status = modelsStatus(
+    !hasScope && verifying ? "pending" : teams.status,
+    hasScope,
+    canList ? models.status : "pending",
+    model,
+  );
+  const file =
+    status === null
+      ? configurationFile(client, new URL(gateway, window.location.origin).href, model, personalGrants && names)
+      : null;
+  return {
+    scope,
+    scopes,
+    unavailable,
+    hasScope,
+    names,
+    model,
+    status,
+    file,
+    catalog,
+    personalGrants,
+  } as const;
+}
 
 export default function ClientConfigurationPage() {
   const { t } = useTranslation();
-  const { accessToken, isAuthorized, userId, userRole, disabledPersonalKeyCreation } = useAuthorized();
-  const teams = useAllTeams();
   const [client, setClient] = useQueryState("client", clientParam);
   const [selectedScope, setScope] = useQueryState("scope", parseAsString);
   const [selectedModel, setModel] = useQueryState("model", parseAsString);
-  const scopes = scopeOptions(
-    teams.data,
-    !disabledPersonalKeyCreation || isProxyAdminRole(userRole),
-    t("clientConfiguration.individual"),
-  );
-  const scope = scopes.find((item) => item.value === selectedScope) ?? scopes[0];
-  const gateway = getGatewayBaseUrl();
-  const canList = Boolean(isAuthorized && userId && accessToken);
-  const hasScope = Boolean(teams.isSuccess && scope);
-  const models = useQuery({
-    queryKey: ["client-configuration", gateway, accessToken, client, scope?.value],
-    queryFn: ({ signal }) => listClientModels(client, accessToken!, scope?.teamId, signal),
-    enabled: canList && hasScope,
-  });
-  const names = models.data?.names ?? [];
-  const model = names.find((name) => name === selectedModel) ?? names[0];
-  const status = modelsStatus(teams.status, hasScope, canList ? models.status : "pending", model);
-  const file = status === null ? configurationFile(client, new URL(gateway, window.location.origin).href, model) : null;
+  const { scope, scopes, unavailable, hasScope, names, model, status, file, catalog, personalGrants } =
+    useClientConfiguration(client, selectedScope, selectedModel);
   return (
     <Page className="mx-auto max-w-5xl">
       <PageHeader>
@@ -83,6 +153,7 @@ export default function ClientConfigurationPage() {
           disabled={!hasScope}
           className="max-w-sm"
         />
+        {unavailable && <p className="text-sm text-muted-foreground">{t(unavailable)}</p>}
       </div>
       <PageTabs
         value={client}
@@ -148,7 +219,7 @@ export default function ClientConfigurationPage() {
               <pre className="overflow-auto rounded-md bg-muted p-4 text-xs">
                 <code>{file.text}</code>
               </pre>
-              {models.data?.catalog && (
+              {catalog && (
                 <div className="space-y-2 border-t pt-3">
                   <div className="flex items-center gap-2">
                     <FileCode2 size={16} />
@@ -157,10 +228,12 @@ export default function ClientConfigurationPage() {
                       key={scope?.value}
                       variant="action"
                       label={t("clientConfiguration.catalog")}
-                      value={models.data.catalog}
+                      value={catalog}
                     />
                   </div>
-                  <p className="text-sm text-muted-foreground">{t("clientConfiguration.catalogHint")}</p>
+                  <p className="text-sm text-muted-foreground">
+                    {t(personalGrants ? "clientConfiguration.personalCatalogHint" : "clientConfiguration.catalogHint")}
+                  </p>
                 </div>
               )}
             </section>
