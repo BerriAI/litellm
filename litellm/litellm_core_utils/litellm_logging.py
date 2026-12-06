@@ -60,6 +60,7 @@ from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     INTERNAL_CALLBACK_NAMES,
     KUBERNETES_POD_ROUTING_KEY,
+    LITELLM_CALL_ID_HEADER,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     PROVIDER_REQUEST_ID_HEADERS,
@@ -470,6 +471,10 @@ _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+
+
+def _fresh_id() -> str:
+    return str(uuid.uuid4())
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -1219,7 +1224,8 @@ class Logging(LiteLLMLoggingBaseClass):
             CallTypes.allm_passthrough_route.value,
         )
         self.litellm_call_id = litellm_call_id
-        self.litellm_trace_id: str = litellm_trace_id if litellm_trace_id else str(uuid.uuid4())
+        self.server_call_id: str = _fresh_id()
+        self.litellm_trace_id: str = litellm_trace_id if litellm_trace_id else _fresh_id()
 
         # Capture the pre-call *value* (not a contextvars.Token) so restoration works
         # even if this attempt's own logging ends up dispatched onto a different
@@ -1387,6 +1393,7 @@ class Logging(LiteLLMLoggingBaseClass):
         }
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
+        new_call.server_call_id = _fresh_id()
         new_call.start_time = start_time
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
@@ -9035,6 +9042,17 @@ class StandardLoggingPayloadSetup:
         return logging_obj.litellm_session_id
 
     @staticmethod
+    def get_call_payload_id(litellm_call_id: object, request_headers: object, logging_obj: "Logging") -> str | None:
+        """A call id the client sent in x-litellm-call-id only correlates the client's own requests, so many of
+        them can share it. Keyed on it, their spend log rows would collide and all but the first be dropped."""
+        if not isinstance(litellm_call_id, str):
+            return None
+        headers: Final = as_str_mapping(request_headers) or EMPTY_MAPPING
+        if litellm_call_id and headers.get(LITELLM_CALL_ID_HEADER) == litellm_call_id:
+            return logging_obj.server_call_id
+        return litellm_call_id
+
+    @staticmethod
     def _get_user_agent_tags(proxy_server_request: Mapping[str, object]) -> list[str] | None:
         """
         Return the user agent tags from the proxy server request for spend tracking
@@ -9355,7 +9373,11 @@ def get_standard_logging_object_payload(
             else raw_usage_dict
         )
 
-        id = response_obj.get("id") or kwargs.get("litellm_call_id")
+        id = response_obj.get("id") or StandardLoggingPayloadSetup.get_call_payload_id(
+            _REQUEST_MAPPING.validate_python(kwargs).get("litellm_call_id"),
+            _REQUEST_MAPPING.validate_python(proxy_server_request).get("headers"),
+            logging_obj,
+        )
 
         _model_id: Final = metadata.get("model_info", {}).get("id", "")
         _model_group: Final = metadata.get("model_group", "")

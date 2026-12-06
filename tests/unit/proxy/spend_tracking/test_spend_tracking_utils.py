@@ -5555,6 +5555,76 @@ def test_get_logging_payload_litellm_call_id_when_response_has_no_id():
     assert payload["request_id"] == trace_call_id
 
 
+def _spend_row_for_call(call_id: str, headers: Mapping[str, str], response: BaseModel) -> SpendLogsPayload:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = LiteLLMLoggingObj(
+        model="text-embedding-3-small",
+        messages=[],
+        stream=False,
+        call_type="aembedding",
+        start_time=now,
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    logger.update_environment_variables(
+        optional_params={},
+        custom_llm_provider="openai",
+        litellm_params={"metadata": {}, "proxy_server_request": {"headers": dict(headers), "body": {}}},
+    )
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logger,
+        status="success",
+    )
+    assert standard is not None
+    return get_logging_payload(
+        kwargs={**logger.model_call_details, "standard_logging_object": standard},
+        response_obj=response.model_dump(),
+        start_time=now,
+        end_time=now,
+    )
+
+
+def test_requests_sharing_a_client_call_id_get_distinct_spend_log_rows():
+    """The primary key of LiteLLM_SpendLogs must not be the caller's x-litellm-call-id: rows written with
+    skip_duplicates under one shared id would drop every request after the first. The caller's id stays
+    the correlation id."""
+    client_call_id: Final = "client-picked-call-id"
+    headers: Final = {"x-litellm-call-id": client_call_id}
+
+    rows: Final = tuple(_spend_row_for_call(client_call_id, headers, litellm.EmbeddingResponse()) for _ in range(2))
+
+    assert rows[0]["request_id"] != rows[1]["request_id"]
+    assert client_call_id not in {row["request_id"] for row in rows}
+    assert {json.loads(row["metadata"])["litellm_call_id"] for row in rows} == {client_call_id}
+
+
+@pytest.mark.parametrize(
+    ("headers", "response", "expected_request_id"),
+    (
+        pytest.param({}, litellm.EmbeddingResponse(), "the-call-id", id="litellm-minted-call-id"),
+        pytest.param(
+            {"x-litellm-call-id": "another-id"}, litellm.EmbeddingResponse(), "the-call-id", id="header-not-taken"
+        ),
+        pytest.param(
+            {"x-litellm-call-id": "the-call-id"},
+            litellm.ModelResponse(id="chatcmpl-provider-id"),
+            "chatcmpl-provider-id",
+            id="provider-response-id",
+        ),
+    ),
+)
+def test_spend_log_row_id_is_unchanged_unless_it_would_be_the_client_call_id(
+    headers: Mapping[str, str], response: BaseModel, expected_request_id: str
+):
+    row: Final = _spend_row_for_call("the-call-id", headers, response)
+
+    assert row["request_id"] == expected_request_id
+
+
 def test_get_logging_payload_cache_hit_keeps_raw_litellm_call_id():
     """On a cache hit request_id is suffixed to stay unique, but the metadata
     litellm_call_id stays the raw trace id so the row still points at its trace.

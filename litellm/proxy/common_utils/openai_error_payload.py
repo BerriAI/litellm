@@ -16,14 +16,13 @@ from litellm._logging import (
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
 )
-from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
+from litellm.constants import LITELLM_CALL_ID_HEADER, PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
 
-LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
 _SERVER_IS_OVERLOADED_CODE: Final = "server_is_overloaded"
 
