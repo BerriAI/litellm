@@ -5184,7 +5184,9 @@ class ProxyBaseLLMRequestProcessing:
                 is not True
             ):
                 continue
-            holds_until_moderated = subclass_overrides_hook(type(cb), "async_post_call_streaming_iterator_hook")
+            holds_until_moderated = subclass_overrides_hook(
+                type(cb), "async_post_call_streaming_iterator_hook"
+            ) or routes_through_apply_guardrail(cb)
             if (
                 not routes_through_apply_guardrail(cb)
                 or cb.mask_response_content
