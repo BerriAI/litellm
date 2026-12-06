@@ -258,6 +258,7 @@ from litellm.proxy.utils import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import team_counter, team_window_counter
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.repositories.base_repository import SupportsDict, SupportsModelDump
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.budget_scope_repository import delete_team_scopes
@@ -419,6 +420,9 @@ class _TeamListMembershipRow(Protocol):
 
 
 class _CacheableTeamRow(_TeamIdRow, _ModelDumpRow, Protocol): ...
+
+
+class _DumpableKeyRow(SupportsModelDump, SupportsDict, Protocol): ...
 
 
 class _ObjectPermissionRow(Protocol):
@@ -5811,16 +5815,14 @@ async def team_info(
         )
 
         ## GET ALL KEYS ##
-        keys = await prisma_client.get_data(
+        key_rows: Final = await prisma_client.get_data(
             team_id=team_id,
             table_name="key",
             query_type="find_all",
             expires=datetime.now(),
             limit=key_limit,
         )
-
-        if keys is None:
-            keys = []
+        keys: Final = list[_DumpableKeyRow](key_rows if key_rows is not None else ())
 
         if team_info is None:
             ## make sure we still return a total spend ##

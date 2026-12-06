@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_stamped_kubernetes_pod_routing,
     proxy_stamped_used_client_oauth_token,
     reconstruct_model_name,
+    unpackable_mapping,
 )
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
@@ -758,7 +759,7 @@ def logging_payload(
         kwargs.get("completion_start_time", end_time)
     )
     call_type: Final = kwargs.get("call_type")
-    cache_hit: Final = kwargs.get("cache_hit", False)
+    cache_hit: Final = row_kwargs.get("cache_hit", False)
 
     # Convert response_obj to dict first
     if isinstance(response_obj, dict):
@@ -1068,7 +1069,7 @@ def logging_payload(
     elif litellm_params.get("preset_cache_key") is not None:
         cache_key = litellm_params["preset_cache_key"]
     else:
-        cache_key = litellm.cache.get_cache_key(**kwargs)
+        cache_key = litellm.cache.get_cache_key(**unpackable_mapping(kwargs))
     if cache_hit is True or response_served_from_cache:
         import time
 

@@ -411,6 +411,24 @@ def test_info_success(client):
 
 
 @responses.activate
+def test_info_returns_the_single_deployment_of_a_proxy_started_with_model(client):
+    """A proxy started with --model answers /v1/model/info with one deployment object, not a list"""
+    deployment = {
+        "model_name": "*",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "single-model", "mode": "chat"},
+    }
+    responses.add(
+        responses.GET,
+        f"{client._base_url}/v1/model/info",
+        json={"data": deployment},
+        status=200,
+    )
+
+    assert client.info() == deployment
+
+
+@responses.activate
 def test_info_unauthorized(client):
     """Test that info raises UnauthorizedError for unauthorized requests"""
     responses.add(

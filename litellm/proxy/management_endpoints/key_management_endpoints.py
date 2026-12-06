@@ -4918,13 +4918,12 @@ async def bulk_update_keys(
                     table_name="key",
                     query_type="find_unique",
                 )
-                if existing_key_row is not None:
-                    if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
-                        key_info = existing_key_row.model_dump()
-                    elif has_attributes(existing_key_row, SupportsDict, "dict"):
-                        key_info = existing_key_row.dict()
-                    if key_info:
-                        key_info.pop("token", None)
+                if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
+                    key_info = existing_key_row.model_dump()
+                elif has_attributes(existing_key_row, SupportsDict, "dict"):
+                    key_info = existing_key_row.dict()
+                if key_info:
+                    key_info.pop("token", None)
             except Exception:
                 pass
 

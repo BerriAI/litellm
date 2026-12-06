@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from .exceptions import UnauthorizedError
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_TEAM_ROWS: Final = TypeAdapter(list[dict[str, object]])
 
 
 class TeamsManagementClient:
@@ -130,7 +131,7 @@ class TeamsManagementClient:
         response.raise_for_status()
         return _DECODED_JSON.validate_python(response.json())
 
-    def get_available(self) -> builtins.list[dict[str, Any]]:
+    def get_available(self) -> builtins.list[dict[str, object]]:
         """
         Get list of available teams that the user can join.
 
@@ -149,4 +150,4 @@ class TeamsManagementClient:
             raise UnauthorizedError("Authentication failed. Check your API key.")
 
         response.raise_for_status()
-        return response.json()
+        return _TEAM_ROWS.validate_python(response.json())

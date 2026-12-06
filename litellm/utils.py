@@ -1588,7 +1588,11 @@ def function_setup(
         if kwargs.get("success_callback", None) is not None and isinstance(kwargs["success_callback"], list):
             removed_async_items = []
             for index, callback in enumerate(kwargs["success_callback"]):
-                if coroutine_checker.is_async_callable(callback) or callback == "dynamodb" or callback == "s3":
+                if (
+                    coroutine_checker.is_async_callable(_OPAQUE_VALUE.validate_python(callback))
+                    or callback == "dynamodb"
+                    or callback == "s3"
+                ):
                     if dynamic_async_success_callbacks is not None and isinstance(
                         dynamic_async_success_callbacks, list
                     ):
@@ -3214,7 +3218,7 @@ def client(original_function):
                 _restore_correlation_context_if_supported(logging_obj)
 
     get_coroutine_checker: Final = litellm_utils.get_coroutine_checker
-    is_coroutine: Final = get_coroutine_checker().is_async_callable(original_function)
+    is_coroutine: Final = get_coroutine_checker().is_async_callable(_OPAQUE_VALUE.validate_python(original_function))
 
     # Return the appropriate wrapper based on the original function type
     if is_coroutine:
