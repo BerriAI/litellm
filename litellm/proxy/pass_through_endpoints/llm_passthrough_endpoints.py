@@ -2780,9 +2780,14 @@ async def assemblyai_proxy_route(
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = await _json_request_body(request)
-        if _request_body.get("stream"):
-            is_streaming_request = True
+        if is_json_content_type(request.headers.get("content-type", "")):
+            is_streaming_request = await is_streaming_request_fn(request)
+        else:
+            # Non-JSON bodies (e.g. binary audio for /v2/upload) cannot be
+            # parsed as JSON; stash the raw bytes so the pass-through sends
+            # them as-is instead of an empty JSON object.
+            raw_body: Final = await request.body()
+            setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
