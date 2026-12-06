@@ -13525,6 +13525,10 @@ class Router:
             if isinstance(litellm_model := deployment.get("litellm_params", {}).get("model"), str) and litellm_model
         )
 
+    def get_zero_cost_cache(self) -> dict[str, bool]:
+        self.refresh_scheduled_price_caches()
+        return self._zero_cost_cache
+
     def refresh_scheduled_price_caches(self) -> int:
         version: Final = refresh_scheduled_pricing()
         if version != self._scheduled_pricing_version:

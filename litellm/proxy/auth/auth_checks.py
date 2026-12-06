@@ -522,8 +522,7 @@ def _get_router_zero_cost_cache(llm_router: Router) -> dict[str, bool] | None:
     cache: Final = getattr(llm_router, "_zero_cost_cache", None)
     if not isinstance(cache, dict):
         return None
-    llm_router.refresh_scheduled_price_caches()
-    return llm_router._zero_cost_cache
+    return llm_router.get_zero_cost_cache()
 
 
 def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None) -> bool:
