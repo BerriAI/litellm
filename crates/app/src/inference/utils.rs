@@ -1,29 +1,38 @@
 //! The gateway's own `/v1/utils/*` tool endpoints (design §8.2, appendix A.4.1): the request
-//! preview and the parameter support of a model group, and the input of the token counter. Like
-//! `count_tokens` they are counted in the caller's request rate and nothing else, and they only
-//! show what the caller may see: nothing here carries a deployment's URL or credential.
+//! preview and the parameter support of a model group, the input of the token counter, the token
+//! ids of a text and back, and the cost of a usage. Like `count_tokens` they are counted in the
+//! caller's request rate and nothing else, and they only show what the caller may see: nothing
+//! here carries a deployment's URL or credential.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use litellm_domain::controls::ControlError;
 use litellm_domain::controls::rules::{Capability, ControlRule};
+use litellm_domain::cost::apply::{CostLine, apply};
+use litellm_domain::cost::meter::Meter;
+use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::money::Money;
 use litellm_domain::router::policy::UnsupportedPolicy;
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::normalize::{AnthropicUsage, OpenAiChatUsage, OpenAiResponsesUsage};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     Capabilities, DeploymentView, Protocol, ProviderId, upstream_model_of,
 };
+use litellm_ports::tokenizer::{Tokenizer, TokenizerError};
 use litellm_protocol::utils::{SupportedParams, TokenCounterRequest, TransformRequest};
 use litellm_protocol::{Extra, chat, generate_content as gc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::Inbound;
-use super::count_tokens::{counted_in_rate, resolve_target};
+use super::count_tokens::{Target, counted_in_rate, resolve_target};
 use super::gemini_native::{self, Countable};
-use super::pipeline::deployment_url;
+use super::pipeline::{deployment_url, price_version};
 use super::services::PipelineServices;
+use super::{Inbound, OwnedPricing};
 use crate::admission::AdmissionShape;
+use crate::auth::Principal;
 use crate::bridge::{Bridge, BridgeCx, LossyReport, ModelCaps, b1, b2, select_target};
 use crate::catalog::lookup;
 use crate::error::AppError;
@@ -83,6 +92,95 @@ pub struct TransformPreview {
     pub body: Value,
     pub lossy: Vec<String>,
     pub dropped: Vec<String>,
+}
+
+/// `POST /v1/utils/tokenize` (A.4.1 `encode`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenizeBody {
+    model: String,
+    text: String,
+}
+
+/// `POST /v1/utils/detokenize` (A.4.1 `decode`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetokenizeBody {
+    model: String,
+    tokens: Vec<u32>,
+}
+
+/// The token ids of a text under the public tokenizer of the deployment the gateway would pick.
+#[derive(Debug, Clone, Serialize)]
+pub struct Tokenized {
+    pub model: String,
+    pub tokenizer: &'static str,
+    pub tokens: Vec<u32>,
+    pub count: usize,
+}
+
+/// The text token ids decode to under the same tokenizer as [`Tokenized`].
+#[derive(Debug, Clone, Serialize)]
+pub struct Detokenized {
+    pub model: String,
+    pub tokenizer: &'static str,
+    pub text: String,
+}
+
+/// What `usage` costs under the catalog price of the deployment the gateway would pick and the
+/// active price version (A.4.1 `completion_cost`). A meter the catalog does not price is listed
+/// in `price_missing` and adds nothing to `cost`; it is never priced at zero.
+#[derive(Debug, Clone, Serialize)]
+pub struct Costed {
+    pub model: String,
+    pub cost: Money,
+    pub lines: Vec<CostLine>,
+    pub price_missing: BTreeSet<Meter>,
+    pub price_version: PriceVersion,
+}
+
+/// The usage a cost request carries: `usage` of the body (a bare `{model, usage}` or a whole
+/// response), in the chat shape (`prompt_tokens`), the Responses shape (`object: "response"`) or
+/// the Messages shape (`input_tokens`).
+fn usage_of(body: &Map<String, Value>) -> Result<Usage, AppError> {
+    let usage = body
+        .get("usage")
+        .filter(|usage| usage.is_object())
+        .ok_or_else(|| invalid("the request must carry a `usage` object"))?;
+    let tier = body.get("service_tier").and_then(Value::as_str);
+    let unreadable = |_| invalid("the `usage` object is not a usage this gateway reads");
+    let normalized = if usage.get("prompt_tokens").is_some() {
+        serde_json::from_value::<OpenAiChatUsage>(usage.clone())
+            .map_err(unreadable)?
+            .normalize(tier)
+    } else if body.get("object").and_then(Value::as_str) == Some("response") {
+        serde_json::from_value::<OpenAiResponsesUsage>(usage.clone())
+            .map_err(unreadable)?
+            .normalize(tier)
+    } else if usage.get("input_tokens").is_some() {
+        serde_json::from_value::<AnthropicUsage>(usage.clone())
+            .map_err(unreadable)?
+            .normalize()
+    } else {
+        return Err(invalid(
+            "the `usage` object names neither prompt_tokens nor input_tokens",
+        ));
+    };
+    normalized.map_err(|error| AppError::InvalidRequest {
+        reason: format!("usage: {error}"),
+    })
+}
+
+fn tokenizer_refusal(error: TokenizerError) -> AppError {
+    match error {
+        TokenizerError::UnknownToken(id) => AppError::InvalidRequest {
+            reason: format!("token id {id} is not in the model's tokenizer"),
+        },
+        TokenizerError::Unsupported => {
+            invalid("the model's tokenizer does not expose token ids")
+        }
+        TokenizerError::Encode(_) => invalid("the text could not be tokenized"),
+    }
 }
 
 /// A preview or a parameter table, with the rate-limit headers of the caller's scopes.
@@ -167,6 +265,153 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
                     flags: None,
                 })
             })
+    }
+
+    /// The caller of a utility call, admitted to the gate of `count_tokens` (rpm only).
+    async fn caller(&self, inbound: &Inbound) -> Result<Principal, AppError> {
+        let svc = &*self.svc;
+        let principal = svc
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await?;
+        svc.admission
+            .gate(&principal, AdmissionShape::COUNT_TOKENS)
+            .await?;
+        Ok(principal)
+    }
+
+    /// The public tokenizer of the first deployment of the group `model` names that declares one.
+    /// A group whose deployments name none (a provider-private tokenizer) is refused with 400: an
+    /// estimate tokenizer would give ids the model never sees.
+    fn public_tokenizer(
+        &self,
+        principal: &Principal,
+        target: &Target,
+    ) -> Result<(&'static str, Arc<dyn Tokenizer>), AppError> {
+        let snapshot = self.svc.snapshot.load();
+        let captured = target.requested.captured.as_deref();
+        let name = group_deployments(&snapshot, principal, target.requested.group)
+            .iter()
+            .find_map(|row| self.capabilities(row, captured)?.tokenizer)
+            .ok_or_else(|| invalid("the model has no public tokenizer"))?;
+        let tokenizer = self
+            .svc
+            .tokenizers
+            .get(name)
+            .ok_or(AppError::Internal("the model's tokenizer is not loaded"))?;
+        Ok((name, Arc::clone(tokenizer)))
+    }
+
+    /// The token ids `text` encodes to (`POST /v1/utils/tokenize`).
+    pub async fn tokenize(&self, inbound: &Inbound) -> Result<Answered<Tokenized>, AppError> {
+        let principal = self.caller(inbound).await?;
+        let body: TokenizeBody = serde_json::from_slice(&inbound.body)
+            .map_err(|_| invalid("the request must be {\"model\", \"text\"}"))?;
+        let svc = &*self.svc;
+        let target = resolve_target(svc, &principal, &body.model)?;
+        let (name, tokenizer) = self.public_tokenizer(&principal, &target)?;
+        let (answer, ratelimit) = counted_in_rate(
+            svc,
+            &principal,
+            AdmissionShape::COUNT_TOKENS,
+            target.requested.group,
+            async {
+                let text = body.text.clone();
+                let tokens = tokio::task::spawn_blocking(move || tokenizer.encode(&text))
+                    .await
+                    .map_err(|_| AppError::Internal("the tokenizer task failed"))?
+                    .map_err(tokenizer_refusal)?;
+                Ok(Tokenized {
+                    model: body.model.clone(),
+                    tokenizer: name,
+                    count: tokens.len(),
+                    tokens,
+                })
+            },
+        )
+        .await?;
+        Ok(Answered { answer, ratelimit })
+    }
+
+    /// The text token ids decode to (`POST /v1/utils/detokenize`); an id the tokenizer does not
+    /// define is refused with 400.
+    pub async fn detokenize(&self, inbound: &Inbound) -> Result<Answered<Detokenized>, AppError> {
+        let principal = self.caller(inbound).await?;
+        let body: DetokenizeBody = serde_json::from_slice(&inbound.body)
+            .map_err(|_| invalid("the request must be {\"model\", \"tokens\"}"))?;
+        let svc = &*self.svc;
+        let target = resolve_target(svc, &principal, &body.model)?;
+        let (name, tokenizer) = self.public_tokenizer(&principal, &target)?;
+        let (answer, ratelimit) = counted_in_rate(
+            svc,
+            &principal,
+            AdmissionShape::COUNT_TOKENS,
+            target.requested.group,
+            async {
+                let ids = body.tokens.clone();
+                let text = tokio::task::spawn_blocking(move || tokenizer.decode(&ids))
+                    .await
+                    .map_err(|_| AppError::Internal("the tokenizer task failed"))?
+                    .map_err(tokenizer_refusal)?;
+                Ok(Detokenized {
+                    model: body.model.clone(),
+                    tokenizer: name,
+                    text,
+                })
+            },
+        )
+        .await?;
+        Ok(Answered { answer, ratelimit })
+    }
+
+    /// What the usage of the body costs (`POST /v1/utils/cost`): the catalog entry of the first
+    /// deployment of the group the caller may use, adjusted as of now, under the active price
+    /// version. It computes; it bills nothing and is not the authority for a past request's cost.
+    pub async fn cost(&self, inbound: &Inbound) -> Result<Answered<Costed>, AppError> {
+        let principal = self.caller(inbound).await?;
+        let body: Map<String, Value> = serde_json::from_slice(&inbound.body)
+            .map_err(|_| invalid("the request body must be a JSON object"))?;
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("the request must name a model"))?
+            .to_owned();
+        let usage = usage_of(&body)?;
+        let svc = &*self.svc;
+        let target = resolve_target(svc, &principal, &model)?;
+        let snapshot = svc.snapshot.load();
+        let price = price_version(&snapshot)?;
+        let captured = target.requested.captured.as_deref();
+        let (answer, ratelimit) = counted_in_rate(
+            svc,
+            &principal,
+            AdmissionShape::COUNT_TOKENS,
+            target.requested.group,
+            async {
+                let rows = group_deployments(&snapshot, &principal, target.requested.group);
+                let row = rows
+                    .first()
+                    .ok_or(AppError::Routing(RouterError::NoAuthorizedCandidate))?;
+                let now = svc.clock.now();
+                let entry =
+                    snapshot.priced_entry(row, &upstream_model_of(row, captured), now);
+                let pricing = OwnedPricing::new(entry.as_ref(), now, price);
+                let view = pricing.view();
+                let breakdown = apply(view.prices, view.adjustments, &usage, &view.ctx)
+                    .map_err(|error| AppError::InvalidRequest {
+                        reason: format!("usage: {error}"),
+                    })?;
+                Ok(Costed {
+                    model: model.clone(),
+                    cost: breakdown.total,
+                    lines: breakdown.lines,
+                    price_missing: breakdown.price_missing,
+                    price_version: breakdown.price_version,
+                })
+            },
+        )
+        .await?;
+        Ok(Answered { answer, ratelimit })
     }
 
     /// The parameters every deployment of the group `model` names accepts, and those at least one

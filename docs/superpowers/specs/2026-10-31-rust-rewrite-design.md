@@ -8641,9 +8641,9 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | GET | `/utils/model_info` | `P/proxy_server.py` |  | 已验收 |
-| GET | `/utils/supported_openai_params` | `P/proxy_server.py` |  | 已验收 |
-| POST | `/utils/token_counter` | `P/proxy_server.py` |  | 已验收 |
-| POST | `/utils/transform_request` | `P/proxy_server.py` |  | 实现中 |
+| GET | `/utils/supported_openai_params` | `P/proxy_server.py` |  | 已验收（由 `GET /v1/utils/supported_params` 替代，旧路径不再提供 [åè°æ¹ææ¨èè£å® 2026-12-06ï¼ruling 138]；用例 `api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes`） |
+| POST | `/utils/token_counter` | `P/proxy_server.py` |  | 已验收（由 `POST /v1/utils/token_counter` 替代，旧路径不再提供 [åè°æ¹ææ¨èè£å® 2026-12-06ï¼ruling 138]；用例 `api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes`） |
+| POST | `/utils/transform_request` | `P/proxy_server.py` |  | 实现中（由 `POST /v1/utils/transform_request` 替代，旧路径不再提供 [åè°æ¹ææ¨èè£å® 2026-12-06ï¼ruling 138]） |
 
 #### Passthrough（内置 provider 透传与配置）（44 条，Rust 归属：app::passthrough）
 
@@ -10590,7 +10590,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 
 共 24 项，每项一行，第一列为节内唯一的 key，`状态` 列取值同附录 A。
 
-不发布 Python 包（§2.2）。Python SDK 的公开函数按下表由网关 HTTP API 替代，或说明不适用的理由。新增的数据面工具端点统一位于 `/v1/utils/*`，与推理端点一样认证、按 rpm 计数（不计 tpm、不建 billing operation，与 count_tokens 相同，§8.2），只返回调用方有权访问的模型的信息。旧代理中已存在的同类端点（`/utils/token_counter`、`/utils/supported_openai_params`、`/utils/transform_request`、`/model/info`、`/v1/model/info`、`/model_group/info`、`/cost/estimate`、`/reload/model_cost_map`）以下表的新端点验收。
+不发布 Python 包（§2.2）。Python SDK 的公开函数按下表由网关 HTTP API 替代，或说明不适用的理由。新增的数据面工具端点统一位于 `/v1/utils/*`，与推理端点一样认证、按 rpm 计数（不计 tpm、不建 billing operation，与 count_tokens 相同，§8.2），只返回调用方有权访问的模型的信息。旧代理中已存在的同类端点（`/utils/token_counter`、`/utils/supported_openai_params`、`/utils/transform_request`、`/model/info`、`/v1/model/info`、`/model_group/info`、`/cost/estimate`、`/reload/model_cost_map`）以下表的新端点验收。 [åè°æ¹ææ¨èè£å® 2026-12-06ï¼ruling 138]：网关只提供下表的 `/v1/utils/*` 一种形式（`token_counter`、`tokenize`、`detokenize`、`cost`、`supported_params`、`transform_request`），旧 `/utils/token_counter`、`/utils/supported_openai_params`、`/utils/transform_request` 不再挂载（`/utils/model_info` 不在其列，保留）；路由经数据面 OpenAPI 表（`api_http::data_plane_openapi`）与 passthrough 保留路径表（`server::p4_wiring::builtin_routes`）。`tokenize` 入参 `{model, text}`，返回 `{model, tokenizer, tokens, count}`；`detokenize` 入参 `{model, tokens}`，返回 `{model, tokenizer, text}`，tokenizer 未定义的 id 回 400（不跳过）；两者只用 deployment 声明的公开 tokenizer（`Tokenizer::encode`/`decode`），未声明的回 400。`cost` 入参 `model` 与 `usage`（或完整响应体；chat 形 `prompt_tokens`、Responses 形 `object: "response"`、Messages 形 `input_tokens`），按组内第一个可见 deployment 的目录价（当下的调整）与 active `price_version` 计算，返回 `{model, cost, lines, price_missing, price_version}`，无价的计量列入 `price_missing`、不按 0 计。全部免费（只计 rpm，不建 billing operation，§8.2 第 1712 行）。用例 `client::sdk_replacement::every_a41_replacement_endpoint_answers_through_the_client_from_a_real_gateway`。
 
 | SDK 函数（证据） | 替代 | 说明 | 状态 |
 |---|---|---|---|

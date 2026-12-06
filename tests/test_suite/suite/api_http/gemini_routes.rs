@@ -215,7 +215,7 @@ async fn count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes() {
             json!({ "model": "gem", "messages": [{ "role": "user", "content": "hello" }] });
         let (status, _, body) = send(
             &site.app,
-            bearer("/utils/token_counter", "POST", Some(&counter)),
+            bearer("/v1/utils/token_counter", "POST", Some(&counter)),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -241,22 +241,25 @@ async fn count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes() {
 
         let (status, _, body) = send(
             &site.app,
-            bearer("/utils/supported_openai_params?model=gem", "GET", None),
+            bearer("/v1/utils/supported_params?model=gem", "GET", None),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(json_of(&body)["model"], "gem");
         let (status, _, _) = send(
             &site.app,
-            bearer("/utils/supported_openai_params", "GET", None),
+            bearer("/v1/utils/supported_params", "GET", None),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         for (path, method) in [
-            ("/utils/token_counter", "POST"),
-            ("/utils/transform_request", "POST"),
-            ("/utils/supported_openai_params?model=gem", "GET"),
+            ("/v1/utils/token_counter", "POST"),
+            ("/v1/utils/transform_request", "POST"),
+            ("/v1/utils/tokenize", "POST"),
+            ("/v1/utils/detokenize", "POST"),
+            ("/v1/utils/cost", "POST"),
+            ("/v1/utils/supported_params?model=gem", "GET"),
             ("/utils/model_info", "GET"),
         ] {
             let bare = request(method, path, None, Body::empty());

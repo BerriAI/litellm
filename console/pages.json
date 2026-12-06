@@ -698,7 +698,7 @@
       ],
       "api": [
         "/admin/v1/me/playground-keys",
-        "/utils/transform_request"
+        "/v1/utils/transform_request"
       ],
       "depends": [
         "P4"

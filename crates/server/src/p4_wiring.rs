@@ -290,13 +290,16 @@ pub(crate) fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
         "/models",
         "/ocr",
     ];
-    const FIXED: [&str; 12] = [
+    const FIXED: [&str; 15] = [
         "/v2/rerank",
         "/embeddings",
         "/utils/model_info",
-        "/utils/supported_openai_params",
-        "/utils/token_counter",
-        "/utils/transform_request",
+        "/v1/utils/supported_params",
+        "/v1/utils/token_counter",
+        "/v1/utils/tokenize",
+        "/v1/utils/detokenize",
+        "/v1/utils/cost",
+        "/v1/utils/transform_request",
         "/api/event_logging/batch",
         "/vertex_ai/live",
         "/health/live",

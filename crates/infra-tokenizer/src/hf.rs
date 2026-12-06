@@ -67,4 +67,24 @@ impl Tokenizer for HfTokenizer {
     fn name(&self) -> &'static str {
         self.name
     }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.inner
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|e| TokenizerError::Encode(format!("{}: {e}", self.name)))
+    }
+
+    /// `tokenizers` skips an id it does not know; here such an id is refused instead.
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        if let Some(unknown) = ids
+            .iter()
+            .find(|id| self.inner.id_to_token(**id).is_none())
+        {
+            return Err(TokenizerError::UnknownToken(*unknown));
+        }
+        self.inner
+            .decode(ids, false)
+            .map_err(|e| TokenizerError::Encode(format!("{}: {e}", self.name)))
+    }
 }
