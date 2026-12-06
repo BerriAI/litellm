@@ -429,6 +429,7 @@ fn bridge_code(error: &BridgeError) -> &'static str {
         BridgeError::NGreaterThanOne => "n_not_supported",
         BridgeError::OutputCapRequired => "max_tokens_required",
         BridgeError::Malformed { .. } => "malformed_parameter",
+        BridgeError::ThinkingBudgetNotBelowOutputCap { .. } => "thinking_budget_above_limit",
     }
 }
 
@@ -449,9 +450,11 @@ fn control_name(error: &ControlError) -> &str {
 fn param(error: &AppError) -> Option<&str> {
     match error {
         AppError::Control(e) => Some(control_name(e)),
-        AppError::Bridge(BridgeError::Unsupported { field } | BridgeError::Malformed { field }) => {
-            Some(field)
-        }
+        AppError::Bridge(
+            BridgeError::Unsupported { field }
+            | BridgeError::Malformed { field }
+            | BridgeError::ThinkingBudgetNotBelowOutputCap { field, .. },
+        ) => Some(field),
         AppError::Bridge(BridgeError::NGreaterThanOne) => Some("n"),
         AppError::Bridge(BridgeError::OutputCapRequired) => Some("max_tokens"),
         AppError::Admission(
