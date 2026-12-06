@@ -25,13 +25,14 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id as idempotency_principal};
 use litellm_ports::platform::{
-    AgentGrant, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, Created, NetworkScope,
-    OutboundCall, SearchModelSource,
+    AgentGrant, AgentGrants, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, Created,
+    NetworkScope, OutboundCall, SearchModelSource,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::call::{granted_agents, reachable_by};
 use super::kill_switch::{AgentCredentials, Fired, KILL_SWITCH_TIMEOUT, fire};
 use crate::admin::tenancy::audit_entry;
 use crate::admission::AdmissionFailure;
@@ -200,6 +201,9 @@ struct Embedded {
 /// The collaborators of the service.
 pub struct AgentDeps<R, O, C, E, M, G> {
     pub repo: R,
+    /// The agent allowlists of keys and teams; the data-plane listing shows only the agents they
+    /// allow, as the A2A card and call do.
+    pub grants: Arc<dyn AgentGrants>,
     pub outbound: O,
     pub credentials: C,
     pub embedder: E,
@@ -209,6 +213,7 @@ pub struct AgentDeps<R, O, C, E, M, G> {
 
 pub struct AgentService<R, O, C, E, M, G> {
     repo: R,
+    grants: Arc<dyn AgentGrants>,
     outbound: O,
     credentials: C,
     embedder: E,
@@ -477,6 +482,7 @@ where
     ) -> AgentService<R, O, C, E, M, G> {
         AgentService {
             repo: deps.repo,
+            grants: deps.grants,
             outbound: deps.outbound,
             credentials: deps.credentials,
             embedder: deps.embedder,
@@ -967,14 +973,21 @@ where
             team: Some(caller.team),
             project: caller.project,
         };
+        let facts = self
+            .grants
+            .facts(caller.key, caller.team)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "agent_listing_grants_unavailable", %error);
+                AgentError::Unavailable
+            })?;
+        let granted = granted_agents(&facts);
         let visible: Vec<Agent> = self
             .repo
             .list_visible(scope)
             .await?
             .into_iter()
-            .filter(|agent| {
-                agent.spec.enabled && agent.spec.admits_caller(caller.team, caller.user)
-            })
+            .filter(|agent| reachable_by(agent, caller, &granted))
             .collect();
         let healthy = if query.health_check {
             self.healthy(visible).await

@@ -45,7 +45,7 @@ use litellm_domain::platform::agent::record::{
     ModelGroupRef, Publicity, SpecInvalid,
 };
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
-use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
@@ -303,6 +303,7 @@ pub(super) async fn env_with(case: &str, setup: Setup) -> Env {
     let svc = AgentService::new(
         AgentDeps {
             repo: repo.clone(),
+            grants: Arc::new(PgAgentGrants::new(rig.pools())),
             outbound,
             credentials: SharedCreds(Arc::clone(&creds)),
             embedder: SharedEmbed(Arc::clone(&asked)),
@@ -1699,6 +1700,90 @@ async fn listing_shows_enabled_visible_agents_and_health_check_filters_unreachab
             ["no-url", "up"],
             "503 and a closed port are unhealthy, an agent without an address stays, and an \
              organization's agent is not probed at a loopback address"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+fn unfiltered() -> ListQuery {
+    ListQuery {
+        health_check: false,
+        search: None,
+    }
+}
+
+async fn listed_names(env: &Env, caller: &Arc<Principal>) -> Vec<String> {
+    let mut names: Vec<String> = env
+        .svc
+        .listing(caller, unfiltered())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|listed| listed.agent.spec.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_key_whose_allowlist_excludes_an_agent_does_not_list_it() {
+    bounded(async {
+        let env = env("agent_listing_key_allowlist").await;
+        let allowed = insert_direct(&env, &spec(Some(env.org), "allowed")).await;
+        let excluded = insert_direct(&env, &spec(Some(env.org), "excluded")).await;
+        let caller = principal(&env).await;
+        assert_eq!(listed_names(&env, &caller).await, ["allowed", "excluded"]);
+        let key = caller.key.expect("the rig caller authenticates with a key");
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_agents = $1 WHERE id = $2",
+            &[to_uuid(allowed.ulid())][..],
+            to_uuid(key.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            listed_names(&env, &caller).await,
+            ["allowed"],
+            "an agent the key may not call is not listed, as its card and call are 404"
+        );
+        sqlx::query!(
+            "UPDATE teams SET allowed_agents = $1 WHERE id = $2",
+            &[to_uuid(excluded.ulid())][..],
+            to_uuid(caller.team.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert!(
+            listed_names(&env, &caller).await.is_empty(),
+            "the team allowlist intersects the key's: the key allows only `allowed`, the team \
+             only `excluded`"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_identity_managed_agent_is_not_listed() {
+    bounded(async {
+        let env = env("agent_listing_identity_managed").await;
+        insert_direct(&env, &spec(Some(env.org), "plain")).await;
+        let managed = insert_direct(&env, &spec(Some(env.org), "managed")).await;
+        sqlx::query!(
+            "UPDATE agents SET identity_managed = true WHERE id = $1",
+            to_uuid(managed.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let caller = principal(&env).await;
+        assert_eq!(
+            listed_names(&env, &caller).await,
+            ["plain"],
+            "an identity-managed agent has no card or call, so it is not listed"
         );
         env.rig.close().await;
     })

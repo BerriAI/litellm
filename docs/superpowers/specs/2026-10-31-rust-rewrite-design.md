@@ -6122,7 +6122,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 **呈现**
 - 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；创建时省略 `owner_org_id` 而带 `owner_team_id` 的，组织取该 team 所在组织（快照判定，授权之前补齐，未知 team 照常 400）**[实现期回写 2026-12-05，控制台 member 只有 team 级授予]**；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义（经 team 级角色的 team 找到其组织，再按 `AgentSpec::target()` 逐条授权）。
-- 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible` 后再以 `admits_caller` 收窄。
+- 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible` 后再以 `admits_caller` 收窄。**[协调方按推荐裁定 2026-12-06：ruling 124]** 上句的收窄不足：列表与 A2A card 及调用必须是同一可见规则（可见范围 SSOT）。`GET /v1/agents` 与语义搜索经 `list_visible` 后以 `app::agents::call::reachable_by` 收窄：启用、非托管身份（`identity_managed = false`）、`admits_caller`，并且在 key 与 team 的 `allowed_agents` 交集内（`granted_agents`，读 `AgentGrants::facts`，读失败为 503 `Unavailable`，不放行）；`reachable` 的名称匹配之后用同一函数判定，所以列出的 agent 的 card 与调用一定可达。测试 `app::agents::service::{a_key_whose_allowlist_excludes_an_agent_does_not_list_it, an_identity_managed_agent_is_not_listed}`。
 - 控制台：playground 的 agent builder 用上述管理路由保存与读取（名称、模型组、system prompt、MCP server），用 `/admin/v1/me/mcp-servers` 选 server，用 playground key 以 `model = a2a/<名称>` 试聊。
 
 **DESIGN-GAP（本节不实现，fail closed）**
