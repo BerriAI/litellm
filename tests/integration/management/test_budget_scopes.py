@@ -238,3 +238,60 @@ def test_a_scope_counter_lost_from_redis_is_rebuilt_from_daily_spend(gateway: Ga
     blocked: Final = _status(gateway, model, key, "codex_cli_rs/1.0")
     assert blocked[0] == 422, blocked[1]
     assert scope in blocked[1]
+
+
+def _delete_scope_counters(scope: str) -> None:
+    with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]), decode_responses=True) as cache:
+        names: Final = tuple(cache.scan_iter(f"*spend:scope:{scope}:*"))
+        assert names, f"no live counter for scope {scope}"
+        cache.delete(*names)
+
+
+def test_a_teamless_user_claude_code_cap_spares_codex_and_project_keys(gateway: Gateway, scenario: Scenario) -> None:
+    model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.001)
+    user: Final = scenario.user()
+    personal: Final = scenario.key(user_id=user)
+    team: Final = scenario.team()
+    project_key: Final = scenario.key(user_id=user, team_id=team, project_id=scenario.project(team))
+    created: Final = gateway.post(
+        "/budget/scope/new",
+        {"match": {"user_id": [user], "ai_tool": ["claude-code"]}, "max_budget": 20, "budget_duration": "1mo"},
+    )
+    scope: Final = string_value(created["scope_id"])
+    cost: Final = _spend_once(gateway, model, personal, "claude-code/1.0", max_tokens=11)
+    project_cost: Final = _spend_once(gateway, model, project_key, "claude-code/1.0", max_tokens=12)
+    codex_cost: Final = _spend_once(gateway, model, personal, "codex_cli_rs/1.0", max_tokens=13)
+    assert min(cost, project_cost, codex_cost) > 0
+    eventually(
+        lambda: read_rows('SELECT COUNT(*) AS n FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s', (user,)),
+        lambda rows: int(str(rows[0]["n"])) == 3,
+        seconds=70,
+    )
+    _scope_spend_reaches(gateway, scope, cost)
+
+    gateway.post("/budget/scope/update", {"scope_id": scope, "max_budget": cost / 2})
+    blocked: Final = _status(gateway, model, personal, "claude-code/1.0", max_tokens=21)
+    assert blocked[0] == 422, blocked[1]
+    assert scope in blocked[1]
+    assert _status(gateway, model, personal, "codex_cli_rs/1.0", max_tokens=22)[0] == 200
+    assert _status(gateway, model, project_key, "claude-code/1.0", max_tokens=23)[0] == 200
+
+    _delete_scope_counters(scope)
+    rebuilt: Final = _status(gateway, model, personal, "claude-code/1.0", max_tokens=24)
+    assert rebuilt[0] == 422, rebuilt[1]
+
+    gateway.post("/budget/scope/update", {"scope_id": scope, "max_budget": cost * 1.5})
+    _delete_scope_counters(scope)
+    info: Final = gateway.get("/budget/scope/info", {"scope_id": scope})
+    assert info["spend"] == pytest.approx(cost)
+    allowed: Final = _status(gateway, model, personal, "claude-code/1.0", max_tokens=1)
+    assert allowed[0] == 200, allowed[1]
+
+
+def test_a_teamless_user_scope_requires_an_existing_user(gateway: Gateway) -> None:
+    response: Final = gateway.request(
+        "POST",
+        "/budget/scope/new",
+        {"match": {"user_id": ["no-such-user"], "ai_tool": ["codex"]}, "max_budget": 1, "budget_duration": "1mo"},
+    )
+    assert response.status_code == 404, response.text

@@ -1109,6 +1109,7 @@ model LiteLLM_DailyUserSpend {
   custom_llm_provider String?
   mcp_namespaced_tool_name String?
   endpoint               String?
+  ai_tool                String   @default("")
   prompt_tokens       BigInt      @default(0)
   completion_tokens   BigInt      @default(0)
   cache_read_input_tokens     BigInt      @default(0)
@@ -1129,7 +1130,7 @@ model LiteLLM_DailyUserSpend {
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
-  @@unique([user_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
+  @@unique([user_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, ai_tool], map: "LiteLLM_DailyUserSpend_dimensions_key")
   @@index([date])
   @@index([user_id, date])
   @@index([api_key])

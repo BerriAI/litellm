@@ -14,7 +14,7 @@ use crate::{
 /// What a request carries that a scope can match.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
-    pub team_id: &'a str,
+    pub team_id: Option<&'a str>,
     pub org_id: Option<&'a str>,
     pub user_id: Option<&'a str>,
     pub ai_tool: Option<&'a str>,
@@ -26,7 +26,14 @@ fn names(values: Option<&[String]>, value: Option<&str>) -> bool {
 
 fn falls_under(scope: &ScopePolicy, request: &Request<'_>) -> bool {
     let matches = &scope.matches;
-    matches.team_id.iter().any(|team| team == request.team_id)
+    matches
+        .team_id
+        .as_deref()
+        .map_or(request.team_id.is_none(), |teams| {
+            request
+                .team_id
+                .is_some_and(|team| teams.iter().any(|v| v == team))
+        })
         && names(matches.ai_tool.as_deref(), request.ai_tool)
         && names(matches.org_id.as_deref(), request.org_id)
         && names(matches.user_id.as_deref(), request.user_id)
@@ -46,7 +53,7 @@ fn set(values: Option<&[String]>) -> BTreeSet<&str> {
 fn dimensions(scope: &ScopePolicy) -> Dimensions<'_> {
     let matches = &scope.matches;
     (
-        set(Some(&matches.team_id)),
+        set(matches.team_id.as_deref()),
         set(matches.org_id.as_deref()),
         set(matches.ai_tool.as_deref()),
     )
@@ -142,7 +149,7 @@ mod tests {
 
     fn tools(tools: &[&str]) -> ScopeMatch {
         ScopeMatch {
-            team_id: list(&["team"]),
+            team_id: Some(list(&["team"])),
             ai_tool: Some(list(tools)),
             ..ScopeMatch::default()
         }
@@ -154,7 +161,7 @@ mod tests {
             scope(
                 "team-wide",
                 ScopeMatch {
-                    team_id: list(&["team"]),
+                    team_id: Some(list(&["team"])),
                     ..ScopeMatch::default()
                 },
                 &[],
@@ -213,7 +220,7 @@ mod tests {
         #[case] charged: &[&str],
     ) {
         let request = Request {
-            team_id: "team",
+            team_id: Some("team"),
             org_id,
             user_id,
             ai_tool,
@@ -224,12 +231,48 @@ mod tests {
     #[rstest]
     fn another_team_charges_nothing(scopes: Vec<ScopePolicy>) {
         let request = Request {
-            team_id: "other",
+            team_id: Some("other"),
             org_id: Some("org"),
             user_id: Some("alice"),
             ai_tool: Some("codex"),
         };
         assert_eq!(keys(&scopes, &request), Vec::<String>::new());
+    }
+
+    fn personal(user: &str, tools: &[&str]) -> ScopePolicy {
+        scope(
+            user,
+            ScopeMatch {
+                user_id: Some(list(&[user])),
+                ai_tool: Some(list(tools)),
+                ..ScopeMatch::default()
+            },
+            &[],
+        )
+    }
+
+    #[rstest]
+    #[case::own_tool_without_a_team(None, "alice", Some("claude-code"), &["spend:scope:alice::1d@2026-12-03"])]
+    #[case::other_tool(None, "alice", Some("codex"), &[])]
+    #[case::no_tool(None, "alice", None, &[])]
+    #[case::other_user(None, "bob", Some("claude-code"), &[])]
+    #[case::team_key(Some("team"), "alice", Some("claude-code"), &[])]
+    fn a_scope_without_a_team_charges_only_its_users_requests_without_a_team(
+        #[case] team_id: Option<&str>,
+        #[case] user_id: &str,
+        #[case] ai_tool: Option<&str>,
+        #[case] charged: &[&str],
+    ) {
+        let request = Request {
+            team_id,
+            org_id: None,
+            user_id: Some(user_id),
+            ai_tool,
+        };
+        assert_eq!(
+            keys(&[personal("alice", &["claude-code"])], &request),
+            charged
+        );
     }
 
     #[rstest]
@@ -239,7 +282,7 @@ mod tests {
             ..scope("s", tools(&["codex"]), &[])
         };
         let request = Request {
-            team_id: "team",
+            team_id: Some("team"),
             org_id: None,
             user_id: None,
             ai_tool: Some("codex"),

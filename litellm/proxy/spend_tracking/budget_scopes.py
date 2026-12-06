@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 class ScopeMatch(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    team_id: tuple[str, ...]
+    team_id: tuple[str, ...] | None = None
     ai_tool: tuple[str, ...] | None = None
     org_id: tuple[str, ...] | None = None
     user_id: tuple[str, ...] | None = None
@@ -94,6 +94,12 @@ def scope_accounting_counters(kwargs: Mapping[str, object]) -> tuple["BudgetCoun
     return ()
 
 
+class UserBudgetScopes(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scopes: tuple[ScopePolicy, ...]
+
+
 class ToolSpend(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -108,7 +114,7 @@ class ToolSpend(BaseModel):
 
 def scope_counters(
     scopes: Sequence[ScopePolicy],
-    team_id: str,
+    team_id: str | None,
     org_id: str | None,
     user_id: str | None,
     tool: str | None,

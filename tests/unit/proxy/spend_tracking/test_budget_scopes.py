@@ -98,10 +98,13 @@ def test_a_scope_without_an_ai_tool_charges_requests_from_any_tool_and_from_no_t
     assert charged(None, team="other") == ()
 
 
-def test_a_scope_needs_a_team_but_not_an_ai_tool() -> None:
+def test_a_scope_needs_a_team_or_one_user_but_not_an_ai_tool() -> None:
     assert validated_scope_match({"team_id": ("team",)}) == ScopeMatch(team_id=("team",))
-    with pytest.raises(ValueError, match=r"Budget scopes require team_id\."):
+    assert validated_scope_match({"user_id": ("alice",)}) == ScopeMatch(user_id=("alice",))
+    with pytest.raises(ValueError, match=r"Budget scopes require team_id, or one user_id"):
         validated_scope_match({"ai_tool": ("claude-code",)})
+    with pytest.raises(ValueError, match=r"one organization, one team, or one user\."):
+        validated_scope_match({"user_id": ("alice", "bob")})
 
 
 async def _cold_counter(monkeypatch: pytest.MonkeyPatch, daily: tuple[ToolSpend, ...] | Exception) -> float:

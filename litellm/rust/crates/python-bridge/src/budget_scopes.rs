@@ -43,12 +43,12 @@ pub(crate) fn budget_scope_window(duration: &str, today: &str) -> PyResult<(Stri
 }
 
 /// The counters a request charges on the ISO date `today`, as JSON text. `scopes` is the JSON
-/// text of the team's scopes.
+/// text of the scopes of the request's team, or of its user when it has none.
 #[pyfunction]
 #[pyo3(signature = (scopes, team_id, org_id, user_id, ai_tool, today))]
 pub(crate) fn budget_scope_counters(
     scopes: Vec<String>,
-    team_id: &str,
+    team_id: Option<&str>,
     org_id: Option<&str>,
     user_id: Option<&str>,
     ai_tool: Option<&str>,
