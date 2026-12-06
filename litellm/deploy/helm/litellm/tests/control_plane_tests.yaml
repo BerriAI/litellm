@@ -1,0 +1,164 @@
+suite: Global Control Plane deployment
+templates:
+  - control-plane/deployment.yaml
+  - control-plane/service.yaml
+  - migrations-job.yaml
+tests:
+  - it: does not deploy the control plane or reject the default image when disabled
+    values:
+      - ./values/required.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: control-plane/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: control-plane/service.yaml
+
+  - it: rejects the default image tag when the control plane is enabled
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'controlPlane.enabled requires LiteLLM 1\.112\.0 or later; set image.tag to 1\.112\.0 or later'
+        template: control-plane/deployment.yaml
+
+  - it: rejects an older version with a v prefix and suffix
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: v1.111.1-stable
+    asserts:
+      - failedTemplate:
+          errorPattern: 'controlPlane.enabled requires LiteLLM 1\.112\.0 or later; set image.tag to 1\.112\.0 or later'
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a compatible version tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: v1.112.0-stable
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:v1.112.0-stable
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a non-version tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: main-latest
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:main-latest
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a tag outside the semver parser's numeric range
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: 0.0.18446744073709551616
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:0.0.18446744073709551616
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a pinned digest and the default tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '^ghcr\.io/berriai/litellm:[^@]+@sha256:a{64}$'
+        template: control-plane/deployment.yaml
+
+  - it: serves the Secret-backed static registry without data-plane storage or migrations
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.dataplanesSecretName: existing-dataplanes
+      controlPlane.envSecrets: [existing-license]
+      controlPlane.service.port: 4400
+      gateway.enabled: false
+      gateway.config.create: false
+      backend.enabled: false
+      ui.enabled: false
+      monolith.enabled: false
+      migrationJob.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe
+          value:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 18
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].secret
+          value:
+            secretName: existing-dataplanes
+            items:
+              - key: dataplanes.yaml
+                path: dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: dataplanes
+            mountPath: /app/control-plane
+            readOnly: true
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CONTROL_PLANE_DATAPLANES_FILE
+            value: /app/control-plane/dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LITELLM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: litellm-master-key-secret
+                key: master-key
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content:
+            secretRef:
+              name: existing-license
+        template: control-plane/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DATABASE_URL
+          any: true
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.selector["app.kubernetes.io/component"]
+          value: control-plane
+        template: control-plane/service.yaml
+      - equal:
+          path: spec.ports[0]
+          value: {port: 4400, targetPort: http, protocol: TCP, name: http}
+        template: control-plane/service.yaml
+      - hasDocuments:
+          count: 0
+        template: migrations-job.yaml
