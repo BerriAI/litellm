@@ -90,6 +90,7 @@ class _FalResultAccounting:
     def __init__(self, response_id: str) -> None:
         self.response_id: Final = response_id
         self.committed = False
+        self.charged = False
 
 
 _BATCH_ACCOUNTING: Final[ContextVar[BatchAccountingOutcome | None]] = ContextVar("batch_accounting", default=None)
@@ -395,6 +396,19 @@ class _ProxyDBLogger(CustomLogger):
         await self._PROXY_track_cost_callback(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature
             kwargs, response_obj, start_time, end_time, fal_result=settlement
         )
+        if settlement.charged:
+            from litellm.proxy.proxy_server import model_max_budget_limiter
+
+            model: Final = kwargs.get("model")
+            response_cost: Final = kwargs.get("response_cost")
+            if isinstance(model, str) and isinstance(response_cost, (int, float)) and response_cost > 0:
+                metadata: Final = _call_metadata(kwargs)
+                try:
+                    await model_max_budget_limiter.record_model_spend(
+                        model=model, response_cost=response_cost, metadata=metadata, identity_metadata=metadata
+                    )
+                except Exception:  # noqa: BLE001  # the durable Fal charge has already committed
+                    verbose_proxy_logger.exception("Fal result committed but per-model spend update failed")
         return settlement.committed
 
     async def run_spend_event(self, line: bytes) -> None:
@@ -1250,6 +1264,7 @@ async def _update_database_and_spend_counters_in_batch(
         )
         if fal_result is not None:
             fal_result.committed = True  # rebind-ok: report the durable accounting outcome to the caller
+            fal_result.charged = charged  # rebind-ok: only the writer that inserted the settlement charges counters
     except Exception:
         if budget_reservation is not None:
             try:

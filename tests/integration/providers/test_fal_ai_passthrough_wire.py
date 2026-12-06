@@ -66,7 +66,11 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
             state=OwnedState.PRIVATE if settle_by == "retry_after_failed_write" else None,
         ) as candidate,
     ):
-        key_response: Final = candidate.request("POST", "/key/generate", {"models": []})
+        key_response: Final = candidate.request(
+            "POST",
+            "/key/generate",
+            {"models": [], "model_max_budget": {model: {"budget_limit": 1, "time_period": "1d"}}},
+        )
         assert key_response.status_code == 200, key_response.text
         creator_key: Final = key_response.json()["key"]
         submit: Final = candidate.request("POST", f"/fal_ai/{model}", _REQUEST_BODY, key=creator_key)
@@ -84,6 +88,17 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
                 'SELECT spend, api_key FROM "LiteLLM_SpendLogs" WHERE request_id IN (%s, %s) ORDER BY spend',
                 (submit_id, f"{submit_id}:fal-result"),
             )
+
+        def model_spend() -> float:
+            info: Final = candidate.get("/key/info", {"key": creator_key})["info"]
+            assert isinstance(info, dict)
+            usage: Final = info["model_max_budget_usage"]
+            assert isinstance(usage, dict)
+            entry: Final = usage[model]
+            assert isinstance(entry, dict)
+            spend: Final = entry["current_spend"]
+            assert isinstance(spend, (int, float))
+            return float(spend)
 
         if settle_by == "poll":
             eventually(costs, lambda rows: len(rows) == 2, seconds=30)
@@ -104,6 +119,7 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
                 == []
             )
             assert key_spend() == [{"spend": 0.0, "total_spend": 0.0}]
+            assert model_spend() == 0
             write_rows(
                 'ALTER TABLE "LiteLLM_SpendLogs" DROP CONSTRAINT qa_reject_charge',
                 (),
@@ -125,6 +141,7 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
             seconds=30,
         )
         assert read_rows == [{"spend": 0.0}] * 4
+        assert model_spend() == pytest.approx(rate * units)
 
 
 def test_fal_retries_creator_registration_after_submit_returns_503(gateway: Gateway, tmp_path: Path) -> None:
