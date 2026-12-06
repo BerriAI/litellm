@@ -12393,3 +12393,57 @@ async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_di
 
     assert client_scope.cancel_called
     assert len(recorder.responses) == 1
+
+
+def _context_window_error() -> litellm.ContextWindowExceededError:
+    return litellm.ContextWindowExceededError(
+        message="Your input exceeds the context window of this model.",
+        model="gpt-4o",
+        llm_provider="openai",
+    )
+
+
+def _stream_that_overflows(logging_obj: Logging) -> CustomStreamWrapper:
+    def _raise_context_window(**kwargs):
+        raise _context_window_error()
+
+    return CustomStreamWrapper(
+        completion_stream=None,
+        model="gpt-4o",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+        make_call=_raise_context_window,
+    )
+
+
+@pytest.mark.asyncio
+async def test_context_window_error_is_terminal_without_a_router_deployment(
+    logging_obj: Logging,
+) -> None:
+    """A direct SDK call has no second deployment, so the 400 stays the answer (#15785).
+
+    Driven through `CustomStreamWrapper` on purpose: the gateway reads `litellm_params.model_info`
+    off the call, so this pins the wiring, not just the predicate.
+    """
+    response = _stream_that_overflows(logging_obj)
+
+    with pytest.raises(litellm.ContextWindowExceededError) as excinfo:
+        await response.__anext__()
+
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+
+
+@pytest.mark.asyncio
+async def test_context_window_error_reaches_fallback_with_a_router_deployment(
+    logging_obj: Logging,
+) -> None:
+    """The Router resolved a deployment, so a larger window can still be tried (#48887)."""
+    logging_obj.model_call_details["litellm_params"] = {
+        "model_info": {"id": "deployment-1", "base_model": "azure/gpt-4o"}
+    }
+    response = _stream_that_overflows(logging_obj)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await response.__anext__()
+
+    assert isinstance(excinfo.value.original_exception, litellm.ContextWindowExceededError)
