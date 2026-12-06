@@ -553,10 +553,11 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
             reconcile_reply_entry(entry, id_match) for entry, id_match in zip(turn, id_matches, strict=True)
         )
         results: Final = tuple(message for message in messages if message["role"] == "tool")
-        unanswered: Final = (
-            tuple(missing_tool_result_message(call_id, name) for call_id, name in pending.unanswered())
-            if results
-            else ()
+        answered_names: Final = frozenset(entry.response.get("name") for entry in turn if entry.response is not None)
+        unanswered: Final = tuple(
+            missing_tool_result_message(call_id, name)
+            for call_id, name in pending.unanswered()
+            if name in answered_names
         )
         return chain(results, unanswered, (message for message in messages if message["role"] != "tool"))
 
