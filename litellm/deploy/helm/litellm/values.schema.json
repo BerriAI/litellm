@@ -3,7 +3,26 @@
   "title": "LiteLLM chart values",
   "type": "object",
   "additionalProperties": true,
+  "definitions": {
+    "envVarsMap": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ]
+      }
+    }
+  },
   "properties": {
+    "envVars": {
+      "$ref": "#/definitions/envVarsMap"
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -82,6 +101,9 @@
           ],
           "minimum": 1
         },
+        "envVars": {
+          "$ref": "#/definitions/envVarsMap"
+        },
         "image": false
       }
     },
@@ -98,6 +120,9 @@
             "null"
           ],
           "minimum": 0
+        },
+        "envVars": {
+          "$ref": "#/definitions/envVarsMap"
         },
         "image": false
       }
@@ -116,6 +141,9 @@
           ],
           "minimum": 0
         },
+        "envVars": {
+          "$ref": "#/definitions/envVarsMap"
+        },
         "image": false
       }
     },
@@ -125,6 +153,9 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "envVars": {
+          "$ref": "#/definitions/envVarsMap"
         },
         "image": false
       }

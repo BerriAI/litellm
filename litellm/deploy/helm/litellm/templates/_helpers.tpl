@@ -589,8 +589,28 @@ harmless no-op for the Job and authoritative for the app pods.
   value: {{ $root.Values.redis.sslCaCerts | quote }}
 {{- end }}
 {{- end }}
+{{- $mergedEnvVars := mergeOverwrite (dict) ($root.Values.envVars | default dict) ($component.envVars | default dict) }}
+{{- include "litellm.envVars" $mergedEnvVars }}
 {{- with $component.extraEnv }}
 {{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Renders a map of plain string env vars (`KEY: value`) as Kubernetes EnvVar
+entries, sorted by key for deterministic manifests. Keys with `null` values
+are skipped so a higher-precedence values file or component-level `envVars`
+can unset a key inherited from a base file or top-level `envVars`.
+*/}}
+{{- define "litellm.envVars" -}}
+{{- if . }}
+{{- range $key := keys . | sortAlpha }}
+{{- $val := index $ $key }}
+{{- if not (kindIs "invalid" $val) }}
+- name: {{ $key }}
+  value: {{ $val | toString | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end -}}
 
@@ -770,6 +790,10 @@ shutdown drain window.
       name: {{ required "liteadmin.existingSecret is required" .existingSecret }}
       key: ADMIN_AGENT_SERVICE_TOKEN
 {{- $hasProxyBaseUrl := false }}
+{{- $mergedEnvVars := mergeOverwrite (dict) ($root.Values.envVars | default dict) ($.component.envVars | default dict) }}
+{{- if and (hasKey $mergedEnvVars "PROXY_BASE_URL") (not (kindIs "invalid" (index $mergedEnvVars "PROXY_BASE_URL"))) }}
+{{- $hasProxyBaseUrl = true }}
+{{- end }}
 {{- range $.component.extraEnv }}
 {{- if eq .name "PROXY_BASE_URL" }}
 {{- $hasProxyBaseUrl = true }}

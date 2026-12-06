@@ -1,0 +1,227 @@
+suite: test map-based envVars
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+  - backend/deployment.yaml
+  - ui/deployment.yaml
+  - migrations-job.yaml
+  - monolith/deployment.yaml
+values:
+  - ./values/required.yaml
+tests:
+  - it: top-level envVars are rendered on gateway, backend, and migrationJob but not ui
+    set:
+      envVars:
+        USE_DDTRACE: "true"
+        DD_ENV: prod
+        DD_TRACE_AGENT_PORT: 8126
+    asserts:
+      - template: gateway/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+            value: "true"
+      - template: gateway/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_ENV
+            value: prod
+      - template: gateway/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_TRACE_AGENT_PORT
+            value: "8126"
+      - template: backend/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+            value: "true"
+      - template: migrations-job.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_ENV
+            value: prod
+      - template: ui/deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+          any: true
+
+  - it: component envVars override top-level envVars and null omits inherited keys
+    set:
+      envVars:
+        USE_DDTRACE: "true"
+        DD_ENV: prod
+        DD_SERVICE: litellm
+      gateway:
+        envVars:
+          DD_SERVICE: litellm-gateway
+      backend:
+        envVars:
+          DD_SERVICE: litellm-backend
+          USE_DDTRACE: null
+      migrationJob:
+        envVars:
+          USE_DDTRACE: null
+    asserts:
+      - template: gateway/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_SERVICE
+            value: litellm-gateway
+      - template: gateway/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+            value: "true"
+      - template: backend/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_SERVICE
+            value: litellm-backend
+      - template: backend/deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+          any: true
+      - template: migrations-job.yaml
+        notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: USE_DDTRACE
+          any: true
+
+  - it: ui.envVars renders on ui deployment and skips null keys
+    template: ui/deployment.yaml
+    set:
+      ui:
+        envVars:
+          NEXT_PUBLIC_FOO: bar
+          OMITTED_KEY: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NEXT_PUBLIC_FOO
+            value: bar
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OMITTED_KEY
+          any: true
+
+  - it: envVars work alongside extraEnv with valueFrom
+    template: gateway/deployment.yaml
+    set:
+      envVars:
+        DD_ENV: stag
+      gateway:
+        envVars:
+          DD_SERVICE: litellm-gateway
+        extraEnv:
+          - name: CUSTOM_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: my-secret
+                key: token
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_ENV
+            value: stag
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_SERVICE
+            value: litellm-gateway
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CUSTOM_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: my-secret
+                key: token
+
+  - it: monolith mode inherits top-level and gateway envVars
+    template: monolith/deployment.yaml
+    set:
+      monolith:
+        enabled: true
+      envVars:
+        DD_ENV: prod
+      gateway:
+        envVars:
+          DD_SERVICE: litellm-monolith
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_ENV
+            value: prod
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DD_SERVICE
+            value: litellm-monolith
+
+  - it: control-plane migrationJob renders merged envVars
+    template: migrations-job.yaml
+    set:
+      migrationJob:
+        controlPlane:
+          enabled: true
+          databaseSecret:
+            name: cp-db
+            key: url
+        envVars:
+          MIGRATION_ONLY: "1"
+      envVars:
+        SHARED_VAR: yes
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SHARED_VAR
+            value: "yes"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MIGRATION_ONLY
+            value: "1"
+
+  - it: liteadmin respects PROXY_BASE_URL set via backend.envVars
+    template: backend/deployment.yaml
+    set:
+      liteadmin:
+        enabled: true
+        existingSecret: liteadmin-secret
+      backend:
+        envVars:
+          PROXY_BASE_URL: https://custom-gateway.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROXY_BASE_URL
+            value: https://custom-gateway.example.com
+
+  - it: rejects non-object envVars via values schema
+    template: gateway/deployment.yaml
+    set:
+      envVars:
+        - name: FOO
+          value: bar
+    asserts:
+      - failedTemplate: {}
