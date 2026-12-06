@@ -2047,7 +2047,10 @@ def _blank_key_duration_as_unset(value: object) -> object:
 
 def _parseable_key_duration(value: str | None) -> str | None:
     if value is not None and value != "-1":
-        duration_in_seconds(value)
+        try:
+            duration_in_seconds(value)
+        except OverflowError as exc:
+            raise ValueError("Key duration exceeds the supported calendar range") from exc
     return value
 
 

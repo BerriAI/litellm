@@ -14473,7 +14473,7 @@ async def test_clearing_team_member_key_duration_writes_no_top_level_column() ->
     assert "team_member_key_duration" not in update_mock.call_args.kwargs["data"]
 
 
-@pytest.mark.parametrize("bad", ["soon", "d7", "-2"])
+@pytest.mark.parametrize("bad", ["soon", "d7", "-2", "99999999999mo"])
 def test_update_team_request_rejects_an_unparseable_key_duration(bad: str) -> None:
     from pydantic import ValidationError
 
