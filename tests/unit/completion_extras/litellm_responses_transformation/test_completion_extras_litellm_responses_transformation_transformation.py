@@ -5218,6 +5218,136 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
     assert completed.usage.total_tokens == 10
 
 
+def test_chunk_parser_apply_patch_call_stream_sequence():
+    """An ``apply_patch_call`` item must stream like any other tool call: the added
+    event opens the call with the serialised operation, the done event must not
+    finish the stream, and ``response.completed`` must report
+    finish_reason="tool_calls". Before the fix every one of these events fell
+    through to an empty-content chunk and the completed event said "stop", so an
+    agent loop running tool calls stopped after the streamed turn."""
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    operation = {
+        "type": "create_file",
+        "path": "hello.py",
+        "diff": "--- /dev/null\n+++ b/hello.py\n@@ -0,0 +1 @@\n+print('hello world')\n",
+    }
+
+    added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_patch1",
+                "operation": operation,
+                "status": "in_progress",
+            },
+        }
+    )
+    tool_call = added.choices[0].delta.tool_calls[0]
+    assert tool_call.id == "call_patch1"
+    assert tool_call.type == "function"
+    assert tool_call.function.name == "apply_patch"
+    assert json.loads(tool_call.function.arguments) == operation
+    assert tool_call.index == 0
+    assert added.choices[0].finish_reason is None
+
+    done = iterator.chunk_parser(
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_patch1",
+                "operation": operation,
+                "status": "completed",
+            },
+        }
+    )
+    assert done.choices[0].finish_reason is None
+
+    completed = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "apply_patch_call", "call_id": "call_patch1", "operation": operation},
+                ],
+                "usage": {"input_tokens": 30, "output_tokens": 40, "total_tokens": 70},
+            },
+        }
+    )
+    assert completed.choices[0].finish_reason == "tool_calls"
+    assert completed.usage is not None
+    assert completed.usage.total_tokens == 70
+
+
+def test_chunk_parser_apply_patch_call_operation_arrives_at_done():
+    """When the added event carries no operation yet, the done event must still
+    deliver the full operation as arguments, the same way an unstreamed
+    function_call arguments payload is synthesised at done time."""
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    operation = {"type": "update_file", "path": "hello.py", "diff": "*** Begin Patch\n*** End Patch\n"}
+
+    added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_2",
+                "call_id": "call_patch2",
+                "status": "in_progress",
+            },
+        }
+    )
+    tool_call = added.choices[0].delta.tool_calls[0]
+    assert tool_call.id == "call_patch2"
+    assert tool_call.function.name == "apply_patch"
+    assert tool_call.function.arguments == ""
+    assert added.choices[0].finish_reason is None
+
+    done = iterator.chunk_parser(
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_2",
+                "call_id": "call_patch2",
+                "operation": operation,
+                "status": "completed",
+            },
+        }
+    )
+    done_tool_call = done.choices[0].delta.tool_calls[0]
+    assert json.loads(done_tool_call.function.arguments) == operation
+    assert done_tool_call.index == 0
+    assert done.choices[0].finish_reason is None
+
+    completed = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "apply_patch_call", "call_id": "call_patch2", "operation": operation},
+                ],
+            },
+        }
+    )
+    assert completed.choices[0].finish_reason == "tool_calls"
+
+
 def test_chunk_parser_remaps_tool_call_indices_sequentially():
     """Responses API output_index counts every output item, so a reasoning model's
     first tool call arrives at output_index >= 1. Chat-completions clients accumulate
