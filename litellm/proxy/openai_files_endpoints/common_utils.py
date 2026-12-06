@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlparse
 
 from pydantic import TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import batch_cost_is_final
 from litellm.constants import MAX_FILE_LIST_LIMIT
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
+_STORED_BATCH_ADAPTER: Final = TypeAdapter(dict[str, object])
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 
 
@@ -1452,6 +1454,16 @@ async def ensure_batch_response_managed_file_ids(
             )
 
 
+def batch_response_from_stored_file_object(file_object: object) -> "LiteLLMBatch":
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.types.utils import LiteLLMBatch
+
+    stored: Final = _STORED_BATCH_ADAPTER.validate_python(file_object)
+    return LiteLLMBatch.model_validate(
+        {key: value for key, value in stored.items() if key != BATCH_OUTPUT_URI_HIDDEN_PARAM}
+    )
+
+
 async def get_batch_from_database(
     batch_id: str,
     unified_batch_id: str | Literal[False],
@@ -1476,8 +1488,6 @@ async def get_batch_from_database(
     """
     import json
 
-    from litellm.types.utils import LiteLLMBatch
-
     if managed_files_obj is None or not unified_batch_id:
         return None, None
 
@@ -1497,7 +1507,7 @@ async def get_batch_from_database(
             "Mapping[str, object] | str", db_batch_object.file_object
         )
         batch_data: Final = json.loads(file_object) if isinstance(file_object, str) else file_object
-        response: Final = LiteLLMBatch.model_validate(batch_data)
+        response: Final = batch_response_from_stored_file_object(batch_data)
         response.id = batch_id
 
         # The stored batch object may have raw provider file IDs. Register any missing
@@ -1537,23 +1547,51 @@ def batch_cost_poller_is_active() -> bool:
     invisible to it. Defaulting to False until the poller confirms support keeps the
     retrieve path accounting in exactly the cases the poller would drop the batch.
     """
+    return _active_batch_cost_poller() is not None
+
+
+def _active_batch_cost_poller() -> object | None:
     from litellm.constants import PROXY_BATCH_POLLING_ENABLED
 
     if not PROXY_BATCH_POLLING_ENABLED:
-        return False
+        return None
     try:
         import litellm.proxy.proxy_server as proxy_server_module
 
         scheduler = getattr(proxy_server_module, "scheduler", None)
         if scheduler is None:
-            return False
-        job = scheduler.get_job("check_batch_cost_job")
+            return None
+        job: Final = scheduler.get_job("check_batch_cost_job")
         if job is None:
-            return False
-        poller = getattr(getattr(job, "func", None), "__self__", None)
-        return getattr(poller, "batch_processed_support_confirmed", False) is True
+            return None
+        poller: Final[object] = getattr(getattr(job, "func", None), "__self__", None)
+        return poller if getattr(poller, "batch_processed_support_confirmed", False) is True else None
     except Exception:  # noqa: BLE001  # scheduler backends raise varied types from get_job; an unreadable scheduler means the poller cannot be relied on
+        return None
+
+
+@runtime_checkable
+class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
+    def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
         return False
+    if not poller.tracks_unmanaged_batch_cost:
+        return False
+    try:
+        batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
+        return False
+    return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

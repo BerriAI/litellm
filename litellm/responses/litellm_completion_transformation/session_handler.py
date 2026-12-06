@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -22,6 +23,10 @@ from litellm.litellm_core_utils.tool_fields import (
     with_tool_calls_named_as_declared,
 )
 from litellm.responses.additional_tools import hoist_additional_tools
+from litellm.responses.litellm_completion_transformation.client_tool_search import (
+    bridge_client_tool_search,
+    client_tool_search_loaded_tools,
+)
 from litellm.responses.litellm_completion_transformation.provider_signed_state import (
     holds_altered_provider_state,
     without_altered_provider_state,
@@ -196,6 +201,12 @@ def _resends_over_redacted_turns(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class StoredTurns:
+    spend_logs: tuple["SpendLogsPayload", ...]
+    proxy_server_requests: tuple[Mapping[str, object] | None, ...]
+
+
 def _replay_start(
     proxy_server_requests: Sequence[Mapping[str, object] | None],
     resent_reply_count: Callable[[object], int | None],
@@ -244,6 +255,7 @@ class ResponsesSessionHandler:
         previous_response_id: str,
         item_cache_control: bool = False,
         client_response_ids: tuple[str, ...] = (),
+        stored_turns: StoredTurns | None = None,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -254,13 +266,14 @@ class ResponsesSessionHandler:
         )
 
         verbose_proxy_logger.debug("inside get_chat_completion_message_history_for_previous_response_id")
-        all_spend_logs: Final = [
-            spend_log
-            for spend_log in await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
+        turns: Final = (
+            stored_turns
+            if stored_turns is not None
+            else await ResponsesSessionHandler.get_stored_turns_for_previous_response_id(
                 previous_response_id, client_response_ids
             )
-            if not _is_a_failed_turn(spend_log)
-        ]
+        )
+        all_spend_logs: Final = turns.spend_logs
         verbose_proxy_logger.debug("found %s spend logs for this response id", len(all_spend_logs))
 
         litellm_session_id: str | None = None
@@ -274,10 +287,7 @@ class ResponsesSessionHandler:
             | ChatCompletionResponseMessage
             | Message
         ] = []
-        proxy_server_requests: Final = [
-            await ResponsesSessionHandler.get_proxy_server_request_from_spend_log(spend_log=spend_log)
-            for spend_log in all_spend_logs
-        ]
+        proxy_server_requests: Final = turns.proxy_server_requests
         start: Final = _replay_start(proxy_server_requests, resent_reply_count)
         earlier_instructions: Final = tuple(chain.from_iterable(map(_instruction_items, proxy_server_requests[:start])))
         replayed_requests: Final = [
@@ -313,6 +323,38 @@ class ResponsesSessionHandler:
             replayed_replies=_replies_through(
                 start, len(proxy_server_requests), proxy_server_requests, resent_reply_count
             ),
+        )
+
+    @staticmethod
+    async def get_stored_turns_for_previous_response_id(
+        previous_response_id: str,
+        client_response_ids: tuple[str, ...] = (),
+    ) -> StoredTurns:
+        spend_logs: Final = tuple(
+            spend_log
+            for spend_log in await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
+                previous_response_id, client_response_ids
+            )
+            if not _is_a_failed_turn(spend_log)
+        )
+        return StoredTurns(
+            spend_logs=spend_logs,
+            proxy_server_requests=tuple(
+                [
+                    await ResponsesSessionHandler.get_proxy_server_request_from_spend_log(spend_log=spend_log)
+                    for spend_log in spend_logs
+                ]
+            ),
+        )
+
+    @staticmethod
+    def client_tool_search_tools_loaded_before(stored_turns: StoredTurns) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            chain.from_iterable(
+                client_tool_search_loaded_tools(request.get("input"))
+                for request in stored_turns.proxy_server_requests
+                if request is not None
+            )
         )
 
     @staticmethod
@@ -357,7 +399,7 @@ class ResponsesSessionHandler:
         if response_input_param:
             chat_completion_message_history.extend(
                 LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                    input=response_input_param,
+                    input=bridge_client_tool_search(response_input_param, None).input,
                     responses_api_request={
                         "tools": LiteLLMCompletionResponsesConfig.request_tools(
                             _stored_request_tools(proxy_server_request_dict)
@@ -377,7 +419,7 @@ class ResponsesSessionHandler:
         if stored_responses_api_output is not None:
             chat_completion_message_history.extend(
                 LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                    input=stored_responses_api_output,
+                    input=bridge_client_tool_search(stored_responses_api_output, None).input,
                     responses_api_request={},
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,

@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +24,8 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     is_message_stop_chunk,
     is_provider_error_chunk,
     parse_anthropic_error_event,
+    sse_frames,
+    sse_frames_by_read,
 )
 from litellm.llms.anthropic.pass_through.safeguards import SafeguardsEvaluator
 from litellm.types.utils import Choices, Message, ModelResponse
@@ -1705,3 +1707,25 @@ async def test_safeguarded_sse_stream_reports_upstream_buffering_and_closes_the_
     assert SafeguardedAnthropicSSEStream(
         _chunked(b"", 1), _safeguards_evaluator(_OneVerdictClassifier("{}"))
     ).has_buffered_provider_output is False
+
+
+async def _reads(*chunks: bytes) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
+
+
+@pytest.mark.asyncio
+async def test_sse_frames_by_read_groups_the_frames_each_read_completes_and_ends_with_an_unterminated_tail():
+    reads: Final = [
+        frames
+        async for frames in sse_frames_by_read(_reads(b"event: a\n\nevent: b\n\nevent: c", b"\n\n", b"data: tail"))
+    ]
+    assert reads == [(b"event: a\n\n", b"event: b\n\n"), (b"event: c\n\n",), (b"data: tail",)]
+
+
+@pytest.mark.asyncio
+async def test_sse_frames_passes_a_parsed_event_through_after_the_partial_frame_read_before_it():
+    event: Final = {"type": "message_start", "message": {"id": "msg_1"}}
+    bridged_chunks: Final = (b"event: ping\n", event, b"data: x\n\n")
+    chunks: Final = cast("tuple[bytes, ...]", bridged_chunks)  # cast-ok: bridged streams yield events
+    assert [frame async for frame in sse_frames(_reads(*chunks))] == [b"event: ping\n", event, b"data: x\n\n"]
