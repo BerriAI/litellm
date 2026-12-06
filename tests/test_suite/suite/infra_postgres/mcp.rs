@@ -1771,7 +1771,7 @@ async fn unpriced_tool_usage_goes_to_the_outbox_once_and_priced_usage_is_refused
         for refused in [priced, model] {
             assert_eq!(
                 outbox.emit(&refused).await.unwrap_err(),
-                ToolUsageError::NotAnUnpricedToolEvent
+                ToolUsageError::NotAFreeToolEvent
             );
             let written = sqlx::query_scalar!(
                 r#"SELECT count(*) AS "n!" FROM event_outbox WHERE event_id = $1"#,
