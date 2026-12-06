@@ -1077,6 +1077,9 @@ if MCP_AVAILABLE:
             max_concurrent_requests=payload.max_concurrent_requests,
             rpm=payload.rpm,
             events=payload.events,
+            accepted_audiences=payload.accepted_audiences or [],
+            required_scopes=payload.required_scopes or [],
+            scopes_jwt_field=payload.scopes_jwt_field,
         )
 
     def get_prisma_client_or_throw(message: str):

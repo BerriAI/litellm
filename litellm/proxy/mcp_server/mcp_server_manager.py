@@ -464,6 +464,9 @@ class MCPServerConfig(TypedDict, total=False):
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
     forward_client_meta: ReadOnly[object]
+    accepted_audiences: ReadOnly[object]
+    required_scopes: ReadOnly[object]
+    scopes_jwt_field: ReadOnly[object]
     allow_sampling: bool
     allow_elicitation: bool
     aws_access_key_id: str
@@ -544,6 +547,70 @@ def _config_per_server_oauth_discovery(
             "auth_type oauth2 with oauth2_flow authorization_code and without delegate_auth_to_upstream."
         )
     return enabled
+
+
+_CONFIG_STR_LIST_ADAPTER: Final = TypeAdapter(list[str])
+_CONFIG_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+_ConfigT = TypeVar("_ConfigT")
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfigFieldError:
+    message: str
+
+
+def _unwrap_config_value(result: _ConfigT | _ConfigFieldError) -> _ConfigT:
+    match result:
+        case _ConfigFieldError(message=message):
+            raise ValueError(message)
+        case value:
+            return value
+
+
+def _extract_optional_str_list_attr(
+    obj: object, attr: str
+) -> list[str] | None:  # mutable-ok: JSON list passed to MCPServer Pydantic model
+    raw: Final[object] = getattr(obj, attr, None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    items: Final = _CONFIG_OBJECT_LIST_ADAPTER.validate_python(raw)
+    cleaned: Final = [item for item in items if isinstance(item, str)]
+    return cleaned or None
+
+
+def _config_optional_str_list(
+    server_config: MCPServerConfig,
+    server_ref: str,
+    field_name: Literal["accepted_audiences", "required_scopes"],
+) -> list[str] | None | _ConfigFieldError:  # mutable-ok: JSON list passed to MCPServer Pydantic model
+    raw: Final = server_config.get(field_name, None)
+    if raw is None:
+        return None
+    try:
+        validated: Final = _CONFIG_STR_LIST_ADAPTER.validate_python(raw, strict=True)
+    except ValidationError:
+        return _ConfigFieldError(
+            f"Invalid config for MCP server '{server_ref}': {field_name} must be a list of non-empty strings "
+            f"(got {raw!r})."
+        )
+    cleaned: Final = [item.strip() for item in validated]
+    if any(not item for item in cleaned):
+        return _ConfigFieldError(
+            f"Invalid config for MCP server '{server_ref}': {field_name} must be a list of non-empty strings "
+            f"(got {raw!r})."
+        )
+    return cleaned or None
+
+
+def _config_scopes_jwt_field(server_config: MCPServerConfig, server_ref: str) -> str | _ConfigFieldError:
+    raw: Final = server_config.get("scopes_jwt_field", None)
+    if raw is None:
+        return "scp"
+    if not isinstance(raw, str) or not raw.strip():
+        return _ConfigFieldError(
+            f"Invalid config for MCP server '{server_ref}': scopes_jwt_field must be a non-empty string (got {raw!r})."
+        )
+    return raw.strip()
 
 
 def _pinned_config_server_id(raw_server_id: object, server_name: str) -> str | None:
@@ -3085,6 +3152,15 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
+                accepted_audiences=_unwrap_config_value(
+                    _config_optional_str_list(server_config, server_name or server_id, "accepted_audiences")
+                ),
+                required_scopes=_unwrap_config_value(
+                    _config_optional_str_list(server_config, server_name or server_id, "required_scopes")
+                ),
+                scopes_jwt_field=_unwrap_config_value(
+                    _config_scopes_jwt_field(server_config, server_name or server_id)
+                ),
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
                 aws_access_key_id=server_config.get("aws_access_key_id", None),
@@ -3657,6 +3733,14 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            accepted_audiences=_extract_optional_str_list_attr(mcp_server, "accepted_audiences"),
+            required_scopes=_extract_optional_str_list_attr(mcp_server, "required_scopes"),
+            scopes_jwt_field=(
+                raw_scopes_field.strip()
+                if isinstance(raw_scopes_field := getattr(mcp_server, "scopes_jwt_field", None), str)
+                and raw_scopes_field.strip()
+                else "scp"
+            ),
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
             created_at=getattr(mcp_server, "created_at", None),
@@ -8172,6 +8256,9 @@ class MCPServerManager:
             registration_url=server.configured_registration_url or server.registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=list(server.accepted_audiences or []),
+            required_scopes=list(server.required_scopes or []),
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
             token_exchange_endpoint=server.token_exchange_endpoint,
@@ -8299,6 +8386,9 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=list(server.accepted_audiences or []),
+            required_scopes=list(server.required_scopes or []),
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
             is_byok=server.is_byok,
