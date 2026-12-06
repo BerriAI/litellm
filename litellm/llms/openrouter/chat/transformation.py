@@ -169,6 +169,24 @@ class OpenrouterConfig(OpenAIGPTConfig):
 
         return transformed_messages
 
+    @staticmethod
+    def _hoist_reasoning_details(messages: list[AllMessageValues]) -> list[AllMessageValues]:
+        result: Final[list[AllMessageValues]] = []
+        for message in messages:
+            if message.get("role") != "assistant":
+                result.append(message)
+                continue
+            provider_fields = message.get("provider_specific_fields")
+            if not isinstance(provider_fields, dict):
+                result.append(message)
+                continue
+            reasoning_details = provider_fields.get("reasoning_details")
+            if reasoning_details is None or message.get("reasoning_details") is not None:
+                result.append(message)
+                continue
+            result.append(cast(AllMessageValues, {**message, "reasoning_details": reasoning_details}))
+        return result
+
     def transform_request(
         self,
         model: str,
@@ -185,6 +203,8 @@ class OpenrouterConfig(OpenAIGPTConfig):
         """
         if self._supports_cache_control_in_content(model):
             messages = self._move_cache_control_to_content(messages)
+
+        messages = self._hoist_reasoning_details(messages)
 
         extra_body: Final = optional_params.pop("extra_body", {})
         response: Final = super().transform_request(model, messages, optional_params, litellm_params, headers)
