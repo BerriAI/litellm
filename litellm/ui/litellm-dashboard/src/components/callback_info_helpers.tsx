@@ -14,6 +14,7 @@ import otelLogo from "../../public/assets/logos/otel.png";
 import pointfiveLogo from "../../public/assets/logos/pointfive.png";
 import signozLogo from "../../public/assets/logos/signoz.svg";
 import databricksLogo from "../../public/assets/logos/databricks.svg";
+import corveilLogo from "../../public/assets/logos/corveil.png";
 
 interface CallbackConfig {
   id: string;
@@ -201,6 +202,17 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
       POINTFIVE_API_URL: "text",
     },
     descriptionKey: "callbackInfo.descriptions.pointfive",
+  },
+  {
+    id: "corveil",
+    displayName: "Corveil",
+    logo: corveilLogo.src,
+    supports_key_team_logging: false,
+    dynamic_params: {
+      CORVEIL_API_KEY: "password",
+      CORVEIL_URL: "text",
+    },
+    descriptionKey: "callbackInfo.descriptions.corveil",
   },
   {
     id: "zerobus",

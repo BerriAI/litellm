@@ -6177,6 +6177,61 @@ async def test_health_services_endpoint_pointfive_blocks_non_admin(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,error_message,message",
+    [
+        ("healthy", None, "Corveil is healthy"),
+        ("unhealthy", "CORVEIL_API_KEY is not set", "CORVEIL_API_KEY is not set"),
+        (
+            "unhealthy",
+            "Corveil at https://corveil.io rejected CORVEIL_API_KEY (401)",
+            "Corveil at https://corveil.io rejected CORVEIL_API_KEY (401)",
+        ),
+    ],
+)
+async def test_health_services_endpoint_corveil(monkeypatch, status, error_message, message):
+    """The ui test button gets Corveil's verdict on the configured key, and a missing key is unhealthy, not a 500."""
+    import litellm.integrations.corveil as corveil_package
+
+    mock_instance = MagicMock()
+    mock_instance.async_health_check = AsyncMock(return_value={"status": status, "error_message": error_message})
+    logger_class = MagicMock(return_value=mock_instance)
+    monkeypatch.setattr(corveil_package, "CorveilLogger", logger_class)
+
+    result = await health_services_endpoint(user_api_key_dict=_pointfive_admin(), service="corveil")
+
+    assert result == {"status": status, "message": message}
+    mock_instance.async_health_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role",
+    [
+        LitellmUserRoles.INTERNAL_USER,
+        LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+        LitellmUserRoles.TEAM,
+        LitellmUserRoles.CUSTOMER,
+    ],
+)
+async def test_health_services_endpoint_corveil_blocks_non_admin(monkeypatch, role):
+    """The check sends the proxy-wide Corveil key, so only a proxy admin may trigger it or read its verdict."""
+    import litellm.integrations.corveil as corveil_package
+    from litellm.proxy._types import ProxyException
+
+    logger_class = MagicMock()
+    monkeypatch.setattr(corveil_package, "CorveilLogger", logger_class)
+
+    with pytest.raises(ProxyException) as raised:
+        await health_services_endpoint(
+            user_api_key_dict=UserAPIKeyAuth(token="t", user_id="u", user_role=role), service="corveil"
+        )
+
+    assert str(raised.value.code) == "403"
+    logger_class.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_health_services_endpoint_langfuse_missing_keys_errors(monkeypatch):
     """v2 raised out of ``auth_check`` and the endpoint printed the server's answer; the v4 check
     returns the failure as a value, and the endpoint has to error with that reason rather than a

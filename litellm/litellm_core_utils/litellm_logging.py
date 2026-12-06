@@ -300,6 +300,7 @@ from ..integrations.athina import AthinaLogger
 from ..integrations.azure_sentinel.azure_sentinel import AzureSentinelLogger
 from ..integrations.azure_storage.azure_storage import AzureBlobStorageLogger
 from ..integrations.clickhouse.clickhouse_spend_logger import ClickHouseSpendLogger
+from ..integrations.corveil import CorveilLogger
 from ..integrations.custom_prompt_management import CustomPromptManagement
 from ..integrations.datadog.datadog import DataDogLogger
 from ..integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
@@ -7202,6 +7203,14 @@ def build_custom_logger_compatible_class(
         _pointfive_logger: Final = PointFiveLogger()
         _in_memory_loggers.append(_pointfive_logger)
         return _pointfive_logger
+    elif logging_integration == "corveil":
+        for callback in _in_memory_loggers:
+            if isinstance(callback, CorveilLogger):
+                return callback
+
+        _corveil_logger: Final = CorveilLogger()
+        _in_memory_loggers.append(_corveil_logger)
+        return _corveil_logger
     elif logging_integration == "zerobus":
         for callback in _in_memory_loggers:
             if isinstance(callback, ZerobusLogger):
@@ -8042,6 +8051,10 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "pointfive":
             for callback in _in_memory_loggers:
                 if isinstance(callback, PointFiveLogger):
+                    return callback
+        elif logging_integration == "corveil":
+            for callback in _in_memory_loggers:
+                if isinstance(callback, CorveilLogger):
                     return callback
         elif logging_integration == "zerobus":
             for callback in _in_memory_loggers:

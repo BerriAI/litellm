@@ -1,0 +1,70 @@
+import pytest
+
+import litellm
+from litellm.integrations.corveil.conversation import conversation_after, logged_request
+
+NOW = 1_760_000_000.0
+UNLISTED_MODEL = "corveil-test-model-not-in-the-price-map"
+
+
+def _payload(model: str, cost: object, **fields: object) -> dict[str, object]:
+    return {
+        "trace_id": "conv",
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": model,
+        "custom_llm_provider": "openai",
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "response_cost": cost,
+        **fields,
+    }
+
+
+def _cost(payload: dict[str, object]) -> float | None:
+    request = logged_request(payload, NOW)
+    assert request is not None
+    return request.cost
+
+
+def test_zero_cost_counts_only_for_a_model_the_price_map_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(litellm.model_cost, "corveil-test-free-model", {"input_cost_per_token": 0.0})
+
+    assert _cost(_payload("corveil-test-free-model", 0.0)) == 0.0
+    assert _cost(_payload(UNLISTED_MODEL, 0.0)) is None
+
+
+def test_a_cost_litellm_could_not_compute_is_unknown() -> None:
+    failure = {"error_str": "This model isn't mapped yet.", "model": UNLISTED_MODEL}
+
+    assert _cost(_payload(UNLISTED_MODEL, 0.0, response_cost_failure_debug_info=failure)) is None
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -1.0, True, "0.5", None])
+def test_a_cost_that_is_not_a_real_amount_is_unknown(cost: object) -> None:
+    assert _cost(_payload(UNLISTED_MODEL, cost)) is None
+
+
+def test_a_positive_cost_counts_for_any_model() -> None:
+    assert _cost(_payload(UNLISTED_MODEL, 0.25)) == 0.25
+
+
+def test_unknown_costs_add_no_cost_and_bad_token_counts_add_nothing() -> None:
+    priced = logged_request(_payload(UNLISTED_MODEL, 0.25), NOW)
+    unpriced = logged_request(
+        _payload(UNLISTED_MODEL, 0.0, prompt_tokens="many", completion_tokens=-3, total_tokens=None), NOW
+    )
+    assert priced is not None
+    assert unpriced is not None
+
+    only_unpriced = conversation_after(None, unpriced, NOW)
+    both = conversation_after(only_unpriced, priced, NOW)
+
+    assert (only_unpriced.cost, only_unpriced.total_tokens) == (None, 0)
+    assert (both.cost, both.total_tokens, both.calls) == (0.25, 15, 2)
+
+
+def test_a_payload_without_a_conversation_is_ignored() -> None:
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1, trace_id=""), NOW) is None
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages=[]), NOW) is None
+    assert logged_request(_payload(UNLISTED_MODEL, 0.1, messages="hi"), NOW) is None
