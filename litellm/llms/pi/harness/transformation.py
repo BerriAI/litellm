@@ -511,6 +511,7 @@ class PiHarnessConfig(BaseCLIHarnessConfig[PiOptions, PiStreamState]):
             "json",
             "--no-approve",
             "--no-skills",
+            *(("--no-context-files",) if options.no_context_files else ()),
             "--provider",
             PI_PROVIDER_ID,
             "--model",
