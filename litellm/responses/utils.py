@@ -1808,17 +1808,19 @@ def _judge_reasoning(
     )
 
 
-def without_dropped_reasoning_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(fields.get("reasoning"))
+def without_dropped_reasoning_fields(
+    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning"
+) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(fields.get(key))
     if requested is None:
         return fields
-    rest: Final = {key: value for key, value in fields.items() if key != "reasoning"}
+    rest: Final = {name: value for name, value in fields.items() if name != key}
     if "reasoning" in dropped:
         return rest
-    kept: Final = {key: value for key, value in requested.items() if f"reasoning.{key}" not in dropped}
+    kept: Final = {field: value for field, value in requested.items() if f"reasoning.{field}" not in dropped}
     if len(kept) == len(requested):
         return fields
-    return {**rest, "reasoning": kept} if kept else rest
+    return {**rest, key: kept} if kept else rest
 
 
 def native_reasoning(

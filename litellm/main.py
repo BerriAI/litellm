@@ -5877,7 +5877,10 @@ def _bridge_params_without_dropped_reasoning_fields(
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     if extra_body is None:
         return optional_params
-    kept: Final = without_dropped_reasoning_fields(extra_body, drop_policy(routing_kwargs).additional_drop_params)
+    dropped: Final = drop_policy(routing_kwargs).additional_drop_params
+    kept: Final = without_dropped_reasoning_fields(
+        without_dropped_reasoning_fields(extra_body, dropped), dropped, key="reasoning_effort"
+    )
     if kept is extra_body:
         return optional_params
     return {**optional_params, "extra_body": dict(kept)}

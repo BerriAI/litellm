@@ -4619,7 +4619,9 @@ def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the
     [(["reasoning.mode"], {"effort": "low"}), (["reasoning"], None)],
     ids=["field", "object"],
 )
-@pytest.mark.parametrize("surface", ["responses-extra-body", "chat-top-level", "chat-extra-body"])
+@pytest.mark.parametrize(
+    "surface", ["responses-extra-body", "chat-top-level", "chat-extra-body", "chat-extra-body-reasoning-effort"]
+)
 def test_additional_drop_params_remove_a_reasoning_field_before_it_is_judged_wherever_reasoning_is_sent(
     surface: str,
     additional_drop_params: list[str],
@@ -4646,11 +4648,19 @@ def test_additional_drop_params_remove_a_reasoning_field_before_it_is_judged_whe
                 additional_drop_params=additional_drop_params,
                 **kwargs,
             )
-        case _:
+        case "chat-extra-body":
             litellm.completion(
                 model=model,
                 messages=[{"role": "user", "content": "hello"}],
                 extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning_effort": reasoning},
                 additional_drop_params=additional_drop_params,
                 **kwargs,
             )
