@@ -17,6 +17,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation
 )
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 from tests._support.stream_chunk_size import DEFAULT_CHUNKING_REQUESTS, ROUTER_CHUNK_SIZE_CASES, keys_at_every_depth
 
 
@@ -494,10 +495,10 @@ def test_transform_request_meta_llama(monkeypatch, respx_mock):
 @pytest.mark.respx(assert_all_called=True)
 def test_custom_prompt_roles_wrap_the_mistral_invoke_prompt(respx_mock: respx.Router) -> None:
     route: Final = respx_mock.post(
-        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.OpenOrca/invoke"
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-7b-instruct-v0:2/invoke"
     ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "ok", "stop_reason": "stop"}]}))
     response: Final = litellm.completion(
-        model="bedrock/mistral.OpenOrca",
+        model="bedrock/mistral.mistral-7b-instruct-v0:2",
         messages=[{"role": "user", "content": "What's AWS?"}],
         roles={
             "system": {"pre_message": "<|im_start|>system\n", "post_message": "<|im_end|>"},
@@ -701,3 +702,46 @@ def test_a_native_service_tier_sends_no_tier_header_to_invoke_models_whose_repli
     )
 
     assert "X-Amzn-Bedrock-Service-Tier" not in send.call_args.args[0].headers
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            AmazonInvokeConfig()
+            .transform_response(
+                model="invoke/cohere.command-text-v14",
+                raw_response=httpx.Response(
+                    200,
+                    json={"generations": [{"text": "Silence", "finish_reason": "COMPLETE"}]},
+                    request=httpx.Request("POST", "https://bedrock"),
+                ),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+                api_key=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

@@ -2647,6 +2647,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    return_raw_model_name: bool = Field(
+        False,
+        description=(
+            "Preserve the upstream response model instead of replacing it with the requested model alias. "
+            "Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported."
+        ),
+    )
+
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
@@ -3829,6 +3837,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
@@ -4163,6 +4172,7 @@ class SpendLogsMetadata(TypedDict):
 
 
 class SpendLogsPayload(TypedDict):
+    ai_tool: NotRequired[ReadOnly[str | None]]
     accounting_payload: NotRequired[Mapping[str, object]]  # writable-ok: capture before buffering
     accounting_log_disabled: NotRequired[bool]  # writable-ok: capture logging mode before buffering
     accounting_delivery_id: NotRequired[str]  # writable-ok: assigned once before buffering
@@ -4895,6 +4905,8 @@ class LitellmDataForBackendLLMCall(TypedDict, total=False):
     # deliberately tiny value isn't treated as a deployment health signal (see
     # router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt).
     client_side_timeout: bool
+    # True when the request body supplied the separate first-output deadline.
+    client_side_stream_ttft_timeout: bool  # writable-ok: proxy setup assembles this trusted marker in place
     keepalive_seconds: float | None
 
 
@@ -5690,6 +5702,8 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
+    user_id: NotRequired[ReadOnly[str]]
+    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

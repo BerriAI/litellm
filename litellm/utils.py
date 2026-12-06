@@ -58,6 +58,7 @@ from litellm._internal_context import is_internal_call, is_resent_failure
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
+    get_message_has_media,
     get_messages_reach_token_count,
     get_token_counter_new,
 )
@@ -98,6 +99,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
@@ -6904,6 +6906,11 @@ def get_optional_params(
         for path in nested_paths:
             optional_params = delete_nested_value(optional_params, path)
 
+    if thinking is not None and _should_drop_param(k="thinking", additional_drop_params=additional_drop_params):
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+
     return optional_params
 
 
@@ -9566,7 +9573,9 @@ def process_messages(messages, max_tokens: float, model: str | None):
     return final_messages
 
 
-def attempt_message_addition(final_messages, message, available_tokens: float, max_tokens: float, model: str | None):
+def attempt_message_addition(
+    final_messages, message: Mapping[str, object], available_tokens: float, max_tokens: float, model: str | None
+):
     temp_messages: Final = [message] + final_messages
     temp_message_tokens: Final = get_token_count(messages=temp_messages, model=model)
     verbose_logger.debug("temp_message_tokens: %s, max_tokens: %s", temp_message_tokens, max_tokens)
@@ -9578,7 +9587,9 @@ def attempt_message_addition(final_messages, message, available_tokens: float, m
         verbose_logger.debug("attempting to shorten message to fit limit")
         # fit updated_message to be within temp_message_tokens - max_tokens (aka the amount temp_message_tokens is greate than max_tokens)
         updated_message: Final = shorten_message_to_fit_limit(message, available_tokens, model)
-        if can_add_message(updated_message, final_messages, max_tokens, model):
+        if (not final_messages and get_message_has_media()(message)) or can_add_message(
+            updated_message, final_messages, max_tokens, model
+        ):
             verbose_logger.debug("can add message, returning [updated_message] + final_messages")
             return [updated_message] + final_messages
         else:
@@ -9594,6 +9605,24 @@ def can_add_message(message, messages, max_tokens: float, model: str | None):
 
 def get_token_count(messages, model) -> int:
     return token_counter(model=model, messages=messages)
+
+
+def _shorten_text(text: str, ratio: float) -> str:
+    kept: Final = max(0, int(len(text) * ratio) - 1) // 2
+    return text[:kept] + ".." + text[len(text) - kept :]
+
+
+def _shorten_part(part: object, ratio: float) -> object:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
+    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+
+
+def _shorten_content(content: object, ratio: float) -> object:
+    if isinstance(content, str):
+        return _shorten_text(content, ratio)
+    parts: Final = as_object_list(content)
+    return content if parts is None else [_shorten_part(part, ratio) for part in parts]
 
 
 def shorten_message_to_fit_limit(
@@ -9628,16 +9657,9 @@ def shorten_message_to_fit_limit(
         if total_tokens <= tokens_needed:
             break
 
-        ratio = (tokens_needed) / total_tokens
-
-        new_length = int(len(content) * ratio) - 1
-        new_length = max(0, new_length)
-
-        half_length = new_length // 2
-        left_half = content[:half_length]
-        right_half = content[-half_length:]
-
-        trimmed_content = left_half + ".." + right_half
+        trimmed_content = _shorten_content(content, tokens_needed / total_tokens)
+        if trimmed_content == content:
+            break
         message["content"] = trimmed_content
         verbose_logger.debug("trimmed_content: %s", trimmed_content)
         content = trimmed_content
@@ -9901,6 +9923,8 @@ def _get_valid_models_from_provider_api(
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
+    from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
+
     with _model_cache.listing_lock(custom_llm_provider, litellm_params):
         try:
             cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
@@ -9913,7 +9937,7 @@ def _get_valid_models_from_provider_api(
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
             return models
-        except httpx.TimeoutException as e:
+        except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(
                 custom_llm_provider, litellm_params, ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS
@@ -9931,6 +9955,18 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 
 
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
+
+
+def _resolve_check_provider_endpoint(
+    check_provider_endpoint: bool | None,
+    litellm_params: LiteLLM_Params,
+) -> bool:
+    if check_provider_endpoint is not None:
+        return bool(check_provider_endpoint or litellm.check_provider_endpoint)
+    deployment_setting: Final = getattr(litellm_params, "check_provider_endpoint", None)
+    if isinstance(deployment_setting, bool):
+        return deployment_setting
+    return bool(litellm.check_provider_endpoint)
 
 
 def get_valid_models(
@@ -9966,7 +10002,9 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        check_provider_endpoint = check_provider_endpoint or litellm.check_provider_endpoint
+        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+            check_provider_endpoint, litellm_params
+        )
         # get keys set in .env
 
         valid_providers: list[str] = []
@@ -9989,7 +10027,7 @@ def get_valid_models(
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
-            elif provider_config is not None and check_provider_endpoint and provider is not None:
+            elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
                         provider_config,

@@ -701,6 +701,8 @@ async def _get_budget_counters(
 ) -> list[_BudgetCounter]:
     counters: Final[list[_BudgetCounter]] = []
 
+    counters.extend(counter.for_accounting() for counter in valid_token.budget_scope_counters)
+
     if valid_token.customer_hierarchy is not None:
         for scope in valid_token.customer_hierarchy.scopes:
             counters.extend(customer_window_counters(scope.key, scope.entity_id, scope.budget_limits))

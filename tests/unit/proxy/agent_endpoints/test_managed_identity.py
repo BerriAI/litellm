@@ -162,12 +162,12 @@ def test_each_application_binding_records_its_history_atomically() -> None:
     )
     created: Final = managed_write_fields({"identity": configuration}, None, "admin")
     assert not isinstance(created, AgentIdentityFailure)
-    assert created["retired_identities"]["create"]["client_id"] == CLIENT
+    assert created["retired_identities"]["create"][0]["client_id"] == CLIENT
     replacement: Final = managed_write_fields(
         {"identity": {**configuration, "client_id": HUMAN}}, managed_agent(), "admin"
     )
     assert not isinstance(replacement, AgentIdentityFailure)
-    assert replacement["retired_identities"]["create"]["client_id"] == HUMAN
+    assert replacement["retired_identities"]["create"][0]["client_id"] == HUMAN
 
 
 def test_unchanged_binding_preserves_revision_and_authentication_evidence() -> None:
@@ -281,7 +281,30 @@ def test_an_okta_binding_stores_the_org_named_by_its_issuer_as_its_tenant() -> N
 
     assert not isinstance(result, AgentIdentityFailure)
     assert result["identity"]["create"]["tenant_id"] == "acme"
-    assert result["retired_identities"]["create"]["tenant_id"] == "acme"
+    assert result["retired_identities"]["create"][0]["tenant_id"] == "acme"
+
+
+@pytest.mark.parametrize(
+    ("client_id", "expected_ids"),
+    [("0oa-agent", ("0oa-agent", "wlp-agent")), ("wlp-agent", ("wlp-agent",))],
+)
+def test_workload_identifiers_are_reserved_with_the_application_binding(
+    client_id: str, expected_ids: tuple[str, ...]
+) -> None:
+    result: Final = managed_write_fields(
+        {"identity": {**OKTA_IDENTITY, "client_id": client_id, "workload_principal_id": "wlp-agent"}},
+        None,
+        "admin",
+        {OKTA_ISSUER: "acme"},
+    )
+
+    assert not isinstance(result, AgentIdentityFailure)
+    assert result["retired_identities"] == {
+        "create": tuple(
+            {"provider": "okta", "issuer": OKTA_ISSUER, "tenant_id": "acme", "client_id": identifier}
+            for identifier in expected_ids
+        )
+    }
 
 
 def test_an_okta_binding_on_an_issuer_that_has_not_opted_in_is_refused() -> None:
@@ -301,13 +324,14 @@ def test_saving_an_unchanged_okta_binding_rewrites_it_only_when_its_org_changed(
     assert ("identity" in result) is writes
 
 
-@pytest.mark.parametrize("mode", ["delegated", "both"])
-def test_okta_bindings_run_autonomous_only_until_delegation_ships(mode: AgentExecutionMode) -> None:
+@pytest.mark.parametrize("mode", ["autonomous", "delegated", "both"])
+def test_okta_bindings_accept_every_execution_mode(mode: AgentExecutionMode) -> None:
     result: Final = managed_write_fields(
         {"identity": OKTA_IDENTITY, "execution_mode": mode}, None, "admin", {OKTA_ISSUER: "acme"}
     )
 
-    assert isinstance(result, AgentIdentityFailure)
+    assert not isinstance(result, AgentIdentityFailure)
+    assert result["execution_mode"] == mode
 
 
 @pytest.mark.parametrize("provider", ["microsoft_entra", "okta"])
