@@ -111,6 +111,7 @@ async def test_wrapped_summarizes_one_gateway_and_ranks_by_requests(monkeypatch:
         "total_spend": 4,
         "cache_savings": 0.75,
         "top_model": "large",
+        "top_models": [{"name": "large", "requests": 16}, {"name": "small", "requests": 9}],
         "models_used": 2,
         "providers": [
             {"name": "second", "percent": 48},
@@ -128,7 +129,74 @@ async def test_wrapped_summarizes_one_gateway_and_ranks_by_requests(monkeypatch:
             {"date": "2026-03-03", "requests": 9},
         ],
         "gateway_level": "multi_provider",
+        "insights": {
+            "growth": {"first_month": 1, "last_month": 3, "multiple": 2.125},
+            "breakout_multiple": None,
+            "longest_streak_days": 2,
+            "top_model_share": 0.64,
+            "top_ai_tool": {"name": "Claude Code", "requests": 12},
+        },
     }
+
+
+@pytest.mark.asyncio
+async def test_wrapped_compares_peak_to_other_active_days_and_tracks_streak_across_months(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: Final = (
+        _row("day", "2026-01-28", 20),
+        _row("day", "2026-01-30", 10),
+        _row("day", "2026-01-31", 10),
+        _row("day", "2026-02-01", 100),
+        _row("day", "2026-02-02", 0),
+        _row("day", "2026-02-03", 10),
+        _row("day", "2026-02-04", 20),
+        _row("day", "2026-03-12", 20),
+        _row("client", "curl", 90),
+        _row("client", "codex_cli", 35),
+        _row("client", "Codex", 15),
+        _row("client", "cursor-agent", 45),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=_UsageDatabase(rows)))
+
+    response: Final = await _prepared()
+
+    assert response.status_code == 200, response.text
+    assert response.json()["insights"] == {
+        "growth": None,
+        "breakout_multiple": 100 / 15,
+        "longest_streak_days": 3,
+        "top_model_share": None,
+        "top_ai_tool": {"name": "Codex", "requests": 50},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claude_cli_requests", "expected"),
+    (
+        (35, {"name": "Claude Code", "requests": 60}),
+        (20, {"name": "Codex", "requests": 50}),
+    ),
+)
+async def test_wrapped_ranks_cli_user_agent_products_without_counting_other_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_cli_requests: int,
+    expected: dict[str, str | int],
+) -> None:
+    rows: Final = (
+        _row("day", "2026-01-01", 200),
+        _row("client", "claude-cli", claude_cli_requests),
+        _row("client", "claude-code", 25),
+        _row("client", "codex_cli_rs", 50),
+        _row("client", "claude-cli-wrapper", 90),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=_UsageDatabase(rows)))
+
+    response: Final = await _prepared()
+
+    assert response.status_code == 200, response.text
+    assert response.json()["insights"]["top_ai_tool"] == expected
 
 
 @pytest.mark.asyncio
@@ -188,6 +256,7 @@ async def test_wrapped_splits_timed_out_chunks_and_keeps_a_partial_summary(monke
     assert response.status_code == 200, response.text
     payload: Final = response.json()
     assert payload["partial"] is True and payload["total_requests"] == 8
+    assert payload["insights"] is None
     assert payload["top_clients"] == [{"name": "Editor", "requests": 12}, {"name": "Other", "requests": 10}]
 
 

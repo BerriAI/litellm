@@ -58,6 +58,7 @@ from litellm._internal_context import is_internal_call, is_resent_failure
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
+    get_message_has_media,
     get_messages_reach_token_count,
     get_token_counter_new,
 )
@@ -98,6 +99,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
@@ -2876,7 +2878,10 @@ def client(original_function):
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
             kwargs.update(await acredential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
-            from litellm.llms.github_copilot.per_user_auth import aattach_github_copilot_user_session
+            from litellm.llms.github_copilot.per_user_auth import (
+                aattach_github_copilot_user_session,
+                github_copilot_shared_login_api_base,
+            )
 
             await aattach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             logging_obj.llm_caching_handler = _llm_caching_handler
@@ -2939,7 +2944,8 @@ def client(original_function):
                 else kwargs
             )
             try:
-                result = await original_function(*args, **call_kwargs)
+                async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                    result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3110,6 +3116,17 @@ def client(original_function):
                     raise e
 
             retry_call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+
+            async def retried_function(
+                *retry_args: object,
+                **retry_kwargs: object,  # kwargs-ok: forwards the retried call unchanged
+            ) -> object:
+                from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base as pinned
+
+                retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
+                async with pinned(retry_kwargs, retry_model, retry_call_type):
+                    return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
@@ -3126,7 +3143,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
@@ -3147,7 +3164,7 @@ def client(original_function):
                         args[0] = subscript(context_window_fallback_dict, model)
                     else:
                         kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await original_function(*args, **kwargs)
+                    result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
                     return result
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -3163,7 +3180,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
@@ -6889,6 +6906,11 @@ def get_optional_params(
         for path in nested_paths:
             optional_params = delete_nested_value(optional_params, path)
 
+    if thinking is not None and _should_drop_param(k="thinking", additional_drop_params=additional_drop_params):
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+
     return optional_params
 
 
@@ -9551,7 +9573,9 @@ def process_messages(messages, max_tokens: float, model: str | None):
     return final_messages
 
 
-def attempt_message_addition(final_messages, message, available_tokens: float, max_tokens: float, model: str | None):
+def attempt_message_addition(
+    final_messages, message: Mapping[str, object], available_tokens: float, max_tokens: float, model: str | None
+):
     temp_messages: Final = [message] + final_messages
     temp_message_tokens: Final = get_token_count(messages=temp_messages, model=model)
     verbose_logger.debug("temp_message_tokens: %s, max_tokens: %s", temp_message_tokens, max_tokens)
@@ -9563,7 +9587,9 @@ def attempt_message_addition(final_messages, message, available_tokens: float, m
         verbose_logger.debug("attempting to shorten message to fit limit")
         # fit updated_message to be within temp_message_tokens - max_tokens (aka the amount temp_message_tokens is greate than max_tokens)
         updated_message: Final = shorten_message_to_fit_limit(message, available_tokens, model)
-        if can_add_message(updated_message, final_messages, max_tokens, model):
+        if (not final_messages and get_message_has_media()(message)) or can_add_message(
+            updated_message, final_messages, max_tokens, model
+        ):
             verbose_logger.debug("can add message, returning [updated_message] + final_messages")
             return [updated_message] + final_messages
         else:
@@ -9579,6 +9605,24 @@ def can_add_message(message, messages, max_tokens: float, model: str | None):
 
 def get_token_count(messages, model) -> int:
     return token_counter(model=model, messages=messages)
+
+
+def _shorten_text(text: str, ratio: float) -> str:
+    kept: Final = max(0, int(len(text) * ratio) - 1) // 2
+    return text[:kept] + ".." + text[len(text) - kept :]
+
+
+def _shorten_part(part: object, ratio: float) -> object:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
+    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+
+
+def _shorten_content(content: object, ratio: float) -> object:
+    if isinstance(content, str):
+        return _shorten_text(content, ratio)
+    parts: Final = as_object_list(content)
+    return content if parts is None else [_shorten_part(part, ratio) for part in parts]
 
 
 def shorten_message_to_fit_limit(
@@ -9613,16 +9657,9 @@ def shorten_message_to_fit_limit(
         if total_tokens <= tokens_needed:
             break
 
-        ratio = (tokens_needed) / total_tokens
-
-        new_length = int(len(content) * ratio) - 1
-        new_length = max(0, new_length)
-
-        half_length = new_length // 2
-        left_half = content[:half_length]
-        right_half = content[-half_length:]
-
-        trimmed_content = left_half + ".." + right_half
+        trimmed_content = _shorten_content(content, tokens_needed / total_tokens)
+        if trimmed_content == content:
+            break
         message["content"] = trimmed_content
         verbose_logger.debug("trimmed_content: %s", trimmed_content)
         content = trimmed_content
@@ -9886,6 +9923,8 @@ def _get_valid_models_from_provider_api(
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
+    from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
+
     with _model_cache.listing_lock(custom_llm_provider, litellm_params):
         try:
             cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
@@ -9898,7 +9937,7 @@ def _get_valid_models_from_provider_api(
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
             return models
-        except httpx.TimeoutException as e:
+        except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(
                 custom_llm_provider, litellm_params, ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS
@@ -9916,6 +9955,18 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 
 
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
+
+
+def _resolve_check_provider_endpoint(
+    check_provider_endpoint: bool | None,
+    litellm_params: LiteLLM_Params,
+) -> bool:
+    if check_provider_endpoint is not None:
+        return bool(check_provider_endpoint or litellm.check_provider_endpoint)
+    deployment_setting: Final = getattr(litellm_params, "check_provider_endpoint", None)
+    if isinstance(deployment_setting, bool):
+        return deployment_setting
+    return bool(litellm.check_provider_endpoint)
 
 
 def get_valid_models(
@@ -9951,7 +10002,9 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        check_provider_endpoint = check_provider_endpoint or litellm.check_provider_endpoint
+        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+            check_provider_endpoint, litellm_params
+        )
         # get keys set in .env
 
         valid_providers: list[str] = []
@@ -9974,7 +10027,7 @@ def get_valid_models(
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
-            elif provider_config is not None and check_provider_endpoint and provider is not None:
+            elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
                         provider_config,
@@ -12056,6 +12109,10 @@ class ProviderConfigManager:
             )
 
             return VolcEngineImageGenerationConfig()
+        elif LlmProviders.CLOUDFLARE == provider:
+            from litellm.llms.cloudflare.image_generation import CloudflareImageGenerationConfig
+
+            return CloudflareImageGenerationConfig()
         return None
 
     @staticmethod
@@ -12360,6 +12417,7 @@ class ProviderConfigManager:
         from litellm.llms.perplexity.search.transformation import PerplexitySearchConfig
         from litellm.llms.searchapi.search.transformation import SearchAPIConfig
         from litellm.llms.searxng.search.transformation import SearXNGSearchConfig
+        from litellm.llms.seltz.search.transformation import SeltzSearchConfig
         from litellm.llms.serper.search.transformation import SerperSearchConfig
         from litellm.llms.tavily.search.transformation import TavilySearchConfig
         from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
@@ -12382,6 +12440,7 @@ class ProviderConfigManager:
             SearchProviders.DUCKDUCKGO: DuckDuckGoSearchConfig,
             SearchProviders.SEARCHAPI: SearchAPIConfig,
             SearchProviders.SERPER: SerperSearchConfig,
+            SearchProviders.SELTZ: SeltzSearchConfig,
             SearchProviders.YOU_COM: YouComSearchConfig,
             SearchProviders.APISERPENT: APISerpentSearchConfig,
             SearchProviders.TINYFISH: TinyfishSearchConfig,

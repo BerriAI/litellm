@@ -14,6 +14,7 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTabl
 from litellm.proxy.auth.auth_checks import cache_team_object, get_team_object
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.spend_tracking import budget_scopes
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
@@ -47,7 +48,7 @@ CREATED_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 DEFAULTS_ROW: Final = (
     r'{"team_id":"defaults","team_alias":null,"organization_id":"org","admins":[],"members":[],"members_wi'
@@ -68,7 +69,7 @@ DEFAULTS_ENTRY: Final = (
     r'dget_reset_at": "2026-12-01T00:00:00Z", "model_id": null, "model_spend": {}, "model_max_budget": {},'
     r' "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null, "object_permissi'
     r'on": null, "object_permission_id": null, "updated_at": "2026-11-27T08:00:00Z", "created_at": "2026-1'
-    r'1-27T08:00:00Z", "last_refreshed_at": null}'
+    r'1-27T08:00:00Z", "last_refreshed_at": null, "budget_scopes": null}'
 )
 FULL_ROW: Final = (
     r'{"team_id":"full","team_alias":"Full","organization_id":"org","admins":["admin"],'
@@ -116,7 +117,7 @@ FULL_ENTRY: Final = (
     r' "mcp_tool_search_enabled": null, "skills": [], "apps": null},'
     r' "object_permission_id": "permission",'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 
 STAMPED_ENTRY: Final = (
@@ -131,7 +132,7 @@ STAMPED_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": 1764547200.5}'
+    r' "last_refreshed_at": 1764547200.5, "budget_scopes": null}'
 )
 
 NULLS_ROW: Final = (
@@ -158,7 +159,7 @@ NULLS_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 TEXT_ROW: Final = (
     r'{"team_id":"text","team_alias":null,"organization_id":null,"admins":[],"members":[],'
@@ -187,7 +188,7 @@ TEXT_ENTRY: Final = (
     r' "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 
 
@@ -235,7 +236,9 @@ async def test_the_proxy_caches_a_team_it_read_from_the_database_in_the_bytes_th
 
     await get_team_object(team_id=stored["team_id"], prisma_client=MagicMock(), user_api_key_cache=cache)
 
-    assert _unstamped(json.dumps(cache.get_local(AuthObject.team(stored["team_id"])))) == entry
+    assert _unstamped(json.dumps(cache.get_local(AuthObject.team(stored["team_id"])))) == entry.replace(
+        '"budget_scopes": null', '"budget_scopes": []'
+    )
 
 
 @pytest.mark.parametrize(

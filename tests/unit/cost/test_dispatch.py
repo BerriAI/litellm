@@ -1,8 +1,11 @@
 import json
 import asyncio
+import base64
+import io
 import math
 import datetime
 import time
+import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -12,7 +15,7 @@ import httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
@@ -1259,7 +1262,34 @@ def _header_cost_chat_response(additional_headers: dict[str, str]) -> ModelRespo
     return response
 
 
-def _cost_with_upstream_headers(monkeypatch: pytest.MonkeyPatch, additional_headers: dict[str, str]) -> float:
+_ENTRY_POINTS: Final = ("completion_cost", "response_cost_calculator")
+
+
+def _price_chat_response(entry_point: str, response: ModelResponse, **overrides: object) -> float:
+    if entry_point == "completion_cost":
+        return completion_cost(
+            completion_response=response,
+            model="cc-header-cost-chat",
+            custom_llm_provider="openai",
+            call_type="completion",
+            **overrides,
+        )
+    return response_cost_calculator(
+        response_object=response,
+        model="cc-header-cost-chat",
+        custom_llm_provider="openai",
+        call_type="completion",
+        optional_params={},
+        **overrides,
+    )
+
+
+def _cost_with_upstream_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    additional_headers: dict[str, str],
+    entry_point: str = "response_cost_calculator",
+    **overrides: object,
+) -> float:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(
@@ -1272,37 +1302,101 @@ def _cost_with_upstream_headers(monkeypatch: pytest.MonkeyPatch, additional_head
             }
         }
     )
-    return response_cost_calculator(
-        response_object=_header_cost_chat_response(additional_headers),
-        model="cc-header-cost-chat",
-        custom_llm_provider="openai",
-        call_type="completion",
-        optional_params={},
-    )
+    return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
 
 
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
 @pytest.mark.parametrize("header_cost", ("-5", "not-a-number", "nan", "inf"))
-def test_response_cost_calculator_prices_from_the_map_when_upstream_cost_header_is_not_billable(
+def test_prices_from_the_map_when_upstream_cost_header_is_not_billable(
     monkeypatch: pytest.MonkeyPatch,
     header_cost: str,
+    entry_point: str,
 ) -> None:
-    price_map_cost: Final = _cost_with_upstream_headers(monkeypatch, {})
+    price_map_cost: Final = _cost_with_upstream_headers(monkeypatch, {}, entry_point)
 
-    cost: Final = _cost_with_upstream_headers(monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost})
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost}, entry_point
+    )
 
     assert price_map_cost > 0
     assert cost == pytest.approx(price_map_cost)
 
 
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
 @pytest.mark.parametrize(("header_cost", "expected_cost"), (("0", 0.0), ("0.25", 0.25)))
-def test_response_cost_calculator_bills_a_finite_non_negative_upstream_cost_header(
+def test_bills_a_finite_non_negative_upstream_cost_header(
     monkeypatch: pytest.MonkeyPatch,
     header_cost: str,
     expected_cost: float,
+    entry_point: str,
 ) -> None:
-    cost: Final = _cost_with_upstream_headers(monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost})
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost}, entry_point
+    )
 
     assert cost == expected_cost
+
+
+_PER_TOKEN_CALLER_PRICES: Final = MappingProxyType(
+    {"custom_cost_per_token": CostPerToken(input_cost_per_token=0.003, output_cost_per_token=0.003)}
+)
+_MODEL_INFO_CALLER_PRICES: Final = MappingProxyType(
+    {"requested_model_info_override": ModelInfo(input_cost_per_token=0.003, output_cost_per_token=0.003)}
+)
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "caller_prices"),
+    (
+        ("completion_cost", _PER_TOKEN_CALLER_PRICES),
+        ("response_cost_calculator", _PER_TOKEN_CALLER_PRICES),
+        ("completion_cost", MappingProxyType({"custom_cost_per_second": 0.003, "total_time": 30.0})),
+        ("completion_cost", _MODEL_INFO_CALLER_PRICES),
+        ("response_cost_calculator", _MODEL_INFO_CALLER_PRICES),
+    ),
+)
+def test_prices_the_caller_passes_win_over_the_upstream_cost_header(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    caller_prices: Mapping[str, object],
+) -> None:
+    without_header: Final = _cost_with_upstream_headers(monkeypatch, {}, entry_point, **caller_prices)
+
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, **caller_prices
+    )
+
+    assert 0 < without_header != 0.25
+    assert cost == pytest.approx(without_header)
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, base_model="cc-header-cost-chat"
+    )
+
+    assert cost == 0.25
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+def test_a_cache_hit_costs_nothing_even_with_an_upstream_cost_header(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, cache_hit=True
+    )
+
+    assert cost == 0.0
+
+
+def test_completion_cost_bills_a_stated_decisions_cost_when_the_provider_reports_no_usage() -> None:
+    response: Final = DecisionsResponse(model="cost-test-decider", answers={})
+    response.set_hidden_params({"additional_headers": {"llm_provider-x-litellm-response-cost": 0.125}})
+
+    assert litellm.completion_cost(completion_response=response, model="cost-test-decider") == 0.125
 
 
 def test_response_cost_calculator_keeps_optional_params_out_of_hidden_params():
@@ -12130,6 +12224,153 @@ def test_vertex_predictive_cost_uses_test_owned_token_rate() -> None:
     )
 
     assert cost == pytest.approx(expected_cost)
+
+
+def _silent_wav_base64(seconds: int) -> str:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(16000)
+        clip.writeframes(bytes(seconds * 16000 * 2))
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_predictive_cost_prices_input_audio_at_the_audio_token_rate(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "openai/cc-spoken-question-chat"
+    audio_rate: Final = 1e-4
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": audio_rate,
+        },
+    )
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [question, clip]}]
+    text_only: Final = [{"role": "user", "content": [question]}]
+
+    audio_cost: Final = completion_cost(model=model, messages=spoken) - completion_cost(model=model, messages=text_only)
+
+    assert audio_cost == pytest.approx(
+        (litellm.token_counter(model=model, messages=spoken) - litellm.token_counter(model=model, messages=text_only))
+        * audio_rate
+    )
+
+
+def _spoken_alone(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return clip
+
+
+def _spoken_in_tool_result(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [clip]}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "place"),
+    [
+        ("openrouter/google/gemini-cc-spoken-question", "openrouter", _spoken_alone),
+        ("gemini/gemini-cc-spoken-question", "gemini", _spoken_in_tool_result),
+    ],
+)
+def test_predictive_cost_prices_all_gemini_input_audio_at_the_audio_token_rate(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider: str,
+    place: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    audio_rate: Final = 1e-4
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": provider,
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": audio_rate,
+        },
+    )
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [question, place(clip)]}]
+    text_only: Final = [{"role": "user", "content": [question]}]
+
+    audio_cost: Final = completion_cost(model=model, messages=spoken) - completion_cost(model=model, messages=text_only)
+
+    assert audio_cost == pytest.approx(
+        (litellm.token_counter(model=model, messages=spoken) - litellm.token_counter(model=model, messages=text_only))
+        * audio_rate
+    )
+
+
+class _SpokenTurn(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    role: str
+    content: list[dict[str, object]]
+
+
+def _as_pydantic_turns(messages: Sequence[Mapping[str, object]]) -> list[BaseModel]:
+    return [_SpokenTurn.model_validate(message) for message in messages]
+
+
+@pytest.mark.parametrize("reshape", [tuple, _as_pydantic_turns], ids=["tuple", "pydantic"])
+def test_predictive_cost_prices_input_audio_the_same_for_tuple_or_pydantic_messages(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    reshape: Callable[[Sequence[Mapping[str, object]]], Sequence[object]],
+) -> None:
+    model: Final = "gemini/gemini-cc-spoken-question"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [{"type": "text", "text": "What does the audio say?"}, clip]}]
+
+    assert completion_cost(model=model, messages=reshape(spoken)) == pytest.approx(
+        completion_cost(model=model, messages=spoken)
+    )
+
+
+def test_predictive_cost_leaves_input_audio_uncounted_when_the_token_counter_is_disabled(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "openai/cc-spoken-question-chat"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+
+    spoken_cost: Final = completion_cost(model=model, messages=[{"role": "user", "content": [question, clip]}])
+
+    assert spoken_cost == completion_cost(model=model, messages=[{"role": "user", "content": [question]}])
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
