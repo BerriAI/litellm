@@ -11,7 +11,8 @@ use jiff::Timestamp;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    unit_upper_bound,
 };
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
@@ -37,7 +38,7 @@ use crate::inference::{
 
 const UNPRICED: Unboundable = Unboundable {
     unit: "guardrail",
-    reason: "price_missing",
+    reason: PRICE_MISSING,
 };
 
 pub struct GuardrailAttached {

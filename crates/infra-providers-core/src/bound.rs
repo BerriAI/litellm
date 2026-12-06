@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
-    output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, apply_estimate_margin,
+    image_service_unit, output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::catalog::{Capabilities as CatalogCapabilities, CatalogEntry};
 use litellm_domain::cost::price::Prices;
@@ -223,7 +223,7 @@ impl SpecCostBound {
         let entry = self
             .prices
             .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let prices = &entry.lowered.prices;
         let output_seconds = declared.native.as_deref().is_some_and(|id| {
             SERVICE_IMPLS
@@ -696,7 +696,7 @@ impl CostBoundProvider for SpecCostBound {
         let entry = self
             .prices
             .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let caps = &entry.capabilities;
         let output = self.output(cb, req, caps)?;
         if cb.server_tools == ServerTools::Unbounded && server_tool(&req.body) {

@@ -618,7 +618,7 @@ impl CostBoundProvider for AnthropicAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let caps = &entry.capabilities;
         match &req.body {
             FrozenBody::Messages(request) => {

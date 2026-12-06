@@ -31,7 +31,9 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{
+    PRICE_MISSING, PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound,
+};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::UpstreamErrorClass;
@@ -64,8 +66,6 @@ pub const MANUS_API_BASE: &str = "https://api.manus.im";
 pub const KEY_HEADER: &str = "api_key";
 /// The meter label of a task bound: one task, priced `input_cost_per_task`.
 pub const TASK_UNIT: &str = "input_tasks";
-/// The reason `price_upper_bound` gives for a meter without a price.
-const PRICE_MISSING: &str = "price_missing";
 const TASK_MODE: &str = "agent";
 const MODEL_PREFIX: &str = "manus/";
 /// The one multipart field of an upload.

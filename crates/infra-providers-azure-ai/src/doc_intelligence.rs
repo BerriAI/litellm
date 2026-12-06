@@ -26,7 +26,8 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
@@ -498,7 +499,7 @@ impl DocIntelligence {
             .deps
             .prices
             .model_for(price, d.row, &provider, &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let inputs = BoundInputs {
             ocr_pages: ocr_call.pages,
             ..BoundInputs::default()

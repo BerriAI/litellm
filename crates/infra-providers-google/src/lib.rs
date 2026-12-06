@@ -41,8 +41,8 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
-    output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, apply_estimate_margin,
+    image_service_unit, output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
@@ -577,7 +577,7 @@ pub(crate) fn bound(
     let entry = deps
         .prices
         .model_for(price, d.row, provider, &model, req.priced_at)
-        .ok_or(fail("cost", "price_missing"))?;
+        .ok_or(fail("cost", PRICE_MISSING))?;
     let (input, output) = token_bounds(deps, rules, req, &entry.capabilities)?;
     let inputs = BoundInputs {
         input_tokens: Some(input),
@@ -611,7 +611,7 @@ pub(crate) fn media_bound(
     let entry = deps
         .prices
         .model_for(price, d.row, provider, &model, priced_at)
-        .ok_or(fail("cost", "price_missing"))?;
+        .ok_or(fail("cost", PRICE_MISSING))?;
     let prices = &entry.lowered.prices;
     let usage = match body {
         MediaBody::Rerank(request) if rerank::serves(&model) => {

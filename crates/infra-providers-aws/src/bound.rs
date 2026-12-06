@@ -6,7 +6,7 @@
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, image_service_unit, output_cap,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, image_service_unit, output_cap,
     price_upper_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
@@ -100,7 +100,7 @@ impl CostBoundProvider for BedrockAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let caps = &entry.capabilities;
         let claude = is_claude(d);
         let requested = match &req.body {
@@ -174,7 +174,7 @@ impl BedrockAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let prices = &entry.lowered.prices;
         let usage = match body {
             MediaBody::Rerank(request) => rerank::usage(rerank::billed_queries(request)?),

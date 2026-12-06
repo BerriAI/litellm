@@ -19,7 +19,7 @@ use litellm_domain::billing::{
     UsageOrigin,
 };
 use litellm_domain::cost::apply::{PricingContext, apply};
-use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{HarnessSessionId, InstanceId, OperationId, RequestId, SandboxProfileId};
@@ -42,7 +42,7 @@ const PRICE_PROVIDER: &str = "sandbox_profile";
 const LEASE_GENERATION: u64 = 1;
 const UNPRICED: Unboundable = Unboundable {
     unit: "sandbox",
-    reason: "price_missing",
+    reason: PRICE_MISSING,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

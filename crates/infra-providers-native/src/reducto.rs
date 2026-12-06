@@ -27,7 +27,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
-use litellm_domain::cost::bound::Unboundable;
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::UpstreamErrorClass;
@@ -431,7 +431,7 @@ impl CostBoundProvider for ReductoAdapter {
         let deps = self.rest.deps();
         deps.prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(unbounded("cost", "price_missing"))?;
+            .ok_or(unbounded("cost", PRICE_MISSING))?;
         Err(unbounded("ocr_pages", "document_pages_unknown"))
     }
 }

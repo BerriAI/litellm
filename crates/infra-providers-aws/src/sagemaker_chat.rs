@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::OpenAiChatUsage;
@@ -565,7 +565,7 @@ impl CostBoundProvider for SagemakerChatAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         Err(fail("output_text", "output_cap_not_enforced"))
     }
 }
