@@ -416,5 +416,10 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "cayman-ai": {
+    "base_url": "https://coinop.publicvm.com/llm/v1",
+    "api_key_env": "CAYMAN_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }
