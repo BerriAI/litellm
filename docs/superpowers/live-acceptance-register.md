@@ -393,14 +393,15 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 
 | 用例 | 样本 | 说明 |
 |---|---|---|
-| `bridge::recorded::b6_{thinking_to_reasoning,encrypted_content_reasoning}` | `b6/<row>` | messages 上游含 thinking 签名与 redacted 块，核对不泄漏签名 |
-| `bridge::recorded::b7_{choices_text,string_array_fans_out_in_order}` | `b7a/<row>` | chat 上游，扇出样本为各部分响应的合并 |
-| `bridge::recorded::b8_{thought_signature_not_produced,usage_metadata}` | `b8b/<row>` | messages 上游，核对 usageMetadata 与不产生 thoughtSignature |
-| `bridge::recorded::b9_outputs_from_target` | `b9b/outputs` | interactions 的 outputs 与 status 形态 |
-| `bridge::recorded::b10_message_stream_events` | `b10b/message_send` | a2a task 与流事件 |
+| `app::bridge::recorded_b6_b10::recorded_b6_{thinking_to_reasoning,encrypted_content_reasoning}` | `b6/<row>` | messages 上游含 thinking 签名与 redacted 块，核对不泄漏签名 |
+| `app::bridge::recorded_b6_b10::recorded_b7_{choices_text,string_array_fans_out_in_order}` | `b7a/<row>` | chat 上游，扇出样本为各部分响应的合并 |
+| `app::bridge::recorded_b6_b10::recorded_b8_{thought_signature_not_produced,usage_metadata}` | `b8b/<row>` | messages 上游，核对 usageMetadata 与不产生 thoughtSignature |
+| `app::bridge::recorded_b6_b10::recorded_b9_outputs_from_target` | `b9b/outputs` | interactions 的 outputs 与 status 形态 |
 | 响应与流解析 | 文档示例构造的夹具（doc example, not recorded，形态依据 OpenAI chat、Anthropic messages、OpenAI responses 的官方文档，未在本任务内重新抓取） | 录制到位后替换或确认 |
 | interactions 的响应与流事件形态 | 依据本仓库 protocol 夹具与 Gemini interactions 文档的记忆 | `step.*` 事件的 start 与 delta 载荷、`requires_action` 与 `incomplete` 状态未经录制核实 |
 | a2a 流事件 | A2A 0.3 规范的 `status-update` 与 `artifact-update` | 不带 usage，按有损记录 |
+
+[用户裁定 2026-12-06：ruling 72] B10（a2a 与 chat 的桥接）已删除，原行 `bridge::recorded::b10_message_stream_events`（样本 `b10b/message_send`）随之删除，不再是欠账；a2a 到 chat 由 §8.23.7.1 的文本契约实现。上表用例 id 已改为 libtest id（2026-12-06，live-debt-gate），skip 行写的就是这些 id（`test_id!()`），缺样本属回放单元，不进 `live_debts.toml`。
 
 ## 14. P3 Task 40a 登记（桥接器 b1 到 b5 的响应与流方向）
 
@@ -408,11 +409,11 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 
 | 用例 | 样本 cell | 说明 |
 |---|---|---|
-| `bridge::recorded::b1_{response_thinking,response_stop_reason,response_format_forced_tool,usage_cache,stream}` | `b1/<row>` | Anthropic 上游的 thinking 与 signature、stop_reason 各值、强制单工具 JSON 还原、cache 用量 |
-| `bridge::recorded::b2_{response_reasoning_item,response_refusal_item,usage_reasoning,stream}` | `b2/<row>` | OpenAI Responses 上游，reasoning item 须含 `encrypted_content`（store=false 加 include） |
-| `bridge::recorded::b3_{response_reasoning_content,response_finish_reason,usage_cache,stream}` | `b3/<row>` | chat 形上游的 `reasoning_content`、finish_reason、cache 用量 |
-| `bridge::recorded::b4_{response_reasoning,response_tool_use_id,response_web_search,usage_reasoning,stream}` | `b4/<row>` | Responses 上游，含 web_search_call 与 reasoning item |
-| `bridge::recorded::b5_{response_items,response_finish_reason,usage_cache,stream}` | `b5/<row>` | chat 形上游的 message、tool_calls、finish_reason 与流 |
+| `app::bridge::recorded_b1_b5::recorded_b1::{response_thinking,response_stop_reason,response_format_forced_tool,usage_cache,stream}` | `b1/<row>` | Anthropic 上游的 thinking 与 signature、stop_reason 各值、强制单工具 JSON 还原、cache 用量 |
+| `app::bridge::recorded_b1_b5::recorded_b2::{response_reasoning_item,response_refusal_item,usage_reasoning,stream}` | `b2/<row>` | OpenAI Responses 上游，reasoning item 须含 `encrypted_content`（store=false 加 include） |
+| `app::bridge::recorded_b1_b5::recorded_b3::{response_reasoning_content,response_finish_reason,usage_cache,stream}` | `b3/<row>` | chat 形上游的 `reasoning_content`、finish_reason、cache 用量 |
+| `app::bridge::recorded_b1_b5::recorded_b4::{response_reasoning,response_tool_use_id,response_web_search,usage_reasoning,stream}` | `b4/<row>` | Responses 上游，含 web_search_call 与 reasoning item |
+| `app::bridge::recorded_b1_b5::recorded_b5::{response_items,response_finish_reason,usage_cache,stream}` | `b5/<row>` | chat 形上游的 message、tool_calls、finish_reason 与流 |
 | 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-07 核对，doc example, not recorded） | 录制到位后替换或确认 |
 | `thinking_blocks.signature` 回传 | 需 Anthropic 与 Bedrock 录制 | B1 返回给 chat 客户端的 signature 由连续性包装层封装，同族回放需 Task 41 |
 | B2 `reasoning_items` 扩展字段 | OpenAI 加密 reasoning 录制 | 扩展字段名为网关约定，客户端回传后由 B2 请求方向还原为 reasoning item |
