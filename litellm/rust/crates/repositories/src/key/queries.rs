@@ -45,6 +45,7 @@ pub struct KeyView {
     pub allowed_cache_controls: Option<Vec<String>>,
     pub allowed_routes: Option<Vec<String>>,
     pub key_type: Option<String>,
+    pub allowed_scope: Option<String>,
     pub access_group_ids: Option<Vec<String>>,
     pub model_spend: RawJson,
     pub model_max_budget: RawJson,

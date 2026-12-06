@@ -192,6 +192,24 @@ class TestAgentRequestHandler:
             == UnrestrictedAgentAccess()
         )
 
+    @pytest.mark.parametrize("default_deny", [True, False])
+    async def test_personal_scoped_admin_key_gets_the_agent_access_of_an_internal_user(self, default_deny: bool):
+        unrestricted_lookup: Final = _lookup(UnrestrictedAgentAccess())
+
+        async def access(role: LitellmUserRoles) -> AgentAccess:
+            return await AgentRequestHandler.resolve_agent_access(
+                UserAPIKeyAuth(api_key="personal-key", user_id="owner", user_role=role, allowed_scope="personal"),
+                default_deny=lambda: default_deny,
+                lookup_key_access=unrestricted_lookup,
+                lookup_team_access=unrestricted_lookup,
+            )
+
+        expected: Final = RestrictedAgentAccess(frozenset()) if default_deny else UnrestrictedAgentAccess()
+        assert (await access(LitellmUserRoles.PROXY_ADMIN), await access(LitellmUserRoles.INTERNAL_USER)) == (
+            expected,
+            expected,
+        )
+
     async def test_key_agent_access_requirement_precedes_agent_access_group_ceiling(self):
         agent_key: Final = UserAPIKeyAuth(
             api_key="test-key",

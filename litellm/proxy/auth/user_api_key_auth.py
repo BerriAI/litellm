@@ -161,6 +161,7 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
+from litellm.proxy.auth.key_scope import enforce_key_scope
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -2392,8 +2393,25 @@ async def user_api_key_auth_builder(
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
+        if not actor_is_master_key and authenticated.allowed_scope is not None:
+            denied_key = authenticated  # rebind-ok: a scope refusal is logged with the key it refused
+        impersonation: Final = read_impersonation_request(
+            Headers(scope=request.scope) if "headers" in request.scope else Headers()
+        )
+        actor: Final = (
+            authenticated
+            if actor_is_master_key
+            else enforce_key_scope(
+                authenticated,
+                route,
+                RouteChecks.get_request_method(request=request),
+                request.scope.get("query_string", b""),
+                impersonation is not None,
+            )
+        )
         return await _apply_impersonation_if_requested(
-            actor=authenticated,
+            actor=actor,
+            impersonation=impersonation,
             request=request,
             request_data=request_data,
             route=route,
@@ -2438,6 +2456,7 @@ def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str,
 
 async def _apply_impersonation_if_requested(
     actor: UserAPIKeyAuth,
+    impersonation: ImpersonationRequest | None,
     request: Request,
     request_data: Mapping[str, object],
     route: str,
@@ -2449,9 +2468,6 @@ async def _apply_impersonation_if_requested(
     model_max_budget_limiter: _UserModelBudgetLimiter,
     actor_is_master_key: bool,
 ) -> UserAPIKeyAuth:
-    impersonation: Final = read_impersonation_request(
-        Headers(scope=request.scope) if "headers" in request.scope else Headers()
-    )
     if impersonation is None:
         return actor
 
@@ -3066,6 +3082,11 @@ async def run_centralized_common_checks(
             max_budget=budget_row.max_budget if budget_row is not None else None,
             budget_limits=budget_row.budget_limits if budget_row is not None else None,
             user_email=budget_row.user_email if budget_row is not None else None,
+            teams=(
+                user_object.teams
+                if isinstance(user_object, LiteLLM_UserTable) and user_api_key_auth_obj.allowed_scope is not None
+                else []
+            ),
             object_permission_id=(
                 user_object.object_permission_id if isinstance(user_object, LiteLLM_UserTable) else None
             ),

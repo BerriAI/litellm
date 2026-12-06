@@ -93,6 +93,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.key_scope import check_allowed_scope_change
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -529,6 +530,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_ALLOWED_SCOPE: Final[TypeAdapter[Literal["personal"] | None]] = TypeAdapter(Literal["personal"] | None)
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -1688,6 +1690,21 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
     return user_row.user_role if user_row is not None else None
 
 
+async def _check_personal_scope_owner_is_stored(prisma_client: PrismaClient | None, user_id: str | None) -> None:
+    owner: Final = (
+        None
+        if prisma_client is None or user_id is None
+        else await _prisma_table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    )
+    if owner is None:
+        raise ProxyException(
+            message="allowed_scope needs a key owned by an existing user.",
+            type=ProxyErrorTypes.bad_request_error,
+            param="allowed_scope",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
 def validated_customer_key_metadata(
     metadata: object,
     existing_metadata: object,
@@ -1723,6 +1740,15 @@ async def _common_key_generation_helper(
     )
 
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
+    check_allowed_scope_change(
+        user_api_key_dict,
+        data.allowed_scope is not None,
+        data.allowed_scope,
+        data.user_id,
+        data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+    )
+    if data.allowed_scope is not None:
+        await _check_personal_scope_owner_is_stored(prisma_client, data.user_id)
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
         data=data,
@@ -2784,6 +2810,7 @@ async def generate_key_fn(
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+    - allowed_scope: Optional[Literal["personal"]] - Caps the key to model calls, model listing, its own /key/info and its owner's /user/daily/activity. Only a proxy admin whose own key has no allowed_scope can set it, and only on a key owned by a user_id. Pass null to clear it.
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
@@ -2992,6 +3019,7 @@ async def generate_service_account_key_fn(
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+    - allowed_scope: Optional[Literal["personal"]] - Not supported on service account keys. A non-null value is rejected.
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
     Examples:
     - allowed_vector_store_indexes: Optional[List[dict]] - List of allowed vector store indexes for the key. Example - [{"index_name": "my-index", "index_permissions": ["write", "read"]}]. If specified, the key will only be able to use these specific vector store indexes. Only a proxy admin can set or change it. Create index, using `/v1/indexes` endpoint.
@@ -3514,6 +3542,19 @@ async def prepare_key_update_data(
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
+        scope: Final = (
+            data.allowed_scope if "allowed_scope" in data.model_fields_set else existing_key_row.allowed_scope
+        )
+        owner_id: Final = data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id
+        check_allowed_scope_change(
+            user_api_key_dict,
+            scope != existing_key_row.allowed_scope,
+            scope,
+            owner_id,
+            data.metadata if "metadata" in data.model_fields_set else existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request and row models declare `metadata` as bare dict
+        )
+        if scope is not None and data.model_fields_set & {"allowed_scope", "user_id"}:
+            await _check_personal_scope_owner_is_stored(prisma_client, owner_id)
     if data.router_settings is not None or (
         "router_settings" not in data.model_fields_set
         and "team_id" in data.model_fields_set
@@ -4551,6 +4592,7 @@ async def update_key_fn(
     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+    - allowed_scope: Optional[Literal["personal"]] - Caps the key to model calls, model listing, its own /key/info and its owner's /user/daily/activity. Only a proxy admin whose own key has no allowed_scope can set it, and only on a key owned by a user_id. Pass null to clear it.
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
     - prompts: Optional[List[str]] - List of allowed prompts for the key. If specified, the key will only be able to use these specific prompts.
@@ -5969,7 +6011,7 @@ def metadata_json_with_limits(
 async def generate_key_helper_fn(
     request_type: Literal["user", "key"],  # identifies if this request is from /user/new or /key/generate
     duration: str | datetime | None = None,
-    models: list = [],
+    models: Sequence[str] = [],
     aliases: Mapping[str, object] = {},
     config: Mapping[str, object] = {},
     spend: float = 0.0,
@@ -5997,7 +6039,7 @@ async def generate_key_helper_fn(
     query_type: Literal["insert_data", "update_data"] = "insert_data",
     update_key_values: Mapping[str, object] | None = None,
     key_alias: str | None = None,
-    allowed_cache_controls: list | None = [],
+    allowed_cache_controls: Sequence[str] | None = [],
     permissions: Mapping[str, object] | None = {},
     model_max_budget: dict[str, object] | None = {},
     budget_fallbacks: Mapping[str, object] | None = None,
@@ -6008,15 +6050,16 @@ async def generate_key_helper_fn(
     guardrails: Sequence[str] | None = None,
     policies: Sequence[str] | None = None,
     prompts: Sequence[str] | None = None,
-    teams: list | None = None,
+    teams: Sequence[str] | None = None,
     organization_id: str | None = None,
     project_id: str | None = None,
     table_name: Literal["key", "user"] | None = None,
     send_invite_email: bool | None = None,
     created_by: str | None = None,
     updated_by: str | None = None,
-    allowed_routes: list | None = None,
+    allowed_routes: Sequence[str] | None = None,
     key_type: str | None = None,
+    allowed_scope: object = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
     object_permission: LiteLLM_ObjectPermissionBase | None = None,
@@ -6164,6 +6207,7 @@ async def generate_key_helper_fn(
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
             "key_type": key_type,
+            "allowed_scope": _ALLOWED_SCOPE.validate_python(allowed_scope),
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
             "access_group_ids": access_group_ids or [],

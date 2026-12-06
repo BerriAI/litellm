@@ -2777,10 +2777,7 @@ async def test_apply_search_filter_scopes_byok_to_caller_teams():
         for r in rows
     ]
 
-    non_admin = MagicMock(spec=UserAPIKeyAuth)
-    non_admin.user_role = LitellmUserRoles.INTERNAL_USER
-    non_admin.user_id = "user-mine"
-    non_admin.team_id = None
+    non_admin = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-mine")
 
     filtered, total_count = await _apply_search_filter_to_models(
         all_models=[caller_team_byok, other_team_byok, public_model],
@@ -2809,10 +2806,7 @@ async def test_apply_search_filter_scopes_byok_to_caller_teams():
     assert total_count == 4
 
     # Admins keep the un-scoped view across teams.
-    admin = MagicMock(spec=UserAPIKeyAuth)
-    admin.user_role = LitellmUserRoles.PROXY_ADMIN
-    admin.user_id = "admin-1"
-    admin.team_id = None
+    admin = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-1")
 
     filtered_admin, _ = await _apply_search_filter_to_models(
         all_models=[caller_team_byok, other_team_byok, public_model],

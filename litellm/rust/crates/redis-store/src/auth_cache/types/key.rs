@@ -43,6 +43,7 @@ record! {
         allowed_cache_controls: Option<Vec<String>> = Some(Vec::new()),
         allowed_routes: Option<Vec<String>> = Some(Vec::new()),
         key_type: Option<String>,
+        allowed_scope: Option<String>,
         permissions: Bag,
         model_spend: Bag,
         model_max_budget: Bag,

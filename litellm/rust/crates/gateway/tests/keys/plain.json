@@ -19,6 +19,7 @@
   "key_name": "sk-...-key",
   "key_rotation_at": null,
   "key_type": "default",
+  "allowed_scope": null,
   "last_active": null,
   "last_rotation_at": null,
   "max_budget": null,

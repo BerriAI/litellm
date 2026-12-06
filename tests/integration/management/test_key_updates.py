@@ -38,3 +38,24 @@ def test_update_preserves_independent_fields_and_serving(gateway: Gateway) -> No
         assert denied.status_code == 403, denied.text
         assert object_value(object_value(denied.json())["error"])["type"] == "key_model_access_denied"
         assert object_value(gateway.chat(replacement, key=key)["usage"])["total_tokens"] == 40
+
+
+@pytest.mark.parametrize("role", ("proxy_admin", "proxy_admin_viewer"))
+def test_personal_key_scope_on_existing_user_key(gateway: Gateway, role: str) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role=role)
+        personal: Final = scenario.key(user_id=owner)
+        sibling: Final = scenario.key(user_id=owner)
+        sibling_hash: Final = sha256(sibling.encode()).hexdigest()
+        assert gateway.request("GET", "/key/info", key=personal).is_success
+
+        gateway.post("/key/update", {"key": personal, "allowed_scope": "personal"})
+        own: Final = gateway.request("GET", "/key/info", key=personal)
+        assert own.is_success, own.text
+        assert object_value(object_value(own.json())["info"]).get("allowed_scope") == "personal"
+        assert gateway.request("GET", "/key/info", params={"key": sibling_hash}, key=personal).status_code == 403
+        assert gateway.request("GET", "/user/list", key=personal).status_code == 403
+        assert gateway.request("POST", "/key/update", {"key": personal, "allowed_scope": None}, key=personal).status_code == 403
+
+        gateway.post("/key/update", {"key": personal, "allowed_scope": None})
+        assert gateway.request("GET", "/key/info", params={"key": sibling_hash}, key=personal).is_success

@@ -3492,6 +3492,9 @@ from litellm.types.proxy.auth.user_api_key_auth import (
 from litellm.types.proxy.auth.user_api_key_auth import (
     user_api_key_has_admin_view as user_api_key_has_admin_view,  # noqa: PLC0414  # public re-export
 )
+from litellm.types.proxy.auth.user_api_key_auth import (
+    user_api_key_has_uncapped_admin_view as user_api_key_has_uncapped_admin_view,  # noqa: PLC0414  # public re-export
+)
 
 
 class AdminMCPPermissions(LiteLLMPydanticObjectBase):

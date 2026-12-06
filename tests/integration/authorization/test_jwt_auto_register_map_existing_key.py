@@ -155,6 +155,29 @@ def test_first_jwt_call_reuses_the_newest_durable_key_and_skips_every_ineligible
         assert _billed_key(response) == _hash(durable)
 
 
+def test_a_jwt_mapped_to_a_personal_key_is_held_to_the_personal_scope_until_it_is_cleared(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with _issuer() as (private_key, jwks_url), gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user: Final = scenario.user(user_role="internal_user")
+        personal: Final = scenario.key(user_id=user, allowed_scope="personal")
+        token: Final = _token(private_key, user)
+
+        with owned_proxy(
+            gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": jwks_url}, config=_config(tmp_path, "sub")
+        ) as candidate:
+            completion: Final = _chat(candidate, model, token)
+            capped: Final = candidate.request("GET", "/key/list", key=token)
+            gateway.post("/key/update", {"key": personal, "allowed_scope": None})
+            cleared: Final = candidate.request("GET", "/key/list", key=token)
+
+        assert completion.status_code == 200, completion.text
+        assert _mapped_token("sub", user) == _hash(personal)
+        assert (capped.status_code, capped.json()["error"]["param"]) == (403, "allowed_scope"), capped.text
+        assert cleared.status_code == 200, cleared.text
+
+
 @pytest.mark.parametrize(
     ("behavior", "map_existing_key"), [("auto_register", True), ("link_only", False), ("link_only", True)]
 )

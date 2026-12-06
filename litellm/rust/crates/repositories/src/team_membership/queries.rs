@@ -891,7 +891,7 @@ mod tests {
     /// array columns as `[]`, which is what Python archives.
     const PYTHON_ARCHIVED_KEY: &str = concat!(
         r#"{"access_group_ids":[],"agent_id":null,"aliases":{},"allowed_cache_controls":[],"#,
-        r#""allowed_routes":[],"auto_rotate":false,"blocked":null,"budget_duration":null,"#,
+        r#""allowed_routes":[],"allowed_scope":null,"auto_rotate":false,"blocked":null,"budget_duration":null,"#,
         r#""budget_fallbacks":{},"budget_id":null,"budget_reset_at":null,"config":{},"created_by":null,"#,
         r#""deleted_by":null,"deleted_by_api_key":null,"expires":null,"key_alias":"kept alias","#,
         r#""key_id":null,"key_name":null,"key_rotation_at":null,"key_type":null,"last_active":null,"#,

@@ -459,3 +459,7 @@ def user_api_key_has_admin_view(user_api_key_dict: UserAPIKeyAuth) -> bool:
         LitellmUserRoles.PROXY_ADMIN,
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
+
+
+def user_api_key_has_uncapped_admin_view(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return user_api_key_dict.allowed_scope is None and user_api_key_has_admin_view(user_api_key_dict)

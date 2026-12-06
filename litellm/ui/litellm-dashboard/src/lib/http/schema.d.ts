@@ -8988,6 +8988,7 @@ export interface paths {
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+         *     - allowed_scope: Optional[Literal["personal"]] - Caps the key to model calls, model listing, its own /key/info and its owner's /user/daily/activity. Only a proxy admin whose own key has no allowed_scope can set it, and only on a key owned by a user_id. Pass null to clear it.
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
          *     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
@@ -9308,6 +9309,7 @@ export interface paths {
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+         *     - allowed_scope: Optional[Literal["personal"]] - Not supported on service account keys. A non-null value is rejected.
          *     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
          *     Examples:
          *     - allowed_vector_store_indexes: Optional[List[dict]] - List of allowed vector store indexes for the key. Example - [{"index_name": "my-index", "index_permissions": ["write", "read"]}]. If specified, the key will only be able to use these specific vector store indexes. Only a proxy admin can set or change it. Create index, using `/v1/indexes` endpoint.
@@ -9456,6 +9458,7 @@ export interface paths {
          *     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
          *     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
+         *     - allowed_scope: Optional[Literal["personal"]] - Caps the key to model calls, model listing, its own /key/info and its owner's /user/daily/activity. Only a proxy admin whose own key has no allowed_scope can set it, and only on a key owned by a user_id. Pass null to clear it.
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
          *     - prompts: Optional[List[str]] - List of allowed prompts for the key. If specified, the key will only be able to use these specific prompts.
@@ -36809,6 +36812,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: "personal" | null;
             /** Allowed Vector Store Indexes */
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /**
@@ -36979,6 +36984,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: "personal" | null;
             /** Allowed Vector Store Indexes */
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /** Blocked */
@@ -38713,6 +38720,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: string | null;
             /**
              * Auto Rotate
              * @default false
@@ -40660,6 +40669,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: string | null;
             /**
              * Auto Rotate
              * @default false
@@ -44210,6 +44221,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: "personal" | null;
             /** Allowed Vector Store Indexes */
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /** Blocked */
@@ -47253,6 +47266,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: "personal" | null;
             /** Allowed Vector Store Indexes */
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /**
@@ -54719,6 +54734,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: "personal" | null;
             /** Allowed Vector Store Indexes */
             allowed_vector_store_indexes?: components["schemas"]["AllowedVectorStoreIndexItem"][] | null;
             /** Auto Rotate */
@@ -55894,6 +55911,8 @@ export interface components {
              * @default []
              */
             allowed_routes: unknown[] | null;
+            /** Allowed Scope */
+            allowed_scope?: string | null;
             /** Api Key */
             api_key?: string | null;
             /**

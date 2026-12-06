@@ -271,7 +271,7 @@ class ResponsesIDSecurity(CustomLogger):
     ) -> bool:
         general_settings: Final = self._general_settings_reader()
 
-        if (
+        if user_api_key_dict.allowed_scope is None and (
             user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
             or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
         ):

@@ -744,6 +744,7 @@ model LiteLLM_VerificationToken {
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
     key_type         String?
+    allowed_scope    String?
     policies         String[] @default([])
     access_group_ids String[] @default([])
     model_spend      Json @default("{}")
@@ -847,6 +848,7 @@ model LiteLLM_DeletedVerificationToken {
     allowed_cache_controls  String[] @default([])
     allowed_routes          String[] @default([])
     key_type                String?
+    allowed_scope           String?
     policies                String[] @default([])
     access_group_ids String[] @default([])
     model_spend             Json     @default("{}")
