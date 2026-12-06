@@ -1730,6 +1730,34 @@ def test_amazon_ergo_converse_leaves_the_effort_to_aws_for_adaptive_thinking(loc
     assert request.get("additionalModelRequestFields", {}) == {}
 
 
+@pytest.mark.parametrize(
+    "dropped_effort",
+    [
+        pytest.param({"reasoning_effort": "none"}, id="reasoning_effort none"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="thinking disabled"),
+    ],
+)
+def test_amazon_ergo_converse_dropped_effort_leaves_output_config_effort_unsent(
+    dropped_effort: dict[str, object], local_model_cost_map: None
+) -> None:
+    config: Final = AmazonConverseConfig()
+    model: Final = "us.amazon.ergo-1.0"
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"output_config": {"effort": "max"}, **dropped_effort, "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert request.get("additionalModelRequestFields", {}) == {}
+
+
 def test_amazon_ergo_application_profile_sends_claude_code_effort_as_its_effort(local_model_cost_map: None) -> None:
     """Claude Code sends adaptive ``thinking`` with ``output_config.effort``, which an application inference profile
     ARN used to forward raw, so Ergo behind one ran at its default effort whatever level the user picked."""

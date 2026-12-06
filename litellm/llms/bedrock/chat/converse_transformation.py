@@ -277,6 +277,14 @@ def _effort_block_thinking_effort(thinking: object, *, drop_params: bool) -> str
     return reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
 
 
+def _effort_outranks_output_config(request_params: object, *, drop_params: bool) -> bool:
+    params: Final = as_str_mapping(request_params) or {}
+    if isinstance(params.get("reasoning_effort"), str):
+        return True
+    thinking: Final = params.get("thinking")
+    return thinking is not None and _effort_block_thinking_effort(thinking, drop_params=drop_params) is not None
+
+
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
     extra_body: Final = params.get("extra_body")
     without_extra_body: Final = {key: value for key, value in params.items() if key != "extra_body"}
@@ -1699,7 +1707,14 @@ class AmazonConverseConfig(BaseConfig):
                     model=model, reasoning_effort=value, optional_params=optional_params, drop_params=drop_params
                 )
             elif param == "output_config" and isinstance(value, dict):
-                mapped_output_config = dict(value)
+                mapped_output_config = (
+                    {key: field for key, field in _JSON_OBJECT.validate_python(value).items() if key != "effort"}
+                    if takes_effort_block_row
+                    and _effort_outranks_output_config(
+                        _JSON_VALUE.validate_python(request_params), drop_params=drop_params
+                    )
+                    else dict(value)
+                )
                 normalize_bedrock_opus_output_config_effort(model=model, output_config=mapped_output_config)
                 optional_params["output_config"] = mapped_output_config  # rebind-ok: out-param store like siblings
             elif param == "context_management" and isinstance(value, (dict, list)):
