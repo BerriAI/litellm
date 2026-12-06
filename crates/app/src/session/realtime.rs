@@ -277,7 +277,7 @@ impl SessionEndpoint for RealtimeEndpoint {
         let above = OUTPUT_CAP_FIELDS.into_iter().find(|name| {
             session
                 .get(*name)
-                .is_some_and(|asked| !asked.is_null() && asked.as_u64().is_none_or(|n| n > cap))
+                .is_some_and(|asked| above_cap(asked, cap))
         })?;
         Some(json_frame(&json!({
             "type": "error",
@@ -305,6 +305,11 @@ const OUTPUT_CAP_FIELDS: [&str; 2] = ["max_response_output_tokens", "max_output_
 /// The code of the error event that refuses a `session.update` asking for more output tokens than
 /// the deployment allows (user ruling 2026-12-06, ruling 100).
 const OUTPUT_CAP_REFUSED: &str = "max_output_tokens_above_limit";
+
+/// A client's output cap that is set and is not a number of tokens within `cap`.
+fn above_cap(asked: &Value, cap: u64) -> bool {
+    !asked.is_null() && asked.as_u64().is_none_or(|n| n > cap)
+}
 
 fn is_user_text(value: &Value) -> bool {
     let Some(item) = value.get("item") else {
@@ -453,15 +458,36 @@ impl SessionEndpoint for GeminiLiveEndpoint {
         };
         if let Some(setup) = value.get_mut("setup").and_then(Value::as_object_mut) {
             let config = setup.entry("generationConfig").or_insert_with(|| json!({}));
-            if let Some(config) = config.as_object_mut() {
-                let asked = config.get("maxOutputTokens").and_then(Value::as_u64);
-                config.insert(
-                    "maxOutputTokens".to_owned(),
-                    json!(asked.map_or(cap, |asked| asked.min(cap))),
-                );
+            if config.is_null() {
+                *config = json!({});
+            }
+            // A cap above the deployment's never gets here (`refuse_client`, user ruling
+            // 2026-12-06, ruling 100): one the client asked for goes as asked, a missing or null one
+            // is the cap.
+            if let Some(config) = config.as_object_mut()
+                && config.get("maxOutputTokens").is_none_or(Value::is_null)
+            {
+                config.insert("maxOutputTokens".to_owned(), json!(cap));
             }
         }
         json_frame(&value)
+    }
+
+    fn refuse_client(frame: &[u8], kind: ClientFrameKind, o: &SessionOverrides) -> Option<Bytes> {
+        if kind != ClientFrameKind::SessionUpdate {
+            return None;
+        }
+        let cap = o.max_response_output_tokens?;
+        let value: Value = serde_json::from_slice(frame).ok()?;
+        let asked = value.pointer("/setup/generationConfig/maxOutputTokens")?;
+        above_cap(asked, cap).then(|| {
+            Self::error_frame(
+                OUTPUT_CAP_REFUSED,
+                &format!(
+                    "setup.generationConfig.maxOutputTokens must be a number of tokens at most the model's limit of {cap}; the setup was not sent"
+                ),
+            )
+        })
     }
 
     fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {

@@ -684,6 +684,73 @@ async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_
     .await;
 }
 
+/// The first frame the upstream received after its first `before` frames.
+async fn forwarded_after(w: &World, before: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let frames = w.stub().frames();
+        if frames.len() > before {
+            return frames[before].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing was forwarded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// User ruling 2026-12-06 (ruling 100, reaudit I7): a Gemini Live `setup` whose
+/// `generationConfig.maxOutputTokens` is above the deployment's cap (or not a token count) is
+/// refused with an error naming the limit and never forwarded, never lowered; a cap within it goes
+/// as asked and a missing or null one is the cap.
+#[tokio::test]
+async fn gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded() {
+    bounded(async {
+        let w = open("rt_gemini_cap").await;
+        let mut run = w.start::<GeminiLiveEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        for asked in [json!(CAP + 1), json!(1_000_000), json!("inf"), json!(-1)] {
+            run.client
+                .send(json!({"setup": {"generationConfig": {"maxOutputTokens": asked}}}))
+                .await;
+            let error = run.client.next().await;
+            assert_eq!(
+                error["error"]["code"], "max_output_tokens_above_limit",
+                "{asked}"
+            );
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&CAP.to_string()), "{message}");
+        }
+        assert_eq!(
+            w.stub().frames().len(),
+            before,
+            "nothing reached the upstream"
+        );
+        let cases = [
+            (json!({"generationConfig": {"maxOutputTokens": CAP - 12}}), CAP - 12),
+            (json!({"generationConfig": {"maxOutputTokens": null}}), CAP),
+            (json!({"generationConfig": null}), CAP),
+            (json!({}), CAP),
+        ];
+        for (at, (setup, wanted)) in cases.into_iter().enumerate() {
+            run.client.send(json!({"setup": setup})).await;
+            let forwarded = forwarded_after(&w, before + at).await;
+            assert_eq!(
+                forwarded["setup"]["generationConfig"]["maxOutputTokens"], wanted,
+                "{setup}"
+            );
+        }
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "a refused setup opens no window");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn unbounded_window_is_refused_under_a_hard_budget() {
     bounded(async {
