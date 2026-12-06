@@ -5716,6 +5716,83 @@ class TestOpenTelemetrySpanDedupe(unittest.TestCase):
             f"Two distinct guardrail invocations expected, got {len(guardrail_spans)}",
         )
 
+    def test_guardrail_span_emits_once_across_the_proxy_failure_handlers(self) -> None:
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        otel: Final = OpenTelemetry(tracer_provider=provider)
+        proxy_span: Final = otel.tracer.start_span("Received Proxy Server Request")
+        pre_call_run: Final = {
+            "guardrail_name": "block-code",
+            "guardrail_mode": "pre_call",
+            "guardrail_response": "allow",
+            "start_time": 1.0,
+            "end_time": 2.0,
+        }
+        post_call_run: Final = {**pre_call_run, "guardrail_mode": "post_call", "start_time": 5.0, "end_time": 6.0}
+        kwargs: Final = self._build_kwargs(exception=True)
+        kwargs["litellm_params"]["metadata"]["litellm_parent_otel_span"] = proxy_span
+        kwargs["standard_logging_object"]["guardrail_information"] = [dict(pre_call_run)]
+
+        otel._handle_failure(kwargs, None, datetime(2026, 1, 1), datetime(2026, 1, 1, 0, 0, 1))
+        asyncio.run(
+            otel.async_post_call_failure_hook(
+                request_data={
+                    "metadata": {
+                        "litellm_parent_otel_span": proxy_span,
+                        "standard_logging_guardrail_information": [dict(pre_call_run), dict(post_call_run)],
+                    }
+                },
+                original_exception=Exception("provider failed"),
+                user_api_key_dict=UserAPIKeyAuth(parent_otel_span=proxy_span),
+            )
+        )
+
+        guardrail_modes: Final = sorted(
+            span.attributes["guardrail_mode"] for span in exporter.get_finished_spans() if span.name == "guardrail"
+        )
+        assert guardrail_modes == ["post_call", "pre_call"]
+
+    def test_guardrail_span_of_the_logger_survives_a_failure_hook_that_runs_first(self) -> None:
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        otel: Final = OpenTelemetry(tracer_provider=provider)
+        proxy_span: Final = otel.tracer.start_span("Received Proxy Server Request")
+        pre_call_run: Final = {
+            "guardrail_name": "block-code",
+            "guardrail_mode": "pre_call",
+            "guardrail_response": "allow",
+            "start_time": 1.0,
+            "end_time": 2.0,
+        }
+        kwargs: Final = self._build_kwargs(exception=True)
+        kwargs["litellm_params"]["metadata"]["litellm_parent_otel_span"] = proxy_span
+        kwargs["standard_logging_object"]["guardrail_information"] = [dict(pre_call_run)]
+
+        asyncio.run(
+            otel.async_post_call_failure_hook(
+                request_data={
+                    "metadata": {
+                        "litellm_parent_otel_span": proxy_span,
+                        "standard_logging_guardrail_information": [dict(pre_call_run)],
+                    }
+                },
+                original_exception=Exception("provider failed"),
+                user_api_key_dict=UserAPIKeyAuth(parent_otel_span=proxy_span),
+            )
+        )
+        otel._handle_failure(kwargs, None, datetime(2026, 1, 1), datetime(2026, 1, 1, 0, 0, 1))
+
+        finished: Final = exporter.get_finished_spans()
+        request_span_ids: Final = {span.context.span_id for span in finished if span.name == "litellm_request"}
+        modes_under_the_request_span: Final = [
+            span.attributes["guardrail_mode"]
+            for span in finished
+            if span.name == "guardrail" and span.parent is not None and span.parent.span_id in request_span_ids
+        ]
+        assert modes_under_the_request_span == ["pre_call"]
+
 
 class TestOpenTelemetryHttpStatusCodeAttribute(unittest.TestCase):
     """PR 1: the failure recorder also exposes the HTTP status under the
