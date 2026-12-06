@@ -7,11 +7,13 @@ This module handles transforming between:
 """
 
 from collections.abc import Mapping, Sequence
+from functools import reduce
 from types import MappingProxyType
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, has_attributes
 from litellm.types.interactions import (
     InteractionInput,
@@ -24,7 +26,21 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
-_STEP_TYPE_ROLES: Final = MappingProxyType({"user_input": "user", "model_output": "assistant"})
+_SYSTEM_INPUT_STEP: Final = "system_input"
+_STEP_TYPE_ROLES: Final = MappingProxyType(
+    {"user_input": "user", "model_output": "assistant", _SYSTEM_INPUT_STEP: "system"}
+)
+_TOOLS: Final = TypeAdapter(tuple[object, ...])
+_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+class _SystemInputStep(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["system_input"]
+    content: object = None
+    added_tools: tuple[Mapping[str, object], ...] = ()
+    removed_tools: tuple[Mapping[str, object], ...] = ()
 
 
 class _IsoFormattable(Protocol):
@@ -64,9 +80,11 @@ class LiteLLMResponsesInteractionsConfig:
         if optional_params.get("system_instruction"):
             responses_request["instructions"] = optional_params["system_instruction"]
 
-        # Transform tools (similar format, pass through for now)
-        if optional_params.get("tools"):
-            responses_request["tools"] = optional_params["tools"]
+        tools: Final = LiteLLMResponsesInteractionsConfig._apply_system_input_tool_changes(
+            optional_params.get("tools"), input
+        )
+        if tools:
+            responses_request["tools"] = list(tools)
 
         # Transform generation_config to temperature, top_p, etc.
         generation_config: Final = optional_params.get("generation_config")
@@ -119,6 +137,7 @@ class LiteLLMResponsesInteractionsConfig:
                     LiteLLMResponsesInteractionsConfig._transform_history_item(item)
                     for item in input
                     if LiteLLMResponsesInteractionsConfig._is_history_item(item)
+                    and not LiteLLMResponsesInteractionsConfig._is_tool_only_system_input(item)
                 ]
                 if any(LiteLLMResponsesInteractionsConfig._is_history_item(item) for item in input)
                 else [
@@ -150,6 +169,61 @@ class LiteLLMResponsesInteractionsConfig:
         if isinstance(item, Turn):
             return True
         return isinstance(item, dict) and ("role" in item or item.get("type") in _STEP_TYPE_ROLES)
+
+    @staticmethod
+    def _system_input_step(item: object) -> _SystemInputStep | None:
+        try:
+            fields: Final = _FIELDS.validate_python(item)
+        except ValidationError:
+            return None
+        if fields.get("type") != _SYSTEM_INPUT_STEP:
+            return None
+        try:
+            return _SystemInputStep.model_validate(fields)
+        except ValidationError as error:
+            raise BadRequestError(
+                message=f"Invalid system_input step: {error.errors(include_url=False, include_input=False)}",
+                model=None,
+                llm_provider=None,
+            ) from error
+
+    @staticmethod
+    def _is_tool_only_system_input(item: object) -> bool:
+        step: Final = LiteLLMResponsesInteractionsConfig._system_input_step(item)
+        return step is not None and not step.content
+
+    @staticmethod
+    def _apply_system_input_tool_changes(tools: object, input: InteractionInput | None) -> tuple[object, ...]:
+        steps: Final = (
+            (LiteLLMResponsesInteractionsConfig._system_input_step(item) for item in input)
+            if isinstance(input, list)
+            else ()
+        )
+        return reduce(
+            LiteLLMResponsesInteractionsConfig._apply_tool_change,
+            (step for step in steps if step is not None),
+            _TOOLS.validate_python(tools) if isinstance(tools, list) else (),
+        )
+
+    @staticmethod
+    def _apply_tool_change(tools: tuple[object, ...], step: _SystemInputStep) -> tuple[object, ...]:
+        replaced: Final = (*step.removed_tools, *step.added_tools)
+        kept: Final = tuple(
+            tool
+            for tool in tools
+            if not any(LiteLLMResponsesInteractionsConfig._is_same_tool(tool, other) for other in replaced)
+        )
+        return (*kept, *step.added_tools)
+
+    @staticmethod
+    def _is_same_tool(tool: object, other: Mapping[str, object]) -> bool:
+        try:
+            fields: Final = _FIELDS.validate_python(tool)
+        except ValidationError:
+            return False
+        if fields.get("type") != other.get("type"):
+            return False
+        return other.get("name") is None or fields.get("name") == other.get("name")
 
     @staticmethod
     def _transform_history_item(item: object) -> Mapping[str, object]:
