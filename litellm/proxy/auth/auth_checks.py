@@ -819,8 +819,17 @@ def _is_open_wildcard_group(model: str, llm_router: "Router") -> bool:
     )
 
 
+def _is_watsonx_open_wildcard_pick(route: str, model: str | Sequence[str] | None, llm_router: Router | None) -> bool:
+    return (
+        route.startswith("/watsonx/")
+        and isinstance(model, str)
+        and llm_router is not None
+        and _is_open_wildcard_group(model, llm_router)
+    )
+
+
 def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> bool:
-    if not model or llm_router is None or _is_open_wildcard_group(model, llm_router):
+    if not model or llm_router is None:
         return False
 
     if llm_router.registry().group(model) is None:
@@ -1474,7 +1483,9 @@ async def common_checks(
 
     unpriced_models: Final = (
         _unpriced_models_in_request(model=_model, llm_router=llm_router)
-        if litellm.block_requests_for_models_without_pricing and RouteChecks.runs_inference_checks(route=route)
+        if litellm.block_requests_for_models_without_pricing
+        and RouteChecks.runs_inference_checks(route=route)
+        and not _is_watsonx_open_wildcard_pick(route=route, model=_model, llm_router=llm_router)
         else ()
     )
     if unpriced_models:

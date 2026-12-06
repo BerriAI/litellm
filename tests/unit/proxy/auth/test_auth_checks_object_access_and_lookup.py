@@ -11019,27 +11019,73 @@ def test_model_has_no_cost_mapping_resolves_model_group_alias():
     assert model_has_no_cost_mapping(model="unpriced-alias", llm_router=router) is True
 
 
-def test_model_has_no_cost_mapping_skips_a_wildcard_pattern_but_not_the_models_it_serves():
-    from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
+def _flagged_watsonx_router(model_name: str, model: str) -> "Router":
     from litellm.router import Router
 
-    router: Final = Router(model_list=[{"model_name": "watsonx/*", "litellm_params": {"model": "watsonx/*", "api_key": "k"}}])
-
-    assert model_has_no_cost_mapping(model="watsonx/*", llm_router=router) is False
-    assert model_has_no_cost_mapping(model="watsonx/not-a-model/for-pricing-tests", llm_router=router) is True
-
-
-def test_model_has_no_cost_mapping_checks_a_wildcard_group_that_serves_one_fixed_model():
-    from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
-    from litellm.router import Router
-
-    router: Final = Router(
+    return Router(
         model_list=[
-            {"model_name": "internal/*", "litellm_params": {"model": "openai/not-a-model-for-pricing-tests", "api_key": "k"}}
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, "project_id": "p-a"},
+            }
         ]
     )
 
-    assert model_has_no_cost_mapping(model="internal/*", llm_router=router) is True
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "model", "route", "request_body"),
+    [
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/chat/completions",
+            {"model": "watsonx/*", "messages": [{"role": "user", "content": "hi"}]},
+            id="chat-route-sends-the-wildcard-name",
+        ),
+        pytest.param(
+            "watsonx/*",
+            "watsonx/*",
+            "/watsonx/ml/v1/text/generation",
+            {"model_id": "not-a-model/for-pricing-tests", "project_id": "p-a", "input": "hi"},
+            id="watsonx-route-names-a-served-model",
+        ),
+        pytest.param(
+            "internal/*",
+            "watsonx/not-a-model-for-pricing-tests",
+            "/watsonx/ml/v1/foundation_model_specs",
+            {"project_id": "p-a"},
+            id="watsonx-route-wildcard-name-serving-one-fixed-model",
+        ),
+    ],
+)
+async def test_common_checks_blocks_an_unpriced_wildcard_group_outside_a_watsonx_wildcard_pick(
+    monkeypatch, model_name, model, route, request_body
+):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_common_checks(
+            model=None, llm_router=_flagged_watsonx_router(model_name, model), route=route, request_body=request_body
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.model_cost_map_missing
+
+
+@pytest.mark.asyncio
+async def test_common_checks_lets_a_watsonx_call_without_model_id_through_an_unpriced_wildcard_deployment(monkeypatch):
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+    assert (
+        await _run_common_checks(
+            model=None,
+            llm_router=_flagged_watsonx_router("watsonx/*", "watsonx/*"),
+            route="/watsonx/ml/v1/foundation_model_specs",
+            request_body={"project_id": "p-a"},
+            valid_token=UserAPIKeyAuth(token="test-token", metadata={"allowed_passthrough_routes": ["/watsonx"]}),
+        )
+        is True
+    )
 
 
 def test_model_has_no_cost_mapping_no_model_or_router_is_false():
@@ -11140,14 +11186,22 @@ def test_model_has_no_cost_mapping_tiered_pricing_only_is_false():
 
 
 async def _run_common_checks(
-    model: str | None, llm_router: Optional["Router"], route: str = "/chat/completions"
+    model: str | None,
+    llm_router: Optional["Router"],
+    route: str = "/chat/completions",
+    request_body: Mapping[str, object] | None = None,
+    valid_token: UserAPIKeyAuth | None = None,
 ) -> bool:
     from fastapi import Request
 
     from litellm.proxy.auth.auth_checks import common_checks
 
     return await common_checks(
-        request_body={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        request_body=(
+            dict(request_body)
+            if request_body is not None
+            else {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        ),
         team_object=None,
         user_object=None,
         end_user_object=None,
@@ -11156,7 +11210,7 @@ async def _run_common_checks(
         route=route,
         llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
-        valid_token=UserAPIKeyAuth(token="test-token"),
+        valid_token=valid_token or UserAPIKeyAuth(token="test-token"),
         request=MagicMock(spec=Request),
     )
 

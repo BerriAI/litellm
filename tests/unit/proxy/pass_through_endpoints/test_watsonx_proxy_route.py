@@ -826,6 +826,18 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
             "the request names more than one model",
             id="nested-model-disagrees",
         ),
+        pytest.param(
+            {"model_id": _GRANITE, "custom_body": {"model_id": "meta-llama/llama-3-3-70b-instruct", "input": "hi"}},
+            b"",
+            "custom_body and query_params are not supported here",
+            id="custom-body-wrapper",
+        ),
+        pytest.param(
+            {"model_id": _GRANITE, "input": "hi", "query_params": {"project_id": "project-b"}},
+            b"",
+            "custom_body and query_params are not supported here",
+            id="query-params-wrapper",
+        ),
     ],
 )
 async def test_watsonx_route_refuses_a_malformed_selector_whether_or_not_a_deployment_is_flagged(

@@ -186,6 +186,15 @@ def test_watsonx_passthrough_sends_project_b_with_its_own_key_and_checks_the_key
                 assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
                 assert wire.drain() == (), "a key without the deployment's model reached the upstream"
 
+                wrapped: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    {**body, "custom_body": {**body, "model_id": "meta-llama/llama-3-3-70b-instruct"}},
+                    key=scenario.key(models=["wx-project-b"], allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert wrapped.status_code == 400, wrapped.text
+                assert wire.drain() == (), "a custom_body naming another model reached the upstream"
+
                 served: Final = candidate.request(
                     "POST",
                     "/watsonx/ml/v1/text/generation",

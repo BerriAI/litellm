@@ -81,6 +81,7 @@ _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAX_PATH_DECODES: Final = 8
 _MODEL_FIELDS: Final = ("model_id", "model", "base_model_id")
 _SELECTOR_FIELDS: Final = (*_MODEL_FIELDS, "project_id", "space_id")
+_PASS_THROUGH_WRAPPERS: Final = ("custom_body", "query_params")
 _TUNING_BASE_MODEL_PATHS: Final = (
     ("parameters", "base_model", "model_id"),
     ("prompt_tuning", "base_model", "model_id"),
@@ -192,6 +193,10 @@ def _malformed_fields(request_fields: Mapping[str, object], request_body: Mappin
 def _selector(
     request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str
 ) -> WatsonxSelector | MalformedWatsonxPassThroughRequest:
+    if any(request_body.get(wrapper) is not None for wrapper in _PASS_THROUGH_WRAPPERS):
+        return MalformedWatsonxPassThroughRequest(
+            reason="custom_body and query_params are not supported here, send the IBM request body itself"
+        )
     conflicting: Final = tuple(
         field
         for field in _SELECTOR_FIELDS
