@@ -433,6 +433,7 @@ jobs:
               tests/unit/llms/webiq
               tests/unit/llms/xai
               tests/unit/llms/xinference
+              tests/unit/llms/yoob
               tests/unit/llms/you_com
               tests/unit/llms/zai
               tests/unit/llms/zoom_ai
