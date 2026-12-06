@@ -485,7 +485,7 @@ impl Run<'_> {
                         let label = entity_label(&window.entity_type);
                         push(Unit::Window {
                             counter: window.counter_key.clone(),
-                            strict: label.starts_with("customer_"),
+                            strict: label.starts_with("customer_") || label == "scope",
                             label,
                             entity_id: window.entity_id.clone(),
                             duration: window.window_duration.clone(),

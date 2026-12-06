@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -23,7 +22,9 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
+    rejects_encrypted_reasoning,
     thinking_blocks_with_encrypted_reasoning,
+    warn_resending_without_rejected_reasoning,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
@@ -96,7 +97,6 @@ class _CompletionKwargs(TypedDict, total=False, extra_items=object):
 
 
 _ANTHROPIC_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
-_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
 _PrepareReplay: TypeAlias = "Callable[[_AnthropicMessages], _CompletionKwargs]"
 
 
@@ -112,28 +112,6 @@ def model_info_with_request_base_model(kwargs: Mapping[str, object]) -> Mapping[
     if not isinstance(base_model, str) or not base_model:
         return model_info
     return {**(model_info or {}), "base_model": base_model}
-
-
-def _provider_error_code(body: object) -> str | None:
-    mapping: Final = as_str_mapping(body)
-    if mapping is None:
-        return None
-    nested: Final = as_str_mapping(mapping.get("error"))
-    source: Final = nested if nested is not None else mapping
-    code: Final = source.get("code")
-    return code if isinstance(code, str) else None
-
-
-def _names_invalid_encrypted_content(error: litellm.BadRequestError) -> bool:
-    return (
-        error.code == "invalid_encrypted_content"
-        or _provider_error_code(error.body) == "invalid_encrypted_content"
-        or "invalid_encrypted_content" in str(error)
-    )
-
-
-def _logged_rejection_code(error: litellm.BadRequestError) -> str:
-    return "invalid_encrypted_content" if _names_invalid_encrypted_content(error) else "could_not_be_verified"
 
 
 def _completion_text(completion_kwargs: _CompletionKwargs, key: str) -> str:
@@ -157,7 +135,7 @@ def _sends_encrypted_reasoning(completion_kwargs: _CompletionKwargs) -> bool:
 
 
 def _rejects_encrypted_reasoning(error: litellm.BadRequestError) -> bool:
-    return _names_invalid_encrypted_content(error) or _UNVERIFIED_ENCRYPTED_CONTENT.search(str(error)) is not None
+    return rejects_encrypted_reasoning(error.code, error.body, str(error))
 
 
 def _is_rejected_reasoning(error: Exception) -> bool:
@@ -178,14 +156,8 @@ def messages_without_rejected_reasoning(
 ) -> "_AnthropicMessages | None":
     if not sent_encrypted_reasoning or not _rejects_encrypted_reasoning(error):
         return None
-    verbose_logger.warning(
-        "Backend rejected replayed encrypted reasoning, retrying once without it. "
-        "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=%s model=%s status=%s code=%s",
-        provider,
-        model,
-        error.status_code,
-        _logged_rejection_code(error),
+    warn_resending_without_rejected_reasoning(
+        provider=provider, model=model, status_code=error.status_code, code=error.code, body=error.body, text=str(error)
     )
     return _ANTHROPIC_MESSAGES.validate_python(
         strip_encrypted_reasoning_blocks_from_anthropic_messages([dict(message) for message in messages])
