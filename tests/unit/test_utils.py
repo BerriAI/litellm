@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
+from openai import OpenAI
 from jsonschema import Draft7Validator, validate
 
 import litellm
@@ -56,6 +57,7 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
@@ -13562,3 +13564,70 @@ def test_get_valid_models_honors_deployment_check_provider_endpoint(
 
     assert get_valid_models(custom_llm_provider="openai", litellm_params=deployment) == ["gemini-4-example"]
     assert route.called
+
+
+def _recording_openai_client(sent_bodies: list[object]) -> OpenAI:
+    def openai_api(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-5.6",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "It is sunny"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    return OpenAI(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(openai_api)))
+
+
+def test_completion_sends_tool_calls_given_as_a_generator() -> None:
+    sent_bodies: Final[list[object]] = []
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
+        ],
+        client=_recording_openai_client(sent_bodies),
+    )
+
+    assert sent_bodies[0]["messages"][1]["tool_calls"] == [tool_call]
+
+
+@pytest.mark.parametrize(
+    ("model_group", "keeps_signature"),
+    [("gemini-flash", True), ("proxy-o56", False), (None, False)],
+)
+def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model_name_with_gemini(
+    model_group: str | None, keeps_signature: bool
+) -> None:
+    sent_bodies: Final[list[object]] = []
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="litellm_proxy/flash",
+        api_base="https://gateway.example.com/v1",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        metadata={"model_group": model_group},
+        client=_recording_openai_client(sent_bodies),
+    )
+
+    sent_id: Final = signed_id if keeps_signature else "call_1"
+    assert [sent_bodies[0]["messages"][1]["tool_calls"][0]["id"], sent_bodies[0]["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]
