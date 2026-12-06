@@ -783,24 +783,53 @@ async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
         assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
         assert_eq!(operations(&w).await, 0);
 
-        let greedy = json!({
-            "expires_after": {"anchor": "created_at", "seconds": 7200},
-            "session": {"model": GROUP, "max_output_tokens": 1_000_000,
-                        "audio": {"input": {"transcription": {"model": GROUP}}}},
-        })
-        .to_string();
-        for path in &SECRET_PATHS[..2] {
+        // User ruling 2026-12-06 (ruling 97): an output cap above the model's is refused with 400
+        // naming the limit, never lowered; nothing is admitted or sent.
+        let session = |cap: Value| {
+            json!({
+                "expires_after": {"anchor": "created_at", "seconds": 7200},
+                "session": {"model": GROUP, "max_output_tokens": cap,
+                            "audio": {"input": {"transcription": {"model": GROUP}}}},
+            })
+            .to_string()
+        };
+        for greedy in [json!(1_000_000), json!(CAP + 1), json!("inf")] {
+            let (status, _, body) = send(
+                &w.site.app,
+                post(
+                    SECRET_PATHS[0],
+                    Some(w.site.key()),
+                    "application/json",
+                    &session(greedy.clone()),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{greedy}");
+            let text = String::from_utf8_lossy(&body).to_string();
+            assert!(text.contains(&CAP.to_string()), "{greedy}: {text}");
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
+        assert_eq!(operations(&w).await, 0);
+        for (path, cap) in [(SECRET_PATHS[0], json!(CAP - 12)), (SECRET_PATHS[1], Value::Null)] {
             let (status, _, _) = send(
                 &w.site.app,
-                post(path, Some(w.site.key()), "application/json", &greedy),
+                post(path, Some(w.site.key()), "application/json", &session(cap)),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{path}");
         }
-        for sent in w.site.rig.stub_realtime.helper_calls() {
-            let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        let sent: Vec<Value> = w
+            .site
+            .rig
+            .stub_realtime
+            .helper_calls()
+            .iter()
+            .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+            .collect();
+        assert_eq!(sent[0]["session"]["max_output_tokens"], CAP - 12, "sent as asked");
+        assert_eq!(sent[1]["session"]["max_output_tokens"], CAP, "a null cap is the model's");
+        for body in sent {
             assert_eq!(body["expires_after"]["seconds"], 60, "{body}");
-            assert_eq!(body["session"]["max_output_tokens"], CAP, "{body}");
             assert_eq!(body["session"]["model"], MODEL);
             assert_eq!(
                 body["session"]["audio"]["input"]["transcription"]["model"],
