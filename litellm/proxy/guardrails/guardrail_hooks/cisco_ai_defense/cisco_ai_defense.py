@@ -427,7 +427,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        request_messages: Final = self._extract_inspect_messages_from_request(data)
+        request_messages: Final = self._extract_inspect_messages_from_request(data, with_tool_definitions=False)
         conversation: Final = request_messages + response_messages
 
         await self._inspect_chat(
@@ -514,7 +514,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 yield chunk
             return
 
-        request_messages: Final = self._extract_inspect_messages_from_request(request_data)
+        request_messages: Final = self._extract_inspect_messages_from_request(request_data, with_tool_definitions=False)
         conversation: Final = request_messages + response_messages
 
         try:
@@ -1472,20 +1472,62 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     return True
                 return False
             redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
-            messages: Final = request_data.get("messages")
-            redacted_content = False
-            if isinstance(messages, list) and messages:
-                for message in reversed(messages):
-                    if (
-                        isinstance(message, dict)
-                        and message.get("role") == "user"
-                        and isinstance(message.get("content"), str)
-                    ):
-                        message["content"] = sanitized_text
-                        redacted_content = True
-                        break
-            return redacted_content or redacted_arguments
+            return self._mask_last_chat_message(request_data, sanitized_text) or redacted_arguments
         return False
+
+    @classmethod
+    def _mask_last_chat_message(cls, request_data: dict[str, object], sanitized_text: str) -> bool:
+        last: Final = next(
+            (
+                message
+                for message in reversed(as_object_list(request_data.get("messages")) or ())
+                if cls._is_inspected(message)
+            ),
+            None,
+        )
+        if not (is_str_keyed_dict(last) and last.get("role") == "user"):
+            return False
+        masked: Final = cls._masked_content(last.get("content"), sanitized_text)
+        if masked is None:
+            return False
+        last["content"] = masked
+        return True
+
+    @classmethod
+    def _is_inspected(cls, message: object) -> bool:
+        return (
+            is_str_keyed_dict(message)
+            and bool(message.get("role"))
+            and bool(
+                cls._normalize_message_content(message.get("content"))
+                or cls._extract_message_tool_argument_parts(message)
+            )
+        )
+
+    @classmethod
+    def _masked_content(cls, content: object, sanitized_text: str) -> object | None:
+        if isinstance(content, str):
+            return sanitized_text
+        parts: Final = as_object_list(content)
+        if parts is None:
+            return None
+        text_indexes: Final = frozenset(index for index, part in enumerate(parts) if cls._is_text_part(part))
+        if not text_indexes:
+            return None
+        first: Final = min(text_indexes)
+        return [
+            cls._with_text(part, sanitized_text) if index == first else part
+            for index, part in enumerate(parts)
+            if index == first or index not in text_indexes
+        ]
+
+    @classmethod
+    def _is_text_part(cls, part: object) -> bool:
+        return is_str_keyed_dict(part) and part.get("type") in cls._TEXT_PART_TYPES
+
+    @staticmethod
+    def _with_text(part: object, text: str) -> object:
+        return {**part, "text": text} if is_str_keyed_dict(part) else part
 
     @classmethod
     def _tool_definitions_scanned_last(cls, request_data: Mapping[str, object]) -> bool:
@@ -1795,42 +1837,27 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Apply ``sanitized_text`` to a Responses API ``input`` value.
 
         Handles plain string, list of message items (rewrites the last
-        user item's first text part), and flat list of content parts.
-        Returns ``None`` if no text part could be rewritten.
+        inspected item, only when it is the user's), and flat list of
+        content parts. Returns ``None`` if no text part could be rewritten.
         """
-        if isinstance(original_input, str):
-            return sanitized_text
-        if not isinstance(original_input, list):
+        items: Final = as_object_list(original_input)
+        if items is None or not any(is_str_keyed_dict(item) and "role" in item for item in items):
+            return CiscoAIDefenseGuardrail._masked_content(original_input, sanitized_text)
+        last_index: Final = next(
+            (
+                index
+                for index in reversed(range(len(items)))
+                if CiscoAIDefenseGuardrail._normalize_message_content([items[index]])
+            ),
+            None,
+        )
+        last: Final = None if last_index is None else items[last_index]
+        if not (is_str_keyed_dict(last) and last.get("role") == "user"):
             return None
-
-        text_types: Final = CiscoAIDefenseGuardrail._TEXT_PART_TYPES
-        has_messages: Final = any(isinstance(i, dict) and "role" in i for i in original_input)
-
-        if has_messages:
-            rewritten: Final = list(original_input)
-            for idx in range(len(rewritten) - 1, -1, -1):
-                item = rewritten[idx]
-                if not (isinstance(item, dict) and item.get("role") == "user"):
-                    continue
-                content = item.get("content")
-                if isinstance(content, str):
-                    rewritten[idx] = {**item, "content": sanitized_text}
-                    return rewritten
-                if isinstance(content, list):
-                    new_content = list(content)
-                    for j, part in enumerate(new_content):
-                        if isinstance(part, dict) and part.get("type") in text_types:
-                            new_content[j] = {**part, "text": sanitized_text}
-                            rewritten[idx] = {**item, "content": new_content}
-                            return rewritten
+        masked: Final = CiscoAIDefenseGuardrail._masked_content(last.get("content"), sanitized_text)
+        if masked is None:
             return None
-
-        rewritten_parts: Final = list(original_input)
-        for j, part in enumerate(rewritten_parts):
-            if isinstance(part, dict) and part.get("type") in text_types:
-                rewritten_parts[j] = {**part, "text": sanitized_text}
-                return rewritten_parts
-        return None
+        return [{**last, "content": masked} if index == last_index else item for index, item in enumerate(items)]
 
     @staticmethod
     def _extract_masked_entity_count(
@@ -1998,7 +2025,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _without_mcp_credentials(tool: object) -> object:
         if not (is_str_keyed_dict(tool) and tool.get("type") == "mcp"):
             return tool
-        return {key: value for key, value in tool.items() if key not in ("headers", "authorization")}
+        return {key: value for key, value in tool.items() if key not in ("server_url", "headers", "authorization")}
 
     @staticmethod
     def _collect_strings(value: object, out: list[str]) -> None:
