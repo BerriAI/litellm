@@ -7095,6 +7095,7 @@ def get_model_info_helper(
                 supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
+                supports_safeguards=_model_info.get("supports_safeguards", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
                 supports_mid_conversation_system=_model_info.get("supports_mid_conversation_system", None),
                 supports_anthropic_thinking_payload=_model_info.get("supports_anthropic_thinking_payload", None),
