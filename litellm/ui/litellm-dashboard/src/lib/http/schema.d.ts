@@ -7192,6 +7192,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/gnani/stt/v3/batch/{endpoint}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Gnani Batch Proxy Route
+         * @description Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a
+         *     multipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and
+         *     `GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.
+         *
+         *     Batch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited
+         *     to proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.
+         *     The caller's `Authorization` header is the LiteLLM key and is never forwarded.
+         */
+        get: operations["gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__get"];
+        put?: never;
+        /**
+         * Gnani Batch Proxy Route
+         * @description Pass-through for the Gnani batch speech-to-text API, e.g. `POST /gnani/stt/v3/batch/jobs` with a
+         *     multipart `config` and `files` upload, then `POST /gnani/stt/v3/batch/jobs/{job_id}/start` and
+         *     `GET /gnani/stt/v3/batch/jobs/{job_id}/files` for the transcripts.
+         *
+         *     Batch jobs belong to the proxy's Gnani account and are billed after they run, so the route is limited
+         *     to proxy admin keys. The body is forwarded byte for byte and the proxy injects its own `X-API-Key-ID`.
+         *     The caller's `Authorization` header is the LiteLLM key and is never forwarded.
+         */
+        post: operations["gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/guardrails": {
         parameters: {
             query?: never;
@@ -69200,6 +69236,138 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                endpoint: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "multipart/form-data": {
+                    /** @description Job config as JSON, e.g. {"model": "prisma-v3.0", "language_code": "en-IN"} */
+                    config?: string;
+                    files?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Gnani's response, unmodified */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Gnani created the job, response unmodified */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Gnani accepted the job start, response unmodified */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    gnani_batch_proxy_route_gnani_stt_v3_batch__endpoint__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                endpoint: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "multipart/form-data": {
+                    /** @description Job config as JSON, e.g. {"model": "prisma-v3.0", "language_code": "en-IN"} */
+                    config?: string;
+                    files?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Gnani's response, unmodified */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Gnani created the job, response unmodified */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Gnani accepted the job start, response unmodified */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
