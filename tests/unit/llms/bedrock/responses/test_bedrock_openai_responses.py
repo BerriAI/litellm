@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
@@ -744,3 +745,28 @@ class TestStoredResponseLifecycle:
 
         assert (request.method, str(request.url), request.content) == (method, url, body)
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+
+def test_chat_named_tool_choice_selects_a_declared_responses_function(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "output": [{"type": "function_call", "name": "lookup_color", "call_id": "call_test", "arguments": "{}"}],
+        }
+    )
+    name: Final = "lookup_color"
+    litellm.completion(
+        model=f"bedrock/{MODEL}",
+        model_info={"mode": "responses"},
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}],
+        tool_choice={"type": "function", "function": {"name": name}},
+    )
+    request: Final = json.loads(route.calls.last.request.content)
+    assert request["tool_choice"] == {"type": "function", "name": name}
+    assert name in [tool["name"] for tool in request["tools"]]

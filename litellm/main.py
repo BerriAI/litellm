@@ -6885,8 +6885,16 @@ def completion(
             from litellm.completion_extras import responses_api_bridge
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
+            mapped_choice: Final = as_str_mapping(optional_params.get("tool_choice"))
+            keeps_named_bedrock_choice: Final = (
+                custom_llm_provider == "bedrock"
+                and mapped_choice is not None
+                and "tool" in mapped_choice
+                and isinstance(tool_choice, Mapping)
+                and tool_choice.get("type") == "function"
+            )
             bridge_optional_params: Final = _responses_bridge_optional_params(
-                optional_params,
+                {**optional_params, "tool_choice": tool_choice} if keeps_named_bedrock_choice else optional_params,
                 rs_val,
                 resolved_reasoning_effort,
                 streams_upstream=dispatch_stream,
