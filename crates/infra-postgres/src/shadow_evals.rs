@@ -11,8 +11,8 @@ use litellm_domain::limits::{BudgetPeriod, LimitScope, ScopeKind};
 use litellm_domain::smart_routing::profile::{ReferenceRole, RouterKind, RouterProfileConfig};
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::shadow_evals::{
-    ActiveLeg, JobVisibility, LegFunnel, LegOutcomes, LegRow, NewAttempt, NewJob, RouterFacts,
-    ShadowEvalAdminRepo, ShadowEvalRunRepo, ShadowEvalStoreError, Target, TargetKind,
+    ActiveLeg, AttemptCell, JobVisibility, LegFunnel, LegOutcomes, LegRow, NewAttempt, NewJob,
+    RouterFacts, ShadowEvalAdminRepo, ShadowEvalRunRepo, ShadowEvalStoreError, Target, TargetKind,
 };
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::PgPool;
@@ -311,6 +311,53 @@ impl ShadowEvalAdminRepo for PgShadowEvalAdminRepo {
 
     async fn get(&self, group_id: Ulid) -> Result<Vec<LegRow>, ShadowEvalStoreError> {
         self.legs(&[to_uuid(group_id)]).await
+    }
+
+    async fn judged_cells(&self, group_id: Ulid) -> Result<Vec<AttemptCell>, ShadowEvalStoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT a.job_id AS "job_id!", a.tier, a.real_model, a.router_group_id,
+                      count(*) AS "turns!",
+                      count(*) FILTER (WHERE a.outcome = 'real') AS "real_wins!",
+                      count(*) FILTER (WHERE a.outcome = 'shadow') AS "shadow_wins!",
+                      count(*) FILTER (WHERE a.outcome = 'tie') AS "ties!",
+                      COALESCE(sum(a.confidence), 0) AS "confidence_sum!",
+                      count(a.confidence) AS "confidences!",
+                      COALESCE(sum(a.real_cost + COALESCE(a.real_classifier_cost, 0))
+                        FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS "real_spend!",
+                      COALESCE(sum(a.shadow_cost + COALESCE(a.shadow_classifier_cost, 0))
+                        FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS "shadow_spend!",
+                      count(*) FILTER (WHERE a.real_cache_hit) AS "cache_hit_turns!"
+               FROM shadow_eval_attempts a
+               JOIN shadow_eval_jobs j ON j.id = a.job_id
+               WHERE j.group_id = $1 AND a.outcome <> 'error'
+               GROUP BY a.job_id, a.tier, a.real_model, a.router_group_id
+               ORDER BY a.job_id, a.tier, a.real_model, a.router_group_id"#,
+            to_uuid(group_id),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(AttemptCell {
+                    leg: ShadowEvalJobId::new(from_uuid(row.job_id)),
+                    tier: row.tier,
+                    real_model: row.real_model,
+                    router: row
+                        .router_group_id
+                        .map(|id| ModelGroupId::new(from_uuid(id))),
+                    turns: count(row.turns, "turns")?,
+                    real_wins: count(row.real_wins, "real_wins")?,
+                    shadow_wins: count(row.shadow_wins, "shadow_wins")?,
+                    ties: count(row.ties, "ties")?,
+                    confidence_sum: row.confidence_sum,
+                    confidences: count(row.confidences, "confidences")?,
+                    real_spend: row.real_spend,
+                    shadow_spend: row.shadow_spend,
+                    cache_hit_turns: count(row.cache_hit_turns, "cache_hit_turns")?,
+                })
+            })
+            .collect()
     }
 
     async fn stop(

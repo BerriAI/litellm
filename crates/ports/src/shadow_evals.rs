@@ -124,6 +124,30 @@ pub struct LegRow {
     pub outcomes: LegOutcomes,
 }
 
+/// The judged attempts (error attempts left out) of one leg that share a tier, the model that
+/// served the real arm and a router arm: the cell every summary of a job is folded from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptCell {
+    pub leg: ShadowEvalJobId,
+    /// `None`: the real turn was not classified.
+    pub tier: Option<String>,
+    pub real_model: Option<String>,
+    pub router: Option<ModelGroupId>,
+    pub turns: u64,
+    pub real_wins: u64,
+    pub shadow_wins: u64,
+    pub ties: u64,
+    /// The sum and the number of the judge confidences that were recorded.
+    pub confidence_sum: f64,
+    pub confidences: u64,
+    /// What the real arm cost on the turns the response cache did not serve: the call plus the
+    /// classifier cost that was reported.
+    pub real_spend: Decimal,
+    /// What the shadow arm cost on the same turns, the judge left out.
+    pub shadow_spend: Decimal,
+    pub cache_hit_turns: u64,
+}
+
 /// Which jobs a read may return: every one, or only those owned by these organizations (a job of
 /// a gateway-wide router is then out of reach).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +196,13 @@ pub trait ShadowEvalAdminRepo: Send + Sync {
         &self,
         group_id: Ulid,
     ) -> impl Future<Output = Result<Vec<LegRow>, ShadowEvalStoreError>> + Send;
+
+    /// The judged attempts of job `group_id`, one cell per leg, tier, real-arm model and router
+    /// arm; empty when nothing was judged yet.
+    fn judged_cells(
+        &self,
+        group_id: Ulid,
+    ) -> impl Future<Output = Result<Vec<AttemptCell>, ShadowEvalStoreError>> + Send;
 
     /// Stops every active leg of the job; returns how many were stopped.
     fn stop(

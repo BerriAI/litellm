@@ -3,7 +3,10 @@
 //!
 //! A job on a gateway-wide router is the platform's; a job on an organization's own router is
 //! its administrator's, and every target must belong to that organization. A target that does not
-//! exist and one outside the caller's reach give the same answer.
+//! exist and one outside the caller's reach give the same answer. The read of one job carries its
+//! summaries, computed from its judged attempts only after the read was allowed.
+
+use std::collections::BTreeMap;
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Caller};
@@ -13,8 +16,8 @@ use litellm_domain::smart_routing::shadow::{
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::shadow_evals::{
-    JobVisibility, LegRow, NewJob, NewLeg, ShadowEvalAdminRepo, ShadowEvalStoreError, Target,
-    TargetKind,
+    AttemptCell, JobVisibility, LegFunnel, LegRow, NewJob, NewLeg, ShadowEvalAdminRepo,
+    ShadowEvalStoreError, Target, TargetKind,
 };
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
@@ -105,10 +108,148 @@ fn target_id(target: Target) -> String {
     }
 }
 
-/// A job as the API shows it: its legs, each with its budget, funnel and outcomes.
-pub fn job_json(legs: &[LegRow]) -> Option<Value> {
+/// The group of the attempts whose real turn was not classified.
+const UNCLASSIFIED: &str = "UNCLASSIFIED";
+/// The group of the attempts that recorded no real-arm model or no router arm.
+const UNKNOWN: &str = "unknown";
+
+/// The judged turns of one slice of a job, folded from its attempt cells.
+#[derive(Debug, Clone, Default)]
+struct Tally {
+    turns: u64,
+    real_wins: u64,
+    shadow_wins: u64,
+    ties: u64,
+    confidence_sum: f64,
+    confidences: u64,
+    real_spend: Decimal,
+    shadow_spend: Decimal,
+    cache_hit_turns: u64,
+}
+
+impl Tally {
+    fn add(&mut self, cell: &AttemptCell) {
+        self.turns += cell.turns;
+        self.real_wins += cell.real_wins;
+        self.shadow_wins += cell.shadow_wins;
+        self.ties += cell.ties;
+        self.confidence_sum += cell.confidence_sum;
+        self.confidences += cell.confidences;
+        self.real_spend += cell.real_spend;
+        self.shadow_spend += cell.shadow_spend;
+        self.cache_hit_turns += cell.cache_hit_turns;
+    }
+
+    fn slice(&self, group: String) -> Value {
+        let confidence = if self.confidences == 0 {
+            0.0
+        } else {
+            (self.confidence_sum / self.confidences as f64 * 1000.0).round() / 1000.0
+        };
+        json!({
+            "group": group,
+            "turns": self.turns,
+            "real_win_rate_pct": rate_pct(self.real_wins, self.turns),
+            "shadow_win_rate_pct": rate_pct(self.shadow_wins, self.turns),
+            "tie_rate_pct": rate_pct(self.ties, self.turns),
+            "avg_judge_confidence": confidence,
+            "real_spend": self.real_spend.to_string(),
+            "shadow_spend": self.shadow_spend.to_string(),
+            "cache_hit_turns": self.cache_hit_turns,
+        })
+    }
+}
+
+/// `numerator` as a share of `denominator` in percent, one decimal; 0 without a denominator.
+fn rate_pct(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        return 0.0;
+    }
+    (numerator as f64 * 1000.0 / denominator as f64).round() / 10.0
+}
+
+/// The cells summed per group, most judged turns first (equal counts by group).
+fn slices(cells: &[AttemptCell], group: impl Fn(&AttemptCell) -> String) -> Vec<Value> {
+    let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
+    for cell in cells {
+        tallies.entry(group(cell)).or_default().add(cell);
+    }
+    let mut ordered: Vec<(String, Tally)> = tallies.into_iter().collect();
+    ordered.sort_by(|a, b| b.1.turns.cmp(&a.1.turns).then_with(|| a.0.cmp(&b.0)));
+    ordered
+        .into_iter()
+        .map(|(group, tally)| tally.slice(group))
+        .collect()
+}
+
+/// A job's verdicts computed from its judged attempts (design §8.24.7): by the tier of the real
+/// turn, by the model that served the real arm, by router arm, and over the whole job with the
+/// funnel of every leg. `None` while nothing was judged.
+fn job_summaries(legs: &[LegRow], cells: &[AttemptCell]) -> Option<Value> {
+    if cells.is_empty() {
+        return None;
+    }
+    let mut overall = Tally::default();
+    for cell in cells {
+        overall.add(cell);
+    }
+    let mut funnel = LegFunnel::default();
+    for leg in legs {
+        funnel.not_sampled += leg.funnel.not_sampled;
+        funnel.unjudgeable += leg.funnel.unjudgeable;
+        funnel.shed += leg.funnel.shed;
+        funnel.withheld += leg.funnel.withheld;
+    }
+    let tier = |cell: &AttemptCell| cell.tier.clone().unwrap_or_else(|| UNCLASSIFIED.to_owned());
+    let model = |cell: &AttemptCell| {
+        cell.real_model
+            .clone()
+            .unwrap_or_else(|| UNKNOWN.to_owned())
+    };
+    let router = |cell: &AttemptCell| {
+        cell.router
+            .map_or_else(|| UNKNOWN.to_owned(), |router| router.to_string())
+    };
+    Some(json!({
+        "by_tier": slices(cells, tier),
+        "by_model": slices(cells, model),
+        "by_router": slices(cells, router),
+        "judged": overall.turns,
+        "errors": legs.iter().map(|leg| leg.outcomes.error).sum::<u64>(),
+        "judge_cost": legs
+            .iter()
+            .map(|leg| leg.outcomes.judge_cost)
+            .sum::<Decimal>()
+            .to_string(),
+        "overall_shadow_win_rate_pct": rate_pct(overall.shadow_wins, overall.turns),
+        "overall_tie_rate_pct": rate_pct(overall.ties, overall.turns),
+        "sampled_real_spend": overall.real_spend.to_string(),
+        "sampled_shadow_spend": overall.shadow_spend.to_string(),
+        "funnel": {
+            "not_sampled": funnel.not_sampled,
+            "unjudgeable": funnel.unjudgeable,
+            "shed": funnel.shed,
+            "withheld": funnel.withheld,
+        },
+    }))
+}
+
+/// The verdicts of one leg's own judged attempts; `None` while it has none.
+fn leg_verdicts(leg: &LegRow, cells: &[AttemptCell]) -> Option<Value> {
+    let mut tally = Tally::default();
+    for cell in cells.iter().filter(|cell| cell.leg == leg.id) {
+        tally.add(cell);
+    }
+    (tally.turns > 0).then(|| tally.slice(target_id(leg.target)))
+}
+
+/// A job as the API shows it: its legs, each with its budget, funnel and outcomes. A read of one
+/// job passes its judged attempt cells and gets the summaries and each leg's verdicts; a list
+/// passes none and shows both as `null`.
+pub fn job_json(legs: &[LegRow], cells: Option<&[AttemptCell]>) -> Option<Value> {
     let first = legs.first()?;
     let stopped = legs.iter().all(|leg| leg.stopped_at.is_some());
+    let summaries = cells.and_then(|cells| job_summaries(legs, cells));
     Some(json!({
         "id": ShadowEvalJobId::new(first.group_id),
         "org_id": first.owner,
@@ -141,7 +282,9 @@ pub fn job_json(legs: &[LegRow]) -> Option<Value> {
                 "judge_cost": leg.outcomes.judge_cost.to_string(),
                 "shadow_cost": leg.outcomes.shadow_cost.to_string(),
             },
+            "verdicts": cells.and_then(|cells| leg_verdicts(leg, cells)),
         })).collect::<Vec<_>>(),
+        "summaries": summaries,
     }))
 }
 
@@ -314,7 +457,10 @@ where
                 _ => jobs.push(vec![leg]),
             }
         }
-        Ok(jobs.iter().filter_map(|legs| job_json(legs)).collect())
+        Ok(jobs
+            .iter()
+            .filter_map(|legs| job_json(legs, None))
+            .collect())
     }
 
     /// The legs of `group_id`, if the caller may read the job.
@@ -330,7 +476,8 @@ where
 
     pub async fn get(&self, actor: &Actor, group_id: Ulid) -> Result<Value, AdminFailure> {
         let legs = self.readable(actor, group_id).await?;
-        job_json(&legs).ok_or(AdminFailure::NotFound)
+        let cells = self.repo.judged_cells(group_id).await.map_err(store)?;
+        job_json(&legs, Some(cells.as_slice())).ok_or(AdminFailure::NotFound)
     }
 
     /// Stops every active leg of the job.
