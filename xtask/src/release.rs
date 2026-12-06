@@ -687,26 +687,130 @@ fn capture(mut command: Command, target: &Path) -> Result<bool, XtaskError> {
     Ok(out.status.success())
 }
 
+/// The environment `cargo llvm-cov show-env` prints: under it a plain `cargo build` or `cargo test`
+/// compiles the workspace crates instrumented into the ordinary target directory, and
+/// `cargo llvm-cov report` reads the profiles those executables write.
+pub type CoverageEnv = Vec<(String, String)>;
+
+pub fn coverage_env(root: &Path) -> Result<CoverageEnv, XtaskError> {
+    let out = Command::new("cargo")
+        .args(["llvm-cov", "show-env"])
+        .current_dir(root)
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !out.status.success() {
+        return Err(XtaskError::Release(format!(
+            "`cargo llvm-cov show-env` exited with {}",
+            out.status
+        )));
+    }
+    parse_show_env(&String::from_utf8(out.stdout)?)
+}
+
+/// Parses the `KEY=VALUE` lines of `cargo llvm-cov show-env`, whose values are POSIX shell words:
+/// bare, `'...'` quoted, or `\`-escaped characters, possibly concatenated.
+pub fn parse_show_env(text: &str) -> Result<CoverageEnv, XtaskError> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let malformed = || XtaskError::Release(format!("unreadable show-env line `{line}`"));
+            let (key, raw) = line.split_once('=').ok_or_else(malformed)?;
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                return Err(malformed());
+            }
+            Ok((key.to_owned(), shell_unquote(raw).ok_or_else(malformed)?))
+        })
+        .collect()
+}
+
+fn shell_unquote(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    inner => out.push(inner),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// `profile.release` strips symbols; the instrumented build keeps them so the coverage report reads
+/// the objects as built.
+const UNSTRIPPED: [&str; 2] = ["--config", "profile.release.strip=false"];
+
+/// The commands of the strict run, all under the coverage environment: the stale profiles and
+/// workspace artifacts are removed, every workspace bin is built instrumented (the suite spawns
+/// `litellm-server`, `litellm`, `litellm-pdf-worker`, the sandbox runner and `xtask` from next to
+/// its own executable, and `cargo test` alone builds only the test package's bins), then the suite
+/// is listed and run once in the same target directory.
+pub struct StrictRunCommands {
+    pub clean: Command,
+    pub bins: Command,
+    pub list: Command,
+    pub run: Command,
+}
+
+fn covered_cargo(root: &Path, env: &[(String, String)], args: &[&str]) -> Command {
+    let mut command = child_command("cargo", args, root);
+    command.envs(env.iter().map(|(key, value)| (key, value)));
+    command
+}
+
+pub fn strict_run_commands(root: &Path, env: &[(String, String)]) -> StrictRunCommands {
+    let test: Vec<&str> = ["test", "--release", "--test", "test_suite"]
+        .into_iter()
+        .chain(UNSTRIPPED)
+        .collect();
+    let list: Vec<&str> = test.iter().copied().chain(["--", "--list"]).collect();
+    let bins: Vec<&str> = ["build", "--release", "--workspace", "--bins"]
+        .into_iter()
+        .chain(UNSTRIPPED)
+        .collect();
+    StrictRunCommands {
+        clean: covered_cargo(root, env, &["llvm-cov", "clean", "--workspace"]),
+        bins: covered_cargo(root, env, &bins),
+        list: covered_cargo(root, env, &list),
+        run: covered_cargo(root, env, &test),
+    }
+}
+
+/// The JSON summary of the profiles the strict run wrote, read under the same coverage environment.
+pub fn coverage_report_command(root: &Path, env: &[(String, String)]) -> Command {
+    covered_cargo(
+        root,
+        env,
+        &[
+            "llvm-cov",
+            "report",
+            "--release",
+            "--json",
+            "--summary-only",
+        ],
+    )
+}
+
 pub fn strict_run_stage(ctx: &Context, run_dir: &Path) -> StageResult {
     let outcome = (|| -> Result<(bool, Run), XtaskError> {
         std::fs::create_dir_all(run_dir)?;
-        let base = [
-            "llvm-cov",
-            "--no-report",
-            "--release",
-            "--test",
-            "test_suite",
-            "--",
-        ];
-        let list_args: Vec<&str> = base.iter().copied().chain(["--list"]).collect();
-        capture(
-            child_command("cargo", &list_args, &ctx.root),
-            &run_dir.join("list.txt"),
-        )?;
-        let ran = capture(
-            child_command("cargo", &base, &ctx.root),
-            &run_dir.join("run.txt"),
-        )?;
+        let commands = strict_run_commands(&ctx.root, &coverage_env(&ctx.root)?);
+        for (stage_step, command) in [("clean", commands.clean), ("bins", commands.bins)] {
+            let outcome = run_checked(Stage::StrictRun, command);
+            if !outcome.ok {
+                return Err(XtaskError::Release(format!(
+                    "{stage_step}: {}",
+                    outcome.detail
+                )));
+            }
+        }
+        capture(commands.list, &run_dir.join("list.txt"))?;
+        let ran = capture(commands.run, &run_dir.join("run.txt"))?;
         let skipped = ctx.root.join(STALE_SKIPPED_PATH);
         let skipped_target = run_dir.join(SKIPPED_FILE);
         if skipped.exists() {
@@ -738,11 +842,7 @@ pub fn coverage_stage(ctx: &Context) -> StageResult {
     let outcome = (|| -> Result<bool, XtaskError> {
         std::fs::create_dir_all(&ctx.out)?;
         capture(
-            child_command(
-                "cargo",
-                &["llvm-cov", "report", "--json", "--summary-only"],
-                &ctx.root,
-            ),
+            coverage_report_command(&ctx.root, &coverage_env(&ctx.root)?),
             &summary,
         )
     })();

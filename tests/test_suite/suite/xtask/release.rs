@@ -11,10 +11,11 @@ use ::xtask::release::{
     CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, REPLAY_SAMPLE_REASON_PREFIX, Report,
     SKIPPED_FILE, Stage, StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC,
     check_cleanup_attestation, check_drill_records, check_skipped, check_test_args, child_command,
-    cutover, drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
-    live_skip_findings, load_live_debts, parity_stage, parse_live_debts, path_has_python, plan,
-    post_cutover_check, preconditions, remove_stale_skipped, sdk_lock_versions,
-    workspace_version_is_ga, write_report,
+    coverage_report_command, cutover, drill_records_stage, interpreter_violation,
+    live_debts_findings, live_debts_stage, live_skip_findings, load_live_debts, parity_stage,
+    parse_live_debts, parse_show_env, path_has_python, plan, post_cutover_check, preconditions,
+    remove_stale_skipped, sdk_lock_versions, strict_run_commands, workspace_version_is_ga,
+    write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -172,6 +173,116 @@ fn mode_variable_is_forced_to_release_for_children() {
         .collect();
     assert_eq!(forced.len(), 1);
     assert_eq!(forced[0].1, Some(std::ffi::OsStr::new("release")));
+}
+
+/// Lines as `cargo llvm-cov show-env` 0.8.2 prints them (the rustflags joined by U+001F).
+const SHOW_ENV_SAMPLE: &str = "LLVM_PROFILE_FILE='/w/target/merge-final-%p-%11m.profraw'\n\
+__CARGO_LLVM_COV_RUSTC_WRAPPER=1\n\
+__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS='-C\u{1f}instrument-coverage\u{1f}--cfg=coverage'\n\
+RUSTC_WRAPPER=/h/.cargo/bin/cargo-llvm-cov\n\
+CARGO_LLVM_COV_TARGET_DIR=/w/target\n\
+QUOTED='it'\\''s'\\!\n";
+
+#[test]
+fn show_env_values_are_read_as_shell_words() {
+    let env = parse_show_env(SHOW_ENV_SAMPLE).unwrap();
+    let value = |key: &str| {
+        env.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(env.len(), 6);
+    assert_eq!(
+        value("LLVM_PROFILE_FILE"),
+        Some("/w/target/merge-final-%p-%11m.profraw")
+    );
+    assert_eq!(
+        value("__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS"),
+        Some("-C\u{1f}instrument-coverage\u{1f}--cfg=coverage")
+    );
+    assert_eq!(value("RUSTC_WRAPPER"), Some("/h/.cargo/bin/cargo-llvm-cov"));
+    assert_eq!(value("QUOTED"), Some("it's!"));
+    for bad in [
+        "NO_EQUALS_SIGN",
+        "=value",
+        "OPEN='unterminated",
+        "TRAILING=\\",
+    ] {
+        assert!(parse_show_env(bad).is_err(), "{bad}");
+    }
+}
+
+fn args_of(command: &Command) -> Vec<String> {
+    command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn carries_env(command: &Command, env: &[(String, String)]) -> bool {
+    let set: Vec<(String, String)> = command
+        .get_envs()
+        .filter_map(|(name, value)| {
+            value.map(|value| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    env.iter().all(|pair| set.contains(pair))
+        && set.contains(&(TEST_MODE_VARIABLE.to_owned(), "release".to_owned()))
+}
+
+#[test]
+fn the_strict_run_builds_every_workspace_bin_instrumented_next_to_the_suite() {
+    let env = parse_show_env(SHOW_ENV_SAMPLE).unwrap();
+    let commands = strict_run_commands(Path::new("."), &env);
+    let unstripped = ["--config", "profile.release.strip=false"];
+    assert_eq!(
+        args_of(&commands.clean),
+        ["llvm-cov", "clean", "--workspace"]
+    );
+    let bins = args_of(&commands.bins);
+    assert_eq!(bins[..4], ["build", "--release", "--workspace", "--bins"]);
+    assert_eq!(bins[4..], unstripped);
+    let test = ["test", "--release", "--test", "test_suite"];
+    let run = args_of(&commands.run);
+    assert_eq!(run[..4], test);
+    assert_eq!(run[4..], unstripped);
+    let list = args_of(&commands.list);
+    assert_eq!(list[..6], run[..]);
+    assert_eq!(list[6..], ["--", "--list"]);
+    // One target directory for all: the bins land next to the test executable that spawns them.
+    for command in [
+        &commands.clean,
+        &commands.bins,
+        &commands.list,
+        &commands.run,
+    ] {
+        assert_eq!(command.get_program(), "cargo");
+        assert!(carries_env(command, &env), "{:?}", args_of(command));
+        assert!(
+            !args_of(command)
+                .iter()
+                .any(|arg| arg.starts_with("--target-dir")),
+            "{:?}",
+            args_of(command)
+        );
+    }
+    let report = coverage_report_command(Path::new("."), &env);
+    assert_eq!(
+        args_of(&report),
+        [
+            "llvm-cov",
+            "report",
+            "--release",
+            "--json",
+            "--summary-only"
+        ]
+    );
+    assert!(carries_env(&report, &env));
 }
 
 fn path_with_interpreter(case: &str, name: &str) -> OsString {
