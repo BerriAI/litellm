@@ -27,6 +27,21 @@ def test_parse_model_fields_keeps_json_defaults_and_empty_models() -> None:
     assert parse_model_fields(schema) == {"Item": {"data": 'Json @default("{}")'}, "Empty": {}}
 
 
+def test_model_comments_and_indexes_are_not_fields() -> None:
+    schema: Final = (
+        "model Item {\n"
+        " /// External identifier\n"
+        " id String @id\n"
+        " // Optional label\n"
+        " label String?\n"
+        ' @@index([id, label], map: "item_lookup")\n'
+        "}\n"
+    )
+    parsed: Final = parse_model_fields(schema)
+    assert parsed == parse_model_fields(ORIGINAL)
+    assert check_breaking_changes(parsed, parse_model_fields(ORIGINAL)) == ()
+
+
 @pytest.mark.parametrize(
     ("schema", "expected"),
     (
