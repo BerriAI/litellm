@@ -4490,14 +4490,13 @@ def _rate_table_with_flat_prices(
             if not preserve_off_peak_precedence:
                 return dict(kept)
             # Stripping a set window rate would expose the rate that the window took precedence over.
+            overrides: Final = itertools.chain.from_iterable(
+                zip(_DIRECTION_RATE_FIELDS[cost_field], itertools.repeat(flat_price))
+                for cost_field, flat_price in flat_prices.items()
+            )
             return {
                 **kept,
-                **{
-                    rate_field: flat_price
-                    for cost_field, flat_price in flat_prices.items()
-                    for rate_field in _DIRECTION_RATE_FIELDS[cost_field]
-                    if rates.get(rate_field) is not None
-                },
+                **{rate_field: price for rate_field, price in overrides if rates.get(rate_field) is not None},
             }
     except ValidationError:
         return table
