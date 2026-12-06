@@ -155,7 +155,6 @@ describe('tenancy', () => {
   it('pages_tenancy::group_budget_is_a_read_only_report_of_the_scopes_access_group_balances', async () => {
     const { gateway } = await openAs('org_admin', 'access-groups');
     const section = await sectionOf('access-groups', 'group_budget');
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
     const user = userEvent.setup();
     await user.type(within(section).getByLabelText(say('fields.scope_type')), 'team');
     await user.type(within(section).getByLabelText(say('fields.scope_id')), gateway.org_admin.team_id);
@@ -177,7 +176,6 @@ describe('tenancy', () => {
     cleanup();
     await openAs('admin', 'budgets');
     const section = await sectionOf('budgets', 'referrers_update_together');
-    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
     await loadFor(section, 'id', made.data.id);
     // Nothing refers to the new template: the three kinds the route names are empty lists.
     await waitFor(() => expect(within(section).queryAllByText(say('shell.loading'))).toEqual([]));

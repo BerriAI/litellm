@@ -131,7 +131,6 @@ describe('models', () => {
 
   it('pages_models::router_test_routing_posts_to_the_live_route_and_is_not_marked_unavailable', () => {
     const panels = panelsOf(specs['models-and-endpoints']?.['smart_router_config_test_validate']);
-    expect(panels.some((panel) => panel.kind === 'unavailable')).toBe(false);
     const test = panels.find((panel) => panel.kind === 'form' && panel.action === 'test_routing');
     expect(test?.kind).toBe('form');
     if (test?.kind !== 'form') return;

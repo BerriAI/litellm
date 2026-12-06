@@ -36,17 +36,8 @@ const components: Readonly<Record<string, () => ReactElement>> = {
   'change-password': () => <ChangePassword />,
   playground: () => <Playground />,
   mcp: () => <McpOAuthCallback />,
-  moyai: () => (
-    <FlagPage id="moyai" flag="moyai" fn="flag_gated_connect_code" routes={['/admin/v1/moyai/connect-code']} />
-  ),
-  telemetry: () => (
-    <FlagPage
-      id="telemetry"
-      flag="telemetry"
-      fn="flag_gated_switch_and_report_preview"
-      routes={['/admin/v1/telemetry', '/admin/v1/telemetry/report-preview']}
-    />
-  ),
+  moyai: () => <FlagPage id="moyai" fn="not_applicable_notice" />,
+  telemetry: () => <FlagPage id="telemetry" fn="not_applicable_notice" />,
 };
 
 /** The page's element, or undefined when it is not built here (another task owns it). */
