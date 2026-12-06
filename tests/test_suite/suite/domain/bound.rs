@@ -536,11 +536,26 @@ fn a_missing_price_is_refused_under_every_scope_and_other_reasons_only_under_a_h
     assert_eq!(missing.reason, PRICE_MISSING);
     assert!(missing.refused_under_every_scope(), "{missing:?}");
     for reason in [PRICE_REQUIRED, BOUND_REQUIRED] {
-        assert!(Unboundable { unit: "cost", reason }.refused_under_every_scope());
-    }
-    for reason in ["overflow", "output_cap_not_enforced", "missing_input", "price_missing_x"] {
         assert!(
-            !Unboundable { unit: "cost", reason }.refused_under_every_scope(),
+            Unboundable {
+                unit: "cost",
+                reason
+            }
+            .refused_under_every_scope()
+        );
+    }
+    for reason in [
+        "overflow",
+        "output_cap_not_enforced",
+        "missing_input",
+        "price_missing_x",
+    ] {
+        assert!(
+            !Unboundable {
+                unit: "cost",
+                reason
+            }
+            .refused_under_every_scope(),
             "{reason}"
         );
     }

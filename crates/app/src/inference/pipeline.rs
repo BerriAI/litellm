@@ -256,10 +256,7 @@ fn invalid(reason: &str) -> AppError {
 /// protocol's equivalent) above the most the group's models can produce is refused with 400
 /// naming the limit, never lowered to it. A group whose capacity is unknown takes the value as
 /// asked.
-fn check_requested_output(
-    requested: Option<u64>,
-    capacity: Option<u64>,
-) -> Result<(), AppError> {
+fn check_requested_output(requested: Option<u64>, capacity: Option<u64>) -> Result<(), AppError> {
     match (requested, capacity) {
         (Some(asked), Some(limit)) if asked > limit => Err(AppError::InvalidRequest {
             reason: format!(
@@ -1254,7 +1251,11 @@ pub(crate) fn group_output_capacity(
     group: ModelGroupId,
     captured: Option<&str>,
 ) -> Option<u64> {
-    context_capacity(snapshot, &group_deployments(snapshot, principal, group), captured)
+    context_capacity(
+        snapshot,
+        &group_deployments(snapshot, principal, group),
+        captured,
+    )
 }
 
 /// Whether `target`'s models can produce the output cap the client asked for; a call without one,

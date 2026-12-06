@@ -447,7 +447,10 @@ async fn both_output_caps_above_capacity_are_refused() {
                 "{plain}/{completion}: {outcome:?}"
             );
         }
-        assert!(rig.stub.seen.lock().unwrap().is_empty(), "nothing reached the provider");
+        assert!(
+            rig.stub.seen.lock().unwrap().is_empty(),
+            "nothing reached the provider"
+        );
         rig.close().await;
     })
     .await;

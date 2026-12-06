@@ -1645,7 +1645,11 @@ async fn cost_bound_refuses_what_it_cannot_price() {
         json!({"speed": "fast", "tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
     ] {
         let error = bound_of(&target, &frozen_messages(extra.clone(), Some(100))).unwrap_err();
-        assert_eq!((error.unit, error.reason), ("speed", "price_missing"), "{extra}");
+        assert_eq!(
+            (error.unit, error.reason),
+            ("speed", "price_missing"),
+            "{extra}"
+        );
         assert!(error.refused_under_every_scope(), "{extra}");
     }
     let tool = json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]});

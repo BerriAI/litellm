@@ -481,10 +481,9 @@ fn extras(error: &AppError) -> Map<String, Value> {
         AppError::Auth(AuthError::LicenseRequired { feature }) => {
             Map::from_iter([("feature_id".to_owned(), json!(feature.id()))])
         }
-        AppError::UpstreamFallbacksSkipped { skipped, .. } => Map::from_iter([(
-            "fallbacks_skipped_for_capacity".to_owned(),
-            json!(skipped),
-        )]),
+        AppError::UpstreamFallbacksSkipped { skipped, .. } => {
+            Map::from_iter([("fallbacks_skipped_for_capacity".to_owned(), json!(skipped))])
+        }
         _ => Map::new(),
     }
 }

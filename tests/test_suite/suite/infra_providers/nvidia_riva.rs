@@ -588,7 +588,10 @@ async fn a_model_without_a_catalog_price_is_refused_at_admission() {
         .bound(&target.view(), &frozen(FrozenBody::Media(body)), &price())
         .unwrap_err();
     assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
-    assert!(refused.refused_under_every_scope(), "refused with or without a hard budget");
+    assert!(
+        refused.refused_under_every_scope(),
+        "refused with or without a hard budget"
+    );
     assert_eq!(rig.adapter.id().0, PROVIDER_ID);
 }
 

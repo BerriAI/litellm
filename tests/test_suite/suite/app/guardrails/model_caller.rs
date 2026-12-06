@@ -204,9 +204,8 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     let models = Arc::new(PipelineModels::default());
     models.connect(&rig.svc);
     wire(&rig, registry, models);
-    rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        OUTPUT_CHARS_PER_TOKEN,
-    )));
+    rig.attached
+        .delegate(Arc::new(GuardrailAttached::new(OUTPUT_CHARS_PER_TOKEN)));
     // The call runs under the request log context the HTTP edge would have made, so the model
     // caller's own calls are admitted inside it, as they are in production.
     let sink = Arc::new(LogRecords::default());

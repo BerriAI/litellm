@@ -44,8 +44,8 @@ use litellm_ports::credentials::{
 use litellm_ports::mcp::{
     AwsIdentity, BuiltHeaders, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
     HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, OutboundHeaders,
-    ServerRepoError, SigningKeyRepo, SigningKeyRow, SigningKeyState, SubjectToken,
-    UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens, UserCredentialError,
+    ServerRepoError, SigningKeyRepo, SigningKeyRow, SigningKeyState, SubjectToken, UpstreamHeaders,
+    UpstreamSecret, UpstreamTokenError, UpstreamTokens, UserCredentialError,
 };
 use litellm_ports::secrets::{Envelope, KekId, SealedRecord, SecretError, SecretResolver};
 use litellm_ports::tenancy::AuditEntry;
@@ -2268,7 +2268,11 @@ impl SigningKeyRepo for RotatedKeys {
         server: McpServerId,
     ) -> Result<Vec<SigningKeyRow>, ServerRepoError> {
         let rows = self.rows.lock().unwrap();
-        Ok(rows.iter().filter(|row| row.server == server).cloned().collect())
+        Ok(rows
+            .iter()
+            .filter(|row| row.server == server)
+            .cloned()
+            .collect())
     }
 
     async fn published_signing_keys(
@@ -2291,7 +2295,9 @@ impl SigningKeyRepo for RotatedKeys {
         _: CredentialId,
         _: UserId,
     ) -> Result<SigningKeyRow, ServerRepoError> {
-        Err(ServerRepoError::Db("the JWKS source never writes".to_owned()))
+        Err(ServerRepoError::Db(
+            "the JWKS source never writes".to_owned(),
+        ))
     }
 
     async fn promote_signing_key(
@@ -2302,7 +2308,9 @@ impl SigningKeyRepo for RotatedKeys {
         _: UserId,
         _: Duration,
     ) -> Result<McpServerRow, ServerRepoError> {
-        Err(ServerRepoError::Db("the JWKS source never writes".to_owned()))
+        Err(ServerRepoError::Db(
+            "the JWKS source never writes".to_owned(),
+        ))
     }
 }
 

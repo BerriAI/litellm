@@ -329,12 +329,7 @@ async fn x_litellm_fields_from_catalog() {
 async fn listed_wildcard_models_are_requestable() {
     bounded(async {
         let mut rig = Rig::open("models_requestable", Setup::default()).await;
-        let group = rig
-            .wildcard(
-                "mx/*",
-                wildcard(Discover::Catalog, &[]),
-            )
-            .await;
+        let group = rig.wildcard("mx/*", wildcard(Discover::Catalog, &[])).await;
         rig.deployment(group, "mistral", closed_base(), "{capture}")
             .await;
         rig.publish().await;

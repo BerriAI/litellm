@@ -2,9 +2,7 @@
 //! Response rows (B7 `choices[].text`, B8 `thoughtSignature`/`usageMetadata`, B9 outputs) belong
 //! to the response direction (Task 40).
 
-use litellm_app::bridge::{
-    BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b7, b8, b9,
-};
+use litellm_app::bridge::{BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b7, b8, b9};
 use litellm_domain::router::policy::UnsupportedPolicy::{self, Drop, Reject};
 use litellm_protocol::{completions, generate_content as gc, interactions};
 use serde::Serialize;

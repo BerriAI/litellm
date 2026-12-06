@@ -711,7 +711,10 @@ fn a_documented_cap_still_needs_a_price_for_the_model() {
         .bound(&view, &request, &price())
         .unwrap_err();
     assert_eq!(error.reason, "price_missing");
-    assert!(error.refused_under_every_scope(), "refused with or without a hard budget");
+    assert!(
+        error.refused_under_every_scope(),
+        "refused with or without a hard budget"
+    );
 }
 
 #[test]

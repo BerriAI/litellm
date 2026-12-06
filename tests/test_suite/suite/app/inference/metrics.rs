@@ -551,16 +551,12 @@ async fn zero_cost_counter_excludes_cache_hits() {
             !has_series(&rig.metrics.render(), "litellm_zero_cost_requests_total"),
             "a priced call is not zero cost"
         );
-        rig.call(capped("unpriced"), &[])
-            .await
-            .unwrap();
+        rig.call(capped("unpriced"), &[]).await.unwrap();
         let series = r#"litellm_zero_cost_requests_total{provider="stubchat"}"#;
         assert_eq!(value_of(&rig.metrics.render(), series), 1.0);
         rig.cache_reuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        rig.call(capped("unpriced"), &[])
-            .await
-            .unwrap();
+        rig.call(capped("unpriced"), &[]).await.unwrap();
         let text = rig.metrics.render();
         assert_eq!(
             sum_of(&text, "litellm_cache_hits_total"),

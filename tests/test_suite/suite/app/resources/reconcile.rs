@@ -707,7 +707,12 @@ async fn lost_copy(w: &World, provider: &str) -> (ManagedId, sqlx::types::Uuid) 
             .expect("the world's deployment is visible")
     };
     w.svc
-        .record_lost_copy(&row, &onto, &ProviderResourceRef::new(provider), "it failed")
+        .record_lost_copy(
+            &row,
+            &onto,
+            &ProviderResourceRef::new(provider),
+            "it failed",
+        )
         .await
         .unwrap();
     let id = sqlx::query_scalar!(
@@ -776,7 +781,11 @@ async fn a_lost_copy_is_deleted_on_retry_once_with_one_audit_row() {
 
         let report = w.svc.reconcile_pass().await.unwrap();
         assert_eq!(report.lost_deleted, 1, "{report:?}");
-        assert!(w.kind.deleted().contains(&(w.deployments[0], "lost-1".to_owned())));
+        assert!(
+            w.kind
+                .deleted()
+                .contains(&(w.deployments[0], "lost-1".to_owned()))
+        );
         assert_eq!(lost_state(&w, id).await.state, "deleted");
         assert_eq!(lost_audits(&w, &resource).await, 1);
 
@@ -804,7 +813,11 @@ async fn a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_aler
         let (resource, id) = lost_copy(&w, "lost-2").await;
 
         let report = w.svc.reconcile_pass().await.unwrap();
-        assert_eq!((report.lost_deleted, report.lost_exhausted), (0, 0), "{report:?}");
+        assert_eq!(
+            (report.lost_deleted, report.lost_exhausted),
+            (0, 0),
+            "{report:?}"
+        );
         let retried = lost_state(&w, id).await;
         assert_eq!((retried.state.as_str(), retried.attempts), ("pending", 2));
         assert!(retried.due_later, "the next attempt waits for the backoff");
@@ -823,13 +836,19 @@ async fn a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_aler
         let report = w.svc.reconcile_pass().await.unwrap();
         assert_eq!(report.lost_exhausted, 1, "{report:?}");
         assert_eq!(lost_state(&w, id).await.state, "exhausted");
-        assert!(logs.text().contains("lost_provider_copy_exhausted"), "the alert is logged");
+        assert!(
+            logs.text().contains("lost_provider_copy_exhausted"),
+            "the alert is logged"
+        );
         assert_eq!(lost_audits(&w, &resource).await, 0);
 
         make_due(&w, id).await;
         w.kind.heal_delete_on(w.deployments[0]);
         let after = w.svc.reconcile_pass().await.unwrap();
-        assert_eq!(after.lost_deleted, 0, "an exhausted copy is not retried: {after:?}");
+        assert_eq!(
+            after.lost_deleted, 0,
+            "an exhausted copy is not retried: {after:?}"
+        );
         w.close().await;
     })
     .await;
@@ -849,19 +868,24 @@ async fn a_lost_copy_attempt_is_claimed_once_and_a_superseded_attempt_cannot_end
         let newer = repo.claim_lost_copy(lost, 2).await.unwrap();
         assert_eq!(newer, Some(3));
 
-        assert!(!repo
-            .finish_lost_copy(lost, 2, &LostCopyEnd::Deleted)
-            .await
-            .unwrap());
+        assert!(
+            !repo
+                .finish_lost_copy(lost, 2, &LostCopyEnd::Deleted)
+                .await
+                .unwrap()
+        );
         assert_eq!(lost_state(&w, id).await.state, "pending");
-        assert!(repo
-            .finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
-            .await
-            .unwrap());
-        assert!(!repo
-            .finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
-            .await
-            .unwrap());
+        assert!(
+            repo.finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .finish_lost_copy(lost, 3, &LostCopyEnd::Deleted)
+                .await
+                .unwrap()
+        );
         assert_eq!(lost_state(&w, id).await.state, "deleted");
         w.close().await;
     })

@@ -395,7 +395,10 @@ async fn a_caller_cap_above_every_tier_capacity_is_refused_with_the_limit_named(
                 if reason.contains(&ceiling.to_string())),
             "{refused:?}"
         );
-        assert!(rig.stub.seen.lock().unwrap().is_empty(), "nothing was routed");
+        assert!(
+            rig.stub.seen.lock().unwrap().is_empty(),
+            "nothing was routed"
+        );
         rig.close().await;
     })
     .await;
@@ -470,7 +473,10 @@ async fn a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_i
 
         let served = rig.call(capped, &[]).await.unwrap();
 
-        assert_eq!(served.headers.model_group, "big", "the small tier is skipped");
+        assert_eq!(
+            served.headers.model_group, "big",
+            "the small tier is skipped"
+        );
         assert_eq!(
             rig.stub.seen.lock().unwrap()[0].max_tokens,
             Some(8000),
@@ -478,7 +484,10 @@ async fn a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_i
         );
 
         let uncapped = rig.call(hello(), &[]).await.unwrap();
-        assert_eq!(uncapped.headers.model_group, "small", "no cap: the pool's first tier");
+        assert_eq!(
+            uncapped.headers.model_group, "small",
+            "no cap: the pool's first tier"
+        );
         rig.close().await;
     })
     .await;

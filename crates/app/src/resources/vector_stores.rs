@@ -1255,7 +1255,11 @@ impl VectorStores {
         let deployment = onto.id;
         tracing::warn!(event = "vector_store_file_copy_discard_failed", %deployment, %error);
         let text = error.client_message();
-        if let Err(error) = self.resources.record_lost_copy(row, onto, copy, &text).await {
+        if let Err(error) = self
+            .resources
+            .record_lost_copy(row, onto, copy, &text)
+            .await
+        {
             tracing::error!(event = "vector_store_file_copy_orphaned", %deployment, %error);
         }
     }

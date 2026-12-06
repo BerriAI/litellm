@@ -291,7 +291,9 @@ async fn a_platform_admin_token_with_admin_read_only_is_refused_and_writes_nothi
             .json(&body)
     };
     let read_only = cli_token(&rig, user, &[OAuthScope::AdminRead]).await;
-    let refused = send(read_only.secret.expose().to_owned()).send(&rig.app).await;
+    let refused = send(read_only.secret.expose().to_owned())
+        .send(&rig.app)
+        .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(code(&body_json(refused).await), "forbidden");
     let events = sqlx::query_scalar!(

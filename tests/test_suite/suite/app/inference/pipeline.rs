@@ -376,8 +376,13 @@ async fn an_unpriced_model_is_refused_under_no_soft_or_hard_budget() {
                 .await;
             let strict = rig.wildcard("catalog/*", WildcardPolicy::default()).await;
             let proxy = recorder().await;
-            rig.deployment(exact, "mistral", base_of(proxy.addr()), "model-nobody-prices")
-                .await;
+            rig.deployment(
+                exact,
+                "mistral",
+                base_of(proxy.addr()),
+                "model-nobody-prices",
+            )
+            .await;
             rig.deployment(strict, "mistral", base_of(proxy.addr()), "{capture}")
                 .await;
             rig.publish().await;
@@ -445,7 +450,10 @@ async fn chat_max_tokens_above_capacity_is_refused_with_the_limit_named() {
                 if reason.contains(&capacity.to_string())),
             "{outcome:?}"
         );
-        assert!(proxy.captured_requests().is_empty(), "nothing went upstream");
+        assert!(
+            proxy.captured_requests().is_empty(),
+            "nothing went upstream"
+        );
         assert_eq!(rig.stack.operations().await, 0, "nothing was reserved");
         let at_limit = rig
             .call(
@@ -455,7 +463,10 @@ async fn chat_max_tokens_above_capacity_is_refused_with_the_limit_named() {
                 &[],
             )
             .await;
-        assert!(matches!(at_limit, Err(AppError::Upstream(_))), "{at_limit:?}");
+        assert!(
+            matches!(at_limit, Err(AppError::Upstream(_))),
+            "{at_limit:?}"
+        );
         let sent = body_of(&proxy.captured_requests()[0])["max_tokens"]
             .as_u64()
             .unwrap();
@@ -899,11 +910,21 @@ async fn a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never
         let small = rig
             .group("small", ModelGroupKind::Exact, quick(|_| {}))
             .await;
-        rig.deployment(small, "mistral", base_of(small_proxy.addr()), "mistral-tiny")
-            .await;
+        rig.deployment(
+            small,
+            "mistral",
+            base_of(small_proxy.addr()),
+            "mistral-tiny",
+        )
+        .await;
         let big = rig.group("big", ModelGroupKind::Exact, quick(|_| {})).await;
-        rig.deployment(big, "mistral", base_of(big_proxy.addr()), "codestral-latest")
-            .await;
+        rig.deployment(
+            big,
+            "mistral",
+            base_of(big_proxy.addr()),
+            "codestral-latest",
+        )
+        .await;
         let mixed = rig
             .group(
                 "mixed",
@@ -930,7 +951,10 @@ async fn a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never
         };
         let served = rig.call(asked("mixed"), &[]).await;
         assert!(
-            matches!(served, Err(AppError::UpstreamFallbacksSkipped { skipped: 1, .. })),
+            matches!(
+                served,
+                Err(AppError::UpstreamFallbacksSkipped { skipped: 1, .. })
+            ),
             "the big fallback failed too and the small one left was skipped: {served:?}"
         );
         assert!(

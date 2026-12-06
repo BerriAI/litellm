@@ -58,7 +58,9 @@ pub enum AppError {
     /// The last failure of the attempts that were made, when every fallback left was skipped
     /// because its output capacity is below the output cap the client asked for (user ruling
     /// 2026-12-06, ruling 97): answered as `Upstream`, and the response says how many were skipped.
-    #[error("{error} ({skipped} fallback groups skipped: their output capacity is below the requested cap)")]
+    #[error(
+        "{error} ({skipped} fallback groups skipped: their output capacity is below the requested cap)"
+    )]
     UpstreamFallbacksSkipped { error: UpstreamError, skipped: u32 },
     #[error(transparent)]
     Plugin(#[from] PluginRejection),

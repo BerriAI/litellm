@@ -49,7 +49,9 @@ use super::{
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, NotArmed, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
-use crate::billing::{Pricing, settle_item_at_reservation, settle_item_for_end, settle_item_partial};
+use crate::billing::{
+    Pricing, settle_item_at_reservation, settle_item_for_end, settle_item_partial,
+};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{

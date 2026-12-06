@@ -546,7 +546,10 @@ fn the_image_bound_is_the_flat_rate_times_the_samples_asked_for() {
     assert_eq!(units, vec![Quantity::from_u64(3)]);
     let missing = bound(json!({}), &InlinePrices::real()).unwrap_err();
     assert_eq!((missing.unit, missing.reason), ("cost", "price_missing"));
-    assert!(missing.refused_under_every_scope(), "refused with or without a hard budget");
+    assert!(
+        missing.refused_under_every_scope(),
+        "refused with or without a hard budget"
+    );
     let other = media_bound(
         &target,
         MediaBody::Rerank(rerank_request(json!(["a"]))),

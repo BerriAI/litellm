@@ -658,7 +658,10 @@ fn constrain(
                     session.insert(name.to_owned(), Value::from(cap));
                 }
             }
-            if !SESSION_CAP_FIELDS.iter().any(|name| session.contains_key(*name)) {
+            if !SESSION_CAP_FIELDS
+                .iter()
+                .any(|name| session.contains_key(*name))
+            {
                 session.insert("max_output_tokens".to_owned(), Value::from(cap));
             }
         }

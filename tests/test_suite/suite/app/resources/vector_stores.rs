@@ -443,7 +443,14 @@ async fn vs_world_on(
     plugins: Vec<litellm_app::plugins::PluginBinding>,
     setup: Setup,
 ) -> Vs {
-    let w = super::world_on(case, deployments, ResourcesConfig::default(), plugins, setup).await;
+    let w = super::world_on(
+        case,
+        deployments,
+        ResourcesConfig::default(),
+        plugins,
+        setup,
+    )
+    .await;
     let stub = Arc::new(StubStores::default());
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let upstream = Arc::new(VectorStoreUpstream::new(
@@ -2359,7 +2366,10 @@ async fn an_unpriced_vector_store_search_is_refused_under_no_soft_or_hard_budget
                 "{name}: {:?}",
                 refused.as_ref().err()
             );
-            assert!(locked(&v.stub.searches).is_empty(), "{name}: nothing is searched");
+            assert!(
+                locked(&v.stub.searches).is_empty(),
+                "{name}: nothing is searched"
+            );
             assert_eq!(
                 v.w.rig.stack.operations().await,
                 operations,
@@ -2709,7 +2719,10 @@ impl Cp {
         assert_eq!(t.resource, file.id);
         assert_eq!(t.kind, "file");
         assert_eq!(t.deployment, self.home);
-        assert_eq!(t.owner_org, None, "a global deployment's copy uses platform credentials");
+        assert_eq!(
+            t.owner_org, None,
+            "a global deployment's copy uses platform credentials"
+        );
         assert_eq!(t.provider, STUB_RESPONSES);
         assert_eq!(t.state, "pending");
     }
@@ -2787,7 +2800,10 @@ async fn a_tombstone_that_cannot_be_written_logs_the_orphaned_copy() {
         let refused = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
         assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
         assert_eq!(c.deleted().len(), 1, "the discard was tried");
-        assert!(c.tombstones().await.is_empty(), "no tombstone could be sealed");
+        assert!(
+            c.tombstones().await.is_empty(),
+            "no tombstone could be sealed"
+        );
         assert!(
             logs.text().contains("vector_store_file_copy_orphaned"),
             "the orphaned copy is logged"

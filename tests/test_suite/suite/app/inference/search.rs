@@ -925,7 +925,10 @@ async fn a_member_lists_only_its_teams_tools_with_callable_fields_and_writes_not
             (&to_other_team, Grantee::Team(TeamId::new(sibling))),
             (&to_other_org, Grantee::Org(env.org_b())),
         ] {
-            env.svc.grant(&env.platform, tool.id, grantee).await.unwrap();
+            env.svc
+                .grant(&env.platform, tool.id, grantee)
+                .await
+                .unwrap();
         }
         let names = |tools: &[litellm_app::inference::search::CallableSearchTool]| {
             let mut names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();

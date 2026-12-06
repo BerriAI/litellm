@@ -220,7 +220,10 @@ fn transcription_bound_refuses_a_model_without_a_per_second_price() {
     );
     let refused = target.bound(staged(VOXTRAL), None).unwrap_err();
     assert_eq!(refused.reason, "price_missing");
-    assert!(refused.refused_under_every_scope(), "refused with or without a hard budget");
+    assert!(
+        refused.refused_under_every_scope(),
+        "refused with or without a hard budget"
+    );
     let claude = Target::new(
         "https://bedrock-runtime.us-east-1.amazonaws.com",
         "anthropic.claude-3-haiku-20240307-v1:0",

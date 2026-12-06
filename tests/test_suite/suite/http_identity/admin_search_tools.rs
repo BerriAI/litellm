@@ -425,8 +425,10 @@ async fn a_member_lists_callable_tools_without_credential_or_settings_and_cannot
         .await
         .unwrap();
         let created = Req::post("/admin/v1/search-tools")
-            .json(&json!({"name": "web", "provider": "brave", "credential_id": credential,
-                          "params": {"country": "us"}, "info": {"description": "the web"}}))
+            .json(
+                &json!({"name": "web", "provider": "brave", "credential_id": credential,
+                          "params": {"country": "us"}, "info": {"description": "the web"}}),
+            )
             .send(&env.platform)
             .await;
         assert_eq!(created.status(), StatusCode::CREATED);

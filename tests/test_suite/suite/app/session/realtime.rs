@@ -660,7 +660,10 @@ async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_
             if frames.len() > before {
                 break frames[before].clone();
             }
-            assert!(tokio::time::Instant::now() < deadline, "the update was not forwarded");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the update was not forwarded"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert_eq!(
@@ -669,7 +672,11 @@ async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_
             "a cap within the limit goes as asked"
         );
         let rows = w.ops(run.request).await;
-        assert_eq!(rows.len(), 1, "a refused frame opens no window and bills nothing");
+        assert_eq!(
+            rows.len(),
+            1,
+            "a refused frame opens no window and bills nothing"
+        );
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;

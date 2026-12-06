@@ -1257,7 +1257,10 @@ async fn org_deletion_is_refused_while_a_private_deployment_holds_a_live_binding
 
             e.set_resource_state(&resource, "deleted").await;
             e.delete_org(org).await;
-            assert!(!e.org_live(org).await, "{state}: allowed once the resource is deleted");
+            assert!(
+                !e.org_live(org).await,
+                "{state}: allowed once the resource is deleted"
+            );
             assert_eq!(e.org_delete_audits(org).await, 1, "{state}");
         }
         e.close().await;
@@ -1282,7 +1285,10 @@ async fn bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletio
         let foreign = e.private_deployment(blocked).await;
         e.bind(&resource, foreign, "active").await;
         e.delete_org(org).await;
-        assert!(!e.org_live(org).await, "a copy on another org's deployment is not this org's");
+        assert!(
+            !e.org_live(org).await,
+            "a copy on another org's deployment is not this org's"
+        );
         assert!(matches!(
             e.h.tenancy.delete_org(&e.h.root, blocked).await,
             Err(TenancyError::ResourceBindings { count: 2, .. })

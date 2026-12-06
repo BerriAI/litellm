@@ -548,8 +548,7 @@ async fn check_config_bounds_the_guardrail_keys() {
             "guardrails.output_chars_per_token",
             toml::Value::Integer(edge),
         );
-        let (code, stderr) =
-            check_config(&format!("server_config_guardrails_chars_{edge}"), &text);
+        let (code, stderr) = check_config(&format!("server_config_guardrails_chars_{edge}"), &text);
         assert_eq!(code, Some(0), "output_chars_per_token={edge}: {stderr}");
     }
 }

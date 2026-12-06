@@ -69,7 +69,13 @@ fn each_namespace_rejects_unknown_fields_and_validates_bounds() {
     assert!(ui("en", None).validate().is_ok());
     assert!(ui("xx", None).validate().is_err());
     assert!(ui("en", Some("b".repeat(501))).validate().is_err());
-    for (theme, allowed) in [("light", true), ("dark", true), ("ocean", false), ("Dark", false), ("", false)] {
+    for (theme, allowed) in [
+        ("light", true),
+        ("dark", true),
+        ("ocean", false),
+        ("Dark", false),
+        ("", false),
+    ] {
         let settings = UiSettings {
             theme: Some(theme.to_owned()),
             ..ui("en", None)
