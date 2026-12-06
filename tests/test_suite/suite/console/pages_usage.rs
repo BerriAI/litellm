@@ -30,6 +30,7 @@ async fn usage_pages_vitest_suite_passes_against_a_real_gateway() {
             "pages_usage::request_logs_follow_the_cursor",
             "pages_usage::spend_export_shows_its_progress",
             "pages_usage::window_caps_of_each_list_match_its_route",
+            "pages_usage::evaluation_settings_saved_by_one_user_are_not_read_by_another_user_of_the_browser",
         ],
     )
     .await;
