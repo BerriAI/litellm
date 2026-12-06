@@ -112,7 +112,7 @@ pub struct LoadReport {
     pub unavailable: BTreeSet<String>,
     /// Ids of running attested specs whose attestation stopped counting at this read (flagged
     /// breached or withdrawn); each breach is listed once. Set by `AppendedSpecs::refresh`.
-    pub breached: Vec<String>,
+    pub breached: Vec<(String, [u8; 32])>,
 }
 
 fn names_of(spec: &ValidatedSpec) -> impl Iterator<Item = String> + '_ {

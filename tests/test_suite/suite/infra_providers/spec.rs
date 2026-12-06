@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use litellm_app::providers::attestation::alert_breached_attestations;
+use litellm_domain::alerting::AlertType;
 use litellm_domain::cost::bound::{Unboundable, UpperBound, apply_estimate_margin};
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
 use litellm_domain::cost::meter::{Meter, OutputUnit};
@@ -21,6 +23,7 @@ use litellm_infra_providers_compat::spec::{
 };
 use litellm_infra_providers_compat::validate::{SpecSet, validate, validate_appended};
 use litellm_infra_tokenizer::builtin_names;
+use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
@@ -1967,7 +1970,11 @@ fn a_breach_read_by_the_served_specs_revokes_the_running_cap_and_is_reported_onc
 
     // The breach flag takes the attestation out of the attested set the next read returns.
     let report = specs.refresh(&BTreeSet::new());
-    assert_eq!(report.breached, ["acme_ai"], "the breach is reported");
+    assert_eq!(
+        report.breached,
+        [("acme_ai".to_owned(), hash)],
+        "the breach is reported"
+    );
     assert_eq!(
         bound_by(&bound, Frozen::default()),
         Err(OUTPUT_CAP_NOT_ENFORCED)
@@ -1989,7 +1996,10 @@ fn a_breach_read_by_the_served_specs_revokes_the_running_cap_and_is_reported_onc
     // is a new one.
     assert!(specs.refresh(&attested).breached.is_empty());
     assert!(bound_by(&bound, Frozen::default()).is_ok());
-    assert_eq!(specs.refresh(&BTreeSet::new()).breached, ["acme_ai"]);
+    assert_eq!(
+        specs.refresh(&BTreeSet::new()).breached,
+        [("acme_ai".to_owned(), hash)]
+    );
 }
 
 #[test]
@@ -2001,4 +2011,48 @@ fn a_running_unverified_spec_is_never_reported_breached() {
     let specs = AppendedSpecs::load(std::slice::from_ref(&d), &builtin, builtin_names());
     specs.built(&Arc::new(ProviderRegistry::default()));
     assert!(specs.refresh(&BTreeSet::new()).breached.is_empty());
+}
+
+/// An ops alert writer that keeps what it was asked to write.
+#[derive(Default)]
+struct RecordedOps(std::sync::Mutex<Vec<OpsAlert>>);
+
+impl OpsAlertWriter for RecordedOps {
+    fn emit<'a>(
+        &'a self,
+        a: &'a OpsAlert,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AlertWriteError>> {
+        self.0.lock().unwrap().push(a.clone());
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+#[tokio::test]
+async fn a_breach_delivers_one_ops_alert_naming_the_spec_and_its_hash() {
+    let (specs, hash) = served_attested("spec_bound_breach_alert");
+    let ops = RecordedOps::default();
+    for _ in 0..3 {
+        let report = specs.refresh(&BTreeSet::new());
+        alert_breached_attestations(&ops, &report.breached).await;
+    }
+    let sent = ops.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "three reads of one breach deliver one alert");
+    let alert = &sent[0];
+    assert_eq!(alert.alert_type, AlertType::AppendedSpecAttestationBreached);
+    assert_eq!(
+        alert.level,
+        AlertType::AppendedSpecAttestationBreached.default_level()
+    );
+    assert!(alert.alert_type.is_ops());
+    assert_eq!(alert.org, None);
+    let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert!(
+        alert.summary.contains("acme_ai") && alert.summary.contains(&hex),
+        "{}",
+        alert.summary
+    );
+    assert_eq!(
+        alert.detail,
+        serde_json::json!({ "spec_id": "acme_ai", "spec_hash": hex })
+    );
 }

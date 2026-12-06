@@ -123,10 +123,7 @@ impl AppendedSpecs {
             .filter(|running| !attested.contains(running))
             .collect();
         let mut breached = lock(&self.breached);
-        report.breached = now_breached
-            .difference(&breached)
-            .map(|(id, _)| id.clone())
-            .collect();
+        report.breached = now_breached.difference(&breached).cloned().collect();
         *breached = now_breached;
         report
     }

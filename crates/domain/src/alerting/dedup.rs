@@ -78,7 +78,8 @@ pub fn dedup_window(t: AlertType) -> DedupWindow {
         | AlertType::JobFailed
         | AlertType::KekRotationBlocked
         | AlertType::UncertainBacklog
-        | AlertType::OpsAlertChannelDown => DedupWindow::PerHour,
+        | AlertType::OpsAlertChannelDown
+        | AlertType::AppendedSpecAttestationBreached => DedupWindow::PerHour,
         AlertType::CooldownDeployment
         | AlertType::NewModelAdded
         | AlertType::NewVirtualKeyCreated

@@ -13,6 +13,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
+use litellm_app::providers::attestation::alert_breached_attestations;
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
@@ -47,6 +48,7 @@ use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{BuildError, OpenAiDeps, azure};
 use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_ports::alerting::OpsAlertWriter;
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
 use litellm_ports::provider::{
@@ -1089,6 +1091,7 @@ const SPEC_RELOAD_PERIOD: Duration = Duration::from_secs(10);
 pub(crate) async fn reload_appended_specs(
     specs: Arc<AppendedSpecs>,
     attestations: PgSpecAttestationRepo,
+    ops: Arc<dyn OpsAlertWriter>,
     stop: CancellationToken,
 ) {
     let mut ticker =
@@ -1097,12 +1100,16 @@ pub(crate) async fn reload_appended_specs(
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            _ = ticker.tick() => reload_once(&specs, &attestations).await,
+            _ = ticker.tick() => reload_once(&specs, &attestations, ops.as_ref()).await,
         }
     }
 }
 
-async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo) {
+async fn reload_once(
+    specs: &AppendedSpecs,
+    attestations: &PgSpecAttestationRepo,
+    ops: &dyn OpsAlertWriter,
+) {
     let attested = match attestations.attested_hashes().await {
         Ok(attested) => attested,
         Err(error) => {
@@ -1113,13 +1120,7 @@ async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo
     let report = specs.refresh(&attested);
     // Once per breach ([用户裁定 2026-12-06：ruling 88]): from this read on the spec's output cap
     // is not trusted, so a hard-budget call through it is refused at admission.
-    for spec_id in &report.breached {
-        tracing::error!(
-            event = "appended_spec_attestation_breached",
-            spec_id,
-            "the attestation of a running appended spec is no longer in force; its output cap is not trusted until it is attested again"
-        );
-    }
+    alert_breached_attestations(ops, &report.breached).await;
     if !report.loaded.is_empty() || !report.unavailable.is_empty() {
         tracing::warn!(
             event = "appended_provider_specs_changed",
