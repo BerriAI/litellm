@@ -6337,7 +6337,7 @@ def completion(
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
                 deployments=deployments_for(model_list, model), **args
             )
-        if litellm.model_alias_map and model in litellm.model_alias_map:
+        if not skip_responses_api_bridge and litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
                 model
             ]  # update the model to the actual value if an alias has been passed in
