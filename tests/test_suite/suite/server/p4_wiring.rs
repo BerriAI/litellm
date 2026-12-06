@@ -2245,7 +2245,8 @@ fn character_request(path: &str, key: Option<&str>, clip: &str) -> String {
 /// the deployment of the named group from a multipart clip, reserved and settled at the seconds
 /// its header declares times the input price (3 s at 0.05 is 0.15), and answered under a gateway
 /// id only; its owner reads it back under both prefixes from the provider that made it, and
-/// another organization gets the 404 of an unknown id without the provider being asked.
+/// another organization gets the 404 of an unknown id without the provider being asked; read as a
+/// video, a character is a 404.
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn a_video_character_is_made_from_a_clip_billed_by_its_seconds_and_read_back_by_its_owner_only()
@@ -2368,6 +2369,15 @@ credential = "openai-main"
         polled + 2,
         "the owner's reads are answered by the provider that made the character"
     );
+    for prefix in ["/v1/videos", "/videos"] {
+        let as_video = format!("{prefix}/{id}");
+        let hidden = send(port, &call_request("GET", &as_video, Some(&key), "")).await;
+        assert_eq!(
+            hidden.status, 404,
+            "a character is not a video: GET {as_video}: {}",
+            hidden.body
+        );
+    }
     let ops = ledger_ops(gateway.pool()).await;
     assert_eq!(ops.len(), 1, "a read opens no billing operation");
     assert_eq!(ops[0].settled, Some(charge));
