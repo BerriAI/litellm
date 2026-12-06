@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, cast
 from urllib.parse import unquote
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
@@ -2895,6 +2895,87 @@ def native_redacted_thinking_data(data: str) -> str:
     decodes to a protobuf tag outside the base64 alphabet.
     """
     return _converse_wrapped_payload(data) or data
+
+
+_SIGNED_REASONING_TAG: Final = "rsn_"
+_COMPACT_JWS: Final = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+
+class _SignedReasoningHeader(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    certificate: str
+
+
+class _SignerCertificateClaims(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    providers: tuple[str, ...]
+
+
+def is_converse_signed_redacted_reasoning(data: str) -> bool:
+    """Whether a redacted_thinking block's `data` is the signed `redactedContent` a non-Claude model returned on Converse."""
+    return _signed_reasoning_token(data) is not None
+
+
+def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
+    """Who signed the `redactedContent` a non-Claude model returned on Converse.
+
+    It is base64 of `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
+    payload lists `providers`: `oai` on OpenAI GPT, `amazon` on Ergo and `xai` on Grok (us-east-1, 2026-12-03 and
+    2026-12-04). Anything that does not parse that way has no signer.
+    """
+    token: Final = _signed_reasoning_token(data)
+    return frozenset() if token is None else _signers(token)
+
+
+def is_converse_reasoning_signature(signature: str) -> bool:
+    """Whether a `reasoningText.signature` is the `rsn_`-signed kind a non-Claude model returned on Converse."""
+    return signature.startswith(_SIGNED_REASONING_TAG)
+
+
+def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | None:
+    """Who signed a `reasoningText.signature` a non-Claude model returned on Converse, or None for any other signature.
+
+    Grok 4.6 signs its reasoning text with `rsn_` and the same JWS its `redactedContent` carries, unwrapped
+    (us-east-1, 2026-12-04). Claude's signatures never start with `rsn_`.
+    """
+    if not is_converse_reasoning_signature(signature):
+        return None
+    return _signers(signature.removeprefix(_SIGNED_REASONING_TAG))
+
+
+def _signers(token: str) -> frozenset[str]:
+    providers: Final = _certificate_providers(token) if _COMPACT_JWS.fullmatch(token) else None
+    if providers is None:
+        verbose_logger.warning(
+            "Dropped Bedrock Converse signed reasoning whose signer could not be read. A signature cut short, like one"
+            " stored past MAX_STRING_LENGTH_PROMPT_IN_DB, reads this way"
+        )
+        return frozenset()
+    return providers
+
+
+def _certificate_providers(token: str) -> frozenset[str] | None:
+    try:
+        header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
+        claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
+    except (ValueError, IndexError):
+        return None
+    return frozenset(claims.providers)
+
+
+def _signed_reasoning_token(data: str) -> str | None:
+    try:
+        raw: Final = base64.b64decode(data, validate=True).decode("ascii")
+    except ValueError:
+        return None
+    return raw.removeprefix(_SIGNED_REASONING_TAG) if raw.startswith(_SIGNED_REASONING_TAG) else None
+
+
+def _jws_segment(token: str, index: int) -> bytes:
+    segment: Final = token.split(".")[index]
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
 
 
 def converse_redacted_content(data: str) -> str:
