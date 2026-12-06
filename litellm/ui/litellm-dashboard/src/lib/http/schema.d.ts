@@ -45521,6 +45521,12 @@ export interface components {
              */
             litellm_params_to_remove: string[];
             model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
+            /**
+             * Model Info To Remove
+             * @description Top-level model_info keys to delete. Omitted fields remain unchanged. Managed, team access, pricing, and PTU keys cannot be removed. Keys also supplied in model_info cannot be removed. Removing an absent key or repeating a key is a no-op.
+             * @default []
+             */
+            model_info_to_remove: string[];
             /** Model Name */
             model_name?: string | null;
         };
