@@ -3158,6 +3158,7 @@ class BaseLLMHTTPHandler:
                 return AnthropicMessagesStreamingResponse(
                     completion_stream=completion_stream,
                     hidden_params=stream_hidden_params,
+                    litellm_logging_obj=logging_obj,
                 )
 
             from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
@@ -3184,6 +3185,7 @@ class BaseLLMHTTPHandler:
             return AnthropicMessagesStreamingResponse(
                 completion_stream=initial_response,
                 hidden_params=stream_hidden_params,
+                litellm_logging_obj=logging_obj,
             )
         else:
             logging_obj.record_native_messages_logging_override(

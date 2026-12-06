@@ -19,6 +19,7 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE,
 )
+from litellm.litellm_core_utils.completion_timeout import chunk_read_timeout_message
 from litellm.litellm_core_utils.core_helpers import loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -412,6 +413,25 @@ def anthropic_messages_stream_hidden_params(
     )
 
 
+# What aiohttp and httpx say when their own per-read deadline fires. Callers cannot tell that
+# deadline from a dropped socket, so a messages stream replaces it with the limit that fired.
+_TRANSPORT_CHUNK_READ_TIMEOUTS: Final = frozenset(
+    {"", "Timeout on reading data from socket", "The read operation timed out"}
+)
+_DEBUG_INFO_ATTRIBUTE: Final = "litellm_debug_info"
+_DEBUG_INFO_CALL_ID_ATTRIBUTE: Final = "_litellm_debug_info_call_id"
+
+
+def _carry_debug_info(source: BaseException, target: BaseException) -> None:
+    debug_info: Final = getattr(source, _DEBUG_INFO_ATTRIBUTE, None)
+    if debug_info is None:
+        return
+    setattr(target, _DEBUG_INFO_ATTRIBUTE, debug_info)
+    call_id: Final = getattr(source, _DEBUG_INFO_CALL_ID_ATTRIBUTE, None)
+    if call_id is not None:
+        setattr(target, _DEBUG_INFO_CALL_ID_ATTRIBUTE, call_id)
+
+
 class AnthropicMessagesStreamingResponse:
     """
     Wraps the /v1/messages SSE byte stream so upstream provider response
@@ -447,7 +467,17 @@ class AnthropicMessagesStreamingResponse:
         return self
 
     async def __anext__(self) -> bytes:
-        return await self.completion_stream.__anext__()
+        try:
+            return await self.completion_stream.__anext__()
+        except httpx.ReadTimeout as stalled:
+            if str(stalled) not in _TRANSPORT_CHUNK_READ_TIMEOUTS:
+                raise
+            logger: Final = self.litellm_logging_obj
+            explained: Final = httpx.ReadTimeout(
+                chunk_read_timeout_message(None if logger is None else logger.applied_timeout, None)
+            )
+            _carry_debug_info(stalled, explained)
+            raise explained from stalled
 
     async def aclose(self) -> None:
         await aclose_if_supported(self.completion_stream)

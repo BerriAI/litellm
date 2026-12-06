@@ -76,6 +76,76 @@ async def _wait_for_failure_event(recorder: _FailureRecorder) -> dict:
     return recorder.failure_kwargs[0]
 
 
+class _RaisingStream:
+    def __init__(self, error: BaseException) -> None:
+        self._error: Final = error
+
+    def __aiter__(self) -> "_RaisingStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise self._error
+
+
+def _messages_stream(
+    error: BaseException, logging_obj: LiteLLMLoggingObj | None = None
+) -> AnthropicMessagesStreamingResponse:
+    return AnthropicMessagesStreamingResponse(
+        completion_stream=_RaisingStream(error),
+        hidden_params={},
+        litellm_logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ("Timeout on reading data from socket", "", "The read operation timed out"))
+async def test_a_stalled_messages_body_names_the_per_chunk_read_timeout(text: str) -> None:
+    logger: Final = _make_logging_obj("stall")
+    logger.record_applied_timeout(50.0)
+    stalled: Final = httpx.ReadTimeout(text)
+    stalled.litellm_debug_info = (  # pyright: ignore[reportAttributeAccessIssue]  # marker the stream attaches
+        "API Base: `https://upstream.example`"
+    )
+
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        await _messages_stream(stalled, logger).__anext__()
+
+    assert "per-chunk read timeout of 50.0 seconds" in str(caught.value)
+    assert caught.value.__cause__ is stalled
+    assert getattr(caught.value, "litellm_debug_info", None) == "API Base: `https://upstream.example`"
+    assert "socket" not in str(caught.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_without_a_timeout_names_the_fallback_read_limit() -> None:
+    from litellm.constants import COMPLETION_HTTP_FALLBACK_SECONDS
+
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        await _messages_stream(httpx.ReadTimeout("Timeout on reading data from socket")).__anext__()
+
+    assert f"per-chunk read timeout of {COMPLETION_HTTP_FALLBACK_SECONDS} seconds" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_connect_timeout_on_a_messages_stream_stays_a_connect_timeout() -> None:
+    stalled: Final = httpx.ConnectTimeout("timed out")
+
+    with pytest.raises(httpx.ConnectTimeout) as caught:
+        await _messages_stream(stalled).__anext__()
+
+    assert caught.value is stalled
+
+
+@pytest.mark.asyncio
+async def test_an_explained_chunk_timeout_is_not_rewritten() -> None:
+    explained: Final = httpx.ReadTimeout("No stream chunk arrived within the per-chunk read timeout of 50.0 seconds.")
+
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        await _messages_stream(explained).__anext__()
+
+    assert caught.value is explained
+
+
 def _make_iterator(test_name: str) -> BaseAnthropicMessagesStreamingIterator:
     return BaseAnthropicMessagesStreamingIterator(
         litellm_logging_obj=_make_logging_obj(test_name),
