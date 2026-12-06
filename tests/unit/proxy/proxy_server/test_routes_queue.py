@@ -342,14 +342,20 @@ def test_a_provider_bad_request_on_the_queue_route_keeps_its_own_message(
 
 
 @pytest.mark.parametrize(
-    "body_tags,caller_tag", [(None, "header-tag"), (["body-tag"], "body-tag")], ids=["header_tags", "body_tags"]
+    "body_tags,caller_tags",
+    [
+        (None, ("header-tag",)),
+        (["body-tag"], ("header-tag", "body-tag")),
+        (["body-tag", "header-tag"], ("header-tag", "body-tag")),
+    ],
+    ids=["header_tags", "header_and_body_tags", "header_tag_repeated_in_body"],
 )
 def test_queued_chat_carries_key_team_and_caller_tags_and_the_budget_reservation(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_queue: MagicMock,
     body_tags: list[str] | None,
-    caller_tag: str,
+    caller_tags: tuple[str, ...],
 ) -> None:
     reservation: Final = {"reserved_cost": 0.01, "callback_bound": False}
     payload: Final = {
@@ -362,7 +368,7 @@ def test_queued_chat_carries_key_team_and_caller_tags_and_the_budget_reservation
         response: Final = client.post("/queue/chat/completions", json=payload, headers={"x-litellm-tags": "header-tag"})
     assert response.status_code == 200, response.text
     metadata: Final = patched_queue.schedule_acompletion.call_args.kwargs["metadata"]
-    assert metadata["tags"] == ["sent", "key-tag", "team-tag", caller_tag]
+    assert metadata["tags"] == ["sent", "key-tag", "team-tag", *caller_tags]
     assert tuple(metadata["inherited_tags"]) == ("key-tag", "team-tag")
     assert metadata["user_api_key_budget_reservation"] == reservation
 
