@@ -970,7 +970,7 @@ def _pass_through_call(route: str, marker: str, key: str) -> _PassThroughCall:
             return _PassThroughCall(
                 "/gemini/v1beta/models/scripted-model:streamGenerateContent?alt=sse",
                 {"contents": [{"parts": [{"text": marker}]}]},
-                "/v1beta/models/scripted-model:streamGenerateContent?alt=sse&key=scripted",
+                "/v1beta/models/scripted-model:streamGenerateContent?alt=sse",
                 {"x-goog-api-key": key},
             )
         case "cohere":

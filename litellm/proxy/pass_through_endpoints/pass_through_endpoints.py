@@ -11,6 +11,7 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Mapping,
@@ -223,6 +224,7 @@ from .llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
     live_audio_of_client_frame,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import VertexPassthroughLoggingHandler
+from .origin_bound_redirects import follow_redirects_keeping_headers_on_origin
 from .streaming_handler import PassThroughStreamingHandler
 from .success_handler import PassThroughEndpointLogging
 from .upstream_usage_headers import (
@@ -1456,6 +1458,18 @@ def _caller_query_source(
     return query_params or request.query_params
 
 
+def _forwarded_query_params(
+    params: Mapping[str, object], excluded: Collection[str]
+) -> dict[str, object] | None:  # mutable-ok: rewrite_query_ids and the httpx request helpers take a plain dict
+    return {k: v for k, v in params.items() if k not in excluded} or None
+
+
+def _upstream_client_params(
+    timeout: float, origin_bound_headers: Collection[str]
+) -> dict[str, object]:  # mutable-ok: get_async_httpx_client takes a plain dict
+    return {"timeout": timeout, "follow_redirects": False} if origin_bound_headers else {"timeout": timeout}
+
+
 def _json_object(value: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else MappingProxyType({})  # cast-ok: json
 
@@ -1692,6 +1706,8 @@ async def pass_through_request(
     merge_query_params: bool | None = False,
     query_params: dict[str, object] | None = None,
     default_query_params: dict | None = None,
+    excluded_query_params: Collection[str] = (),
+    origin_bound_headers: Collection[str] = (),
     stream: bool | None = None,
     cost_per_request: float | None = None,
     custom_llm_provider: str | None = None,
@@ -1719,6 +1735,8 @@ async def pass_through_request(
         merge_query_params: Whether to merge query params
         query_params: The query params
         default_query_params: The default query params to be applied if not overridden by client
+        excluded_query_params: Query param names dropped before the request is sent upstream
+        origin_bound_headers: Header names dropped from a followed redirect that leaves the target's origin
         stream: Whether to stream the response
         cost_per_request: Optional field - cost per request to the target endpoint
         custom_llm_provider: Optional field - custom LLM provider for the endpoint
@@ -1770,9 +1788,9 @@ async def pass_through_request(
             user_api_key_dict.parent_otel_span,
         )
 
-        requested_query_params: dict | None = (
-            dict(_caller_query_source(keep_target_query, query_params, request))  # pyright: ignore[reportUnknownArgumentType]  # query_params keeps its legacy untyped dict annotation
-            or None
+        requested_query_params: dict | None = _forwarded_query_params(
+            _caller_query_source(keep_target_query, query_params, request),  # pyright: ignore[reportUnknownArgumentType]  # query_params keeps its legacy untyped dict annotation
+            excluded_query_params,
         )
 
         endpoint_type: Final[EndpointType] = HttpPassThroughEndpointHelpers.get_endpoint_type(
@@ -1900,7 +1918,7 @@ async def pass_through_request(
         resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
         async_client_obj: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.PassThroughEndpoint,
-            params={"timeout": resolved_timeout},
+            params=_upstream_client_params(resolved_timeout, origin_bound_headers),
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
@@ -2118,13 +2136,17 @@ async def pass_through_request(
             logging_obj.model_call_details["stream"] = True
 
             if is_multipart:
-                response = await HttpPassThroughEndpointHelpers.make_multipart_http_request(
-                    request=request,
-                    async_client=async_client,
-                    url=url,
-                    headers=outbound_headers,
-                    requested_query_params=requested_query_params,
-                    stream=True,
+                response = await follow_redirects_keeping_headers_on_origin(
+                    async_client,
+                    origin_bound_headers,
+                    await HttpPassThroughEndpointHelpers.make_multipart_http_request(
+                        request=request,
+                        async_client=async_client,
+                        url=url,
+                        headers=outbound_headers,
+                        requested_query_params=requested_query_params,
+                        stream=True,
+                    ),
                 )
             else:
                 # SigV4-signed callers (Bedrock) supply the exact pre-signed bytes;
@@ -2147,7 +2169,9 @@ async def pass_through_request(
                     )
                 )
 
-                response = await async_client.send(req, stream=stream)
+                response = await follow_redirects_keeping_headers_on_origin(
+                    async_client, origin_bound_headers, await async_client.send(req, stream=stream)
+                )
 
             upstream_usage = apply_upstream_reported_usage(
                 logging_obj=logging_obj,
@@ -2224,16 +2248,20 @@ async def pass_through_request(
                 status_code=relay_response.status_code,
             )
 
-        response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
-            request=request,
-            async_client=async_client,
-            url=url,
-            headers=outbound_headers,
-            requested_query_params=requested_query_params,
-            _parsed_body=forwarded_json_body,
-            forward_multipart=is_multipart,
-            raw_body=state_raw_body,
-            raw_response=raw_response,
+        response = await follow_redirects_keeping_headers_on_origin(
+            async_client,
+            origin_bound_headers,
+            await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
+                request=request,
+                async_client=async_client,
+                url=url,
+                headers=outbound_headers,
+                requested_query_params=requested_query_params,
+                _parsed_body=forwarded_json_body,
+                forward_multipart=is_multipart,
+                raw_body=state_raw_body,
+                raw_response=raw_response,
+            ),
         )
         fallback_plan: Final[object] = getattr(getattr(request, "state", None), PASSTHROUGH_FALLBACK_STATE, None)
         if isinstance(fallback_plan, VectorStorePassthroughPlan):
@@ -2799,6 +2827,8 @@ def create_pass_through_route(
     is_streaming_request: bool | None = False,
     query_params: dict | None = None,
     default_query_params: dict[str, object] | None = None,
+    excluded_query_params: Collection[str] = (),
+    origin_bound_headers: Collection[str] = (),
     guardrails: dict[str, object] | None = None,
     config_file_path: str | None = None,
     timeout: float | None = None,
@@ -2950,6 +2980,8 @@ def create_pass_through_route(
                         merge_query_params=cast(bool | None, param_merge_query_params),
                         query_params=final_query_params,
                         default_query_params=cast(dict | None, param_default_query_params),
+                        excluded_query_params=excluded_query_params,
+                        origin_bound_headers=origin_bound_headers,
                         stream=is_stream,
                         custom_body=final_custom_body,
                         cost_per_request=cast(float | None, param_cost_per_request),
