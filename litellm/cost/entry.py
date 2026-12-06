@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Response
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import assert_never
 
 import litellm
 from litellm import verbose_logger
@@ -22,12 +23,11 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
+from litellm.cost.routes import A2ARoute, CostRequest, McpRoute, UnroutedCall, cost_route
 from litellm.cost.shared.constants import (
-    A2A_CALL_TYPES,
     AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
-    MCP_CALL_TYPE,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
@@ -345,6 +345,20 @@ def completion_cost(
     try:
         response_api_base: Final = _response_api_base(completion_response)
         call_type = infer_call_type(call_type, completion_response) or "completion"
+        request: Final = CostRequest(call_type=call_type, litellm_logging_obj=litellm_logging_obj)
+        match cost_route(request):
+            case A2ARoute():
+                from litellm.cost.tools.a2a import A2ACostCalculator
+
+                return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=request.litellm_logging_obj)
+            case McpRoute():
+                from litellm.cost.tools.mcp import MCPCostCalculator
+
+                return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=request.litellm_logging_obj)
+            case UnroutedCall():
+                pass
+            case _ as unreachable:
+                assert_never(unreachable)
         if isinstance(completion_response, DecisionsResponse) and completion_response.usage is None:
             raise ValueError("Cannot calculate Decisions cost: provider did not report usage")
         routed_provider: Final = custom_llm_provider
@@ -608,12 +622,6 @@ def completion_cost(
                         prompt_tokens = token_counter(model=model, text=prompt)
                     completion_tokens = token_counter(model=model, text=completion)
 
-                # Handle A2A calls before model check - A2A doesn't require a model
-                if call_type in A2A_CALL_TYPES:
-                    from litellm.cost.tools.a2a import A2ACostCalculator
-
-                    return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
-
                 if model is None:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 if custom_llm_provider is None:
@@ -756,12 +764,6 @@ def completion_cost(
                         deployment_models=(priced_base_model, requested_model),
                         token_model_info=model_info_override,
                     )
-                elif call_type == MCP_CALL_TYPE:
-                    from litellm.cost.tools.mcp import (
-                        MCPCostCalculator,
-                    )
-
-                    return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
                 response_time_ms = response_time_ms_for_cost(
                     completion_response=completion_response,
                     litellm_logging_obj=litellm_logging_obj,
@@ -802,9 +804,6 @@ def completion_cost(
                 elif (model in litellm.replicate_models or "replicate" in model) and model not in litellm.model_cost:
                     # for unmapped replicate model, default to replicate's time tracking logic
                     return get_replicate_completion_pricing(completion_response, response_time_ms)
-
-                if model is None:
-                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
 
                 if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
                     # Calculate the prompt characters + response characters
