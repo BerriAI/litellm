@@ -45539,6 +45539,36 @@
         "supports_vision": true,
         "max_input_tokens": 1000000
     },
+    "minimax/MiniMax-M4": {
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 262144,
+        "input_cost_per_token": 8e-07,
+        "output_cost_per_token": 3.1e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "litellm_provider": "minimax",
+        "mode": "chat",
+        "source": "https://platform.minimax.io/docs/pricing/overview",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_adaptive_thinking": true,
+        "thinking_always_on": true,
+        "supports_output_config": true,
+        "default_reasoning_effort": "max",
+        "supports_none_reasoning_effort": false,
+        "supports_xhigh_reasoning_effort": true,
+        "supports_max_reasoning_effort": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "supports_system_messages": true,
+        "supports_vision": true,
+        "supports_video_input": true
+    },
     "minimax/minimax-latest": {
         "alias_of": "minimax/MiniMax-M3"
     },

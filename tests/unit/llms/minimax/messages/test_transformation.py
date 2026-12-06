@@ -2,10 +2,14 @@
 Test MiniMax Anthropic-compatible API support
 """
 
+from typing import Final
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import litellm
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
+from litellm.types.router import GenericLiteLLMParams
 
 
 def test_minimax_anthropic_config():
@@ -20,9 +24,7 @@ def test_minimax_anthropic_config():
     assert api_base == "https://api.minimax.io/anthropic/v1/messages"
 
     # Test get_api_base with custom value
-    custom_base = config.get_api_base(
-        api_base="https://api.minimaxi.com/anthropic/v1/messages"
-    )
+    custom_base = config.get_api_base(api_base="https://api.minimaxi.com/anthropic/v1/messages")
     assert custom_base == "https://api.minimaxi.com/anthropic/v1/messages"
 
 
@@ -98,3 +100,21 @@ def test_minimax_messages_explicit_key_wins_over_env(monkeypatch):
         api_key="param-key",
     )
     assert headers["x-api-key"] == "param-key"
+
+
+@pytest.mark.parametrize("effort", ("low", "medium", "high", "xhigh", "max"))
+def test_m4_keeps_native_messages_effort(local_model_cost_map: None, effort: str) -> None:
+    """MiniMax's five tiers: https://platform.minimax.io/docs/api-reference/text-anthropic-api (2026-12-03)."""
+    body: Final = MinimaxMessagesConfig().transform_anthropic_messages_request(
+        model="MiniMax-M4",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 256,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": effort},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": effort}

@@ -250,7 +250,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     reasoning_effort_levels: ReadOnly[Sequence[str] | None]
     reasoning_modes: ReadOnly[Sequence[str] | None]
     reasoning_contexts: ReadOnly[Sequence[str] | None]
-    default_reasoning_effort: ReadOnly[Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None]
+    default_reasoning_effort: ReadOnly[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None]
     supports_output_config: bool | None
     supports_image_size: bool | None
     supports_anthropic_thinking_payload: ReadOnly[bool | None]
