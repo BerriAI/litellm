@@ -3,19 +3,19 @@ Nvidia NIM endpoint: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-i
 
 This is OpenAI compatible
 
-This file only contains param mapping logic
-
 API calling is done using the OpenAI SDK with an api_base
 """
 
-from collections.abc import Collection, Mapping
-from typing import Final, cast  # noqa: TID251  # litellm.model_cost is an untyped module global
+from collections.abc import Collection, Coroutine, Mapping
+from typing import Final, Literal, cast, overload  # noqa: TID251  # litellm.model_cost is an untyped module global
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_response_only_fields
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
+from litellm.types.llms.openai import AllMessageValues
 
 
 def _serves_logprobs(model: str) -> bool:
@@ -35,12 +35,59 @@ def _malformed_logprobs_params(non_default_params: Mapping[str, object]) -> froz
     )
 
 
+def _assistant_without_response_only_fields(message: AllMessageValues) -> AllMessageValues:
+    if message["role"] != "assistant":
+        return message
+    return strip_litellm_response_only_fields(message)
+
+
+def _messages_without_response_only_fields(
+    messages: list[AllMessageValues],  # mutable-ok: inherited contract
+) -> list[AllMessageValues]:  # mutable-ok: inherited contract
+    return [_assistant_without_response_only_fields(message) for message in messages]
+
+
 class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
     """
     Reference: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-instruct-infer
 
     The class `NvidiaNimConfig` provides configuration for the Nvidia NIM's Chat Completions API interface. Below are the parameters:
     """
+
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: inherited contract
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: inherited contract
+
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: inherited contract
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: inherited contract
+
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: inherited contract
+        model: str,
+        is_async: bool = False,
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: inherited contract
+        if is_async:
+            return self._strip_response_only_fields_after_transform(messages, model)
+        transformed: Final = super()._transform_messages(messages, model, is_async=False)
+        return _messages_without_response_only_fields(transformed)
+
+    async def _strip_response_only_fields_after_transform(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: inherited contract
+        model: str,
+    ) -> list[AllMessageValues]:  # mutable-ok: inherited contract
+        transformed: Final = await super()._transform_messages(messages, model, is_async=True)
+        return _messages_without_response_only_fields(transformed)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
