@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,9 +14,9 @@ use std::time::{Duration, Instant};
 use blake2::digest::consts::U8;
 use blake2::{Blake2b, Digest};
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::LookupIpStrategy;
-use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::system_conf::parse_resolv_conf;
+use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::Name;
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::net::is_never_reachable;
 use litellm_domain::router::policy::K8sEndpoint;
@@ -72,14 +73,45 @@ impl HickoryResolver {
 
 async fn build_resolver(conf: &Path) -> io::Result<TokioResolver> {
     let data = tokio::fs::read(conf).await?;
-    let (config, mut opts) = parse_resolv_conf(data).map_err(io::Error::other)?;
+    let parsed = resolv_conf::Config::parse(&data).map_err(io::Error::other)?;
+    let mut builder = TokioResolver::builder_with_config(
+        resolver_config(&parsed)?,
+        TokioRuntimeProvider::default(),
+    );
+    let opts = builder.options_mut();
+    opts.ndots = usize::try_from(parsed.ndots).map_err(io::Error::other)?;
+    opts.timeout = Duration::from_secs(u64::from(parsed.timeout));
+    opts.attempts = usize::try_from(parsed.attempts).map_err(io::Error::other)?;
+    opts.edns0 = parsed.edns0;
     opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     opts.cache_size = 0;
-    Ok(
-        TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
-            .with_options(opts)
-            .build(),
-    )
+    builder.build().map_err(io::Error::other)
+}
+
+/// The servers and names of a parsed `resolv.conf`, read as glibc reads them: each name server over
+/// UDP and TCP on port 53, the domain (else the host name's suffix) and the last `search` or
+/// `domain` list; a file that names no server is an error. Its `ndots`, `timeout`, `attempts` and
+/// `edns0` options are the resolver options `build_resolver` sets. hickory 0.26 no longer offers
+/// its own parser on Apple targets, so the gateway reads the file itself on every target.
+fn resolver_config(parsed: &resolv_conf::Config) -> io::Result<ResolverConfig> {
+    let name_servers: Vec<NameServerConfig> = parsed
+        .nameservers
+        .iter()
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
+        .collect();
+    if name_servers.is_empty() {
+        return Err(io::Error::other("the resolv.conf names no nameserver"));
+    }
+    // A host name the system accepts may still not be a valid DNS name: then there is no domain.
+    let domain = parsed
+        .get_system_domain()
+        .and_then(|domain| Name::from_str(&domain).ok());
+    let search = parsed
+        .get_last_search_or_domain()
+        .filter(|domain| domain.as_str() != "--")
+        .map(|domain| Name::from_str_relaxed(domain).map_err(io::Error::other))
+        .collect::<io::Result<Vec<Name>>>()?;
+    Ok(ResolverConfig::from_parts(domain, search, name_servers))
 }
 
 impl NameResolver for HickoryResolver {
@@ -88,7 +120,7 @@ impl NameResolver for HickoryResolver {
         let host = host.to_owned();
         Box::pin(async move {
             match this.resolver().await?.lookup_ip(host.as_str()).await {
-                Ok(found) => Ok(found.iter().collect()),
+                Ok(found) => Ok(found.into_iter().collect()),
                 Err(e) if e.is_nx_domain() || e.is_no_records_found() => Ok(Vec::new()),
                 Err(e) => Err(io::Error::other(e.to_string())),
             }

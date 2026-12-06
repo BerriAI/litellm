@@ -504,24 +504,14 @@ async fn job_state(gateway: &Gateway) -> String {
 #[serial(pg_heavy)]
 async fn rolling_restart_keeps_an_async_job_and_finishes_it_once() {
     let video = VideoUpstream::start().await;
-    let mut gateway = Gateway::open_seeded_configured(
-        "e2e_drills_rolling_job",
-        &openai_seed(&video.base, "sora-2"),
-        None,
-        |_, _| {},
-    )
-    .await;
-    // A video deployment declares how a failed job is billed and has no default (design §8.18.3
-    // D); the seed format has no deployment params, so the declaration is written and published
-    // before the second instance starts.
-    let mut tx = gateway.pool().begin().await.unwrap();
-    sqlx::query!(
-        r#"UPDATE deployments SET params = params || '{"failed_job_billing": "charged"}'::jsonb"#
-    )
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    publish_config_change(&gateway, tx, &ConfigScope::Global).await;
+    // A video deployment declares how a failed job is billed and has no default (user ruling 76):
+    // the seed's one deployment, its last table, states it.
+    let seed = format!(
+        "{}failed_job_billing = \"charged\"\n",
+        openai_seed(&video.base, "sora-2")
+    );
+    let mut gateway =
+        Gateway::open_seeded_configured("e2e_drills_rolling_job", &seed, None, |_, _| {}).await;
     let key = gateway.key().to_owned();
     let mut second = gateway.spawn_peer("e2e_drills_rolling_job_second", |_| {});
     second.wait_ready(STARTUP).await.unwrap();

@@ -540,29 +540,33 @@ async fn no_pods_is_not_sent() {
 #[tokio::test]
 async fn unusable_k8s_dns_config_fails_only_k8s_calls() {
     let dir = dist_dir("infra_http_k8s_lazy_resolver").unwrap();
-    let missing = dir.join("no-such-resolv.conf");
-    let k8s_dns = Arc::new(HickoryResolver::from_resolv_conf(missing));
-    let http =
-        HttpClients::with_resolvers(HttpConfig::default(), Arc::new(SystemResolver), k8s_dns)
-            .unwrap();
-    let row = k8s_row(None, endpoint(8000, &["10.0.0.0/8"]));
-    let base = service_url(8000);
-    let view = DeploymentView {
-        row: &row,
-        captured_model: None,
-        base_url: &base,
-        provider_params: &row.params.provider,
-        flags: None,
-    };
-    let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
-    // Not cached: every call retries building the resolver and fails the same way.
-    for _ in 0..2 {
-        let req = http::Request::get(base.as_str())
-            .body(Bytes::new())
-            .unwrap();
-        let err = transport.send(req, &Timeouts::default()).await.unwrap_err();
-        assert_eq!(err.class, UpstreamErrorClass::Connection);
-        assert!(!err.sent);
+    // A file that is not there, and one that names no nameserver (only a search list).
+    let no_server = dir.join("no-server-resolv.conf");
+    std::fs::write(&no_server, "search svc.cluster.local\noptions ndots:5\n").unwrap();
+    for conf in [dir.join("no-such-resolv.conf"), no_server] {
+        let k8s_dns = Arc::new(HickoryResolver::from_resolv_conf(conf.clone()));
+        let http =
+            HttpClients::with_resolvers(HttpConfig::default(), Arc::new(SystemResolver), k8s_dns)
+                .unwrap();
+        let row = k8s_row(None, endpoint(8000, &["10.0.0.0/8"]));
+        let base = service_url(8000);
+        let view = DeploymentView {
+            row: &row,
+            captured_model: None,
+            base_url: &base,
+            provider_params: &row.params.provider,
+            flags: None,
+        };
+        let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
+        // Not cached: every call retries building the resolver and fails the same way.
+        for _ in 0..2 {
+            let req = http::Request::get(base.as_str())
+                .body(Bytes::new())
+                .unwrap();
+            let err = transport.send(req, &Timeouts::default()).await.unwrap_err();
+            assert_eq!(err.class, UpstreamErrorClass::Connection, "{conf:?}");
+            assert!(!err.sent, "{conf:?}");
+        }
     }
 }
 

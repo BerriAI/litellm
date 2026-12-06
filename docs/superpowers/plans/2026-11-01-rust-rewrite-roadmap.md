@@ -148,7 +148,7 @@
 - **依赖**：P3（核心退出后，不依赖录制的任务即可开工，见入口）。
 - **执行期回写（P4 核心退出，控制方，2026-11-09）** **[设计方决定]**：P4 代码任务 1 至 28 已提交，任务 29 收尾。**核心退出**成立的范围：四种管道形态、Responses 状态与读写、background 与恢复、托管资源、作业框架与各作业族、passthrough 与其 WebSocket、服务端装配与关停、官方 SDK 的网关侧错误契约、`/utils/*` 三行已验收。**P4 退出（原义）未成立**：依赖真实上游字节的行与用例按 E-LIVE-1 保持"实现中"，缺变量时 skip 并写入 `skipped.tsv`；G3 完整混合负载脚本已写、本机无 `k6` 与 G3 环境未运行，不出结论。欠账清单见 `docs/superpowers/live-acceptance-register.md` 第 8 至 16 节。未做并待用户裁定：provider 内置 passthrough 通配路由、DEK crypto-shred 延迟任务、`FileCopier`。`gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除。WebSocket 子协议密钥认证已按用户 2026-11-09 的裁定实现（所有 WebSocket 路由，头部优先）。设计回写见设计 §8.18.10，ADR 见 `adr_037_p4_endpoint_families.md`。
 
-- **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
+- **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（没有默认值，视频类 deployment 未声明时在配置校验处拒绝，**[用户裁定 2026-12-06：ruling 76]**，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
 ### P5 Provider 家族全量
 

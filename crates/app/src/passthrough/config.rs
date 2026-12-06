@@ -36,6 +36,10 @@ pub enum ConfigError {
     CredentialNotOwned,
     #[error("the cost settings are not acceptable: {0}")]
     Cost(&'static str),
+    /// A usage parser that settles on the upstream's reported cost is the administrator's
+    /// exception to ruling 23 and is always capped (user ruling 78).
+    #[error("a usage parser that reads the cost needs max_cost_per_request")]
+    ReportedCostUncapped,
     #[error("a header name is not valid")]
     HeaderName,
     #[error("the usage parser is not acceptable: {0}")]
@@ -108,8 +112,11 @@ pub fn validate(draft: &EndpointDraft) -> Result<Url, ConfigError> {
     PassthroughRoute::configured(&draft.path, &draft.methods, draft.include_subpath)?;
     let url = check_target(&draft.target)?;
     check_headers(&draft.allowed_headers)?;
-    if let Some(spec) = &draft.usage_parser {
-        JsonUsageSpec::from_value(spec)?;
+    if let Some(spec) = &draft.usage_parser
+        && JsonUsageSpec::from_value(spec)?.reads_cost()
+        && draft.max_cost_per_request.is_none()
+    {
+        return Err(ConfigError::ReportedCostUncapped);
     }
     if draft.cost_per_request.is_sign_negative() && !draft.cost_per_request.is_zero() {
         return Err(ConfigError::Cost("negative cost_per_request"));

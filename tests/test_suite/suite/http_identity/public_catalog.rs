@@ -35,6 +35,10 @@ impl ProviderDirectory for Directory {
         None
     }
 
+    fn serves_video(&self, _deployment: &DeploymentRow) -> bool {
+        false
+    }
+
     fn providers(&self) -> Vec<ProviderEntry> {
         ["openai", "azure", "anthropic"]
             .into_iter()

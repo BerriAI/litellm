@@ -170,6 +170,9 @@ async fn import(ctx: &Ctx, client: &Client, file: &std::path::Path) -> Result<()
             "upstream_model".to_owned(),
             json!(deployment.upstream_model),
         );
+        if let Some(billing) = &deployment.failed_job_billing {
+            body.insert("params".to_owned(), json!({"failed_job_billing": billing}));
+        }
         if let Some(name) = &deployment.credential {
             let id = credential_ids.get(name).ok_or_else(|| {
                 CliError::usage(format!(

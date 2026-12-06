@@ -17,6 +17,7 @@ url.workspace = true
 ipnet.workspace = true
 moka.workspace = true
 hickory-resolver.workspace = true
+resolv-conf.workspace = true
 blake2.workspace = true
 sha2.workspace = true
 hex.workspace = true

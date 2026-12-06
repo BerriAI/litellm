@@ -44,6 +44,8 @@ use super::{Base, body_bytes};
 pub(super) mod legacy_routes;
 
 pub(super) const KEK: &str = "kek-http-models";
+/// The one model the rig's catalog prices for video seconds.
+const VIDEO_MODEL: &str = "sora-2";
 const CANARY: &str = "sk-test-canary-0123456789";
 
 struct Directory;
@@ -59,6 +61,10 @@ impl ProviderDirectory for Directory {
 
     fn adapter_max_batch(&self, _deployment: &DeploymentRow) -> Option<u32> {
         None
+    }
+
+    fn serves_video(&self, deployment: &DeploymentRow) -> bool {
+        deployment.provider == "openai"
     }
 
     fn providers(&self) -> Vec<ProviderEntry> {
@@ -112,9 +118,12 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
             Arc::new(Directory),
             Arc::new(
                 |_owner: Option<litellm_domain::ids::OrgId>,
-                 _provider: &str,
-                 _model: &str,
-                 _family: litellm_domain::usage::detail::EndpointFamily| false,
+                 provider: &str,
+                 model: &str,
+                 family: litellm_domain::usage::detail::EndpointFamily| {
+                    family == litellm_domain::usage::detail::EndpointFamily::Video
+                        && (provider, model) == ("openai", VIDEO_MODEL)
+                },
             ),
             Arc::new(ReachabilityProbe::new(outbound)),
         )
@@ -1431,4 +1440,66 @@ async fn model_group_reads_carry_price_and_capability_fields() {
         find("empty")["info"].is_null(),
         "no deployment, no model to price: {empty}"
     );
+}
+
+/// A video deployment states how a failed job is billed (user ruling 76): written without
+/// `failed_job_billing`, by create or by patch, it is refused, and a chat model of the same adapter
+/// needs no declaration.
+#[tokio::test]
+async fn video_deployment_without_failed_job_billing_is_refused_on_create_and_patch() {
+    let rig = AdminRig::new("models_http_video_billing").await;
+    ensure_kek(&rig).await;
+    let c = cast(&rig).await;
+    let group = id(&post(
+        &rig,
+        &c.platform,
+        "/admin/v1/model-groups",
+        &group_body(None, "video"),
+    )
+    .await);
+    let mut video = deployment_body(&group, "https://api.example.com");
+    video["upstream_model"] = json!(VIDEO_MODEL);
+    let refused = post(&rig, &c.platform, "/admin/v1/deployments", &video).await;
+    assert_eq!(
+        (refused.status, code(&refused.body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+    );
+    assert_eq!(
+        refused.body["error"]["details"]["fields"][0]["path"],
+        "params.failed_job_billing"
+    );
+    assert!(
+        refused.body["error"]["details"]["fields"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("failed_job_billing")
+    );
+    video["params"] = json!({"failed_job_billing": "free"});
+    let declared = post(&rig, &c.platform, "/admin/v1/deployments", &video).await;
+    assert_eq!(declared.status, StatusCode::CREATED);
+    let cleared = call(
+        &rig,
+        &c.platform,
+        Method::PATCH,
+        &format!("/admin/v1/deployments/{}", id(&declared)),
+        Some(&json!({"params": {}})),
+        declared.etag.as_deref(),
+    )
+    .await;
+    assert_eq!(
+        (cleared.status, code(&cleared.body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+    );
+    assert_eq!(
+        cleared.body["error"]["details"]["fields"][0]["path"],
+        "params.failed_job_billing"
+    );
+    let chat = post(
+        &rig,
+        &c.platform,
+        "/admin/v1/deployments",
+        &deployment_body(&group, "https://api.example.com"),
+    )
+    .await;
+    assert_eq!(chat.status, StatusCode::CREATED);
 }

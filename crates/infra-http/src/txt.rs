@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::RData;
 use litellm_ports::identity::{DnsTxtResolver, IdpError};
 
 use crate::error::HttpError;
@@ -24,7 +25,9 @@ impl TxtResolver {
         opts.attempts = 1;
         opts.cache_size = 0;
         Ok(TxtResolver {
-            inner: builder.build(),
+            inner: builder
+                .build()
+                .map_err(|e| HttpError::Build(e.to_string()))?,
         })
     }
 }
@@ -46,13 +49,16 @@ impl DnsTxtResolver for TxtResolver {
             })?;
         match lookup {
             Ok(found) => Ok(found
+                .answers()
                 .iter()
-                .map(|record| {
-                    record
-                        .txt_data()
-                        .iter()
-                        .map(|chunk| String::from_utf8_lossy(chunk))
-                        .collect::<String>()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(
+                        txt.txt_data
+                            .iter()
+                            .map(|chunk| String::from_utf8_lossy(chunk))
+                            .collect::<String>(),
+                    ),
+                    _ => None,
                 })
                 .collect()),
             Err(e) if e.is_nx_domain() || e.is_no_records_found() => Ok(Vec::new()),

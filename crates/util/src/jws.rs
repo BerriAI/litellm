@@ -14,7 +14,8 @@ use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::pss;
-use rsa::signature::{SignatureEncoding, Signer, Verifier};
+use rsa::rand_core::OsRng;
+use rsa::signature::{RandomizedSigner, SignatureEncoding, Signer, Verifier};
 use rsa::traits::PublicKeyParts;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -534,8 +535,9 @@ pub fn sign_compact(
             let signature: p256::ecdsa::Signature = key.sign(signing_input.as_bytes());
             signature.to_bytes().to_vec()
         }
+        // The randomized signer blinds the private-key operation (RUSTSEC-2023-0071, deny.toml).
         SigningKey::Rsa(key) => pkcs1v15::SigningKey::<Sha256>::new(key.clone())
-            .try_sign(signing_input.as_bytes())
+            .try_sign_with_rng(&mut OsRng, signing_input.as_bytes())
             .map_err(|_| SignError::Encoding)?
             .to_vec(),
     };

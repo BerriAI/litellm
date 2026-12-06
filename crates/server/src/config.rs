@@ -28,7 +28,7 @@ use litellm_app::billing::{
 };
 use litellm_app::bridge::{EffortBudgets, EffortTable};
 use litellm_app::config::ReloadConfig;
-use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::config::seed::{check_video_deployments, parse_seed, validate};
 use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
 use litellm_app::integrations::LoggingSettings;
@@ -221,7 +221,8 @@ pub(crate) fn load_server_section(path: &Path) -> Result<ServerSection, ConfigEr
     })
 }
 
-/// Reads and checks the seed file at `path` (syntax, payloads, references) and returns its text.
+/// Reads and checks the seed file at `path` (syntax, payloads, references, and the
+/// `failed_job_billing` of its video deployments against the embedded catalog) and returns its text.
 /// Errors name the credential or reference at fault and never echo a payload.
 pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
     let bytes = std::fs::read(path)
@@ -229,6 +230,9 @@ pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
     let text = String::from_utf8(bytes).map_err(|_| invalid("seed", "not UTF-8"))?;
     let document = parse_seed(&text).map_err(|error| invalid("seed", error))?;
     validate(&document).map_err(|error| invalid("seed", error))?;
+    let catalog = litellm_infra_catalog::embedded::document()
+        .map_err(|error| invalid("seed", format!("the embedded price catalog: {error}")))?;
+    check_video_deployments(&document, &catalog).map_err(|error| invalid("seed", error))?;
     Ok(text)
 }
 

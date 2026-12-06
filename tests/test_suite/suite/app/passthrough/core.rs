@@ -343,7 +343,8 @@ async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
         };
         let w = world_with("pt_unbound", setup, 1000).await;
         let mut parsed = draft("/pt/parsed", &w.capture.url());
-        parsed.usage_parser = Some(json!({"cost": "$.cost"}));
+        // A token parser without a maximum: a cost parser always has one (user ruling 78).
+        parsed.usage_parser = Some(json!({"input_tokens": "$.in"}));
         w.register(&parsed).await;
         let error = w.call(Get, "/pt/parsed/x", b"").await.err().unwrap();
         assert!(
