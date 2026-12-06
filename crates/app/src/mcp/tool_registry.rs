@@ -16,12 +16,13 @@ pub use litellm_ports::mcp_catalog::{
     OverrideTarget, SeenMcpTool, ToolOverrideRow, ToolPolicy, ToolPolicyRow, ToolRow, ToolSpend,
 };
 use litellm_ports::mcp_catalog::{SubjectDirectory, SubjectInfo, SubjectRef, ToolRegistryRepo};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 pub use uuid::Uuid;
 
 pub use super::access::CatalogAdminError;
 use crate::admin::tenancy::audit_entry;
-use crate::platform::{acting_user, allowed};
+use crate::platform::{acting_user, admin_reach, allowed};
 
 /// A tool with the overrides that apply to some key or team, as the detail view shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,19 @@ fn reads(actor: &Actor, owner: Option<OrgId>) -> bool {
             .is_some_and(|org| allowed(actor, Action::Read(AdminResource::McpServers), Some(org)))
 }
 
+/// The registry rows `actor` lists, the same rule as [`reads`] in the query: every entry for a
+/// reader of the gateway's tools, otherwise the entries owned by the organizations whose MCP
+/// servers it reads (`admin_reach`, the visible-scope SSOT).
+fn tool_reach(actor: &Actor) -> AdminReach {
+    if allowed(actor, Action::Read(AdminResource::Tools), None) {
+        return AdminReach::All;
+    }
+    match admin_reach(actor, AdminResource::McpServers) {
+        Some(reach) => reach,
+        None => AdminReach::Orgs(Vec::new()),
+    }
+}
+
 fn manages(actor: &Actor, owner: Option<OrgId>) -> bool {
     allowed(actor, Action::Write(AdminResource::Tools), None)
         || owner
@@ -173,11 +187,7 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
         actor: &Actor,
         name: Option<String>,
     ) -> Result<Vec<ToolRow>, CatalogAdminError> {
-        let rows = self.repo.list(name.as_deref()).await?;
-        Ok(rows
-            .into_iter()
-            .filter(|tool| reads(actor, tool.owner_org))
-            .collect())
+        Ok(self.repo.list(&tool_reach(actor), name.as_deref()).await?)
     }
 
     async fn get(&self, actor: &Actor, id: ToolId) -> Result<ToolDetail, CatalogAdminError> {
@@ -264,16 +274,9 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
     }
 
     async fn mcp_tools(&self, actor: &Actor) -> Result<Vec<SeenMcpTool>, CatalogAdminError> {
-        let tools = self.repo.mcp_tools().await?;
-        Ok(tools
-            .into_iter()
-            .filter(|tool| {
-                allowed(
-                    actor,
-                    Action::Read(AdminResource::McpServers),
-                    tool.server_owner,
-                )
-            })
-            .collect())
+        let Some(reach) = admin_reach(actor, AdminResource::McpServers) else {
+            return Ok(Vec::new());
+        };
+        Ok(self.repo.mcp_tools(&reach).await?)
     }
 }

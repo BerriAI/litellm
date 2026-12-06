@@ -950,7 +950,9 @@ async fn fetch_tools(
     conn: &mut PgConnection,
     id: Option<Uuid>,
     name: Option<&str>,
+    reach: &AdminReach,
 ) -> Result<Vec<ToolRow>, CatalogRepoError> {
+    let (all, orgs) = reach_params(reach);
     let rows = sqlx::query!(
         r#"SELECT t.id, t.name, t.mcp_tool_id, mt.server_id AS "server_id?", t.org_id,
                   tp.policy AS "policy?", tp.version AS "policy_version?"
@@ -960,9 +962,12 @@ async fn fetch_tools(
              LEFT JOIN tool_policies tp ON tp.tool_id = t.id
             WHERE (s.id IS NULL OR s.deleted_at IS NULL)
               AND ($1::uuid IS NULL OR t.id = $1) AND ($2::text IS NULL OR t.name = $2)
+              AND ($3 OR t.org_id = ANY($4))
             ORDER BY t.id"#,
         id,
-        name
+        name,
+        all,
+        &orgs
     )
     .fetch_all(conn)
     .await
@@ -1016,11 +1021,15 @@ fn target_columns(target: OverrideTarget) -> (Option<Uuid>, Option<Uuid>) {
 }
 
 impl ToolRegistryRepo for PgMcpCatalogRepo {
-    async fn mcp_tools(&self) -> Result<Vec<SeenMcpTool>, CatalogRepoError> {
+    async fn mcp_tools(&self, reach: &AdminReach) -> Result<Vec<SeenMcpTool>, CatalogRepoError> {
+        let (all, orgs) = reach_params(reach);
         let rows = sqlx::query!(
             "SELECT t.id, t.server_id, t.tool_name, s.owner_org
                FROM mcp_tools t JOIN mcp_servers s ON s.id = t.server_id AND s.deleted_at IS NULL
-              ORDER BY t.server_id, t.tool_name"
+              WHERE $1 OR s.owner_org = ANY($2)
+              ORDER BY t.server_id, t.tool_name",
+            all,
+            &orgs
         )
         .fetch_all(&self.pool)
         .await
@@ -1036,16 +1045,20 @@ impl ToolRegistryRepo for PgMcpCatalogRepo {
             .collect())
     }
 
-    async fn list(&self, name: Option<&str>) -> Result<Vec<ToolRow>, CatalogRepoError> {
+    async fn list(
+        &self,
+        reach: &AdminReach,
+        name: Option<&str>,
+    ) -> Result<Vec<ToolRow>, CatalogRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         register_seen_tools(&mut conn).await?;
-        fetch_tools(&mut conn, None, name).await
+        fetch_tools(&mut conn, None, name, reach).await
     }
 
     async fn get(&self, id: ToolId) -> Result<Option<ToolRow>, CatalogRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         register_seen_tools(&mut conn).await?;
-        Ok(fetch_tools(&mut conn, Some(to_uuid(id.ulid())), None)
+        Ok(fetch_tools(&mut conn, Some(to_uuid(id.ulid())), None, &AdminReach::All)
             .await?
             .into_iter()
             .next())
