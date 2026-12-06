@@ -73,7 +73,7 @@ use url::Url;
 use super::guardrails::{AgentGuardrails, GuardrailAnswer};
 use super::session;
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
-use crate::auth::{Credentials, Principal, RequestContext};
+use crate::auth::{AuthError, Credentials, Principal, RequestContext};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CallAdmission, Inbound, settle_with_retries};
@@ -476,66 +476,113 @@ impl BridgeTarget {
     }
 }
 
+/// The enabled agent `key` (an id or a name) names that `principal` may reach: visible to its
+/// scope, admitting its team and user, not identity-managed, and allowed by the key and team
+/// grants (visible-scope SSOT of the A2A card, the call and `x-litellm-agent-id`). Every cause of a
+/// refusal is `NotFound`; a registry that cannot answer is a 503 and never an allow.
+pub async fn reachable_agent<R: AgentRepo>(
+    repo: &R,
+    grants: &dyn AgentGrants,
+    principal: &Principal,
+    key: &str,
+) -> Result<(Agent, Option<AgentId>), AppError> {
+    let scope = AgentScope {
+        org: principal.org,
+        team: Some(principal.team),
+        project: principal.project,
+    };
+    let visible = repo.list_visible(scope).await.map_err(|error| {
+        tracing::error!(event = "a2a_registry_unavailable", %error);
+        unavailable()
+    })?;
+    let by_id = key.parse::<AgentId>().ok();
+    let named = |agent: &&Agent| {
+        let named = match by_id {
+            Some(id) => agent.id == id,
+            None => agent.spec.name == key,
+        };
+        named && agent.spec.admits_caller(principal.team, principal.user)
+    };
+    let found = visible
+        .iter()
+        .filter(named)
+        .min_by_key(|agent| agent.spec.owner_org.is_none());
+    let agent = found.ok_or(AppError::NotFound)?;
+    if !agent.spec.enabled || agent.identity_managed {
+        return Err(AppError::NotFound);
+    }
+    let facts = grants
+        .facts(principal.key, principal.team)
+        .await
+        .map_err(|error| {
+            tracing::error!(event = "a2a_grants_unavailable", %error);
+            unavailable()
+        })?;
+    let restriction = |list: Option<Vec<AgentId>>| match list {
+        None => Restriction::Unrestricted,
+        Some(ids) => Restriction::Restricted(ids.into_iter().collect()),
+    };
+    let access = agent_access(
+        restriction(facts.key),
+        restriction(facts.team),
+        false,
+        &NarrowHeaders::default(),
+    );
+    if !access.allows(&agent.id) {
+        return Err(AppError::NotFound);
+    }
+    Ok((agent.clone(), facts.actor))
+}
+
+/// What the inference pipeline asks about the agent a request names with `x-litellm-agent-id`
+/// (A.3.13.1, ruling 138).
+pub trait AgentCallGate: Send + Sync {
+    /// `Ok` when `agent` is the id of a registered agent `principal` may call; otherwise 403.
+    fn may_call<'a>(
+        &'a self,
+        principal: &'a Principal,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+}
+
+/// [`AgentCallGate`] over the agent registry and the key and team grants, through
+/// [`reachable_agent`].
+pub struct AgentReach<R> {
+    pub repo: Arc<R>,
+    pub grants: Arc<dyn AgentGrants>,
+}
+
+impl<R: AgentRepo + 'static> AgentCallGate for AgentReach<R> {
+    fn may_call<'a>(
+        &'a self,
+        principal: &'a Principal,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            // The header names an agent by id; a name or any other value names no agent.
+            let Ok(id) = agent.parse::<AgentId>() else {
+                return Err(AppError::Auth(AuthError::Forbidden));
+            };
+            match reachable_agent(&*self.repo, &*self.grants, principal, &id.to_string()).await {
+                Ok(_) => Ok(()),
+                Err(AppError::NotFound) => Err(AppError::Auth(AuthError::Forbidden)),
+                Err(other) => Err(other),
+            }
+        })
+    }
+}
+
 impl<R: AgentRepo + 'static> AgentCaller<R> {
     pub fn new(p: AgentCallParts<R>) -> AgentCaller<R> {
         AgentCaller { p }
     }
 
-    /// The enabled agent `key` (an id or a name) names that `principal` may reach. Every cause of
-    /// a refusal is `NotFound`; a registry that cannot answer is a 503 and never an allow.
     async fn reachable(
         &self,
         principal: &Principal,
         key: &str,
     ) -> Result<(Agent, Option<AgentId>), AppError> {
-        let scope = AgentScope {
-            org: principal.org,
-            team: Some(principal.team),
-            project: principal.project,
-        };
-        let visible = self.p.repo.list_visible(scope).await.map_err(|error| {
-            tracing::error!(event = "a2a_registry_unavailable", %error);
-            unavailable()
-        })?;
-        let by_id = key.parse::<AgentId>().ok();
-        let named = |agent: &&Agent| {
-            let named = match by_id {
-                Some(id) => agent.id == id,
-                None => agent.spec.name == key,
-            };
-            named && agent.spec.admits_caller(principal.team, principal.user)
-        };
-        let found = visible
-            .iter()
-            .filter(named)
-            .min_by_key(|agent| agent.spec.owner_org.is_none());
-        let agent = found.ok_or(AppError::NotFound)?;
-        if !agent.spec.enabled || agent.identity_managed {
-            return Err(AppError::NotFound);
-        }
-        let facts = self
-            .p
-            .grants
-            .facts(principal.key, principal.team)
-            .await
-            .map_err(|error| {
-                tracing::error!(event = "a2a_grants_unavailable", %error);
-                unavailable()
-            })?;
-        let restriction = |list: Option<Vec<AgentId>>| match list {
-            None => Restriction::Unrestricted,
-            Some(ids) => Restriction::Restricted(ids.into_iter().collect()),
-        };
-        let access = agent_access(
-            restriction(facts.key),
-            restriction(facts.team),
-            false,
-            &NarrowHeaders::default(),
-        );
-        if !access.allows(&agent.id) {
-            return Err(AppError::NotFound);
-        }
-        Ok((agent.clone(), facts.actor))
+        reachable_agent(&*self.p.repo, &*self.p.grants, principal, key).await
     }
 
     pub async fn card(

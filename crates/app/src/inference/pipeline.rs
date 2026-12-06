@@ -692,6 +692,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "`model` must name one model; a comma-separated list of models is refused",
             ));
         }
+        // A.3.13.1 `x-litellm-agent-id` (ruling 138): the agent must be one the caller's key and
+        // team may call, or the request is 403 before any upstream call.
+        if let Some(agent) = controls.headers.agent_id.as_deref() {
+            svc.agents.may_call(&principal, agent).await?;
+        }
         let resolution = resolve_requested_model(&snapshot, &principal, E::model(&req));
         if origin.4.is_none() {
             let asked = match &resolution {

@@ -31,6 +31,7 @@ use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
+use litellm_app::agents::{AgentReach, SystemTeamSealer};
 use litellm_app::alerting::{AlertSidecar, DbFailure};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
@@ -109,7 +110,7 @@ use litellm_infra_http::{HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
-use litellm_infra_postgres::agents::PgAgentRepo;
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
@@ -2196,6 +2197,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             prompt_cache,
         }),
         shadow: shadow_staging,
+        agents: Arc::new(AgentReach {
+            repo: Arc::new(PgAgentRepo::new(
+                pools,
+                SystemTeamSealer::new(Arc::clone(&team_sealer), snapshot.clone()),
+            )),
+            grants: Arc::new(PgAgentGrants::new(pools)),
+        }),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
