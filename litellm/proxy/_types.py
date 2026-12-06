@@ -38,6 +38,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import ModelBlockedError
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -4263,11 +4264,12 @@ class ProxyException(Exception):
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""
+        blocked_model: Final = self.type == ModelBlockedError.error_type
         error_dict: Final[dict[str, str | dict | None]] = {
             "message": self.message,
-            "type": self.type,
+            "type": "permission_error" if blocked_model else self.type,
             "param": self.param,
-            "code": self.code,
+            "code": ModelBlockedError.error_code if blocked_model else self.code,
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
