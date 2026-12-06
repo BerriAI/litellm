@@ -29,6 +29,7 @@ from redis.exceptions import NoPermissionError, ResponseError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.base_cache import BaseCache
+from litellm.exceptions import MalformedRequestFieldError, RateLimitError
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -2195,13 +2196,28 @@ class TestBackgroundStreamingTerminalEvents:
         assert final_call.kwargs["error"]["message"].startswith(reason)
 
     @pytest.mark.asyncio
-    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self):
-        from litellm.exceptions import RateLimitError
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(
+                RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini"),
+                id="rate_limited",
+            ),
+            pytest.param(
+                MalformedRequestFieldError(
+                    message="tools.0.parameters: Input should be a valid dictionary",
+                    llm_provider="anthropic",
+                    model="claude-sonnet-4-6",
+                ),
+                id="malformed_tool",
+            ),
+        ],
+    )
+    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self, failure: Exception):
         from litellm.proxy.response_polling.background_streaming import (
             background_streaming_task,
         )
 
-        failure: Final = RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini")
         handler: Final = AsyncMock(spec=ResponsePollingHandler)
         kwargs: Final = _make_background_streaming_kwargs("poll_rate_limited", handler)
 

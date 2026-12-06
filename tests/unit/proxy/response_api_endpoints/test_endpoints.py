@@ -612,30 +612,56 @@ async def test_responses_api_background_polling_rejects_missing_input():
     mock_create_initial_state.assert_not_awaited()
 
 
+_WITHOUT_ROLE: Final = {"input": [{"content": "What is the weather in SF?"}]}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested_model", "group_models", "refused_param"),
+    ("requested_model", "group_models", "refused_param", "request_fields"),
     [
-        pytest.param("bridged-group", ("anthropic/claude-haiku-5-5",), "input[0].role", id="every-deployment-bridges"),
+        pytest.param(
+            "bridged-group",
+            ("anthropic/claude-haiku-5-5",),
+            "input[0].role",
+            _WITHOUT_ROLE,
+            id="every-deployment-bridges",
+        ),
+        pytest.param(
+            "bridged-group",
+            ("anthropic/claude-haiku-5-5",),
+            None,
+            {"input": [{"role": "user", "content": "What is the weather in SF?"}], "max_fallbacks": -1},
+            id="a-request-with-roles-is-queued-whatever-its-router-fields",
+        ),
         pytest.param(
             "bridged-group",
             ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
             None,
+            _WITHOUT_ROLE,
             id="a-native-deployment-may-serve-it",
         ),
-        pytest.param("bridged-alias", ("anthropic/claude-haiku-5-5",), "input[0].role", id="model-group-alias"),
-        pytest.param("bridged-routing", ("anthropic/claude-haiku-5-5",), "input[0].role", id="routing-group"),
+        pytest.param(
+            "bridged-alias", ("anthropic/claude-haiku-5-5",), "input[0].role", _WITHOUT_ROLE, id="model-group-alias"
+        ),
+        pytest.param(
+            "bridged-routing", ("anthropic/claude-haiku-5-5",), "input[0].role", _WITHOUT_ROLE, id="routing-group"
+        ),
         pytest.param(
             "bridged-routing",
             ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
             None,
+            _WITHOUT_ROLE,
             id="routing-group-with-a-native-deployment",
         ),
-        pytest.param("claude-haiku-5-5", (), None, id="catch-all-wildcard-to-a-native-provider"),
+        pytest.param("claude-haiku-5-5", (), None, _WITHOUT_ROLE, id="catch-all-wildcard-to-a-native-provider"),
     ],
 )
 async def test_background_polling_refuses_a_message_without_a_role_before_handing_out_a_polling_id(
-    monkeypatch: pytest.MonkeyPatch, requested_model: str, group_models: tuple[str, ...], refused_param: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+    group_models: tuple[str, ...],
+    refused_param: str | None,
+    request_fields: Mapping[str, object],
 ):
     from fastapi import Response as FastAPIResponse
     from starlette.requests import Request
@@ -643,7 +669,7 @@ async def test_background_polling_refuses_a_message_without_a_role_before_handin
     from litellm.exceptions import MissingResponsesMessageRoleError
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
-    body: Final = {"model": requested_model, "background": True, "input": [{"content": "What is the weather in SF?"}]}
+    body: Final = {"model": requested_model, "background": True, **request_fields}
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",

@@ -16409,6 +16409,8 @@ def background_responses_input_error(
 ) -> MissingResponsesMessageRoleError | None:
     """The 400 every deployment the request can route to would answer, which a mixed group leaves to the pick."""
     request_model: Final = str(responses_request.get("model") or "")
+    if missing_message_role(responses_request.get("input"), request_model, None) is None:
+        return None
     deployments: Final = (
         (_TokenCountDeployment(),) if llm_router is None else _routable_deployments(request_model, responses_request)
     )
