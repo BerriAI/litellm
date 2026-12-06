@@ -36,8 +36,8 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::ResourceRepo;
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, SearchResult, UpdateRequest,
-    VectorStore, VectorStoreFile,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, SearchResult,
+    UpdateFileRequest, UpdateRequest, VectorStore, VectorStoreFile, VectorStoreFileContent,
 };
 use litellm_protocol::{Extra, Nullable};
 use litellm_test_suite::stubs::StubBound;
@@ -66,6 +66,8 @@ struct StubStores {
     names: Mutex<BTreeMap<String, Option<String>>>,
     deleted_stores: Mutex<Vec<String>>,
     deleted_files: Mutex<Vec<(String, String)>>,
+    /// Attribute updates of attached files: store and file provider ids, and the request.
+    updated_files: Mutex<Vec<(String, String, UpdateFileRequest)>>,
     fail_attach: AtomicBool,
     file_status: Mutex<Option<String>>,
     answer: Mutex<Option<SearchResponse>>,
@@ -259,6 +261,52 @@ impl VectorStoresProvider for StubStores {
             self.touch();
             locked(&self.deleted_files).push((store.expose().to_owned(), file.expose().to_owned()));
             Ok(DeleteOutcome::Deleted)
+        })
+    }
+
+    fn update_file_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+        request: &'a UpdateFileRequest,
+    ) -> ProviderFuture<'a, VectorStoreFile> {
+        Box::pin(async move {
+            self.touch();
+            locked(&self.updated_files).push((
+                store.expose().to_owned(),
+                file.expose().to_owned(),
+                request.clone(),
+            ));
+            Ok(StubStores::file_view(
+                store.expose(),
+                file.expose(),
+                "completed",
+            ))
+        })
+    }
+
+    fn file_content_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, VectorStoreFileContent> {
+        Box::pin(async move {
+            self.touch();
+            Ok(VectorStoreFileContent {
+                object: Some("vector_store.file_content.page".to_owned()),
+                file_id: Some(file.expose().to_owned()),
+                filename: Some("doc.txt".to_owned()),
+                attributes: Some(json!({"store": store.expose()})),
+                data: Some(json!([{"type": "text", "text": "chunk one"}])),
+                content: None,
+                has_more: Some(false),
+                next_page: Nullable::Null,
+                extra: Extra::new(),
+            })
         })
     }
 
@@ -533,7 +581,7 @@ async fn every_vector_store_entry_point_enforces_ownership() {
         ];
         let mut answers = Vec::new();
         for (who, p, store_id, file_id) in strangers {
-            let results: [(&str, Result<(), AppError>); 8] = [
+            let results: [(&str, Result<(), AppError>); 10] = [
                 ("get", v.vs.get(p, store_id).await.map(drop)),
                 (
                     "update",
@@ -559,6 +607,16 @@ async fn every_vector_store_entry_point_enforces_ownership() {
                     v.vs.delete_file(p, store_id, file_id).await.map(drop),
                 ),
                 (
+                    "update_file",
+                    v.vs.update_file(p, store_id, file_id, update_file_req())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "file_content",
+                    v.vs.file_content(p, store_id, file_id).await.map(drop),
+                ),
+                (
                     "search",
                     v.vs.search(p, store_id, search_req(json!("q")))
                         .await
@@ -579,7 +637,7 @@ async fn every_vector_store_entry_point_enforces_ownership() {
             "{answers:?}"
         );
 
-        let store_as_file: [(&str, Result<(), AppError>); 3] = [
+        let store_as_file: [(&str, Result<(), AppError>); 5] = [
             (
                 "attach",
                 v.vs.attach(owner_p, &store, attach_req(&store))
@@ -593,6 +651,16 @@ async fn every_vector_store_entry_point_enforces_ownership() {
             (
                 "delete_file",
                 v.vs.delete_file(owner_p, &store, &store).await.map(drop),
+            ),
+            (
+                "update_file",
+                v.vs.update_file(owner_p, &store, &store, update_file_req())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "file_content",
+                v.vs.file_content(owner_p, &store, &store).await.map(drop),
             ),
         ];
         for (entry, result) in store_as_file {
@@ -637,6 +705,10 @@ async fn every_vector_store_entry_point_enforces_ownership() {
         v.close().await;
     })
     .await;
+}
+
+fn update_file_req() -> UpdateFileRequest {
+    serde_json::from_value(json!({"attributes": {"team": "red"}})).unwrap()
 }
 
 fn update_req(name: &str) -> UpdateRequest {
@@ -1090,6 +1162,58 @@ async fn deleting_a_file_detaches_it_with_both_provider_ids_and_keeps_the_file()
             v.state_of(&file).await,
             ResourceState::Active,
             "the managed file itself stays"
+        );
+        v.close().await;
+    })
+    .await;
+}
+
+/// [用户裁定 2026-12-06：ruling 91] A file's attributes are replaced on the provider with both
+/// provider ids of its binding, and the answer, like the file's content, speaks gateway ids only.
+#[tokio::test]
+async fn updating_a_file_and_reading_its_content_use_both_provider_ids_and_answer_gateway_ids() {
+    bounded(async {
+        let v = vs_world("vs_file_update", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+
+        let updated =
+            v.vs.update_file(&owner, &store.id, &file, update_file_req())
+                .await
+                .unwrap();
+        assert_eq!(updated.id, file);
+        assert_eq!(updated.vector_store_id.as_deref(), Some(store.id.as_str()));
+        assert_no_provider_ids(&dump(&updated));
+        let sent = locked(&v.stub.updated_files).clone();
+        assert_eq!(sent.len(), 1, "one provider update");
+        assert!(sent[0].0.starts_with("pvs-"), "the store's provider id");
+        assert_eq!(
+            sent[0].1,
+            provider_id(v.lowest(), "a"),
+            "the file's provider id"
+        );
+        assert_eq!(
+            serde_json::to_value(&sent[0].2).unwrap(),
+            json!({"attributes": {"team": "red"}})
+        );
+
+        let content = v.vs.file_content(&owner, &store.id, &file).await.unwrap();
+        assert_eq!(content.file_id.as_deref(), Some(file.as_str()));
+        assert_eq!(
+            content.attributes,
+            Some(json!({"store": store.id})),
+            "a provider id anywhere in the answer becomes the gateway id"
+        );
+        assert_eq!(
+            content.data,
+            Some(json!([{"type": "text", "text": "chunk one"}]))
+        );
+        assert_no_provider_ids(&dump(&content));
+        assert_eq!(
+            v.state_of(&file).await,
+            ResourceState::Active,
+            "the managed file is untouched"
         );
         v.close().await;
     })

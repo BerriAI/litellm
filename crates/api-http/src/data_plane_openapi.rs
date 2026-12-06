@@ -420,7 +420,9 @@ const FAMILIES: &[Family] = &[
             ("POST", "/{id}/files"),
             ("GET", "/{id}/files"),
             ("GET", "/{id}/files/{file_id}"),
+            ("POST", "/{id}/files/{file_id}"),
             ("DELETE", "/{id}/files/{file_id}"),
+            ("GET", "/{id}/files/{file_id}/content"),
         ],
     },
     Family {

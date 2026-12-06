@@ -774,6 +774,7 @@ fn vector_stores_family<A: ApiAuthentication + 'static>(
     let search = leaked(prefix, &format!("{base}/{{id}}/search"));
     let files = leaked(prefix, &format!("{base}/{{id}}/files"));
     let file = leaked(prefix, &format!("{base}/{{id}}/files/{{file}}"));
+    let content = leaked(prefix, &format!("{base}/{{id}}/files/{{file}}/content"));
     Router::new()
         .route(
             collection,
@@ -870,6 +871,20 @@ fn vector_stores_family<A: ApiAuthentication + 'static>(
                     })
                 },
             )
+            .post(
+                move |State(http): State<Arc<Http<A>>>,
+                      Path((id, file_id)): Path<(String, String)>,
+                      req: Request| {
+                    serve_vector_stores(
+                        http,
+                        req,
+                        file,
+                        move |vs, p, body: litellm_protocol::vector_stores::UpdateFileRequest, _| async move {
+                            vs.update_file(&p, &id, &file_id, body).await
+                        },
+                    )
+                },
+            )
             .delete(
                 move |State(http): State<Arc<Http<A>>>,
                       Path((id, file_id)): Path<(String, String)>,
@@ -880,4 +895,51 @@ fn vector_stores_family<A: ApiAuthentication + 'static>(
                 },
             ),
         )
+        .route(
+            content,
+            get(
+                move |State(http): State<Arc<Http<A>>>,
+                      Path((id, file_id)): Path<(String, String)>,
+                      req: Request| async move {
+                    let disposition = download_disposition(&file_id);
+                    let answer =
+                        serve_vector_stores(http, req, content, move |vs, p, _: Empty, _| async move {
+                            vs.file_content(&p, &id, &file_id).await
+                        })
+                        .await;
+                    with_download_headers(answer, disposition)
+                },
+            ),
+        )
+}
+
+/// `Content-Disposition` of a file content answer, as the reference's `safe_download_headers`:
+/// an attachment named after the file id without quotes, backslashes or line breaks.
+fn download_disposition(file_id: &str) -> Option<HeaderValue> {
+    let name: String = file_id
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
+        .collect();
+    let name = match name.trim() {
+        "" => "download",
+        trimmed => trimmed,
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).ok()
+}
+
+/// A successful file content answer carries the download headers of the reference
+/// (`Content-Disposition`, `X-Content-Type-Options: nosniff`); a refusal is left as it is.
+fn with_download_headers(mut answer: Response, disposition: Option<HeaderValue>) -> Response {
+    if answer.status() != StatusCode::OK {
+        return answer;
+    }
+    let headers = answer.headers_mut();
+    if let Some(disposition) = disposition {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    answer
 }

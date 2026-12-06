@@ -97,6 +97,38 @@ pub struct VectorStoreFile {
 
 pub type VectorStoreFilePage = Page<VectorStoreFile>;
 
+/// `POST /v1/vector_stores/{id}/files/{file_id}`: the file's attributes are replaced. Only
+/// `attributes` is accepted; any other field is refused, so nothing a client adds travels upstream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFileRequest {
+    pub attributes: serde_json::Map<String, Value>,
+}
+
+/// `GET /v1/vector_stores/{id}/files/{file_id}/content`: the parsed text of an attached file, as
+/// the provider pages it (`data` of text parts on the OpenAI wire).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VectorStoreFileContent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub next_page: Nullable<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
 /// `POST /v1/vector_stores/{id}/search`. The query rides in the body, never in the URL.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchRequest {

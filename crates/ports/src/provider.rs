@@ -1489,6 +1489,31 @@ pub trait VectorStoresProvider: Provider {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome>;
 
+    /// Replaces the attributes of an attached file. The reference serves it on the OpenAI wire
+    /// only; any other provider refuses it before anything is sent.
+    fn update_file_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _store: &'a ProviderResourceRef,
+        _file: &'a ProviderResourceRef,
+        _request: &'a vector_stores::UpdateFileRequest,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFile> {
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+
+    /// The parsed text of an attached file. The reference serves it on the OpenAI wire only; any
+    /// other provider refuses it before anything is sent.
+    fn file_content_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _store: &'a ProviderResourceRef,
+        _file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFileContent> {
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+
     /// The query travels in the request body; only the store reference is part of the path.
     fn search_on<'a>(
         &'a self,
@@ -1510,13 +1535,19 @@ pub trait VectorStoresProvider: Provider {
         _store: &'a ProviderResourceRef,
         _call: Call<'a, VectorQuery>,
     ) -> UnaryResult<'a, vector_stores::SearchResponse> {
-        Box::pin(std::future::ready(Err(UpstreamError {
-            class: UpstreamErrorClass::BadRequest,
-            status: None,
-            provider_code: None,
-            retry_after: None,
-            sent: false,
-        })))
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+}
+
+/// The refusal of a vector store operation the provider does not serve: a bad request that was
+/// never sent.
+fn not_sent_refusal() -> UpstreamError {
+    UpstreamError {
+        class: UpstreamErrorClass::BadRequest,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: false,
     }
 }
 

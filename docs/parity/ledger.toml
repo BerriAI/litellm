@@ -10656,3 +10656,18 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "ruling 91 (2026-12-06): the unprefixed routes are served by the same handler as /v1beta/models/{*spec}"
+
+[[evidence]]
+id = "g07-06"
+rows = [
+  "A2-g07:POST [/v1]/vector_stores/{vector_store_id}/files/{file_id}",
+  "A2-g07:GET [/v1]/vector_stores/{vector_store_id}/files/{file_id}/content",
+]
+tests = [
+  "api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404",
+  "app::resources::vector_stores::updating_a_file_and_reading_its_content_use_both_provider_ids_and_answer_gateway_ids",
+  "infra_providers::openai_resources::vector_store_file_update_sends_only_visible_string_attributes_and_content_is_read_below_the_file",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 91 (2026-12-06): vector store file update and content per the reference's OpenAI vector store files config"
