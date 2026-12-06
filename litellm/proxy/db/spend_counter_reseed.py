@@ -446,9 +446,10 @@ class SpendCounterReseed:
         Authoritative window spend: the maintained row first, falling back to
         the spend-logs aggregate only when no current row exists.
 
-        The aggregate range-scans an unindexed table, so it must stay a
-        transitional path (window configured before the row existed) rather
-        than a steady-state read.
+        The aggregate reads ``LiteLLM_SpendLogs``, which has no ``team_id``
+        index and builds its key and user indexes in the background after boot,
+        so it must stay a transitional path (window configured before the row
+        existed) rather than a steady-state read.
         """
         if window_duration is not None:
             from_table: Final = await SpendCounterReseed.window_from_table(

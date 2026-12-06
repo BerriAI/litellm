@@ -12,9 +12,13 @@ index a database already has is recognized and never rebuilt.
 import hashlib
 import random
 import re
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import accumulate
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras._logging import logger
@@ -78,6 +82,7 @@ REQUEST_LOG_INDEXES: Final = (
     ),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
+    RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_user_startTime_idx", '("user", "startTime")'),
     RequestLogIndex(
         "LiteLLM_SpendLogToolIndex",
         "LiteLLM_SpendLogToolIndex_tool_name_start_time_idx",
@@ -101,6 +106,9 @@ _DROP_INDEX_STATEMENT: Final = re.compile(
     r'^\s*DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?:"[^"]+"\.)?"(?P<index>[^"]+)"\s*(?:CASCADE|RESTRICT)?\s*$',
     re.IGNORECASE,
 )
+_PRISMA_MODEL: Final = re.compile(r"^model\s+(?P<model>\w+)\s*\{")
+_PRISMA_INDEX: Final = re.compile(r'^\s*@@index\(\[(?P<fields>[^\]]*)\](?:\s*,\s*map:\s*"(?P<map>[^"]+)")?\s*\)\s*$')
+_PRISMA_FIELD: Final = re.compile(r"(\w+)(?:\([^)]*\))?")
 _TABLE_KIND_SQL: Final = "SELECT c.relkind = 'p' AS partitioned FROM pg_class c WHERE c.oid = to_regclass(%s)"
 _CHILDREN_WITHOUT_THE_INDEX_SQL: Final = (
     "SELECT child.relname AS name, n.nspname AS schema, child.relkind = 'p' AS partitioned "
@@ -186,11 +194,85 @@ def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
     return psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
 
 
+def schema_without_indexes(schema_text: str, names: frozenset[str]) -> str:
+    """`schema_text` without the `@@index` declarations Prisma would name as one of `names`."""
+    lines: Final = schema_text.splitlines(keepends=True)
+    models: Final = tuple(accumulate(lines, _model_of, initial=""))[1:]
+    return "".join(
+        line for line, model in zip(lines, models, strict=True) if _declared_index_name(model, line) not in names
+    )
+
+
+def _model_of(current: str, line: str) -> str:
+    match: Final = _PRISMA_MODEL.match(line)
+    return match["model"] if match else current
+
+
+def _declared_index_name(model: str, line: str) -> str | None:
+    match: Final = _PRISMA_INDEX.match(line)
+    if match is None:
+        return None
+    if match["map"]:
+        return match["map"]
+    return "_".join((model, *_PRISMA_FIELD.findall(match["fields"]), "idx"))
+
+
+def valid_request_log_indexes(
+    database_url: str,
+    schema: str,
+    indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
+    connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+) -> frozenset[str] | None:
+    """The names of `indexes` the database already has as valid indexes, None when it cannot be read."""
+    try:
+        import psycopg
+    except ImportError:
+        return None
+    try:
+        with connect(database_url) as connection:
+            states: Final = tuple((index.name, _index_state(connection, schema, index.name)) for index in indexes)
+    except psycopg.Error as exc:
+        logger.warning("Could not read which request-log indexes are in place: %s", exc)
+        return None
+    return frozenset(name for name, state in states if state is not None and state.valid)
+
+
+@contextmanager
+def db_push_schema_arguments(
+    schema_path: Path,
+    database_url: str,
+    schema: str,
+    indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
+    connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+) -> Iterator[tuple[str, ...]]:
+    """Extra `prisma db push` arguments that keep it from building a request-log index. db push
+    creates a missing declared index with a plain CREATE INDEX that blocks writes to its table for
+    the whole build, so it gets a copy of the schema without the ones that are not valid yet, and
+    the concurrent index build owns them as it does under migrate deploy. No arguments when they
+    are all in place or the database cannot be read."""
+    valid: Final = valid_request_log_indexes(database_url, schema, indexes, connect)
+    declared: Final = schema_path.read_text()
+    left_out: Final = frozenset() if valid is None else frozenset(index.name for index in indexes) - valid
+    pushed: Final = schema_without_indexes(declared, left_out)
+    if pushed == declared:
+        yield ()
+        return
+    with tempfile.TemporaryDirectory(prefix="litellm-db-push-") as directory:
+        copy: Final = Path(directory) / schema_path.name
+        copy.write_text(pushed)
+        logger.info(
+            "prisma db push leaves %s to the concurrent index build, which never blocks writes",
+            ", ".join(sorted(left_out)),
+        )
+        yield ("--schema", str(copy))
+
+
 def ensure_request_log_indexes(
     database_url: str,
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+    check_timeout_seconds: Callable[[], float] = migration_data_check_timeout_seconds,
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
@@ -211,7 +293,8 @@ def ensure_request_log_indexes(
     try:
         with connect(database_url) as connection:
             connection.execute("SET statement_timeout = 0")
-            results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
+            timeout: Final = check_timeout_seconds()
+            results: Final = tuple(_ensure_index(connection, schema, index, timeout) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
         return False
@@ -258,7 +341,12 @@ def _with_bounded_lock(
     return False
 
 
-def _ensure_index(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex) -> bool:
+def _ensure_index(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    index: RequestLogIndex,
+    check_timeout_seconds: float,
+) -> bool:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_TableKind)) as cursor:
@@ -267,8 +355,8 @@ def _ensure_index(connection: "psycopg.Connection[tuple[object, ...]]", schema: 
         logger.info("Table %s does not exist yet, skipping index %s", index.table, index.name)
         return True
     if table.partitioned:
-        return build_index_on_partitioned_table(connection, schema, index)
-    return _build_leaf_index(connection, schema, index.table, index.name, index)
+        return build_index_on_partitioned_table(connection, schema, index, check_timeout_seconds=check_timeout_seconds)
+    return _build_leaf_index(connection, schema, index.table, index.name, index, check_timeout_seconds)
 
 
 def _regclass_name(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, name: str) -> str:
@@ -381,6 +469,7 @@ def _build_leaf_index(
     table: str,
     name: str,
     index: RequestLogIndex,
+    check_timeout_seconds: float,
 ) -> bool:
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
@@ -406,7 +495,7 @@ def _build_leaf_index(
         elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
         blockers: Final = find_blockers(
-            connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
+            connection, schema, checks_for_index(table, name, index.columns), check_timeout_seconds
         )
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
@@ -434,6 +523,8 @@ def build_index_on_partitioned_table(
     index: RequestLogIndex,
     table: "str | None" = None,
     name: "str | None" = None,
+    *,
+    check_timeout_seconds: float,
 ) -> bool:
     """Build the index the way Postgres allows on a partitioned parent: a metadata-only
     parent index ON ONLY the parent, one CONCURRENTLY build per partition, and ATTACH
@@ -462,7 +553,9 @@ def build_index_on_partitioned_table(
     ):
         return False
     children: Final = _children_without_the_index(connection, schema, parent_table, parent_index)
-    if not all(_attach_child_index(connection, schema, parent_index, child, index) for child in children):
+    if not all(
+        _attach_child_index(connection, schema, parent_index, child, index, check_timeout_seconds) for child in children
+    ):
         return False
     final: Final = _index_state(connection, schema, parent_index)
     if final is None or not final.valid:
@@ -495,14 +588,17 @@ def _attach_child_index(
     parent_index: str,
     child: _Relation,
     index: RequestLogIndex,
+    check_timeout_seconds: float,
 ) -> bool:
     from psycopg import sql
 
     child_index: Final = index.partition_index_name(child.name)
     built: Final = (
-        build_index_on_partitioned_table(connection, child.schema, index, child.name, child_index)
+        build_index_on_partitioned_table(
+            connection, child.schema, index, child.name, child_index, check_timeout_seconds=check_timeout_seconds
+        )
         if child.partitioned
-        else _build_leaf_index(connection, child.schema, child.name, child_index, index)
+        else _build_leaf_index(connection, child.schema, child.name, child_index, index, check_timeout_seconds)
     )
     if not built:
         return False

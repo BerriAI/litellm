@@ -39,6 +39,7 @@ _ALIGNMENT: Final = MappingProxyType({"c": 1, "s": 2, "i": 4, "d": 8})
 _OCTET_LENGTH_TYPES: Final = frozenset({"text", "varchar", "bpchar", "bytea", "name"})
 MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR: Final = "LITELLM_MIGRATION_DATA_CHECK_TIMEOUT"
 DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS: Final = 600.0
+NO_MIGRATION_DATA_CHECK_TIMEOUT: Final = 0.0
 REFUSAL: Final = "Existing rows would make a pending schema change fail:"
 
 Kind = Literal["too_long"]

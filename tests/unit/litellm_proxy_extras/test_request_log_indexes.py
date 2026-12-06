@@ -9,8 +9,10 @@ from litellm_proxy_extras.migration_recovery import is_inert_migration
 from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     RequestLogIndex,
+    db_push_schema_arguments,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    schema_without_indexes,
 )
 
 PACKAGE: Final = Path(__file__).resolve().parents[3] / "litellm" / "proxy-extras" / "litellm_proxy_extras"
@@ -169,6 +171,49 @@ class TestFilterRequestLogIndexDiff:
 
     def test_an_empty_script_stays_empty(self):
         assert filter_request_log_index_diff("") == ""
+
+
+TWO_MODELS_WITH_THE_SAME_COLUMNS: Final = """model A {
+  user String
+  startTime DateTime
+  @@index([user, startTime])
+  @@index([startTime(sort: Desc)], map: "a_recent")
+}
+
+model B {
+  user String
+  startTime DateTime
+  @@index([user, startTime])
+}
+"""
+
+
+class TestSchemaWithoutIndexes:
+    def test_leaving_out_every_request_log_index_drops_exactly_their_declarations(self):
+        schema: Final = SCHEMA.read_text()
+        names: Final = frozenset(index.name for index in REQUEST_LOG_INDEXES)
+        declared: Final = frozenset(index.name for index in REQUEST_LOG_INDEXES if index.predicate is None)
+        stripped: Final = schema_without_indexes(schema, names)
+        for table in frozenset(index.table for index in REQUEST_LOG_INDEXES if index.predicate is None):
+            assert _prisma_indexes_of(stripped, table) == _prisma_indexes_of(schema, table) - names, table
+        assert len(schema.splitlines()) - len(stripped.splitlines()) == len(declared)
+
+    def test_only_the_named_models_declaration_is_dropped_when_another_model_has_the_same_columns(self):
+        stripped: Final = schema_without_indexes(TWO_MODELS_WITH_THE_SAME_COLUMNS, frozenset({"A_user_startTime_idx"}))
+        assert stripped == TWO_MODELS_WITH_THE_SAME_COLUMNS.replace("  @@index([user, startTime])\n", "", 1)
+
+    def test_a_declaration_with_a_map_name_is_matched_by_that_name_only(self):
+        assert "a_recent" not in schema_without_indexes(TWO_MODELS_WITH_THE_SAME_COLUMNS, frozenset({"a_recent"}))
+        assert schema_without_indexes(
+            TWO_MODELS_WITH_THE_SAME_COLUMNS, frozenset({"A_startTime_idx"})
+        ) == TWO_MODELS_WITH_THE_SAME_COLUMNS
+
+    def test_db_push_keeps_the_shipped_schema_when_the_database_cannot_be_read(self):
+        def connect(database_url: str) -> NoReturn:
+            raise psycopg.OperationalError("connection to server at writer failed: Connection refused")
+
+        with db_push_schema_arguments(SCHEMA, "postgresql://writer:5432/litellm", "public", connect=connect) as arguments:
+            assert arguments == ()
 
 
 class TestEnsureRequestLogIndexesWithoutAUsableDriver:

@@ -1,6 +1,7 @@
-"""``LiteLLM_SpendLogs`` has no index on ``"user"`` or ``team_id``, so a read filtered by owner scans the
-whole date window. The owner's ``LiteLLM_Daily*Spend`` rows (kept after key deletion) plus their live keys
-name every api_key that produced those logs, and ``(api_key, "startTime")`` is indexed."""
+"""``LiteLLM_SpendLogs`` has no index on ``team_id``, and its ``("user", "startTime")`` index is built in the
+background after boot, so a read filtered by owner can scan the whole date window. The owner's
+``LiteLLM_Daily*Spend`` rows (kept after key deletion) plus their live keys name every api_key that produced those
+logs, and ``(api_key, "startTime")`` is indexed."""
 
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta

@@ -1,6 +1,7 @@
 import hashlib
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -52,6 +53,7 @@ requires_db: Final = pytest.mark.skipif(
 REPO: Final = Path(__file__).resolve().parents[4]
 PACKAGE: Final = REPO / "litellm" / "proxy-extras" / "litellm_proxy_extras"
 PARTITION_SCRIPT: Final = REPO / "litellm/scripts" / "db" / "partition_spend_logs.sql"
+UNPARTITION_SCRIPT: Final = PARTITION_SCRIPT.with_name("unpartition_spend_logs.sql")
 END_USER_RESTRICTED_QUERY: Final = (
     REPO / "litellm/rust/crates/repositories/src/end_user/queries/find_restricted_end_user_ids.sql"
 ).read_text()
@@ -62,6 +64,7 @@ AGENT_IDENTITY_MIGRATION: Final = "20260921190000_agent_identity"
 KILLED_MIGRATION: Final = "20991231000000_killed_at_the_deploy_time_limit"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
+SPEND_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs")
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     {
@@ -443,7 +446,9 @@ def test_a_database_that_applied_the_original_migration_files_sees_no_pending_mi
     assert _migration_job(use_v2_resolver) is True
 
     assert _ledger(scratch_database) == before
-    assert _index_oids(scratch_database) == oids
+    after: Final = _index_oids(scratch_database)
+    assert {name: oid for name, oid in after.items() if name in oids} == oids
+    assert {index.name for index in SPEND_LOG_INDEXES} <= set(after)
 
 
 @requires_db
@@ -1025,22 +1030,39 @@ def test_spend_runbooks_report_view_lock_contention_without_deadlocking(
 
 
 @requires_db
-def test_partitioning_a_table_the_index_job_already_covered_moves_its_call_id_index_aside(
-    scratch_database: str,
-) -> None:
-    """The runbook renames the Prisma indexes off the legacy table so the partitioned table can take their
-    names. The call-id index is built by the index job, not Prisma, and a deployment that partitions after
-    that job ran kept the name on the legacy table, so every later job run reported it as on another table."""
+def test_partitioning_a_table_the_index_job_already_covered_moves_its_indexes_aside(scratch_database: str) -> None:
+    """The runbook renames the indexes off the legacy table so the partitioned table can take their names.
+    An index the job built that the runbook leaves on the legacy table keeps its name there, so every later
+    job run reports it as on another table and never builds it on the partitions."""
     assert ensure_request_log_indexes(scratch_database, "public") is True
-    assert _indexed_table(scratch_database, CALL_ID_INDEX) == "LiteLLM_SpendLogs"
+    assert {_indexed_table(scratch_database, index.name) for index in SPEND_LOG_INDEXES} == {"LiteLLM_SpendLogs"}
 
     _partition_spend_logs(scratch_database)
 
-    assert (
-        _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_litellm_call_id_idx") == "LiteLLM_SpendLogs_legacy"
-    )
     assert ensure_request_log_indexes(scratch_database, "public") is True
-    _assert_index_covers_every_partition(scratch_database, CALL_ID_INDEX, "litellm_call_id_idx")
+    for index in SPEND_LOG_INDEXES:
+        _assert_index_covers_every_partition(
+            scratch_database, index.name, index.name.removeprefix("LiteLLM_SpendLogs_")
+        )
+
+
+@requires_db
+def test_unpartitioning_restores_every_index_the_partition_runbook_builds(partitioned_database: str) -> None:
+    """The rollback renames the partitioned table's indexes aside before it creates the plain table's. An index
+    the partition runbook builds but the rollback misses stays off the plain table until a later boot rebuilds it,
+    and one it creates without renaming aside first is skipped and then dropped with the partitioned table."""
+    partition_indexes: Final = frozenset(
+        re.findall(r'CREATE INDEX IF NOT EXISTS "([^"]+)"', PARTITION_SCRIPT.read_text())
+    )
+    assert ensure_request_log_indexes(partitioned_database, "public") is True
+
+    with psycopg.connect(partitioned_database, autocommit=True) as conn:
+        conn.execute(UNPARTITION_SCRIPT.read_bytes())
+
+    assert {name: _indexed_table(partitioned_database, name) for name in partition_indexes} == dict.fromkeys(
+        partition_indexes, "LiteLLM_SpendLogs"
+    )
+    assert ensure_request_log_indexes(partitioned_database, "public") is True
 
 
 @requires_db
@@ -1316,7 +1338,9 @@ def test_an_attach_that_never_gets_its_lock_is_left_for_the_next_index_build(
 
 def _build_in_its_own_session(database_url: str, index: RequestLogIndex) -> bool:
     with psycopg.connect(database_url, autocommit=True) as builder:
-        return build_index_on_partitioned_table(builder, "public", index)
+        return build_index_on_partitioned_table(
+            builder, "public", index, check_timeout_seconds=migration_data_checks.migration_data_check_timeout_seconds()
+        )
 
 
 def _wait_until_the_build_is_waiting(database_url: str) -> None:
@@ -1785,6 +1809,27 @@ def test_a_scan_that_cannot_finish_in_time_is_reported_as_unverified_rather_than
     assert findings == (migration_data_checks.CouldNotVerify(check, 0.01),)
     assert timeout_afterwards == ("0",), "the check must hand the session back with the timeout it found"
     assert "could not be checked within 0.01 s" in migration_data_checks.report(findings)
+
+
+@requires_db
+def test_a_serving_proxy_builds_the_index_whose_size_check_the_migration_job_could_not_finish_in_time(
+    scratch_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The migration job caps the size check and refuses a table it cannot check in time, while a serving
+    proxy's background build, which nothing waits on, checks the whole table and builds the index."""
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "litellm_call_id") '
+            "SELECT 'r' || i, 'acompletion', now(), now(), md5(i::text) || repeat('a', 1500) "
+            "FROM generate_series(1, 200000) AS i"
+        )
+    monkeypatch.setenv(migration_data_checks.MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
+
+    assert ProxyExtrasDBManager.build_request_log_indexes_in_background() is True
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
 
 
 CURRENT_RELEASE: Final = "99999999999999"
