@@ -68,6 +68,7 @@ struct Row {
     last_turn_us: Option<i64>,
     heartbeat_us: Option<i64>,
     turn_started_us: Option<i64>,
+    max_session_seconds: i32,
     billed_turns: i32,
     billed_seconds: i64,
     billing_op: Option<Uuid>,
@@ -101,6 +102,7 @@ impl Row {
             last_turn_at: self.last_turn_us.map(ts).transpose()?,
             heartbeat_at: self.heartbeat_us.map(ts).transpose()?,
             turn_started_at: self.turn_started_us.map(ts).transpose()?,
+            max_session_seconds: u32::try_from(self.max_session_seconds).map_err(db)?,
             billed_turns: u32::try_from(self.billed_turns).map_err(db)?,
             billed_seconds: u64::try_from(self.billed_seconds).map_err(db)?,
             billing,
@@ -148,7 +150,7 @@ async fn load(
                       (extract(epoch from last_turn_at) * 1000000)::bigint AS last_turn_us,
                       (extract(epoch from heartbeat_at) * 1000000)::bigint AS heartbeat_us,
                       (extract(epoch from turn_started_at) * 1000000)::bigint AS turn_started_us,
-                      billed_turns, billed_seconds, billing_op,
+                      max_session_seconds, billed_turns, billed_seconds, billing_op,
                       (extract(epoch from billing_event_at) * 1000000)::bigint AS billing_event_us,
                       (SELECT (extract(epoch from o.priced_at) * 1000000)::bigint
                          FROM billing_operations o WHERE o.id = harness_sessions.billing_op)
@@ -169,7 +171,7 @@ async fn load(
                       (extract(epoch from last_turn_at) * 1000000)::bigint AS last_turn_us,
                       (extract(epoch from heartbeat_at) * 1000000)::bigint AS heartbeat_us,
                       (extract(epoch from turn_started_at) * 1000000)::bigint AS turn_started_us,
-                      billed_turns, billed_seconds, billing_op,
+                      max_session_seconds, billed_turns, billed_seconds, billing_op,
                       (extract(epoch from billing_event_at) * 1000000)::bigint AS billing_event_us,
                       (SELECT (extract(epoch from o.priced_at) * 1000000)::bigint
                          FROM billing_operations o WHERE o.id = harness_sessions.billing_op)
@@ -224,13 +226,13 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
                     (id, org_id, team_id, owner_principal, parent_key_id, session_key_id, harness,
                      profile_id, model_group_id, status, runner_id, created_at, expires_at,
                      heartbeat_at, billing_op, billing_event_at, billing_catalog,
-                     billing_overrides)
+                     billing_overrides, max_session_seconds)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ready', $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      timestamptz 'epoch' + $12::bigint * interval '1 microsecond',
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $13, timestamptz 'epoch' + $14::bigint * interval '1 microsecond',
-                     $15, $16)",
+                     $15, $16, $17)",
             to_uuid(session.id.ulid()),
             to_uuid(session.org.ulid()),
             to_uuid(session.team.ulid()),
@@ -246,7 +248,8 @@ impl HarnessSessionRepo for PgHarnessSessionRepo {
             to_uuid(session.billing.op.ulid()),
             ts_to_micros(session.billing.event_at),
             to_uuid(session.billing.price_version.catalog.ulid()),
-            i64::try_from(session.billing.price_version.overrides.0).map_err(db)?
+            i64::try_from(session.billing.price_version.overrides.0).map_err(db)?,
+            i32::try_from(session.max_session_seconds).map_err(db)?
         )
         .execute(&mut *tx)
         .await

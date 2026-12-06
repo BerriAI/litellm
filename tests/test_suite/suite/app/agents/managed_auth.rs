@@ -235,6 +235,8 @@ fn row(owner: Option<OrgId>) -> ManagedAgentRow {
     ManagedAgentRow {
         id: AgentId::new(Ulid::new()),
         owner,
+        owner_team: None,
+        owner_user: None,
         enabled: true,
         mode: ExecutionMode::Autonomous,
         identity_managed: true,

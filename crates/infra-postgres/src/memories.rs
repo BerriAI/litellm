@@ -373,7 +373,7 @@ impl MemoryRepo for PgMemoryRepo {
 }
 
 /// The organizations of an administrator's reach as the pair every admin listing binds.
-fn reach_params(reach: &AdminReach) -> (bool, Vec<Uuid>) {
+pub(crate) fn reach_params(reach: &AdminReach) -> (bool, Vec<Uuid>) {
     match reach {
         AdminReach::All => (true, Vec::new()),
         AdminReach::Orgs(orgs) => (false, orgs.iter().map(|org| to_uuid(org.ulid())).collect()),

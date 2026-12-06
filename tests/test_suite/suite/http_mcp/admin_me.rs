@@ -25,7 +25,7 @@ use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::public_registry::{PublicCatalogSwitch, PublicRegistryService};
 use litellm_app::mcp::settings::SettingsService;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::ids::{GrantId, McpServerId, OrgId, UserId};
+use litellm_domain::ids::{GrantId, McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::auth::{DcrMode, DiscoveryMode, StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::exposure::{
     AllowedClient, ClientAllowlist, ClientAllowlistOverride, ToolSearchOverride, ToolSearchSettings,
@@ -304,6 +304,26 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn list_visible(
+        &self,
+        reach: &litellm_ports::platform::AdminReach,
+        org: Option<OrgId>,
+    ) -> Result<Vec<McpServerRow>, ServerRepoError> {
+        let reached = |owner: Option<OrgId>| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
+        Ok(self
+            .0
+            .iter()
+            .filter(|row| reached(row.def.owner_org))
+            .filter(|row| org.is_none_or(|org| row.def.owner_org == Some(org)))
+            .cloned()
+            .collect())
+    }
+
     async fn credential(
         &self,
         _: litellm_domain::ids::CredentialId,
@@ -502,12 +522,21 @@ impl GrantAdminRepo for Grants {
 
     async fn list(
         &self,
+        reach: &litellm_ports::platform::AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        let reached = |grant: &GrantRow| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                orgs.contains(&grant.grantee_org)
+                    || grant.resource_owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
         Ok(self
             .0
             .iter()
+            .filter(|grant| reached(grant))
             .filter(|grant| resource.is_none_or(|wanted| grant.resource == wanted))
             .filter(|grant| grantee_org.is_none_or(|org| grant.grantee_org == org))
             .copied()
@@ -768,6 +797,51 @@ async fn me_servers_lists_only_the_servers_visible_to_the_user_without_credentia
         assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
     }
     assert!(ids.contains(&r.byok.to_string()), "{ids:?}");
+}
+
+fn server_ids(body: &Value, field: &str) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn me_mcp_credentials_omits_global_servers_not_granted_to_the_user() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.alice, "GET", "/admin/v1/me/mcp-credentials", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    assert!(
+        !ids.contains(&r.ungranted.to_string()),
+        "a granted-only global server without a grant is not listed: {ids:?}"
+    );
+    let (status, _) = r
+        .as_user(
+            r.alice,
+            "PUT",
+            &format!("/admin/v1/me/mcp-servers/{}/credential", r.ungranted),
+            Some(json!({"key": "k"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "and is as absent on write");
+}
+
+#[tokio::test]
+async fn me_mcp_variable_status_lists_only_reachable_servers() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.carol, "GET", "/admin/v1/me/mcp-variables/status", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    for hidden in [r.org_server, r.granted, r.ungranted, r.pending] {
+        assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
+    }
 }
 
 #[tokio::test]
@@ -1276,6 +1350,72 @@ async fn settings_org_override_can_only_narrow() {
 }
 
 #[tokio::test]
+async fn settings_org_admin_writes_its_own_override_and_is_refused_the_platform_and_other_orgs() {
+    let (app, _) = settings_app();
+    let org = OrgId::new(Ulid::new());
+    let other = OrgId::new(Ulid::new());
+    let admin = format!("org:{org}");
+    let platform_path = |section: &str| format!("/admin/v1/mcp-settings/{section}");
+    let org_path = |org: OrgId, section: &str| {
+        format!("/admin/v1/organizations/{org}/mcp-settings/{section}")
+    };
+    let (status, body) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "tool-search"),
+        &admin,
+        None,
+        Some(json!({"default_on": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        settings_call(&app, "GET", &org_path(org, "tool-search"), &admin, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["value"]["default_on"], false);
+    // The platform document, another organization's override and the platform-only public
+    // catalog switch stay out of reach.
+    for (method, path, payload) in [
+        ("GET", platform_path("tool-search"), None),
+        (
+            "PUT",
+            platform_path("tool-search"),
+            Some(json!({"default_on": false})),
+        ),
+        ("GET", org_path(other, "tool-search"), None),
+        (
+            "PUT",
+            org_path(other, "tool-search"),
+            Some(json!({"default_on": false})),
+        ),
+    ] {
+        let (status, _) = settings_call(&app, method, &path, &admin, None, payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let (status, _) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "public-catalog"),
+        &admin,
+        None,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A team administrator of the organization writes no override.
+    let (status, _) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "tool-search"),
+        &format!("team-admin:{}", TeamId::new(Ulid::new())),
+        None,
+        Some(json!({"default_on": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn settings_sections_share_one_document_and_one_version() {
     let (app, repo) = settings_app();
     let (status, body) = settings_call(
@@ -1539,6 +1679,49 @@ async fn catalogs_are_read_only_and_embedded() {
         get("/admin/v1/mcp-catalog/discover", "member").await.0,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn catalogs_are_read_by_platform_viewers_and_org_admins_and_refused_to_team_roles() {
+    let (proxies, edge) = edge(&[]);
+    let app = mcp_me::catalog_router(MasterOnly(proxies), Arc::new(EmbeddedCatalogs), edge);
+    let org = OrgId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let status_of = |path: &'static str, actor: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "GET",
+                path,
+                &actor,
+                Some(UserId::new(Ulid::new())),
+                &[],
+                None,
+            )
+            .await
+            .0
+        }
+    };
+    for path in [
+        "/admin/v1/mcp-catalog/discover",
+        "/admin/v1/mcp-catalog/openapi",
+    ] {
+        for reader in ["platform-viewer".to_owned(), format!("org:{org}")] {
+            assert_eq!(status_of(path, reader.clone()).await, StatusCode::OK, "{reader} {path}");
+        }
+        for refused in [
+            format!("team-admin:{team}"),
+            format!("member-team:{team}"),
+            format!("member:{org}"),
+        ] {
+            assert_eq!(
+                status_of(path, refused.clone()).await,
+                StatusCode::FORBIDDEN,
+                "{refused} {path}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------- public registry

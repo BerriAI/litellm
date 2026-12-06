@@ -21,12 +21,14 @@ use litellm_ports::alerting::{
     ProblemCursor, ProblemCursors, ProblemState, RecipientRepo, StoredRoute, StoredSilence,
 };
 use litellm_ports::integration::RepoError;
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::integrations::{Boxed, repo_db};
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
@@ -553,11 +555,17 @@ impl AlertAdminRepo for PgAlerts {
         })
     }
 
-    fn channels(&self) -> Boxed<'_, Result<Vec<ChannelRow>, RepoError>> {
+    fn channels(
+        &self,
+        reach: &AdminReach,
+    ) -> Boxed<'_, Result<Vec<ChannelRow>, RepoError>> {
+        let (all, orgs) = reach_params(reach);
         Box::pin(async move {
             let rows = sqlx::query!(
                 "SELECT id, kind, owner_org, config, credential_id, status
-                   FROM alert_channels ORDER BY id"
+                   FROM alert_channels WHERE $1 OR owner_org = ANY($2) ORDER BY id",
+                all,
+                &orgs
             )
             .fetch_all(&self.pool)
             .await
@@ -665,14 +673,22 @@ impl AlertAdminRepo for PgAlerts {
         })
     }
 
-    fn stored_routes(&self) -> Boxed<'_, Result<Vec<StoredRoute>, RepoError>> {
+    fn stored_routes(
+        &self,
+        reach: &AdminReach,
+    ) -> Boxed<'_, Result<Vec<StoredRoute>, RepoError>> {
+        let (all, orgs) = reach_params(reach);
         Box::pin(async move {
             let rows = sqlx::query!(
                 r#"SELECT r.id, r.alert_type, r.scope_type, r.scope_id, t.org_id AS "team_org?",
                           r.min_level, r.channel_id, r.filter_cel, r.digest_interval_s, r.enabled
                      FROM alert_routes r
                      LEFT JOIN teams t ON r.scope_type = 'team' AND t.id = r.scope_id
-                    ORDER BY r.id"#
+                    WHERE $1 OR (r.scope_type = 'org' AND r.scope_id = ANY($2))
+                       OR (r.scope_type = 'team' AND t.org_id = ANY($2))
+                    ORDER BY r.id"#,
+                all,
+                &orgs
             )
             .fetch_all(&self.pool)
             .await
@@ -774,13 +790,25 @@ impl AlertAdminRepo for PgAlerts {
         })
     }
 
-    fn stored_silences(&self) -> Boxed<'_, Result<Vec<StoredSilence>, RepoError>> {
+    fn stored_silences(
+        &self,
+        reach: &AdminReach,
+    ) -> Boxed<'_, Result<Vec<StoredSilence>, RepoError>> {
+        // The matcher keeps the scope's organization as its text id (`matcher_of`).
+        let (all, orgs): (bool, Vec<String>) = match reach {
+            AdminReach::All => (true, Vec::new()),
+            AdminReach::Orgs(orgs) => (false, orgs.iter().map(ToString::to_string).collect()),
+        };
         Box::pin(async move {
             let rows = sqlx::query!(
                 r#"SELECT id, matcher, created_by, reason,
                           (extract(epoch FROM starts_at) * 1000000)::bigint AS "starts!",
                           (extract(epoch FROM ends_at) * 1000000)::bigint AS "ends!"
-                     FROM alert_silences ORDER BY id"#
+                     FROM alert_silences
+                    WHERE $1 OR matcher->'scope'->>'org_id' = ANY($2)
+                    ORDER BY id"#,
+                all,
+                &orgs
             )
             .fetch_all(&self.pool)
             .await
@@ -909,9 +937,10 @@ impl AlertAdminExtraRepo for PgAlerts {
 
     fn history(
         &self,
-        owner: Option<OrgId>,
+        reach: &AdminReach,
         limit: u32,
     ) -> Boxed<'_, Result<Vec<HistoryRow>, RepoError>> {
+        let (all, orgs) = reach_params(reach);
         Box::pin(async move {
             let rows = sqlx::query!(
                 r#"SELECT d.alert_type, d.dedup_key, d.channel_id, d.template, d.result,
@@ -921,10 +950,11 @@ impl AlertAdminExtraRepo for PgAlerts {
                      LEFT JOIN alert_channels c ON c.id = d.channel_id
                      LEFT JOIN alert_state s
                        ON s.alert_type = d.alert_type AND s.dedup_key = d.dedup_key
-                    WHERE ($1::uuid IS NULL OR c.owner_org = $1)
+                    WHERE $1 OR c.owner_org = ANY($2)
                     ORDER BY d.attempted_at DESC, d.id
-                    LIMIT $2"#,
-                owner.map(|org| to_uuid(org.ulid())),
+                    LIMIT $3"#,
+                all,
+                &orgs,
                 i64::from(limit)
             )
             .fetch_all(&self.pool)
@@ -946,11 +976,18 @@ impl AlertAdminExtraRepo for PgAlerts {
         })
     }
 
-    fn detector_settings(&self) -> Boxed<'_, Result<Vec<DetectorSetting>, RepoError>> {
+    fn detector_settings(
+        &self,
+        reach: &AdminReach,
+    ) -> Boxed<'_, Result<Vec<DetectorSetting>, RepoError>> {
+        let (all, orgs) = reach_params(reach);
         Box::pin(async move {
             let rows = sqlx::query!(
                 "SELECT detector, org_id, settings FROM alert_detector_settings
-                  ORDER BY detector, org_id NULLS FIRST"
+                  WHERE $1 OR org_id = ANY($2)
+                  ORDER BY detector, org_id NULLS FIRST",
+                all,
+                &orgs
             )
             .fetch_all(&self.pool)
             .await

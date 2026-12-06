@@ -146,24 +146,20 @@ pub enum IrQuestion {
         name: Option<String>,
         instructions: Option<Json>,
         criteria: Option<Criteria>,
-        extra: Map<String, Value>,
     },
     Choice {
         name: Option<String>,
         instructions: Option<Json>,
         choices: Vec<ChoiceOption>,
-        extra: Map<String, Value>,
     },
     Score {
         name: Option<String>,
         instructions: Option<Json>,
         levels: Vec<ScoreLevel>,
-        extra: Map<String, Value>,
     },
     Box {
         name: Option<String>,
         instructions: Json,
-        extra: Map<String, Value>,
     },
 }
 

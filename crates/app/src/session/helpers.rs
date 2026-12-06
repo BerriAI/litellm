@@ -32,6 +32,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::realtime::helper_body_refusal;
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Credentials, Principal, RequestContext, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
@@ -117,7 +118,8 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
 
     /// The model the request names and the body to forward. A JSON body is judged and forwarded
     /// as one document: a repeated key is refused, so that the model the gateway authorizes is
-    /// the one the upstream reads.
+    /// the one the upstream reads, and a field outside the helper's allowlist is refused (user
+    /// ruling 2026-12-06, ruling 123).
     fn named(&self, inbound: &HelperInbound) -> Result<(String, Bytes), AppError> {
         if inbound.body.len() > MAX_HELPER_BODY_BYTES {
             return Err(AppError::PayloadTooLarge {
@@ -149,6 +151,9 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         };
         if !document.is_object() {
             return Err(invalid("the body must be a JSON object"));
+        }
+        if let Some(reason) = helper_body_refusal(inbound.helper, &document) {
+            return Err(AppError::InvalidRequest { reason });
         }
         let mut names =
             models_in(&document).ok_or_else(|| invalid("a model field is not a string"))?;
@@ -217,8 +222,8 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
     }
 
     /// One exchange with the upstream of the routed deployment. The model the client named is
-    /// replaced by the deployment's own model before the body leaves; nothing else of the
-    /// client's request is forwarded.
+    /// replaced by the deployment's own model before the body leaves; nothing but the allowlisted
+    /// body is forwarded.
     async fn exchange(
         &self,
         principal: &Principal,
@@ -364,6 +369,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
                 .max_response_output_tokens
                 .map(|cap| u64::from(cap.get())),
         };
+        check_key_lifetime(inbound.helper, &body, limits.seconds)?;
         check_session_caps(inbound.helper, &body, limits.output_cap)?;
         let key = OperationKey {
             request_id: inbound.request_id,
@@ -604,15 +610,74 @@ fn check_session_caps(
     Ok(())
 }
 
-fn clamp_number(slot: &mut Value, limit: u64) {
-    if slot.as_u64().is_none_or(|held| held > limit) {
-        *slot = Value::from(limit);
+/// The longest a short-lived key lives: the deployment's longest call, and never less than the
+/// realtime API accepts.
+fn key_seconds(longest_call: u64) -> u64 {
+    longest_call.max(MIN_KEY_SECONDS)
+}
+
+/// User ruling 2026-12-06 (ruling 125): a short-lived key the client asks to live longer than the
+/// deployment's longest call (`max_call_seconds`, the figure the call's bound is computed from) or
+/// shorter than the realtime API accepts is refused with 400 naming the range before anything is
+/// admitted, never shortened or lengthened. A missing or null lifetime (of a client secret, and of a
+/// transcription session per ruling 132) is filled with the longest when the body goes upstream
+/// (`constrain`).
+fn check_key_lifetime(
+    helper: RealtimeHelper,
+    body: &[u8],
+    longest_call: u64,
+) -> Result<(), AppError> {
+    let pointer = match helper {
+        RealtimeHelper::ClientSecret => "/expires_after/seconds",
+        RealtimeHelper::TranscriptionSession => "/client_secret/expires_at/seconds",
+        RealtimeHelper::Call => return Ok(()),
+    };
+    let Ok(document) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let longest = key_seconds(longest_call);
+    match document.pointer(pointer) {
+        None | Some(Value::Null) => Ok(()),
+        Some(asked)
+            if asked
+                .as_u64()
+                .is_some_and(|asked| (MIN_KEY_SECONDS..=longest).contains(&asked)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(AppError::InvalidRequest {
+            reason: format!(
+                "{} must be a number of seconds from {MIN_KEY_SECONDS} to {longest}, the deployment's longest call",
+                pointer.trim_start_matches('/').replace('/', ".")
+            ),
+        }),
+    }
+}
+
+/// `holder[key]` as a key expiry whose missing or null parts are filled: the anchor `created_at`
+/// and `seconds`. A lifetime the client asked for was checked before admission
+/// (`check_key_lifetime`, user ruling 2026-12-06, ruling 125) and goes as asked.
+fn fill_expiry(holder: &mut serde_json::Map<String, Value>, key: &str, seconds: u64) {
+    let expiry = holder.entry(key).or_insert(Value::Null);
+    if !expiry.is_object() {
+        *expiry = serde_json::json!({});
+    }
+    if let Some(expiry) = expiry.as_object_mut() {
+        let anchor = expiry.entry("anchor").or_insert(Value::Null);
+        if anchor.is_null() {
+            *anchor = Value::String("created_at".to_owned());
+        }
+        let slot = expiry.entry("seconds").or_insert(Value::Null);
+        if slot.is_null() {
+            *slot = Value::from(seconds);
+        }
     }
 }
 
 /// The body that goes upstream: every model the client named replaced by the deployment's own,
-/// the key's lifetime and its sessions' output cap held to `limits`. An SDP offer carries none
-/// of these and goes as it is.
+/// a key's missing lifetime (client secret and transcription session) and a client secret's missing
+/// session output cap filled from `limits` (a value the client stated was checked before
+/// admission). An SDP offer carries none of these and goes as it is.
 fn constrain(
     helper: RealtimeHelper,
     body: Bytes,
@@ -630,24 +695,25 @@ fn constrain(
         })?
     };
     set_models(&mut document, upstream_model);
+    if helper == RealtimeHelper::TranscriptionSession
+        && let Some(root) = document.as_object_mut()
+    {
+        // Ruling 132: a transcription session's key lives the longest call when the client
+        // states no lifetime, as a client secret's does.
+        let secret = root
+            .entry("client_secret")
+            .or_insert_with(|| serde_json::json!({}));
+        if !secret.is_object() {
+            *secret = serde_json::json!({});
+        }
+        if let Some(secret) = secret.as_object_mut() {
+            fill_expiry(secret, "expires_at", key_seconds(limits.seconds));
+        }
+    }
     if helper == RealtimeHelper::ClientSecret
         && let Some(root) = document.as_object_mut()
     {
-        let expiry = root
-            .entry("expires_after")
-            .or_insert_with(|| serde_json::json!({"anchor": "created_at"}));
-        if let Some(expiry) = expiry.as_object_mut() {
-            expiry
-                .entry("anchor")
-                .or_insert_with(|| Value::String("created_at".to_owned()));
-            let slot = expiry.entry("seconds").or_insert(Value::Null);
-            clamp_number(slot, limits.seconds);
-            if slot.as_u64().is_some_and(|held| held < MIN_KEY_SECONDS) {
-                *slot = Value::from(limits.seconds.max(MIN_KEY_SECONDS));
-            }
-        } else {
-            *expiry = serde_json::json!({"anchor": "created_at", "seconds": limits.seconds});
-        }
+        fill_expiry(root, "expires_after", key_seconds(limits.seconds));
         if let Some(cap) = limits.output_cap
             && let Some(session) = root.get_mut("session").and_then(Value::as_object_mut)
         {

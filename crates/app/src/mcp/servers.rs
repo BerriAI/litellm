@@ -22,13 +22,14 @@ use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 pub use litellm_ports::mcp::{LinkedClientChange, LinkedClientWrite, ServerCredentialRefs};
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyState};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
 
 use super::server_credentials::{SecretFailure, ServerSecrets, signing_jwk};
 use crate::admin::tenancy::audit_entry;
 pub use crate::agents::service::{CredentialEdit, IdempotencyRequest};
-use crate::platform::{acting_user, allowed};
+use crate::platform::{acting_user, admin_reach, allowed};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServerAdminError {
@@ -130,6 +131,16 @@ pub(crate) fn stated_default_price(price: Money) -> Result<Money, ServerAdminErr
     Ok(price)
 }
 
+/// Stating or changing the default per-call price of a server owned by `owner` writes its `*`
+/// price row, so it needs `mcp-tool-prices` write there (rulings 108, 116; I75), beside the
+/// server write itself.
+pub(crate) fn check_price_write(
+    actor: &Actor,
+    owner: Option<OrgId>,
+) -> Result<(), ServerAdminError> {
+    check(actor, Action::Write(AdminResource::McpToolPrices), owner)
+}
+
 /// The idempotency key of `actor` for a request digest.
 pub(crate) fn idempotency_key(
     actor: &Actor,
@@ -211,11 +222,12 @@ impl ServerSettingsPatch {
 }
 
 pub trait ServerFlows: Send + Sync + 'static {
-    /// The servers of one owner scope (`None` is the global scope).
+    /// The servers of the caller's visible scope (ruling 81: a platform reader sees the global and
+    /// every organization's servers), narrowed to the organization `org` when one is named.
     fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<McpServerRow>, ServerAdminError>> + Send;
 
     fn get(
@@ -415,6 +427,20 @@ pub(crate) fn check(
     }
 }
 
+/// The visible scope a management list of MCP rows of `resource` reads (`admin_reach`, the
+/// visible-scope SSOT), with `org` as a narrowing filter inside it. Naming an organization the
+/// caller cannot read, or reading no organization at all, is `None`: the list is refused.
+pub(crate) fn admin_list_reach(
+    actor: &Actor,
+    resource: AdminResource,
+    org: Option<OrgId>,
+) -> Option<AdminReach> {
+    if org.is_some_and(|org| !allowed(actor, Action::Read(resource), Some(org))) {
+        return None;
+    }
+    admin_reach(actor, resource)
+}
+
 /// What the write path looked up about the credentials and the linked client of a server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ReferencedFacts {
@@ -460,10 +486,11 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
     async fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> Result<Vec<McpServerRow>, ServerAdminError> {
-        check(actor, Action::Read(AdminResource::McpServers), owner)?;
-        Ok(self.repo.list(owner).await?)
+        let reach = admin_list_reach(actor, AdminResource::McpServers, org)
+            .ok_or(ServerAdminError::Forbidden)?;
+        Ok(self.repo.list_visible(&reach, org).await?)
     }
 
     async fn get(&self, actor: &Actor, id: McpServerId) -> Result<McpServerRow, ServerAdminError> {
@@ -483,6 +510,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             Action::Write(AdminResource::McpServers),
             def.owner_org,
         )?;
+        check_price_write(actor, def.owner_org)?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
         let default_price = stated_default_price(default_price)?;
@@ -562,6 +590,9 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
         let default_price = patch.default_price.map(stated_default_price).transpose()?;
+        if default_price.is_some() {
+            check_price_write(actor, current.def.owner_org)?;
+        }
         let stored = current.credential_id;
         if credentials.credential.apply(stored) != stored
             && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
@@ -665,6 +696,10 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
     ) -> Result<McpServerRow, ServerAdminError> {
         let current = visible(&self.repo, actor, id).await?;
         check(actor, Action::McpReviewSubmission, current.def.owner_org)?;
+        // Approving puts the submitted default price in force (ruling 116).
+        if approve {
+            check_price_write(actor, current.def.owner_org)?;
+        }
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self

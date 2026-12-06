@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::guardrails::input::RequestFacts;
 use litellm_domain::guardrails::mounts::{FrozenMember, InstanceStatus, MountSource};
 use litellm_domain::ids::{ModelGroupId, OrgId};
@@ -27,6 +27,7 @@ use super::pipeline::{PipelineExecutor, PipelinePlugin};
 use super::resolver::{PolicyResolver, ResolvedPolicy};
 use super::source::guardrail;
 use crate::config::SnapshotHandle;
+use crate::platform::reached_orgs;
 use crate::guardrails::binder::{RefusingModels, instance_of, params_of};
 use crate::guardrails::plugin::{GuardrailPlugin, GuardrailPluginSpec};
 use crate::guardrails::runner::{GuardrailRunner, RequestModels};
@@ -78,25 +79,13 @@ pub struct PolicyPreview<R, P> {
     dry_run: P,
 }
 
-fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    let orgs: BTreeSet<OrgId> = actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect();
-    orgs.into_iter().collect()
-}
-
 /// The organization a preview is for and whether the caller may test policies in it: the named
-/// one, else the caller's only one. An organization the caller does not reach does not exist.
+/// one, else the only organization the caller reads policies in (`platform::reached_orgs`). An
+/// organization the caller does not reach does not exist.
 fn org_of(actor: &Actor, asked: Option<OrgId>) -> Result<OrgId, PolicyError> {
     let org = match asked {
         Some(org) => org,
-        None => match actor_orgs(actor).as_slice() {
+        None => match reached_orgs(actor, AdminResource::Policies).as_slice() {
             [only] => *only,
             _ => return Err(PolicyError::Invalid("`org_id` is required")),
         },

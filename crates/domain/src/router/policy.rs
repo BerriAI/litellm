@@ -218,6 +218,10 @@ pub enum PolicyError {
     ExtraEndpointUnpriced(EndpointFamily),
     #[error("params_remove entries must not be empty")]
     EmptyParam,
+    #[error("realtime_transcription_models entries must be non-empty names without surrounding spaces")]
+    TranscriptionModelName,
+    #[error("realtime transcription model `{0}` has no price")]
+    TranscriptionModelUnpriced(String),
     #[error(
         "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
     )]
@@ -482,6 +486,9 @@ pub struct DeploymentParams {
     pub conversation_store: bool,
     /// Session cap on response output tokens (§8.18.5.3).
     pub max_response_output_tokens: Option<NonZeroU32>,
+    /// The input transcription models a realtime session may name (§8.18.5.5, ruling 132). Each
+    /// one is priced from its own catalog entry; a session that names another is refused.
+    pub realtime_transcription_models: BTreeSet<String>,
     /// Upper bound on the cost of one agent interaction.
     pub agent_max_cost: Option<Decimal>,
     /// How a failed asynchronous job is settled; a video deployment must declare it
@@ -521,6 +528,21 @@ pub fn check_extra_endpoints(
         })
 }
 
+/// Every realtime transcription model of `params` must be priced (ruling 132, ruling 71): `priced`
+/// says whether the catalog or an override prices the model's transcription.
+pub fn check_transcription_models(
+    params: &DeploymentParams,
+    priced: &dyn Fn(&str) -> bool,
+) -> Result<(), PolicyError> {
+    params
+        .realtime_transcription_models
+        .iter()
+        .find(|model| !priced(model))
+        .map_or(Ok(()), |model| {
+            Err(PolicyError::TranscriptionModelUnpriced(model.clone()))
+        })
+}
+
 /// A video deployment must declare how a failed job is billed; there is no default (user ruling
 /// 76, §8.18.3 D). `serves_video` says whether the deployment is one: its model is priced for
 /// video seconds, or it is a wildcard deployment whose adapter serves video jobs.
@@ -556,6 +578,13 @@ impl DeploymentParams {
         }
         if self.params_remove.iter().any(String::is_empty) {
             return Err(PolicyError::EmptyParam);
+        }
+        if self
+            .realtime_transcription_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.trim() != model)
+        {
+            return Err(PolicyError::TranscriptionModelName);
         }
         if self.extra_endpoints.contains(&EndpointFamily::Provisioned) {
             return Err(PolicyError::ExtraEndpoint);

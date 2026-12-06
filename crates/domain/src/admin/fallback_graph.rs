@@ -1,7 +1,7 @@
 //! Validation of fallback chains over the whole graph of model groups (design §8.23.18): a group
-//! may not name itself, the three kinds of chain together may not form a cycle, a global group may
-//! only fall back to global groups, and a private group only to its own organization's private
-//! groups or to global groups granted to that organization.
+//! may not name itself, the four kinds of chain together (budget included) may not form a cycle,
+//! a global group may only fall back to global groups, and a private group only to its own
+//! organization's private groups or to global groups granted to that organization.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +18,7 @@ pub enum GroupOwner {
     Org(OrgId),
 }
 
-/// The fallback edges stored today: each group to the union of its three chains.
+/// The fallback edges stored today: each group to the union of its four chains.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FallbackGraph {
     edges: BTreeMap<ModelGroupId, BTreeSet<ModelGroupId>>,
@@ -49,13 +49,17 @@ pub enum FallbackError {
 }
 
 fn targets(chains: &FallbackPolicy) -> BTreeSet<ModelGroupId> {
+    every_target(chains).copied().collect()
+}
+
+/// Every target of the four chains, in chain order, repeats included.
+pub fn every_target(chains: &FallbackPolicy) -> impl Iterator<Item = &ModelGroupId> {
     chains
         .generic
         .iter()
         .chain(&chains.context_window)
         .chain(&chains.content_policy)
-        .copied()
-        .collect()
+        .chain(&chains.budget)
 }
 
 /// Checks `new` as the chains of `group` (owned by `owner`) against `graph`, which holds every
@@ -73,12 +77,7 @@ pub fn check(
     if wanted.contains(&group) {
         return Err(FallbackError::SelfReference);
     }
-    for target in new
-        .generic
-        .iter()
-        .chain(&new.context_window)
-        .chain(&new.content_policy)
-    {
+    for target in every_target(new) {
         let allowed = match (owner, owners(*target)) {
             (_, None) => false,
             (GroupOwner::Global, Some(target_owner)) => target_owner == GroupOwner::Global,

@@ -22,6 +22,7 @@ use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
+use litellm_infra_providers_core::params::MESSAGES_NESTED_EXTRA;
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
@@ -775,6 +776,15 @@ impl Provider for VertexAdapter {
 
     fn id(&self) -> ProviderId {
         ProviderId(PROVIDER_ID.to_owned())
+    }
+
+    /// Messages to Claude also takes the nested keys Anthropic documents (user ruling 122).
+    fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        let mut accepted = self.capabilities(d).params.supported;
+        if protocol == Protocol::Messages {
+            accepted.extend(MESSAGES_NESTED_EXTRA.iter().map(|name| (*name).to_owned()));
+        }
+        accepted
     }
 
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {

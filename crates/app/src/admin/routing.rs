@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use litellm_domain::admin::fallback_graph::{
-    FallbackError, FallbackGraph, GroupOwner, MAX_CHAIN_LEN, check, check_defaults,
+    FallbackError, FallbackGraph, GroupOwner, MAX_CHAIN_LEN, check, check_defaults, every_target,
 };
 use litellm_domain::admin::settings::RoutingDefaults;
 use litellm_domain::authz::{Action, AdminResource};
@@ -34,12 +34,13 @@ pub enum GroupRef {
     Name(String),
 }
 
-/// The three chains of a group as a client sends them.
+/// The four chains of a group as a client sends them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FallbackDraft {
     pub generic: Vec<GroupRef>,
     pub context_window: Vec<GroupRef>,
     pub content_policy: Vec<GroupRef>,
+    pub budget: Vec<GroupRef>,
 }
 
 /// The one rule of the global routing defaults, shared by every route that writes them: the value
@@ -204,7 +205,7 @@ impl<R: ModelAdminRepo, G: IdGen, S: SettingsFlows> RoutingAdmin<R, G, S> {
         Ok(ids)
     }
 
-    /// Replaces the three chains of a group at `expected_version`.
+    /// Replaces the four chains of a group at `expected_version`.
     pub async fn put_fallbacks(
         &self,
         actor: &Actor,
@@ -225,6 +226,9 @@ impl<R: ModelAdminRepo, G: IdGen, S: SettingsFlows> RoutingAdmin<R, G, S> {
                 .await?,
             content_policy: self
                 .resolve_chain(current.owner_org, "content_policy", &draft.content_policy)
+                .await?,
+            budget: self
+                .resolve_chain(current.owner_org, "budget", &draft.budget)
                 .await?,
         };
         self.check_graph(&current, &chains).await?;
@@ -249,12 +253,7 @@ impl<R: ModelAdminRepo, G: IdGen, S: SettingsFlows> RoutingAdmin<R, G, S> {
         let own = group.owner_org.map_or(GroupOwner::Global, GroupOwner::Org);
         let mut granted: BTreeSet<ModelGroupId> = BTreeSet::new();
         if let GroupOwner::Org(org) = own {
-            let wanted = chains
-                .generic
-                .iter()
-                .chain(&chains.context_window)
-                .chain(&chains.content_policy);
-            for target in wanted {
+            for target in every_target(chains) {
                 if owners.get(target) == Some(&GroupOwner::Global)
                     && self
                         .repo

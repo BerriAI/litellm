@@ -26,21 +26,17 @@ pub enum SystemOneQuestion {
     Noul {
         instructions: Option<Json>,
         criteria: Option<Criteria>,
-        extra: Map<String, Value>,
     },
     Choice {
         instructions: Option<Json>,
         criteria: Vec<(String, Option<Json>)>,
-        extra: Map<String, Value>,
     },
     Score {
         instructions: Option<Json>,
         criteria: Vec<Json>,
-        extra: Map<String, Value>,
     },
     Box {
         instructions: Json,
-        extra: Map<String, Value>,
     },
 }
 
@@ -112,8 +108,8 @@ fn parse_score_criteria(map: &Map<String, Value>, path: &str) -> Result<Vec<Json
 fn parse_question(value: &Value, path: &str) -> Result<SystemOneQuestion, DecisionsError> {
     let map = as_object(value, path)?;
     let kind = as_str(required(map, "type", path)?, &join(path, "type"))?;
-    let known = ["type", "instructions", "criteria"];
-    let extra = extras(map, &known);
+    // A key the format does not define is refused, never sent on (user ruling 122).
+    forbid_unknown(map, &["type", "instructions", "criteria"], path)?;
     match kind {
         "noul" => {
             let instructions = opt_text_json(map, "instructions", path)?;
@@ -127,25 +123,21 @@ fn parse_question(value: &Value, path: &str) -> Result<SystemOneQuestion, Decisi
             Ok(SystemOneQuestion::Noul {
                 instructions,
                 criteria,
-                extra,
             })
         }
         "choice" => Ok(SystemOneQuestion::Choice {
             instructions: opt_text_json(map, "instructions", path)?,
             criteria: parse_choice_criteria(map, path)?,
-            extra,
         }),
         "score" => Ok(SystemOneQuestion::Score {
             instructions: opt_text_json(map, "instructions", path)?,
             criteria: parse_score_criteria(map, path)?,
-            extra,
         }),
         "box" => Ok(SystemOneQuestion::Box {
             instructions: text_json(
                 required(map, "instructions", path)?,
                 &join(path, "instructions"),
             )?,
-            extra,
         }),
         _ => Err(invalid(
             &join(path, "type"),
@@ -226,17 +218,14 @@ fn question_to_ir(name: &str, question: &SystemOneQuestion) -> IrQuestion {
         SystemOneQuestion::Noul {
             instructions,
             criteria,
-            extra,
         } => IrQuestion::Predicate {
             name,
             instructions: instructions.clone(),
             criteria: criteria.clone(),
-            extra: extra.clone(),
         },
         SystemOneQuestion::Choice {
             instructions,
             criteria,
-            extra,
         } => IrQuestion::Choice {
             name,
             instructions: instructions.clone(),
@@ -247,12 +236,10 @@ fn question_to_ir(name: &str, question: &SystemOneQuestion) -> IrQuestion {
                     description: description.clone(),
                 })
                 .collect(),
-            extra: extra.clone(),
         },
         SystemOneQuestion::Score {
             instructions,
             criteria,
-            extra,
         } => IrQuestion::Score {
             name,
             instructions: instructions.clone(),
@@ -263,15 +250,10 @@ fn question_to_ir(name: &str, question: &SystemOneQuestion) -> IrQuestion {
                     description: None,
                 })
                 .collect(),
-            extra: extra.clone(),
         },
-        SystemOneQuestion::Box {
-            instructions,
-            extra,
-        } => IrQuestion::Box {
+        SystemOneQuestion::Box { instructions } => IrQuestion::Box {
             name,
             instructions: instructions.clone(),
-            extra: extra.clone(),
         },
     }
 }
@@ -332,11 +314,10 @@ fn criteria_json(criteria: &Criteria) -> Value {
 }
 
 fn question_json(question: &IrQuestion) -> Value {
-    let (kind, mut entries, extra) = match question {
+    let (kind, mut entries) = match question {
         IrQuestion::Predicate {
             instructions,
             criteria,
-            extra,
             ..
         } => (
             "noul",
@@ -348,12 +329,10 @@ fn question_json(question: &IrQuestion) -> Value {
                     .collect(),
             ]
             .concat(),
-            extra,
         ),
         IrQuestion::Choice {
             instructions,
             choices,
-            extra,
             ..
         } => (
             "choice",
@@ -375,12 +354,10 @@ fn question_json(question: &IrQuestion) -> Value {
                 )],
             ]
             .concat(),
-            extra,
         ),
         IrQuestion::Score {
             instructions,
             levels,
-            extra,
             ..
         } => (
             "score",
@@ -392,26 +369,14 @@ fn question_json(question: &IrQuestion) -> Value {
                 )],
             ]
             .concat(),
-            extra,
         ),
-        IrQuestion::Box {
-            instructions,
-            extra,
-            ..
-        } => (
+        IrQuestion::Box { instructions, .. } => (
             "box",
             vec![("instructions".to_owned(), instructions.clone())],
-            extra,
         ),
     };
     entries.insert(0, ("type".to_owned(), Value::String(kind.to_owned())));
-    let mut map: Map<String, Value> = entries.into_iter().collect();
-    map.extend(
-        extra
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    Value::Object(map)
+    Value::Object(entries.into_iter().collect())
 }
 
 /// The body a SystemOne provider is sent for `request`.

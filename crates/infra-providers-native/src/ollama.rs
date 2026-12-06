@@ -22,8 +22,8 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
-    token_bound_usage,
+    BilledUnits, BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap,
+    price_upper_bound, require_prices, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
@@ -1559,6 +1559,21 @@ impl CostBoundProvider for OllamaAdapter {
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        // Ruling 118: the token prices before any image, cap or context check.
+        let billed = match &req.body {
+            FrozenBody::Embeddings(_) => BilledUnits::of(&Usage::estimated()).input_tokens(),
+            _ => BilledUnits::of(&Usage::estimated())
+                .input_tokens()
+                .output_tokens(),
+        };
+        require_prices(prices, adjustments, &billed, &ctx)?;
         let caps = &entry.capabilities;
         if req.has_images {
             return Err(fail("image_in", "unbounded"));
@@ -1587,13 +1602,6 @@ impl CostBoundProvider for OllamaAdapter {
             streaming: req.streaming,
             ..BoundInputs::default()
         };
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
-        let prices = &entry.lowered.prices;
-        let adjustments = &entry.lowered.adjustments;
         let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)
     }

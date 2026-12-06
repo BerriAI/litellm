@@ -2,6 +2,7 @@
 //! helpers are the HTTP calls below `{base}/realtime`. The model of the upstream session is the
 //! deployment's, never the client's.
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::HeaderValue;
 use litellm_domain::passthrough::headers::UpstreamHeaders;
@@ -13,10 +14,11 @@ use litellm_ports::provider::{
     DeploymentView, ResolvedCredentials, UpstreamError, upstream_model_of,
 };
 use litellm_ports::session::{
-    DialRequest, HelperReply, HelperRequest, RealtimeHelper, RealtimeProvider, SessionOpen,
-    UpstreamSession,
+    ClientFrameBytes, DialRequest, HelperReply, HelperRequest, RealtimeHelper, RealtimeProvider,
+    SessionOpen, UpstreamSession,
 };
 use litellm_util::secret::SecretValue;
+use serde_json::Value;
 use url::Url;
 
 use crate::families::{Ctx, OpenAiFamilies, Spec};
@@ -60,6 +62,24 @@ impl OpenAiFamilies {
             }
         }
         Ok(url)
+    }
+}
+
+/// The frame with the `session.model` it names set to `model`, the deployment's model on the
+/// upgrade URL (user ruling 2026-12-06, ruling 123): a client cannot move the session to another
+/// model. Any other frame goes as it is.
+fn pin_session_model(frame: ClientFrameBytes, model: &str) -> ClientFrameBytes {
+    let ClientFrameBytes(bytes) = &frame;
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return frame;
+    };
+    let Some(slot) = value.pointer_mut("/session/model") else {
+        return frame;
+    };
+    *slot = Value::String(model.to_owned());
+    match serde_json::to_vec(&value) {
+        Ok(rewritten) => ClientFrameBytes(Bytes::from(rewritten)),
+        Err(_) => frame,
     }
 }
 
@@ -129,7 +149,10 @@ impl RealtimeProvider for OpenAiFamilies {
                 () = open.cancel.cancelled() => return Err(refused(UpstreamErrorClass::Connection)),
                 dialed = self.deps.sockets.dial(request) => dialed.map_err(fault_error)?,
             };
-            Ok(session_of(socket, false, |frame| frame))
+            let model = upstream_model_of(d.row, d.captured_model).into_owned();
+            Ok(session_of(socket, false, move |frame| {
+                pin_session_model(frame, &model)
+            }))
         })
     }
 

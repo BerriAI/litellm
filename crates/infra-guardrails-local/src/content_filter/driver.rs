@@ -17,8 +17,8 @@ use litellm_domain::guardrails::verdict::{
 use litellm_domain::ids::GuardrailId;
 use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ImageCallRequest, Metering, ModeSet,
-    ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ImageCallRequest, ModeSet,
+    ResolvedGuardrail, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -486,11 +486,14 @@ impl GuardrailDriver for ContentFilterDriver {
         Some(LOCAL_MAX_INPUT_CHARS)
     }
 
-    fn metering(&self, cfg: &ResolvedGuardrail) -> Option<Metering> {
-        cfg.config
-            .get("image_model")
-            .is_some_and(Value::is_string)
-            .then(model_call_metering)
+    /// Metered by its image description model calls when it names one; otherwise it runs inside the
+    /// gateway.
+    fn metering(&self, cfg: &ResolvedGuardrail) -> DriverMetering {
+        if cfg.config.get("image_model").is_some_and(Value::is_string) {
+            DriverMetering::Metered(model_call_metering())
+        } else {
+            DriverMetering::Unmetered(Unmetered::InProcess)
+        }
     }
 
     fn check<'a>(
@@ -585,6 +588,11 @@ impl GuardrailDriver for BannedKeywordsDriver {
 
     fn default_max_input_chars(&self) -> Option<usize> {
         Some(LOCAL_MAX_INPUT_CHARS)
+    }
+
+    /// Runs inside the gateway; no vendor is called (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

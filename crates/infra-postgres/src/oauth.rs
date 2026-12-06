@@ -15,8 +15,9 @@ use litellm_domain::oauth::grant::{
 };
 use litellm_domain::oauth::scope::OAuthScope;
 use litellm_ports::oauth::{
-    GrantRecord, GrantRepo, GrantSummary, OAuthClientRepo, OAuthStoreError,
+    GrantAdminRepo, GrantRecord, GrantRepo, GrantSummary, OAuthClientRepo, OAuthStoreError,
 };
+use litellm_ports::tenancy::AuditEntry;
 use sqlx::PgPool;
 use ulid::Ulid;
 use url::Url;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit_details};
 
 fn db(e: impl std::fmt::Display) -> OAuthStoreError {
     OAuthStoreError::Db(e.to_string())
@@ -421,6 +423,36 @@ impl GrantRepo for PgGrants {
 
     async fn get(&self, family: OAuthGrantId) -> Result<Option<GrantRecord>, OAuthStoreError> {
         self.family(to_uuid(family.ulid())).await
+    }
+}
+
+impl GrantAdminRepo for PgGrants {
+    async fn revoke_audited(
+        &self,
+        audit: &AuditEntry,
+        family: OAuthGrantId,
+        owner: UserId,
+    ) -> Result<bool, OAuthStoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let family_id = to_uuid(family.ulid());
+        lock_family(&mut tx, family_id).await?;
+        let revoked = revoke_rows(&mut tx, family_id).await?;
+        write_audit_details(
+            &mut tx,
+            audit,
+            Audited {
+                action: "oauth_grant.revoke",
+                target_kind: "oauth_grant",
+                target_id: family.to_string(),
+                org: None,
+                team: None,
+            },
+            &serde_json::json!({ "user": owner.to_string() }),
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(revoked)
     }
 }
 

@@ -14,8 +14,7 @@
       {
         "kind": "box",
         "name": "mug",
-        "instructions": "the coffee mug in `photo`",
-        "extra": {}
+        "instructions": "the coffee mug in `photo`"
       }
     ]
   }

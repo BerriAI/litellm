@@ -82,7 +82,7 @@ struct Mode {
     data_urls: bool,
 }
 
-fn is_data_url(text: &str) -> bool {
+pub(crate) fn is_data_url(text: &str) -> bool {
     text.trim_start().to_ascii_lowercase().starts_with("data:")
 }
 

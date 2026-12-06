@@ -27,7 +27,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
-use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{BilledUnits, PRICE_MISSING, Unboundable, require_prices};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::UpstreamErrorClass;
@@ -424,14 +425,27 @@ impl CostBoundProvider for ReductoAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<litellm_domain::cost::bound::UpperBound, Unboundable> {
+        let model = upstream_model_of(d.row, d.captured_model);
+        let deps = self.rest.deps();
+        let entry = deps
+            .prices
+            .model_for(price, d.row, &self.id(), &model, req.priced_at)
+            .ok_or(unbounded("cost", PRICE_MISSING))?;
+        // Ruling 118: the credit price, the unit a parse bills, before the protocol and the pages.
+        let ctx = PricingContext {
+            at: deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &BilledUnits::of(&Usage::estimated()).service(ServiceUnit::OcrCredits),
+            &ctx,
+        )?;
         let FrozenBody::Media(MediaBody::Ocr(_)) = &req.body else {
             return Err(unbounded("ocr", "protocol_not_served"));
         };
-        let model = upstream_model_of(d.row, d.captured_model);
-        let deps = self.rest.deps();
-        deps.prices
-            .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(unbounded("cost", PRICE_MISSING))?;
         Err(unbounded("ocr_pages", "document_pages_unknown"))
     }
 }

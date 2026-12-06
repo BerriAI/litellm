@@ -325,7 +325,7 @@ CREATE TABLE sandbox_profiles (
   disk_mib bigint CHECK (disk_mib > 0), pids integer CHECK (pids > 0),
   max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0), max_turn_seconds integer NOT NULL CHECK (max_turn_seconds > 0),
   egress_policy jsonb NOT NULL DEFAULT '{"mode":"deny_all_except_gateway"}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
-  price_per_second numeric CHECK (price_per_second >= 0), price_per_session numeric CHECK (price_per_session >= 0),
+  price_per_second numeric NOT NULL CHECK (price_per_second >= 0), price_per_session numeric NOT NULL CHECK (price_per_session >= 0),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -346,6 +346,7 @@ CREATE TABLE harness_sessions (
   native_session_id text, runner_id text, workspace_ref text,
   created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
   heartbeat_at timestamptz, turn_started_at timestamptz,
+  max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0),
   billed_turns integer NOT NULL DEFAULT 0 CHECK (billed_turns >= 0), billed_seconds bigint NOT NULL DEFAULT 0 CHECK (billed_seconds >= 0),
   billing_op uuid, billing_event_at timestamptz, billing_catalog uuid, billing_overrides bigint CHECK (billing_overrides >= 0),
   billing_attempted_at timestamptz,
@@ -424,6 +425,14 @@ CREATE TABLE autorouter_baseline_observations (
   revision bigint NOT NULL, data text NOT NULL, publication text, conflicted boolean NOT NULL DEFAULT false
 );
 CREATE INDEX autorouter_baseline_observations_order ON autorouter_baseline_observations (scope, started_at, request_id);
+-- 产品遥测报告（§8.23.12，ruling 130）：报告 JSON（schema_version=1）按窗口保存，keyset 按 (window_end, id) 读取；
+-- 保留期由 platform_retention 按 created_at 清理（[retention] telemetry_report_days）
+CREATE TABLE telemetry_reports (
+  id uuid PRIMARY KEY, window_start timestamptz NOT NULL, window_end timestamptz NOT NULL CHECK (window_end >= window_start),
+  report jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX telemetry_reports_window ON telemetry_reports (window_end, id);
+CREATE INDEX telemetry_reports_created ON telemetry_reports (created_at);
 CREATE TABLE shadow_eval_jobs (
   id uuid PRIMARY KEY, group_id uuid NOT NULL, owner_org uuid REFERENCES organizations (id),
   target_type text NOT NULL CHECK (target_type IN ('key','team','user')), target_id uuid NOT NULL,

@@ -36,6 +36,10 @@ impl ServiceImpl for FireworksRerank {
         SpecService::Rerank
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[TASK]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

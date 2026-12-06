@@ -444,6 +444,39 @@ fn b8_thinking_budget_maps_to_budget_or_tier() {
 }
 
 #[test]
+fn b8_to_messages_thinking_budget_not_below_max_tokens_is_refused_with_the_limit_named() {
+    let table = EffortTable::default();
+    let reasoning = ModelCaps {
+        reasoning: true,
+        ..caps()
+    };
+    let budget = |thinking_budget: u64| {
+        gcr(with(
+            gc_text(),
+            json!({"generationConfig": {
+                "maxOutputTokens": 4000, "thinkingConfig": {"thinkingBudget": thinking_budget}
+            }}),
+        ))
+    };
+    for asked in [4000, 4001] {
+        let refused = b8::to_messages(&budget(asked), false, &cx(&table, reasoning, Drop))
+            .err()
+            .unwrap();
+        assert_eq!(
+            refused,
+            BridgeError::ThinkingBudgetNotBelowOutputCap {
+                field: "generationConfig.thinkingConfig.thinkingBudget".to_owned(),
+                budget: asked,
+                max_tokens: 4000,
+            },
+            "a stated budget of {asked} is refused under every policy, never lowered"
+        );
+    }
+    let (msgs, _) = b8::to_messages(&budget(3999), false, &cx(&table, reasoning, Reject)).unwrap();
+    assert_eq!(to_json(&msgs)["thinking"]["budget_tokens"], json!(3999));
+}
+
+#[test]
 fn b8_safety_settings_unsupported_never_silent() {
     let src = gcr(with(
         gc_text(),

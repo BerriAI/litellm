@@ -112,10 +112,10 @@ async fn audit_count(pool: &PgPool) -> i64 {
 }
 
 #[tokio::test]
-async fn only_a_platform_admin_reads_or_writes_settings() {
+async fn an_org_admin_is_refused_the_platform_document_and_another_organizations_override() {
     bounded(async {
         let env = env("mcp_settings_authz").await;
-        let org = OrgId::new(env.ids.org);
+        let other = OrgId::new(Ulid::new());
         let denied = org_admin(&env);
         assert_eq!(
             env.service.platform(&denied).await,
@@ -128,16 +128,56 @@ async fn only_a_platform_admin_reads_or_writes_settings() {
             Err(SettingsError::Forbidden)
         );
         assert_eq!(
-            env.service.org(&denied, org).await,
+            env.service.org(&denied, other).await,
             Err(SettingsError::Forbidden)
         );
         assert_eq!(
             env.service
-                .put_org(&denied, org, SemanticFilterOverride::default(), None)
+                .put_org(&denied, other, SemanticFilterOverride::default(), None)
                 .await,
             Err(SettingsError::Forbidden)
         );
         assert_eq!(audit_count(&env.pool).await, 0);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_reads_and_narrows_its_own_organizations_override() {
+    bounded(async {
+        let env = env("mcp_settings_org_admin").await;
+        let org = OrgId::new(env.ids.org);
+        env.service
+            .put_platform(&platform_admin(&env), platform_settings(), None)
+            .await
+            .unwrap();
+        let own = org_admin(&env);
+        let narrowing = SemanticFilterOverride {
+            top_k: Some(8),
+            ..Default::default()
+        };
+        let stored = env
+            .service
+            .put_org(&own, org, narrowing.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(stored.version, Some(1));
+        assert_eq!(stored.effective.top_k, 8);
+        let read = env.service.org(&own, org).await.unwrap();
+        assert_eq!(read.over, Some(narrowing));
+        // The override still only narrows, whoever writes it.
+        let widening = SemanticFilterOverride {
+            top_k: Some(50),
+            ..Default::default()
+        };
+        assert_eq!(
+            env.service.put_org(&own, org, widening, Some(1)).await,
+            Err(SettingsError::Invalid(SettingsInvalid::WidensGlobal(
+                "top_k"
+            )))
+        );
+        assert_eq!(audit_count(&env.pool).await, 2);
         env.close().await;
     })
     .await;

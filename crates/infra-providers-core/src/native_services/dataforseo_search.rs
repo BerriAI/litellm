@@ -57,6 +57,10 @@ impl ServiceImpl for DataforseoSearch {
         SpecService::Search
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &["language_code", "location_code", "device", "os"]
+    }
+
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {
         let request: search::Request =
             serde_json::from_value(request).map_err(|_| unsupported())?;

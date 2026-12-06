@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, code};
-use super::admin_spend::{DAY, member, read, rollup, uri};
+use super::admin_spend::{DAY, foreign_team, member, read, rollup, uri};
 use super::body_json;
 use crate::support::license_kit::Condition;
 
@@ -261,6 +261,470 @@ async fn legacy_agent_reports_find_no_unknown_agent_and_refuse_a_grouping_the_sc
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// An a2a agent row owned by `owner` (`None`: gateway-wide).
+async fn agent(rig: &AdminRig, owner: Option<litellm_domain::ids::OrgId>, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+        to_uuid(id),
+        owner.map(|org| to_uuid(org.ulid())),
+        name
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// One rollup row of the calls `agent` served, booked in the `org_team` scope `org_team`
+/// (`<org>:<team>`), the only scope an agent report sums (design 8.23.7).
+async fn agent_row(
+    rig: &AdminRig,
+    org_team: &str,
+    period: &str,
+    day: &str,
+    agent: Ulid,
+    cost: &str,
+    requests: i64,
+) {
+    sqlx::query!(
+        "INSERT INTO spend_rollups
+           (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,
+            cost, requests)
+         VALUES ('org_team', $1, $2, $3::text::date, 'agent', $4, 'a2a', $5::text::numeric, $6)",
+        org_team,
+        period,
+        day,
+        to_uuid(agent),
+        cost,
+        requests
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+/// `(period_start, cost, requests)` of each item, in the order of the page.
+fn days(items: &[Value]) -> Vec<(&str, &str, i64)> {
+    items
+        .iter()
+        .map(|i| {
+            (
+                i["period_start"].as_str().unwrap(),
+                i["cost"].as_str().expect("money is a string"),
+                i["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A served read that must answer 200; returns the whole page.
+async fn page(rig: &AdminRig, who: &Browser, uri: &str) -> Value {
+    let (status, body) = read(rig, who, uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+#[tokio::test]
+async fn agent_daily_activity_lists_each_day_of_the_window_summed_over_the_teams_and_pages_by_day()
+{
+    let rig = AdminRig::new("spend_legacy_agent_days").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let oa = rig.browser_with("org-admin@example.test", None, true).await;
+    let (org, team) = (rig.base.org, rig.base.team);
+    let reporting = agent(&rig, Some(org), "reporting-agent").await;
+    let other = agent(&rig, Some(org), "other-agent").await;
+    let mine = format!("{org}:{team}");
+    let another_team = format!("{org}:{}", Ulid::new());
+    // Two teams' calls on one day, one call two days later, a day before the window and the
+    // day the window ends on (exclusive), another agent and the month rollup.
+    agent_row(&rig, &mine, "day", DAY, reporting, "1.50", 2).await;
+    agent_row(&rig, &another_team, "day", DAY, reporting, "2.25", 1).await;
+    agent_row(&rig, &mine, "day", "2026-03-12", reporting, "0.40", 1).await;
+    agent_row(&rig, &mine, "day", "2026-02-28", reporting, "9", 9).await;
+    agent_row(&rig, &mine, "day", "2026-04-01", reporting, "9", 9).await;
+    agent_row(&rig, &mine, "day", DAY, other, "7", 7).await;
+    agent_row(&rig, &mine, "month", "2026-03-01", reporting, "4.15", 4).await;
+    let of = |agent: Ulid, extra: &str| uri("agent", &agent.to_string(), extra);
+
+    // `GET /agent/daily/activity`: one row per day inside [from, to), summed over the teams.
+    let listed = page(&rig, &admin, &of(reporting, "")).await;
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(
+        days(items),
+        vec![("2026-03-10", "3.75", 3), ("2026-03-12", "0.40", 1)]
+    );
+    for item in items {
+        assert_eq!(item["scope_id"], reporting.to_string());
+        assert_eq!(item["resource_kind"], "agent");
+        assert_eq!(item["resource_id"], to_uuid(reporting).to_string());
+        assert_eq!(item["provider"], Value::Null);
+    }
+    assert_eq!(listed["next_cursor"], Value::Null);
+    assert_eq!(
+        page(&rig, &admin, &of(reporting, "&granularity=day")).await["items"],
+        listed["items"],
+        "day is the default granularity"
+    );
+    // The organization's administrator reads the agent of its organization the same way.
+    assert_eq!(
+        page(&rig, &oa, &of(reporting, "")).await["items"],
+        listed["items"]
+    );
+
+    // Keyset pages of one day each.
+    let first = page(&rig, &admin, &of(reporting, "&limit=1")).await;
+    assert_eq!(
+        days(first["items"].as_array().unwrap()),
+        vec![("2026-03-10", "3.75", 3)]
+    );
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = page(
+        &rig,
+        &admin,
+        &of(reporting, &format!("&limit=1&cursor={cursor}")),
+    )
+    .await;
+    assert_eq!(
+        days(second["items"].as_array().unwrap()),
+        vec![("2026-03-12", "0.40", 1)]
+    );
+    assert_eq!(second["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn agent_daily_activity_refuses_what_the_caller_may_not_read_and_a_query_it_cannot_answer() {
+    let rig = AdminRig::new("spend_legacy_agent_refusals").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let oa = rig.browser_with("org-admin@example.test", None, true).await;
+    let (alice, _, _) = member(
+        &rig,
+        "alice@example.test",
+        Role::Member,
+        Some(rig.base.team),
+    )
+    .await;
+    let nobody = rig.browser_with("nobody@example.test", None, false).await;
+    let (elsewhere, elsewhere_team) = foreign_team(&rig).await;
+    let own = agent(&rig, Some(rig.base.org), "own-agent").await;
+    let foreign = agent(&rig, Some(elsewhere), "foreign-agent").await;
+    agent_row(
+        &rig,
+        &format!("{elsewhere}:{elsewhere_team}"),
+        "day",
+        DAY,
+        foreign,
+        "5",
+        5,
+    )
+    .await;
+    let of = |agent: &str, extra: &str| uri("agent", agent, extra);
+    let (own, foreign) = (own.to_string(), foreign.to_string());
+
+    // Another organization's agent is not found by this organization's administrator; the
+    // platform administrator reads it.
+    let (status, body) = read(&rig, &oa, &of(&foreign, "")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(code(&body), "not_found");
+    assert_eq!(
+        days(
+            page(&rig, &admin, &of(&foreign, "")).await["items"]
+                .as_array()
+                .unwrap()
+        ),
+        vec![(DAY, "5", 5)]
+    );
+    // A member reads no agent spend; a caller with no spend role is refused outright; an id that
+    // names no agent, or is no id, is not found.
+    assert_eq!(
+        read(&rig, &alice, &of(&own, "")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = read(&rig, &nobody, &of(&own, "")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&body), "forbidden");
+    assert_eq!(
+        read(&rig, &admin, &of(&Ulid::new().to_string(), ""))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read(&rig, &admin, &of("not-an-id", "")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // An agent is read by resource only; an unknown granularity, a missing or over-long window
+    // and a cursor that is not one are refused.
+    for (extra, status) in [
+        ("&group_by=provider", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&group_by=tag", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&granularity=week", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&cursor=not-a-cursor", StatusCode::BAD_REQUEST),
+        ("&limit=0", StatusCode::BAD_REQUEST),
+    ] {
+        let (got, body) = read(&rig, &admin, &of(&own, extra)).await;
+        assert_eq!(got, status, "{extra}: {body}");
+    }
+    for query in [
+        format!("scope_type=agent&scope_id={own}"),
+        format!("scope_type=agent&scope_id={own}&from=2025-01-01&to=2026-03-01"),
+    ] {
+        let (status, _) = read(&rig, &admin, &format!("/admin/v1/spend?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn agent_daily_activity_aggregated_reads_the_month_rollup_and_never_mixes_in_the_day_rows() {
+    let rig = AdminRig::new("spend_legacy_agent_months").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let nobody = rig.browser_with("nobody@example.test", None, false).await;
+    let (org, team) = (rig.base.org, rig.base.team);
+    let reporting = agent(&rig, Some(org), "reporting-agent").await;
+    let mine = format!("{org}:{team}");
+    let another_team = format!("{org}:{}", Ulid::new());
+    agent_row(&rig, &mine, "month", "2026-03-01", reporting, "4.15", 4).await;
+    agent_row(
+        &rig,
+        &another_team,
+        "month",
+        "2026-03-01",
+        reporting,
+        "1.00",
+        1,
+    )
+    .await;
+    agent_row(&rig, &mine, "month", "2026-02-01", reporting, "9", 9).await;
+    agent_row(&rig, &mine, "day", DAY, reporting, "1.50", 2).await;
+    let of = |extra: &str| uri("agent", &reporting.to_string(), extra);
+
+    // `GET /agent/daily/activity/aggregated`: the month of the window, summed over the teams.
+    let month = page(&rig, &admin, &of("&granularity=month")).await;
+    assert_eq!(
+        days(month["items"].as_array().unwrap()),
+        vec![("2026-03-01", "5.15", 5)]
+    );
+    // A window over two months lists both in order.
+    let both = page(
+        &rig,
+        &admin,
+        &format!(
+            "/admin/v1/spend?scope_type=agent&scope_id={reporting}&from=2026-02-01&to=2026-04-01&granularity=month"
+        ),
+    )
+    .await;
+    assert_eq!(
+        days(both["items"].as_array().unwrap()),
+        vec![("2026-02-01", "9", 9), ("2026-03-01", "5.15", 5)]
+    );
+    // The day report of the same window reads only the day rollup.
+    assert_eq!(
+        days(
+            page(&rig, &admin, &of("")).await["items"]
+                .as_array()
+                .unwrap()
+        ),
+        vec![(DAY, "1.50", 2)]
+    );
+    // Refusals: no spend role, an inverted window.
+    assert_eq!(
+        read(&rig, &nobody, &of("&granularity=month")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let inverted = format!(
+        "/admin/v1/spend?scope_type=agent&scope_id={reporting}&from=2026-04-01&to=2026-03-01&granularity=month"
+    );
+    assert_eq!(
+        read(&rig, &admin, &inverted).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+/// The organization rows the organization reports read: two providers on one day, one provider
+/// on the next day, a row before the window and one on its exclusive end, the month rollup, and
+/// a team row that an organization report never reads.
+async fn organization_rows(rig: &AdminRig) {
+    let pool = &rig.base.pool;
+    let (org, team) = (rig.base.org.to_string(), rig.base.team.to_string());
+    rollup(pool, "org", &org, "day", DAY, "openai", "1.50", 3).await;
+    rollup(pool, "org", &org, "day", DAY, "anthropic", "2.25", 2).await;
+    rollup(pool, "org", &org, "day", "2026-03-11", "openai", "0.75", 1).await;
+    rollup(pool, "org", &org, "day", "2026-02-28", "openai", "9", 9).await;
+    rollup(pool, "org", &org, "day", "2026-04-01", "openai", "9", 9).await;
+    rollup(
+        pool,
+        "org",
+        &org,
+        "month",
+        "2026-03-01",
+        "openai",
+        "2.25",
+        4,
+    )
+    .await;
+    rollup(pool, "team", &team, "day", DAY, "openai", "100", 100).await;
+}
+
+/// An organization report (`extra` selects it) is the organization's: its administrator and the
+/// platform administrator read it; a team administrator and a member find no such scope, another
+/// organization's administrator finds none, and a caller with no spend role is refused.
+async fn organization_report_stays_inside_the_callers_scope(rig: &AdminRig, extra: &str) {
+    let admin = rig.admin_browser().await;
+    let oa = rig.browser_with("org-admin@example.test", None, true).await;
+    let (team_admin, _, _) =
+        member(rig, "ta@example.test", Role::TeamAdmin, Some(rig.base.team)).await;
+    let (alice, _, _) = member(rig, "alice@example.test", Role::Member, Some(rig.base.team)).await;
+    let nobody = rig.browser_with("nobody@example.test", None, false).await;
+    let org = rig.base.org.to_string();
+    let own = uri("org", &org, extra);
+    let rows = page(rig, &admin, &own).await["items"].clone();
+    assert!(!rows.as_array().unwrap().is_empty(), "{extra}");
+    assert_eq!(page(rig, &oa, &own).await["items"], rows, "{extra}");
+    for (who, name) in [(&team_admin, "team admin"), (&alice, "member")] {
+        let (status, body) = read(rig, who, &own).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{extra} {name}: {body}");
+        assert_eq!(code(&body), "not_found", "{extra} {name}");
+    }
+    let (status, body) = read(rig, &nobody, &own).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{extra}");
+    assert_eq!(code(&body), "forbidden");
+    let (elsewhere, _) = foreign_team(rig).await;
+    let foreign = uri("org", &elsewhere.to_string(), extra);
+    assert_eq!(
+        read(rig, &oa, &foreign).await.0,
+        StatusCode::NOT_FOUND,
+        "{extra}: another organization"
+    );
+    assert!(
+        page(rig, &admin, &foreign).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{extra}: the platform reads another organization, which has no rows"
+    );
+}
+
+#[tokio::test]
+async fn global_spend_report_lists_the_organizations_spend_per_day_and_provider_within_the_window()
+{
+    let rig = AdminRig::new("spend_legacy_global_report").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    organization_rows(&rig).await;
+    let org = rig.base.org.to_string();
+    let report = |extra: &str| uri("org", &org, &format!("&group_by=provider{extra}"));
+
+    // `GET /global/spend/report`: per day and provider, in day then provider order.
+    let listed = page(&rig, &admin, &report("")).await;
+    let items = listed["items"].as_array().unwrap();
+    let rows: Vec<(&str, &str, &str, i64)> = items
+        .iter()
+        .map(|i| {
+            (
+                i["period_start"].as_str().unwrap(),
+                i["provider"].as_str().unwrap(),
+                i["cost"].as_str().unwrap(),
+                i["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (DAY, "anthropic", "2.25", 2),
+            (DAY, "openai", "1.50", 3),
+            ("2026-03-11", "openai", "0.75", 1),
+        ]
+    );
+    for item in items {
+        assert_eq!(item["scope_id"], org.as_str());
+        assert_eq!(item["resource_kind"], Value::Null);
+    }
+    // The month rollup by provider.
+    let month = page(&rig, &admin, &report("&granularity=month")).await;
+    assert_eq!(month["items"].as_array().unwrap().len(), 1);
+    assert_eq!(month["items"][0]["period_start"], "2026-03-01");
+    assert_eq!(month["items"][0]["provider"], "openai");
+    assert_eq!(month["items"][0]["cost"], "2.25");
+    // Keyset pages continue inside a day.
+    let first = page(&rig, &admin, &report("&limit=2")).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = page(&rig, &admin, &report(&format!("&limit=2&cursor={cursor}"))).await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["items"][0]["period_start"], "2026-03-11");
+    assert_eq!(second["next_cursor"], Value::Null);
+    // A grouping the report has no dimension for.
+    let (status, body) = read(&rig, &admin, &uri("org", &org, "&group_by=model")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation_failed");
+
+    organization_report_stays_inside_the_callers_scope(&rig, "&group_by=provider").await;
+}
+
+#[tokio::test]
+async fn organization_daily_activity_lists_one_row_per_day_summed_over_providers_within_the_window()
+{
+    let rig = AdminRig::new("spend_legacy_org_days").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    organization_rows(&rig).await;
+    let org = rig.base.org.to_string();
+    let report = |extra: &str| uri("org", &org, &format!("&granularity=day{extra}"));
+
+    // `GET /organization/daily/activity`: one row per day and resource, over every provider.
+    let listed = page(&rig, &admin, &report("")).await;
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(
+        days(items),
+        vec![(DAY, "3.75", 5), ("2026-03-11", "0.75", 1)]
+    );
+    for item in items {
+        assert_eq!(item["scope_id"], org.as_str());
+        assert_eq!(item["resource_kind"], "model_group");
+        assert_eq!(item["provider"], Value::Null);
+    }
+    assert_eq!(listed["next_cursor"], Value::Null);
+    // One day per page.
+    let first = page(&rig, &admin, &report("&limit=1")).await;
+    assert_eq!(
+        days(first["items"].as_array().unwrap()),
+        vec![(DAY, "3.75", 5)]
+    );
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = page(&rig, &admin, &report(&format!("&limit=1&cursor={cursor}"))).await;
+    assert_eq!(
+        days(second["items"].as_array().unwrap()),
+        vec![("2026-03-11", "0.75", 1)]
+    );
+    assert_eq!(second["next_cursor"], Value::Null);
+    // Refusals of the query itself: a page size outside 1 to 200 (refused, never clamped), a
+    // cursor that is not one, an unknown granularity, a missing or over-long window.
+    for (extra, status) in [
+        ("&limit=0", StatusCode::BAD_REQUEST),
+        ("&limit=201", StatusCode::BAD_REQUEST),
+        ("&cursor=zz", StatusCode::BAD_REQUEST),
+    ] {
+        let (got, body) = read(&rig, &admin, &report(extra)).await;
+        assert_eq!(got, status, "{extra}: {body}");
+    }
+    let (status, _) = read(&rig, &admin, &uri("org", &org, "&granularity=week")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    for query in [
+        format!("scope_type=org&scope_id={org}&granularity=day"),
+        format!("scope_type=org&scope_id={org}&from=2025-01-01&to=2026-03-01"),
+    ] {
+        let (status, _) = read(&rig, &admin, &format!("/admin/v1/spend?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+
+    organization_report_stays_inside_the_callers_scope(&rig, "&granularity=day").await;
 }
 
 #[tokio::test]

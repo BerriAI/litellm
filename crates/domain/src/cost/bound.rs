@@ -412,6 +412,10 @@ fn audio_seconds(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, Unbound
 /// quality has no price dimension and is labelled `auto`, and so is the size when the flat rate
 /// wins (an unpriced size label bills at the flat rate). Tier and band variants of a rate are
 /// not considered.
+///
+/// An entry with no online image rate leaves the unit unpriced: `Auto` is then refused with
+/// [`PRICE_MISSING`] under every scope ([协调方按推荐裁定 2026-12-06：ruling 118]), not with a
+/// reason a soft budget admits.
 pub fn image_service_unit(prices: &Prices, inp: &BoundInputs) -> Result<ServiceUnit, Unboundable> {
     let unit = BoundUnit::ImageCount;
     match unit.need(inp.image_tier.as_ref())? {
@@ -427,7 +431,7 @@ pub fn image_service_unit(prices: &Prices, inp: &BoundInputs) -> Result<ServiceU
                     _ => None,
                 })
                 .max_by_key(|(_, rate)| *rate)
-                .ok_or_else(|| unit.fail("no_image_tier"))?;
+                .ok_or_else(|| unit.fail(PRICE_MISSING))?;
             Ok(ServiceUnit::ImageCount {
                 size: size.clone().unwrap_or_else(|| ImageSize::new("auto")),
                 quality: ImageQuality::new("auto"),
@@ -699,6 +703,77 @@ pub fn priced_upper_bound(
         price_version: breakdown.price_version,
     };
     Ok((bound, breakdown.price_tier_fallback))
+}
+
+/// The units a call's family bills, one of each, named before any quantity is known: what
+/// [`require_prices`] checks (ruling 118).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BilledUnits {
+    probe: Usage,
+}
+
+impl BilledUnits {
+    /// No unit yet, at the call's `service_tier` and `region_class`; its quantities are ignored.
+    pub fn of(call: &Usage) -> BilledUnits {
+        BilledUnits {
+            probe: Usage {
+                service_tier: call.service_tier,
+                region_class: call.region_class,
+                ..Usage::estimated()
+            },
+        }
+    }
+
+    /// The input group [`token_bound_usage`] puts the input cap on: uncached input and every
+    /// cache-write member (a cache read only lowers the cost and is never bound).
+    pub fn input_tokens(mut self) -> BilledUnits {
+        for set in INPUT_GROUP {
+            set(&mut self.probe, 1);
+        }
+        self
+    }
+
+    /// The output group [`token_bound_usage`] puts the output cap on: text and reasoning tokens.
+    /// Audio and image output tokens, which a request allows on its own, are priced by
+    /// [`token_bound_usage`] itself.
+    pub fn output_tokens(mut self) -> BilledUnits {
+        self.probe.output_text = 1;
+        self.probe.output_reasoning = 1;
+        self
+    }
+
+    /// Image input tokens, for a call that bills the images it reads as tokens.
+    pub fn image_in_tokens(mut self) -> BilledUnits {
+        self.probe.image_in = 1;
+        self
+    }
+
+    /// Audio input tokens, for a call that bills the audio it reads as tokens.
+    pub fn audio_in_tokens(mut self) -> BilledUnits {
+        self.probe.audio_in = 1;
+        self
+    }
+
+    /// One service unit.
+    pub fn service(mut self, unit: ServiceUnit) -> BilledUnits {
+        self.probe.service.insert(unit, Quantity::from_u64(1));
+        self
+    }
+}
+
+/// The price check a bound runs right after it resolves the catalog entry and before any quantity
+/// or protocol check ([协调方按推荐裁定 2026-12-06：ruling 118]). Each unit of `billed` is priced at
+/// one unit by the lookup [`price_upper_bound`] uses (channel, tier and meter fallbacks included),
+/// so a unit without a rate is refused with [`PRICE_MISSING`] under every scope and is never
+/// masked by a softer reason (`missing_input`, `protocol_not_served`, `output_cap_not_enforced`,
+/// ...) that a later check returns first.
+pub fn require_prices(
+    prices: &Prices,
+    adjustments: &Adjustments,
+    billed: &BilledUnits,
+    ctx: &PricingContext,
+) -> Result<(), Unboundable> {
+    price_upper_bound(prices, adjustments, &billed.probe, ctx).map(|_| ())
 }
 
 /// The unit a bound and a usage are compared in by [`exceeds`]. The meters of one upstream cap

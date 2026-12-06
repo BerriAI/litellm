@@ -41,8 +41,9 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, apply_estimate_margin,
-    image_service_unit, output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
+    BilledUnits, BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound,
+    apply_estimate_margin, image_service_unit, output_cap, price_upper_bound, require_prices,
+    token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
@@ -578,6 +579,20 @@ pub(crate) fn bound(
         .prices
         .model_for(price, d.row, provider, &model, req.priced_at)
         .ok_or(fail("cost", PRICE_MISSING))?;
+    let ctx = PricingContext {
+        at: deps.clock.now(),
+        explicit_cache: false,
+        price_version: *price,
+    };
+    let prices = &entry.lowered.prices;
+    let adjustments = &entry.lowered.adjustments;
+    let billed = match &req.body {
+        FrozenBody::Embeddings(_) => BilledUnits::of(&Usage::estimated()).input_tokens(),
+        _ => BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens(),
+    };
+    require_prices(prices, adjustments, &billed, &ctx)?;
     let (input, output) = token_bounds(deps, rules, req, &entry.capabilities)?;
     let inputs = BoundInputs {
         input_tokens: Some(input),
@@ -586,13 +601,6 @@ pub(crate) fn bound(
         streaming: req.streaming,
         ..BoundInputs::default()
     };
-    let ctx = PricingContext {
-        at: deps.clock.now(),
-        explicit_cache: false,
-        price_version: *price,
-    };
-    let prices = &entry.lowered.prices;
-    let adjustments = &entry.lowered.adjustments;
     let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
     price_upper_bound(prices, adjustments, &usage, &ctx)
 }
@@ -613,13 +621,30 @@ pub(crate) fn media_bound(
         .model_for(price, d.row, provider, &model, priced_at)
         .ok_or(fail("cost", PRICE_MISSING))?;
     let prices = &entry.lowered.prices;
+    let adjustments = &entry.lowered.adjustments;
+    let ctx = PricingContext {
+        at: deps.clock.now(),
+        explicit_cache: false,
+        price_version: *price,
+    };
+    // Ruling 118: the unit's price before any fact of the request is read.
+    let priced = |unit: ServiceUnit| {
+        require_prices(
+            prices,
+            adjustments,
+            &BilledUnits::of(&Usage::estimated()).service(unit),
+            &ctx,
+        )
+    };
     let usage = match body {
         MediaBody::Rerank(request) if rerank::serves(&model) => {
+            priced(ServiceUnit::RerankQueries)?;
             rerank::usage(rerank::billed_queries(request))
         }
         MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) if images::serves(&model) => {
             let inputs = bound_inputs(body);
             let unit = image_service_unit(prices, &inputs)?;
+            priced(unit.clone())?;
             let mut usage = Usage {
                 requests: 1,
                 ..Usage::estimated()
@@ -633,19 +658,16 @@ pub(crate) fn media_bound(
             audio::gemini_speech_bound(request)
         }
         MediaBody::Speech(_) if audio::serves_speech(&model) => {
+            priced(ServiceUnit::TtsCharacters)?;
             audio_bound(ServiceUnit::TtsCharacters, BoundUnit::TtsCharacters, body)?
         }
         MediaBody::Transcription(_) if audio::serves_transcription(&model) => {
+            priced(ServiceUnit::AudioInSeconds)?;
             audio_bound(ServiceUnit::AudioInSeconds, BoundUnit::AudioInSeconds, body)?
         }
         _ => return Err(fail("media", "protocol_not_served")),
     };
-    let ctx = PricingContext {
-        at: deps.clock.now(),
-        explicit_cache: false,
-        price_version: *price,
-    };
-    price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
+    price_upper_bound(prices, adjustments, &usage, &ctx)
 }
 
 /// The usage bound of a speech or transcription call: one request and its metered unit.

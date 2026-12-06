@@ -567,6 +567,23 @@ fn output_cap(
     errors.extend(found);
 }
 
+/// A nested key a spec may declare: two or more plain names joined by dots, the first a field of
+/// the request type.
+fn nested_key_ok(shape: &ParamShape, path: &str) -> bool {
+    let mut segments = path.split('.');
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let first_known = segments
+        .next()
+        .is_some_and(|first| shape.known.contains(&first));
+    let rest: Vec<&str> = segments.collect();
+    first_known && !rest.is_empty() && rest.into_iter().all(plain)
+}
+
 fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
     let shape = ParamShape::for_protocol(protocol);
     let listed = table
@@ -600,6 +617,16 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
         })
         .collect::<BTreeSet<_>>();
     errors.extend(not_params);
+    errors.extend(
+        table
+            .nested
+            .iter()
+            .filter(|path| !nested_key_ok(&shape, path))
+            .map(|path| SpecError::InvalidNestedKey {
+                protocol,
+                path: path.clone(),
+            }),
+    );
     let n_positions = [
         (
             "renames",
@@ -629,6 +656,13 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
     for (name, clamp) in &table.clamps {
         if !shape.numeric.contains(&name.as_str()) {
             errors.push(SpecError::ClampNotNumeric {
+                protocol,
+                name: name.clone(),
+            });
+            continue;
+        }
+        if shape.is_limit(name) {
+            errors.push(SpecError::ClampOnLimit {
                 protocol,
                 name: name.clone(),
             });

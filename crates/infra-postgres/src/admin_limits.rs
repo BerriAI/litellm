@@ -202,18 +202,19 @@ impl LimitTemplateRepo for PgLimitTemplateRepo {
         after: Option<LimitTemplateId>,
         limit: u32,
     ) -> Result<Vec<TemplateRow>, TenancyError> {
-        let Some((platform, orgs, teams, _projects)) = scope_arrays(scope) else {
+        // A template belongs to the gateway or to an organization (design scope `P；O`): a team or
+        // project reader reaches the global templates only, exactly as `get_template` reads them,
+        // never the private templates of its team's organization.
+        let Some((platform, orgs, _teams, _projects)) = scope_arrays(scope) else {
             return Ok(Vec::new());
         };
         let rows = sqlx::query!(
             "SELECT id, owner_org, name, policy, version FROM limit_policy_templates
-              WHERE ($1 OR owner_org IS NULL OR owner_org = ANY($2)
-                     OR owner_org IN (SELECT org_id FROM teams WHERE id = ANY($3)))
-                AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
-              ORDER BY id LIMIT $5",
+              WHERE ($1 OR owner_org IS NULL OR owner_org = ANY($2))
+                AND deleted_at IS NULL AND ($3::uuid IS NULL OR id > $3)
+              ORDER BY id LIMIT $4",
             platform,
             &orgs,
-            &teams,
             after.map(|t| to_uuid(t.ulid())),
             i64::from(limit)
         )

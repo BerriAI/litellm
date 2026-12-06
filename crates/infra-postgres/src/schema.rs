@@ -70,11 +70,12 @@ pub async fn init_empty(pool: &PgPool) -> Result<InitOutcome, InitError> {
 /// Applies `body` and records `sha256` in `schema_meta` when `public` has no tables; returns
 /// `AlreadyInitialized` without executing anything when `schema_meta` already holds `sha256`.
 /// `body` holds PL/pgSQL `$$` function bodies, so it must run whole through the simple query
-/// protocol and cannot be split at semicolons; it is always a compile-time constant.
-#[allow(clippy::disallowed_methods)] // `sqlx::raw_sql` on the embedded schema constant only
+/// protocol and cannot be split at semicolons. It is `&'static str` so only a compile-time constant
+/// (the embedded schema, or a test's literal) can ever reach `raw_sql`, never a runtime string.
+#[allow(clippy::disallowed_methods)] // `sqlx::raw_sql` on a `&'static str` constant only
 pub async fn apply_schema(
     pool: &PgPool,
-    body: &str,
+    body: &'static str,
     sha256: &str,
 ) -> Result<InitOutcome, InitError> {
     let mut tx = pool.begin().await?;

@@ -31,8 +31,8 @@ use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail, UnitBasis,
-    UnitRule,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, Metering, ModeSet,
+    ResolvedGuardrail, UnitBasis, UnitRule, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
@@ -136,24 +136,30 @@ impl GuardrailDriver for PaidDriver {
         }
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        self.case.priced.then(|| Metering {
-            provider: self.case.provider.to_owned(),
-            model: self.case.row.to_owned(),
-            units: vec![UnitRule {
-                unit: GuardrailUnitName::new(UNIT),
-                basis: UnitBasis::Chars {
-                    per_unit: NonZeroU64::new(CHARS_PER_UNIT).unwrap(),
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        self.case
+            .priced
+            .then(|| Metering {
+                provider: self.case.provider.to_owned(),
+                model: self.case.row.to_owned(),
+                units: vec![UnitRule {
+                    unit: GuardrailUnitName::new(UNIT),
+                    basis: UnitBasis::Chars {
+                        per_unit: NonZeroU64::new(CHARS_PER_UNIT).unwrap(),
+                    },
+                }],
+                in_spend: self.case.in_spend,
+                free_on_failure: self.case.free_on_failure,
+                unit_prices: if self.case.stated_free {
+                    BTreeMap::from([(GuardrailUnitName::new(UNIT), UnitPrice::ZERO)])
+                } else {
+                    BTreeMap::new()
                 },
-            }],
-            in_spend: self.case.in_spend,
-            free_on_failure: self.case.free_on_failure,
-            unit_prices: if self.case.stated_free {
-                BTreeMap::from([(GuardrailUnitName::new(UNIT), UnitPrice::ZERO)])
-            } else {
-                BTreeMap::new()
-            },
-        })
+            })
+            .map_or(
+                DriverMetering::Unmetered(Unmetered::InProcess),
+                DriverMetering::Metered,
+            )
     }
 
     fn check<'a>(

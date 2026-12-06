@@ -48,8 +48,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::servers::{
-    IdempotencyRequest, ReferencedFacts, ServerAdminError, check, idempotency_key,
-    stated_default_price, validate, visible,
+    IdempotencyRequest, ReferencedFacts, ServerAdminError, check, check_price_write,
+    idempotency_key, stated_default_price, validate, visible,
 };
 use crate::admin::tenancy::audit_entry;
 use crate::platform::{acting_user, allowed};
@@ -998,7 +998,10 @@ where
         let mut entries = Vec::with_capacity(defs.len());
         for (mut def, default_price) in defs {
             let write = Action::Write(AdminResource::McpServers);
-            if !allowed(actor, write, def.owner_org) {
+            let price_write = Action::Write(AdminResource::McpToolPrices);
+            if !allowed(actor, write, def.owner_org)
+                || !allowed(actor, price_write, def.owner_org)
+            {
                 items.push(Some(ImportItemError::Forbidden));
                 continue;
             }
@@ -1338,6 +1341,7 @@ where
             Action::Write(AdminResource::McpServers),
             def.owner_org,
         )?;
+        check_price_write(actor, def.owner_org)?;
         if contents.owner_org != def.owner_org {
             return Err(ServerAdminError::Invalid(ServerInvalid::BadName(
                 "owner_org",

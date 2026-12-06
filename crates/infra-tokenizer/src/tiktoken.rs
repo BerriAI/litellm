@@ -1,4 +1,21 @@
-use std::collections::HashSet;
+use
+    /// The same empty allowed-special set as `count`, so the ids are the ones counted.
+    fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.bpe
+            .encode(text, &HashSet::new())
+            .map(|(ids, _)| ids)
+            .map_err(|e| TokenizerError::Encode(e.to_string()))
+    }
+
+    /// `decode_bytes` refuses an id outside the rank table; the bytes must be UTF-8.
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        let bytes = self
+            .bpe
+            .decode_bytes(ids)
+            .map_err(|e| TokenizerError::UnknownToken(e.token))?;
+        String::from_utf8(bytes).map_err(|e| TokenizerError::Encode(e.to_string()))
+    }
+ std::collections::HashSet;
 
 use litellm_ports::tokenizer::{Tokenizer, TokenizerError};
 use tiktoken_rs::CoreBPE;
@@ -54,5 +71,22 @@ impl Tokenizer for TiktokenTokenizer {
 
     fn name(&self) -> &'static str {
         self.encoding.name()
+    }
+
+    /// The same empty allowed-special set as `count`, so the ids are the ones counted.
+    fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.bpe
+            .encode(text, &HashSet::new())
+            .map(|(ids, _)| ids)
+            .map_err(|e| TokenizerError::Encode(e.to_string()))
+    }
+
+    /// `decode_bytes` refuses an id outside the rank table; the bytes must be UTF-8.
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        let bytes = self
+            .bpe
+            .decode_bytes(ids)
+            .map_err(|e| TokenizerError::UnknownToken(e.token))?;
+        String::from_utf8(bytes).map_err(|e| TokenizerError::Encode(e.to_string()))
     }
 }

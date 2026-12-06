@@ -2433,6 +2433,35 @@ async fn openapi_spec_create_refresh_preview_and_rbac() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // The list reads the visible scope (I43): org A lists its spec without naming its org, org B
+    // lists none of it, and naming org A is refused to org B.
+    let spec_ids = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (status, mine) = w
+        .call("GET", "/admin/v1/mcp-openapi-specs", &admin, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(spec_ids(&mine), [id.clone()]);
+    let (status, theirs) = w
+        .call("GET", "/admin/v1/mcp-openapi-specs", &w.org_admin(w.org_b), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{theirs}");
+    assert!(spec_ids(&theirs).is_empty(), "{theirs}");
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-openapi-specs?org_id={org}"),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let member = format!("member:{org}");
     let create = json!({"owner_org": org.to_string(), "name": "m", "content": SPEC});
     let (status, _) = w
@@ -3441,6 +3470,117 @@ mod draft_oauth {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].redirect, console);
         w.close().await;
+    }
+
+    /// The draft relay over the production user directory (`PgCredentialUsers`), which resolves
+    /// only an active user with a home organization: the organization whose key seals the token.
+    fn with_directory_relay(w: &mut World) -> Upstream {
+        let upstream = Upstream::default();
+        let base = Url::parse("https://gw.example.com").unwrap();
+        let relay = Arc::new(DraftOAuth::new(
+            OpsDrafts(w.ops.clone()),
+            upstream.clone(),
+            MemFlows::default(),
+            Lock::default(),
+            litellm_infra_postgres::mcp_user_directory::PgCredentialUsers::new(&w.pools),
+            Actors,
+            shared_keys(),
+            Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
+            Arc::new(TestClock::new()),
+            Arc::new(
+                OAuthConfig::new(
+                    base.clone(),
+                    RedirectPolicy {
+                        gateway_origin: base,
+                        trusted_https: Vec::new(),
+                        native_callbacks: Vec::new(),
+                    },
+                )
+                .with_console_served(true),
+            ),
+            DraftOAuthConfig {
+                ephemeral_ttl: Duration::from_secs(600),
+                state_ttl: Duration::from_secs(600),
+                lock_ttl: Duration::from_secs(5),
+                lock_poll: Duration::from_millis(10),
+            },
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&w.pools)),
+        ));
+        let proxies = TrustedProxies {
+            cidrs: Vec::new(),
+            xff_hops: 1,
+        };
+        let routes = litellm_api_http::admin::mcp_server_ops::draft_oauth_router(
+            MasterOnly(proxies.clone()),
+            w.ops.clone(),
+            relay,
+            PublicEdge {
+                trusted_proxies: proxies,
+                cookies: CookieConfig {
+                    secure: false,
+                    domain: None,
+                },
+            },
+        );
+        w.app = w.app.clone().merge(routes);
+        upstream
+    }
+
+    /// Ruling 117: a draft's token is sealed under its creator's home organization, and there is no
+    /// platform-level sealing key. A platform administrator with no home organization is refused
+    /// 403 on authorize, kept fail closed, and nothing reaches the upstream authorization server;
+    /// once the same administrator has a home organization the authorization starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_platform_admin_without_a_home_org_is_refused_draft_authorize_and_nothing_reaches_upstream()
+     {
+        let mut w = world("http_mcp_ops_draft_oauth_no_home_org").await;
+        let upstream = with_directory_relay(&mut w);
+        let (status, reply) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-server-drafts",
+                "platform",
+                Some(relayed_global()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let id = reply["id"].as_str().unwrap().to_owned();
+        let authorize = format!("/admin/v1/mcp-server-drafts/{id}/oauth/authorize");
+        let body = json!({"return_to": "/ui/servers", "scopes": ["mcp.read"]});
+
+        let (status, refused) = w
+            .call("POST", &authorize, "platform", Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert!(
+            lock(&upstream.0.registrations).is_empty(),
+            "no client is minted"
+        );
+        assert!(
+            lock(&upstream.0.authorizations).is_empty(),
+            "no authorization is started"
+        );
+
+        sqlx::query!(
+            "UPDATE users SET home_org_id = $2 WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(w.admin.ulid()),
+            litellm_infra_postgres::ids::to_uuid(w.org_a.ulid())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let (status, started) = w.call("POST", &authorize, "platform", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let seen = lock(&upstream.0.authorizations).clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].org, w.org_a, "sealed under the home organization");
+        w.close().await;
+    }
+
+    fn relayed_global() -> Value {
+        let mut body = server("relayed_global", None, "https://mcp.example.org/mcp");
+        body["auth"] = json!({"kind": "oauth_delegate", "dcr_bridge": false});
+        body
     }
 }
 

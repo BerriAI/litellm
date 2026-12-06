@@ -42,7 +42,8 @@ use litellm_infra_guardrails_core::native::{
 };
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, PiiVault, ResolvedGuardrail, VaultError,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, PiiVault,
+    ResolvedGuardrail, Unmetered, VaultError,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -290,6 +291,11 @@ impl GuardrailDriver for PresidioDriver {
 
     fn restores(&self, cfg: &ResolvedGuardrail) -> bool {
         settings(cfg).is_ok_and(|s| s.reversible)
+    }
+
+    /// The vendor's charge is the operator's, under its own contract or deployment (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::OperatorBorne)
     }
 
     fn check<'a>(

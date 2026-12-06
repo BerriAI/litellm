@@ -5,8 +5,6 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::passthrough::headers::INBOUND_CREDENTIAL_HEADERS;
-
 /// The header a plugin's own script sends a proxied write's identity claim in. A write through
 /// the session cookie carries either the CSRF header or this claim, and it never goes on to the
 /// plugin.
@@ -14,29 +12,10 @@ pub const PLUGIN_CLAIM_HEADER: &str = "x-litellm-plugin-claim";
 
 const NAME_MAX: usize = 64;
 
-/// Request headers the proxy never sends on: hop-by-hop, the caller's cookies and the gateway
-/// credentials of the caller, whichever header they travel in (the old list), and the MCP routing
-/// headers (added by the design, §8.23.21).
-const REQUEST_STRIPPED: [&str; 18] = [
-    "host",
-    "connection",
-    "transfer-encoding",
-    "te",
-    "trailers",
-    "upgrade",
-    "cookie",
-    "api-key",
-    "ocp-apim-subscription-key",
-    "x-mcp-auth",
-    "x-mcp-servers",
-    "x-mcp-access-groups",
-    "x-litellm-user-id",
-    "x-litellm-user-role",
-    PLUGIN_CLAIM_HEADER,
-    "content-length",
-    "proxy-authorization",
-    "keep-alive",
-];
+/// The only request headers the proxy sends on (user ruling 122): content negotiation and the
+/// conditional read. Every other header the browser sent (cookies, credentials, hop-by-hop, the
+/// claim and the gateway's own headers) stays at the gateway.
+const REQUEST_FORWARDED: [&str; 4] = ["accept", "accept-language", "content-type", "if-none-match"];
 
 /// Response headers the proxy drops; the rest of the plugin's headers pass.
 const RESPONSE_STRIPPED: [&str; 4] = [
@@ -147,8 +126,8 @@ pub fn proxy_target(root: &Url, path: &str, query: Option<&str>) -> Result<Url, 
     Ok(target)
 }
 
-/// The request headers that go on to the plugin: all but the stripped ones, the gateway
-/// credential headers and the deployment's own `custom_key_headers`. Names compare in lowercase.
+/// The request headers that go on to the plugin: only the allowlisted ones (user ruling 122),
+/// and never one the deployment names in `custom_key_headers`. Names compare in lowercase.
 pub fn strip_request_headers(
     headers: &[(String, String)],
     custom_key_headers: &[String],
@@ -157,8 +136,7 @@ pub fn strip_request_headers(
         .iter()
         .filter(|(name, _)| {
             let name = name.to_ascii_lowercase();
-            !REQUEST_STRIPPED.contains(&name.as_str())
-                && !INBOUND_CREDENTIAL_HEADERS.contains(&name.as_str())
+            REQUEST_FORWARDED.contains(&name.as_str())
                 && !custom_key_headers
                     .iter()
                     .any(|custom| custom.eq_ignore_ascii_case(&name))

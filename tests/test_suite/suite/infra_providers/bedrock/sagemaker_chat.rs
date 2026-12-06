@@ -506,6 +506,24 @@ fn a_priced_endpoint_is_unbounded_and_an_unpriced_one_is_refused_for_its_price()
     }
 }
 
+/// Ruling 118: the price comes before the protocol, so an unpriced endpoint asked for a body it
+/// does not serve is refused under every scope.
+#[test]
+fn an_unpriced_endpoint_is_refused_for_its_price_before_a_body_it_does_not_serve() {
+    let target = Target::new("http://127.0.0.1:1", ENDPOINT, &REGION);
+    let completion = FrozenRequest {
+        body: FrozenBody::Completions(
+            serde_json::from_value(json!({"model": "m", "prompt": "hi"})).unwrap(),
+        ),
+        ..frozen_chat()
+    };
+    let refused = adapter(false)
+        .bound(&target.view(), &completion, &price())
+        .unwrap_err();
+    assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
+    assert!(refused.refused_under_every_scope());
+}
+
 #[test]
 fn the_adapters_report_their_own_ids_and_serve_chat_only() {
     for (nova, id) in [(false, SAGEMAKER_CHAT_ID), (true, SAGEMAKER_NOVA_ID)] {

@@ -12,7 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::Method;
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{
+    BilledUnits, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound, require_prices,
+};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
@@ -274,12 +276,28 @@ pub(crate) fn bound(
     price: &PriceVersion,
 ) -> Result<UpperBound, Unboundable> {
     let model = upstream_model_of(d.row, d.captured_model);
-    if !serves(&model) {
-        return Err(fail("media", "protocol_not_served"));
-    }
     let entry = prices
         .model_for(price, d.row, provider, &model, priced_at)
         .ok_or(fail("cost", PRICE_MISSING))?;
+    if !serves(&model) {
+        return Err(fail("media", "protocol_not_served"));
+    }
+    let ctx = PricingContext {
+        at: clock.now(),
+        explicit_cache: false,
+        price_version: *price,
+    };
+    // Ruling 118: both input rates and the output rate before the model's limits are read.
+    let billed = BilledUnits::of(&Usage::estimated())
+        .input_tokens()
+        .audio_in_tokens()
+        .output_tokens();
+    require_prices(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &billed,
+        &ctx,
+    )?;
     let caps = &entry.capabilities;
     let input = caps
         .max_input_tokens
@@ -287,11 +305,6 @@ pub(crate) fn bound(
     let output = caps
         .max_output_tokens
         .ok_or(fail("output_text", "missing_output_cap"))?;
-    let ctx = PricingContext {
-        at: clock.now(),
-        explicit_cache: false,
-        price_version: *price,
-    };
     let candidate = |audio: bool| Usage {
         requests: 1,
         input_uncached: if audio { 0 } else { input },

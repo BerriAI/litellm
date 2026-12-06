@@ -11,8 +11,8 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
-    token_bound_usage,
+    BilledUnits, BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap,
+    price_upper_bound, require_prices, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
@@ -269,6 +269,13 @@ impl CostBoundProvider for GoogleAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        let model = upstream_model_of(d.row, d.captured_model);
+        let entry_of = || {
+            self.deps
+                .prices
+                .model_for(price, d.row, &self.id(), &model, req.priced_at)
+                .ok_or(fail("cost", PRICE_MISSING))
+        };
         let invocation = match &req.body {
             FrozenBody::GenerateContent(invocation) => invocation,
             FrozenBody::Interactions(request) => {
@@ -293,9 +300,25 @@ impl CostBoundProvider for GoogleAdapter {
                     price,
                 );
             }
-            _ => return Err(fail("cost", "protocol_not_served")),
+            // Ruling 118: an unpriced model is refused as such before its protocol is.
+            _ => {
+                entry_of()?;
+                return Err(fail("cost", "protocol_not_served"));
+            }
         };
         let request = &invocation.request;
+        let entry = entry_of()?;
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: request.cached_content.is_some(),
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        let billed = BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens();
+        require_prices(prices, adjustments, &billed, &ctx)?;
         if request
             .tools
             .iter()
@@ -304,12 +327,6 @@ impl CostBoundProvider for GoogleAdapter {
         {
             return Err(fail("server_tool", "unbounded"));
         }
-        let model = upstream_model_of(d.row, d.captured_model);
-        let entry = self
-            .deps
-            .prices
-            .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", PRICE_MISSING))?;
         let caps = &entry.capabilities;
         let config = request.generation_config.as_ref();
         let output = output_cap(
@@ -330,13 +347,6 @@ impl CostBoundProvider for GoogleAdapter {
             streaming: req.streaming,
             ..BoundInputs::default()
         };
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: request.cached_content.is_some(),
-            price_version: *price,
-        };
-        let prices = &entry.lowered.prices;
-        let adjustments = &entry.lowered.adjustments;
         let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)
     }

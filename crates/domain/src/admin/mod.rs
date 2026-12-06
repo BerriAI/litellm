@@ -9,7 +9,9 @@ pub use audit_action::AuditAction;
 use std::collections::BTreeSet;
 
 use crate::authz::grant_allows;
-use crate::authz::{Action, AdminResource, Caller, RoleGrant, RoleScope, Subject, Target};
+use crate::authz::{
+    Action, AdminResource, Caller, ProviderScope, RoleGrant, RoleScope, Subject, Target,
+};
 use crate::ids::{OrgId, ProjectId, TeamId, UserId};
 
 /// Which rows of a resource a caller may list; every list query applies it in SQL, never after
@@ -77,8 +79,12 @@ pub fn visible_scope(subject: &Subject, resource: AdminResource) -> VisibleScope
                 }
             }
             RoleScope::Org(org) => {
+                // A provider-bound resource (identity providers, role mappings, SCIM, jwt-key
+                // mappings) is reached through a provider of the same organization, the target
+                // `authorize` is given for such a row; other resources ignore the provider scope.
                 let at = Target {
                     org: Some(org),
+                    provider_scope: Some(ProviderScope::Org(org)),
                     ..Target::default()
                 };
                 if grant_allows(grant, me, &action, &at) {

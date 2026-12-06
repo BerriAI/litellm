@@ -2,13 +2,15 @@
 //! seen on MCP servers, the policy that applies to each (`allow`, `deny`, `require_approval`)
 //! and the overrides per key and per team.
 //!
-//! A tool of a global server is the platform's to read and to set a policy on; one of an
-//! organization's own servers is also its administrators'. An override belongs to whoever
-//! manages the key, or the keys of the team, it names, so a team's administrator can override
-//! for that team only.
+//! `tools:read/write` scope P;O;T (§8.11.5, ruling 137): a tool of a global server is the
+//! platform's to read and to set a policy on; one of an organization's own servers is also its
+//! organization administrators'. A team administrator reads the tools of its team's organization
+//! and, of their overrides, its own team's. An override belongs to the platform side of the tool,
+//! the key's or team's organization administrator, or that team's administrator.
 
 use std::future::Future;
 
+use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::{EventId, OrgId, ToolId};
 use litellm_ports::clock::IdGen;
@@ -16,12 +18,13 @@ pub use litellm_ports::mcp_catalog::{
     OverrideTarget, SeenMcpTool, ToolOverrideRow, ToolPolicy, ToolPolicyRow, ToolRow, ToolSpend,
 };
 use litellm_ports::mcp_catalog::{SubjectDirectory, SubjectInfo, SubjectRef, ToolRegistryRepo};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 pub use uuid::Uuid;
 
 pub use super::access::CatalogAdminError;
 use crate::admin::tenancy::audit_entry;
-use crate::platform::{acting_user, allowed};
+use crate::platform::{acting_user, admin_reach, allowed};
 
 /// A tool with the overrides that apply to some key or team, as the detail view shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,43 +114,120 @@ impl<R: ToolRegistryRepo, D: SubjectDirectory, G: IdGen> ToolRegistryService<R, 
         &self,
         target: OverrideTarget,
     ) -> Result<(SubjectInfo, OrgId), CatalogAdminError> {
-        let subject = match target {
-            OverrideTarget::Key(key) => SubjectRef::Key(key),
-            OverrideTarget::Team(team) => SubjectRef::Team(team),
-        };
         let info = self
             .directory
-            .resolve(subject)
+            .resolve(subject_of(target))
             .await?
             .ok_or(CatalogAdminError::NotFound)?;
         let org = info.org.ok_or(CatalogAdminError::NotFound)?;
         Ok((info, org))
     }
-}
 
-fn reads(actor: &Actor, owner: Option<OrgId>) -> bool {
-    allowed(actor, Action::Read(AdminResource::Tools), None)
-        || owner
-            .is_some_and(|org| allowed(actor, Action::Read(AdminResource::McpServers), Some(org)))
-}
-
-fn manages(actor: &Actor, owner: Option<OrgId>) -> bool {
-    allowed(actor, Action::Write(AdminResource::Tools), None)
-        || owner
-            .is_some_and(|org| allowed(actor, Action::Write(AdminResource::McpServers), Some(org)))
-}
-
-/// Whether `actor` may write the override of `target` (a key's or a team's) for a tool owned by
-/// `tool_owner`: the platform side of the tool, or whoever manages that key or the team's keys.
-fn may_override(
-    actor: &Actor,
-    tool_owner: Option<OrgId>,
-    target: OverrideTarget,
-    info: &SubjectInfo,
-) -> bool {
-    if manages(actor, tool_owner) {
-        return true;
+    /// The organizations of the teams whose tools `actor` reads through a team role (§8.11.5
+    /// scope T), from the visible scope of `tools` (the SSOT) and the directory's team rows.
+    async fn team_orgs(&self, actor: &Actor) -> Result<Vec<OrgId>, CatalogAdminError> {
+        let teams = match visible_scope(&actor.subject, AdminResource::Tools) {
+            VisibleScope::Teams(teams) | VisibleScope::Scoped { teams, .. } => teams,
+            VisibleScope::Platform
+            | VisibleScope::Orgs(_)
+            | VisibleScope::Projects(_)
+            | VisibleScope::Own { .. }
+            | VisibleScope::Nothing => return Ok(Vec::new()),
+        };
+        let mut orgs = Vec::new();
+        for team in teams {
+            let info = self.directory.resolve(SubjectRef::Team(team)).await?;
+            if let Some(org) = info.and_then(|info| info.org)
+                && !orgs.contains(&org)
+            {
+                orgs.push(org);
+            }
+        }
+        Ok(orgs)
     }
+
+    /// Whether `actor` sees `tool`: a reader of the whole tool, or a team administrator of a team
+    /// in the tool's organization. A global tool stays the platform's.
+    async fn sees(&self, actor: &Actor, tool: &ToolRow) -> Result<bool, CatalogAdminError> {
+        if reads(actor, tool.owner_org) {
+            return Ok(true);
+        }
+        Ok(match tool.owner_org {
+            Some(owner) => self.team_orgs(actor).await?.contains(&owner),
+            None => false,
+        })
+    }
+
+    /// The registry rows `actor` reads, filtered in the query: every row for a platform reader;
+    /// otherwise the rows owned by the organizations the visible scope of `tools` gives it, and
+    /// by its teams' organizations.
+    async fn tool_reach(&self, actor: &Actor) -> Result<AdminReach, CatalogAdminError> {
+        let mut orgs: Vec<OrgId> = match visible_scope(&actor.subject, AdminResource::Tools) {
+            VisibleScope::Platform => return Ok(AdminReach::All),
+            VisibleScope::Orgs(orgs) | VisibleScope::Scoped { orgs, .. } => {
+                orgs.into_iter().collect()
+            }
+            VisibleScope::Teams(_)
+            | VisibleScope::Projects(_)
+            | VisibleScope::Own { .. }
+            | VisibleScope::Nothing => Vec::new(),
+        };
+        for org in self.team_orgs(actor).await? {
+            if !orgs.contains(&org) {
+                orgs.push(org);
+            }
+        }
+        Ok(AdminReach::Orgs(orgs))
+    }
+
+    /// The overrides of `tool` that `actor` reads: all of them for a reader of the whole tool,
+    /// otherwise those whose key or team the visible scope reaches (a team administrator's own
+    /// team's). An override whose key or team is gone is shown to whole-tool readers only.
+    async fn readable_overrides(
+        &self,
+        actor: &Actor,
+        tool: &ToolRow,
+    ) -> Result<Vec<ToolOverrideRow>, CatalogAdminError> {
+        let rows = self.repo.overrides(tool.id).await?;
+        if reads(actor, tool.owner_org) {
+            return Ok(rows);
+        }
+        let mut own = Vec::new();
+        for row in rows {
+            let info = self.directory.resolve(subject_of(row.target)).await?;
+            if info.is_some_and(|info| {
+                permitted(actor, Action::Read(AdminResource::Tools), row.target, &info)
+            }) {
+                own.push(row);
+            }
+        }
+        Ok(own)
+    }
+}
+
+/// Read of the whole tool, its policy, overrides and spend (§8.11.5 P;O): platform roles for every
+/// tool, an organization administrator for the tools of its organization's servers.
+fn reads(actor: &Actor, owner: Option<OrgId>) -> bool {
+    allowed(actor, Action::Read(AdminResource::Tools), owner)
+}
+
+/// Setting the tool's own policy (§8.11.5 P;O): the platform, or the owning organization's
+/// administrator. A team administrator's Target never carries a team here, so it is refused.
+fn manages(actor: &Actor, owner: Option<OrgId>) -> bool {
+    allowed(actor, Action::Write(AdminResource::Tools), owner)
+}
+
+fn subject_of(target: OverrideTarget) -> SubjectRef {
+    match target {
+        OverrideTarget::Key(key) => SubjectRef::Key(key),
+        OverrideTarget::Team(team) => SubjectRef::Team(team),
+    }
+}
+
+/// Whether `actor` may do `action` on the override of `target` (a key's or a team's), judged at
+/// that key's or team's scope: its organization administrator, its team's administrator, or the
+/// platform (§8.11.5 P;O;T).
+fn permitted(actor: &Actor, action: Action, target: OverrideTarget, info: &SubjectInfo) -> bool {
     let scope = Target {
         org: info.org,
         team: info.team,
@@ -159,10 +239,19 @@ fn may_override(
         key: info.key,
         ..Target::default()
     };
-    matches!(
-        authorize(&actor.subject, &Action::Write(AdminResource::Keys), &scope),
-        Decision::Allow
-    )
+    matches!(authorize(&actor.subject, &action, &scope), Decision::Allow)
+}
+
+/// Whether `actor` may write the override of `target` for a tool owned by `tool_owner`: the
+/// manager of the tool, or whoever writes `tools` at the key's or team's scope.
+fn may_override(
+    actor: &Actor,
+    tool_owner: Option<OrgId>,
+    target: OverrideTarget,
+    info: &SubjectInfo,
+) -> bool {
+    manages(actor, tool_owner)
+        || permitted(actor, Action::Write(AdminResource::Tools), target, info)
 }
 
 impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 'static>
@@ -173,16 +262,20 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
         actor: &Actor,
         name: Option<String>,
     ) -> Result<Vec<ToolRow>, CatalogAdminError> {
-        let rows = self.repo.list(name.as_deref()).await?;
-        Ok(rows
-            .into_iter()
-            .filter(|tool| reads(actor, tool.owner_org))
-            .collect())
+        let reach = self.tool_reach(actor).await?;
+        Ok(self.repo.list(&reach, name.as_deref()).await?)
     }
 
     async fn get(&self, actor: &Actor, id: ToolId) -> Result<ToolDetail, CatalogAdminError> {
-        let tool = self.readable(actor, id).await?;
-        let overrides = self.repo.overrides(id).await?;
+        let tool = self
+            .repo
+            .get(id)
+            .await?
+            .ok_or(CatalogAdminError::NotFound)?;
+        if !self.sees(actor, &tool).await? {
+            return Err(CatalogAdminError::NotFound);
+        }
+        let overrides = self.readable_overrides(actor, &tool).await?;
         Ok(ToolDetail { tool, overrides })
     }
 
@@ -221,6 +314,11 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
             .get(id)
             .await?
             .ok_or(CatalogAdminError::NotFound)?;
+        // An organization's tool that the caller does not see is absent; a global tool is
+        // overridden for the caller's own keys and teams without reading it.
+        if tool.owner_org.is_some() && !self.sees(actor, &tool).await? {
+            return Err(CatalogAdminError::NotFound);
+        }
         let (info, org) = self.override_scope(target).await?;
         if !may_override(actor, tool.owner_org, target, &info) {
             return Err(CatalogAdminError::Forbidden);
@@ -247,6 +345,9 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
             .get(id)
             .await?
             .ok_or(CatalogAdminError::NotFound)?;
+        if tool.owner_org.is_some() && !self.sees(actor, &tool).await? {
+            return Err(CatalogAdminError::NotFound);
+        }
         let row = self
             .repo
             .get_override(id, override_id)
@@ -264,16 +365,9 @@ impl<R: ToolRegistryRepo + 'static, D: SubjectDirectory + 'static, G: IdGen + 's
     }
 
     async fn mcp_tools(&self, actor: &Actor) -> Result<Vec<SeenMcpTool>, CatalogAdminError> {
-        let tools = self.repo.mcp_tools().await?;
-        Ok(tools
-            .into_iter()
-            .filter(|tool| {
-                allowed(
-                    actor,
-                    Action::Read(AdminResource::McpServers),
-                    tool.server_owner,
-                )
-            })
-            .collect())
+        let Some(reach) = admin_reach(actor, AdminResource::McpServers) else {
+            return Ok(Vec::new());
+        };
+        Ok(self.repo.mcp_tools(&reach).await?)
     }
 }

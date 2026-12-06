@@ -384,7 +384,7 @@ async fn the_model_backed_drivers_declare_a_call_that_is_billed_through_the_gate
             guardrail(guard_config(&json!({}))),
         ),
     ] {
-        let metering = driver.metering(&cfg).unwrap();
+        let metering = driver.metering(&cfg).metered().unwrap();
         assert!(metering.units.is_empty(), "{}", driver.name());
         assert!(metering.in_spend, "{}", driver.name());
         assert!(

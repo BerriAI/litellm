@@ -2091,3 +2091,129 @@ async fn completed_oidc_login_hands_the_idp_tokens_to_the_capture_sink() {
     })
     .await;
 }
+
+const ENROLL_TENANT: &str = "tenant-1";
+const ENROLL_ISSUER: &str = "https://login.microsoftonline.com/tenant-1/v2.0";
+
+/// A user of the fake provider whose id token carries the Microsoft tenant and, when given,
+/// the person's object id.
+fn entra_user(sub: &str, email: &str, oid: Option<&str>) -> FakeUser {
+    let mut user = FakeUser::new(sub, email);
+    user.extra.insert("tid".to_owned(), json!(ENROLL_TENANT));
+    if let Some(oid) = oid {
+        user.extra.insert("oid".to_owned(), json!(oid));
+    }
+    user
+}
+
+/// Design A.3.7 "agent subject enrollment" and §8.23.7: the enrollment of `verified_subjects`
+/// hangs on the OIDC login flow. A completed interactive login at an organization's Microsoft
+/// provider pinned to one tenant records (tenant issuer, tenant, oid) as a `human` subject of the
+/// user who signed in, through the production sink (`PgAgentIdentityRepo`, as `identity_wiring`
+/// installs it). A login without `oid`, or at a provider that is not a tenant-pinned Microsoft
+/// one, enrolls nobody, and a second account presenting the same `oid` does not take it over.
+#[tokio::test]
+async fn a_tenant_pinned_microsoft_login_enrolls_the_person_as_a_verified_subject_and_other_logins_enroll_nobody()
+ {
+    use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
+    use litellm_ports::agent_identity::AgentIdentityRepo;
+    bounded(async {
+        let s = SsoRig::new("sso_verified_subject_enrollment").await;
+        let repo = PgAgentIdentityRepo::admin(&s.rig.fx.h.pools);
+        let s = SsoRig {
+            sso: s.sso.with_verified_subjects(Arc::new(repo.clone())),
+            ..s
+        };
+        let microsoft = s
+            .rig
+            .provider(
+                Some(s.rig.org()),
+                ProviderKind::Oidc,
+                oidc_config(json!({
+                    "template": {"microsoft": {"tenant_id": ENROLL_TENANT}},
+                    "issuer": ENROLL_ISSUER,
+                    "client_id": CLIENT_ID,
+                    "email_trust": "tenant_pinned",
+                })),
+                Role::OrgAdmin,
+            )
+            .await;
+        s.rig.verify_domain("example.test", s.rig.org()).await;
+        let _license: LicenseId = s.rig.grant(&["org_idp"], json!({})).await;
+        let enrolled = |oid: &'static str| {
+            let repo = repo.clone();
+            async move {
+                repo.verified_subject(ENROLL_ISSUER, ENROLL_TENANT, oid)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A login that carries no object id enrolls nobody.
+        s.login_at(
+            microsoft,
+            &entra_user("sub-no-oid", "nooid@example.test", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM verified_subjects"#)
+                .fetch_one(&s.rig.fx.h.pool)
+                .await
+                .unwrap(),
+            0,
+            "an assertion without oid is not enrolled"
+        );
+
+        // The generic platform provider passes the same claims through and enrolls nobody.
+        s.login(&entra_user("sub-generic", "generic@example.test", Some("human-oid")))
+            .await
+            .unwrap();
+        assert!(
+            !enrolled("human-oid").await,
+            "only a tenant-pinned Microsoft provider enrolls"
+        );
+
+        // The tenant-pinned Microsoft login enrolls the person who signed in.
+        s.login_at(
+            microsoft,
+            &entra_user("sub-first", "first@example.test", Some("human-oid")),
+        )
+        .await
+        .unwrap();
+        assert!(enrolled("human-oid").await);
+        let first = s.rig.user_id_by_subject("sub-first").await;
+        let owner =
+            sqlx::query_scalar!("SELECT user_id FROM verified_subjects WHERE oid = 'human-oid'")
+                .fetch_one(&s.rig.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(to_uuid(first.ulid())));
+        assert!(
+            !repo
+                .verified_subject(ENROLL_ISSUER, "tenant-2", "human-oid")
+                .await
+                .unwrap(),
+            "the subject is enrolled for its own tenant only"
+        );
+
+        // Another account arriving with the same object id does not take the subject over.
+        s.login_at(
+            microsoft,
+            &entra_user("sub-second", "second@example.test", Some("human-oid")),
+        )
+        .await
+        .unwrap();
+        let owner =
+            sqlx::query_scalar!("SELECT user_id FROM verified_subjects WHERE oid = 'human-oid'")
+                .fetch_one(&s.rig.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            owner,
+            Some(to_uuid(first.ulid())),
+            "the first account keeps the object id"
+        );
+    })
+    .await;
+}

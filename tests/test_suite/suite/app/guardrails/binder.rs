@@ -47,9 +47,9 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
-    ModeSet, ModelCallError, ModelCallReply, ModelCallRequest, PolicySource, ResolvedGuardrail,
-    RoutePins, VerdictWriteError,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, GuardrailVerdict,
+    GuardrailVerdictWriter, Metering, ModeSet, ModelCallError, ModelCallReply, ModelCallRequest,
+    PolicySource, ResolvedGuardrail, RoutePins, Unmetered, VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::{DeliveryOutcome, NoopServiceMetrics, ServiceMetrics};
@@ -96,6 +96,10 @@ impl GuardrailDriver for RouteDriver {
             route: true,
             ..Capabilities::default()
         }
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -291,6 +295,7 @@ fn wire_policies(
         policies,
         Arc::new(AnyDriver),
         Arc::new(OsRandom),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
     );
     let pins = Arc::new(RedisRoutePins::new(
         rig.stack.client.clone(),
@@ -686,8 +691,8 @@ impl GuardrailDriver for JudgeDriver {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "bedrock".to_owned(),
             model: "bedrock/guardrails".to_owned(),
             units: Vec::new(),
@@ -833,6 +838,10 @@ impl GuardrailDriver for FactsProbe {
         Capabilities::default()
     }
 
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -944,6 +953,10 @@ impl GuardrailDriver for FactsDriver {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -1381,6 +1394,10 @@ impl GuardrailDriver for VaultProbe {
         true
     }
 
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -1534,6 +1551,10 @@ impl GuardrailDriver for TranscriptProbe {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -1793,8 +1814,8 @@ impl GuardrailDriver for PaidProbe {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "paid".to_owned(),
             model: "check".to_owned(),
             units: Vec::new(),
@@ -1866,6 +1887,10 @@ impl GuardrailDriver for ResponseProbe {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

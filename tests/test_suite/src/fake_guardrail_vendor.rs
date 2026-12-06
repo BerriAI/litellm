@@ -29,7 +29,8 @@ use litellm_infra_http::{
 };
 use litellm_ports::egress::{Egress, EgressError, EgressProvider, EgressResponse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde_json::{Value, json};
@@ -350,6 +351,10 @@ impl GuardrailDriver for VendorEnvelopeDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

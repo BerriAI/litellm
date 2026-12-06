@@ -219,6 +219,29 @@ param_target!(
     cap [],
 );
 
+/// The keys nested in a Messages request that Anthropic documents and `messages::Request` does
+/// not name (user ruling 122): text block citations, the configuration of the server tools and
+/// the tool options, and the thinking display. Every adapter that speaks the Messages wire to an
+/// Anthropic model takes these and no other nested key.
+pub const MESSAGES_NESTED_EXTRA: &[&str] = &[
+    "messages.content.citations",
+    "tools.allowed_callers",
+    "tools.allowed_domains",
+    "tools.blocked_domains",
+    "tools.citations",
+    "tools.defer_loading",
+    "tools.display_height_px",
+    "tools.display_number",
+    "tools.display_width_px",
+    "tools.enable_zoom",
+    "tools.input_examples",
+    "tools.max_content_tokens",
+    "tools.max_uses",
+    "tools.strict",
+    "tools.user_location",
+    "thinking.display",
+];
+
 /// The static parameter facts of one protocol, for the validator.
 pub(crate) struct ParamShape {
     pub(crate) known: &'static [&'static str],
@@ -265,7 +288,25 @@ impl ParamShape {
     pub(crate) fn integral(&self, name: &str) -> bool {
         !(self.accepts)(name, &toml::Value::Float(0.5))
     }
+
+    /// A count or size the client sets as a limit: an output cap field or one of
+    /// `LIMIT_PARAMS`. A spec may not clamp one, because a cap refuses, never clamps
+    /// (ruling 125); a provider bound on it is an `allowed_values` refusal instead.
+    pub(crate) fn is_limit(&self, name: &str) -> bool {
+        self.cap.contains(&name) || LIMIT_PARAMS.contains(&name)
+    }
 }
+
+/// The numeric limit parameters outside the output cap fields: how many choices, log
+/// probabilities, tool calls, candidates or dimensions the client asks for.
+const LIMIT_PARAMS: &[&str] = &[
+    "n",
+    "top_logprobs",
+    "max_tool_calls",
+    "best_of",
+    "logprobs",
+    "dimensions",
+];
 
 /// Applies the spec's matrix for `model` to `req`. The supported set is the spec's (support
 /// table, rename sources and model rules) intersected with `matrix`, less the deployment's

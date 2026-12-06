@@ -33,6 +33,16 @@ impl AsyncJobState {
             Self::Lost => "lost",
         }
     }
+
+    /// The job runs at the provider, waits there for input, or is being cancelled or finalized:
+    /// the provider may still answer about it, and it may not be deleted. The one list of these
+    /// states for reads and deletes (ruling 130).
+    pub fn in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::AwaitingInput | Self::Cancelling | Self::Finalizing
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

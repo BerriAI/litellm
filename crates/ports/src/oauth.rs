@@ -128,6 +128,18 @@ pub trait GrantRepo: Send + Sync {
     ) -> impl Future<Output = Result<Option<GrantRecord>, OAuthStoreError>> + Send;
 }
 
+/// The administrative revocation of a grant family (design §8.11.1 `oauth-clients`, ruling 137):
+/// the family's rows are revoked and the audit row of the revocation written in one transaction.
+pub trait GrantAdminRepo: Send + Sync {
+    /// `false` when the family was already revoked (the audit row is written either way).
+    fn revoke_audited(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        family: OAuthGrantId,
+        owner: UserId,
+    ) -> impl Future<Output = Result<bool, OAuthStoreError>> + Send;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessClaims {
     pub sub: UserId,

@@ -31,7 +31,8 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::{Deserialize, Serialize};
@@ -815,6 +816,11 @@ impl GuardrailDriver for CelRuleDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// Runs inside the gateway; no vendor is called (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

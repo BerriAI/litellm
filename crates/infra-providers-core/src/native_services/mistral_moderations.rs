@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::moderations;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::exchange::malformed;
+use crate::exchange::{malformed, refused};
 use crate::services::ServiceImpl;
 use crate::spec::SpecService;
 
@@ -34,8 +35,19 @@ impl ServiceImpl for MistralModerations {
         true
     }
 
+    /// The Mistral body built from the typed request: `model` and `input`. A key the canonical
+    /// request does not name is refused before anything is sent (user ruling 122).
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {
-        Ok(request)
+        let request: moderations::Request =
+            serde_json::from_value(request).map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
+        if !request.extra.is_empty() {
+            return Err(refused(UpstreamErrorClass::BadRequest));
+        }
+        let mut body = json!({ "input": request.input });
+        if let Some(model) = request.model {
+            body["model"] = Value::String(model);
+        }
+        Ok(body)
     }
 
     fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {

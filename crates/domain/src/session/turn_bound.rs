@@ -121,6 +121,47 @@ pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unbo
     conversation_bound(ctx, &pricing).map_err(required)
 }
 
+/// The bound of the input transcription one window of a conversation session can bill under a
+/// transcription model's own catalog entry, `prices` (ruling 132): a model priced by the second
+/// bills the seconds of the longest window; any other bills the audio tokens of those seconds and
+/// at most as many transcript tokens. A transcription model whose meter has no price refuses the
+/// bound with [`PRICE_REQUIRED`] (ruling 71).
+pub fn transcription_bound(
+    ctx: &TurnCtx<'_>,
+    prices: &Prices,
+    adjustments: &Adjustments,
+    price: &PriceVersion,
+) -> Result<UpperBound, Unboundable> {
+    let pricing = PricingContext {
+        at: ctx.at,
+        explicit_cache: false,
+        price_version: *price,
+    };
+    let seconds = window_audio_seconds(ctx).map_err(required)?;
+    let mut units = Usage::estimated();
+    let per_second = prices
+        .peak_rate(
+            &Meter::Input(InputUnit::AudioSecond),
+            Channel::Online,
+            RateTier::Standard,
+            Band::Base,
+        )
+        .is_some();
+    if per_second {
+        units
+            .service
+            .insert(ServiceUnit::AudioInSeconds, Quantity::from_u64(seconds));
+    } else {
+        let tokens = seconds
+            .checked_mul(ctx.audio_tokens_per_second)
+            .ok_or(OVERFLOW)
+            .map_err(required)?;
+        units.audio_in = tokens;
+        units.output_text = tokens;
+    }
+    price_upper_bound(prices, adjustments, &units, &pricing).map_err(price_required)
+}
+
 /// The unpriced token meters of a gateway-metered window are [`MESSAGES_UNCAPPED`]; any other
 /// refusal stays.
 fn uncapped_messages(refusal: Unboundable) -> Unboundable {

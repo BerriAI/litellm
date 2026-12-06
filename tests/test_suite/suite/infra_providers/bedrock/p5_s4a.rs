@@ -701,6 +701,21 @@ fn a_responses_bound_for_a_model_the_endpoint_does_not_serve_fails_closed() {
     );
 }
 
+/// Ruling 118: an unpriced model is refused for its price under every scope, never for a body it
+/// does not serve, which a soft budget would admit.
+#[test]
+fn an_unpriced_model_is_refused_for_its_price_before_the_body_it_does_not_serve() {
+    let unpriced = Target::new("http://127.0.0.1:1", "no.such-model-v1:0", &[]);
+    for body in [
+        FrozenBody::Media(MediaBody::ImageGeneration(generate_request(json!({})))),
+        FrozenBody::Responses(responses_request()),
+    ] {
+        let error = unpriced.bound(body, None).unwrap_err();
+        assert_eq!((error.unit, error.reason), ("cost", "price_missing"));
+        assert!(error.refused_under_every_scope());
+    }
+}
+
 #[tokio::test]
 async fn the_model_arn_carries_the_partition_of_the_region() {
     for (region, partition) in [

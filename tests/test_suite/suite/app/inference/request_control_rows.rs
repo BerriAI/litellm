@@ -7,7 +7,7 @@
 //! asserted here.
 
 use litellm_app::error::AppError;
-use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::ControlError;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
@@ -544,6 +544,54 @@ async fn capability_controls_are_refused_without_the_grant() {
             );
         }
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// A.3.13.1 "`model` 逗号分隔（批量多模型）": refused, never fanned out to several models and
+/// never sent upstream as one name: a 400 naming `model` before any group resolution (ruling 130).
+/// The groups of both names exist and a wildcard group would capture the comma, so only a refusal
+/// of the comma itself keeps the stub untouched.
+#[tokio::test]
+async fn a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves()
+{
+    bounded(async {
+        let (mut rig, _) = world("rows_comma_model").await;
+        let other = rig
+            .group("other", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        rig.deployment(other, STUB, closed_base(), "gpt-4o").await;
+        let wild = rig.wildcard("wild/*", WildcardPolicy::default()).await;
+        rig.deployment(wild, STUB, closed_base(), "{capture}").await;
+        rig.publish().await;
+        let row = "A.3.13.1 model comma-separated";
+        for model in [
+            "rows,other",
+            "rows, other",
+            "wild/gpt-4o,wild/gpt-4o-mini",
+            "wild/gpt-4o,rows",
+        ] {
+            let outcome = rig.call(chat(model), &[]).await;
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(AppError::InvalidRequest { reason }) if reason.contains("`model`")
+                ),
+                "{row}: {model}: a 400 naming the field: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            0,
+            "{row}: nothing reached the provider"
+        );
+        // each name alone is served, so the refusals above are the comma's
+        for model in ["rows", "other", "wild/gpt-4o"] {
+            let outcome = rig.call(chat(model), &[]).await;
+            assert!(outcome.is_ok(), "{model}: {outcome:?}");
+        }
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 3);
         rig.close().await;
     })
     .await;

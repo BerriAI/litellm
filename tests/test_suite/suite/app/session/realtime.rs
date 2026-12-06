@@ -684,6 +684,547 @@ async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_
     .await;
 }
 
+/// The first frame the upstream received after its first `before` frames.
+async fn forwarded_after(w: &World, before: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let frames = w.stub().frames();
+        if frames.len() > before {
+            return frames[before].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing was forwarded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// User ruling 2026-12-06 (ruling 100, reaudit I7): a Gemini Live `setup` whose
+/// `generationConfig.maxOutputTokens` is above the deployment's cap (or not a token count) is
+/// refused with an error naming the limit and never forwarded, never lowered; a cap within it goes
+/// as asked and a missing or null one is the cap.
+#[tokio::test]
+async fn gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded() {
+    bounded(async {
+        let w = open("rt_gemini_cap").await;
+        let mut run = w.start::<GeminiLiveEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        for asked in [json!(CAP + 1), json!(1_000_000), json!("inf"), json!(-1)] {
+            run.client
+                .send(json!({"setup": {"generationConfig": {"maxOutputTokens": asked}}}))
+                .await;
+            let error = run.client.next().await;
+            assert_eq!(
+                error["error"]["code"], "max_output_tokens_above_limit",
+                "{asked}"
+            );
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&CAP.to_string()), "{message}");
+        }
+        assert_eq!(
+            w.stub().frames().len(),
+            before,
+            "nothing reached the upstream"
+        );
+        let cases = [
+            (json!({"generationConfig": {"maxOutputTokens": CAP - 12}}), CAP - 12),
+            (json!({"generationConfig": {"maxOutputTokens": null}}), CAP),
+            (json!({"generationConfig": null}), CAP),
+            (json!({}), CAP),
+        ];
+        for (at, (setup, wanted)) in cases.into_iter().enumerate() {
+            run.client.send(json!({"setup": setup})).await;
+            let forwarded = forwarded_after(&w, before + at).await;
+            assert_eq!(
+                forwarded["setup"]["generationConfig"]["maxOutputTokens"], wanted,
+                "{setup}"
+            );
+        }
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "a refused setup opens no window");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The transcription models the overrides of the unit cases declare.
+const DECLARED_TRANSCRIPTION: [&str; 2] = ["gpt-4o-transcribe", "whisper-1"];
+
+fn capped() -> SessionOverrides {
+    SessionOverrides {
+        max_response_output_tokens: Some(u64::from(CAP)),
+        can_disable_auto_reply: false,
+        transcription_only: false,
+        transcription_models: DECLARED_TRANSCRIPTION
+            .iter()
+            .map(|model| (*model).to_owned())
+            .collect(),
+    }
+}
+
+/// Ruling 132: a `session.update` whose input transcription names a model the deployment does not
+/// declare, or names none, is refused naming the field and not forwarded; a declared one goes, and
+/// is the model the window's transcription is priced under.
+#[test]
+fn a_transcription_model_the_deployment_does_not_declare_is_refused() {
+    let declared = [
+        json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"model": "gpt-4o-transcribe"}}}}}),
+        json!({"type": "session.update", "session": {
+            "input_audio_transcription": {"model": "whisper-1"}}}),
+        json!({"type": "session.update", "session": {"input_audio_transcription": null}}),
+    ];
+    for frame in &declared {
+        assert_eq!(refusal::<RealtimeEndpoint>(frame), None, "{frame}");
+    }
+    let refused = [
+        (json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"model": "gpt-4o-mini-transcribe"}}}}}),
+            "session.audio.input.transcription.model"),
+        (json!({"type": "session.update", "session": {
+            "audio": {"input": {"transcription": {"language": "en"}}}}}),
+            "session.audio.input.transcription.model"),
+        (json!({"type": "transcription_session.update", "session": {
+            "input_audio_transcription": {"model": "gpt-4o-transcribe-diarize"}}}),
+            "session.input_audio_transcription.model"),
+    ];
+    for (frame, field) in &refused {
+        let bytes = frame.to_string();
+        let kind = RealtimeEndpoint::classify_client(bytes.as_bytes());
+        let error = RealtimeEndpoint::refuse_client(bytes.as_bytes(), kind, &capped())
+            .unwrap_or_else(|| panic!("{frame} was forwarded"));
+        let error: Value = serde_json::from_slice(&error).unwrap();
+        assert_eq!(error["error"]["code"], "transcription_model_not_allowed", "{frame}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{frame}: {message}");
+    }
+    let undeclared = SessionOverrides {
+        transcription_models: std::collections::BTreeSet::new(),
+        ..capped()
+    };
+    let frame = declared[0].to_string();
+    assert!(
+        RealtimeEndpoint::refuse_client(
+            frame.as_bytes(),
+            ClientFrameKind::SessionUpdate,
+            &undeclared
+        )
+        .is_some(),
+        "a deployment that declares none takes no transcription model"
+    );
+    assert_eq!(
+        RealtimeEndpoint::transcription_model(frame.as_bytes()).as_deref(),
+        Some("gpt-4o-transcribe")
+    );
+    assert_eq!(
+        RealtimeEndpoint::transcription_model(declared[1].to_string().as_bytes()).as_deref(),
+        Some("whisper-1")
+    );
+}
+
+/// Ruling 132: a Gemini Live `thinkingConfig` goes only with an explicit `thinkingBudget` that,
+/// with `maxOutputTokens` (the cap when unset), stays within the deployment cap; otherwise the
+/// setup is refused.
+#[test]
+fn gemini_live_thinking_goes_only_within_the_output_cap() {
+    let setup = |config: Value| json!({"setup": {"generationConfig": config}});
+    let forwarded = [
+        json!({"maxOutputTokens": CAP - 100, "thinkingConfig": {"thinkingBudget": 100}}),
+        json!({"thinkingConfig": {"thinkingBudget": 0, "includeThoughts": false}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": 20}}),
+        json!({"thinkingConfig": null}),
+    ];
+    for config in forwarded {
+        assert_eq!(refusal::<GeminiLiveEndpoint>(&setup(config.clone())), None, "{config}");
+    }
+    let refused = [
+        json!({"thinkingConfig": {}}),
+        json!({"thinkingConfig": {"includeThoughts": true}}),
+        json!({"thinkingConfig": {"thinkingBudget": 1}}),
+        json!({"maxOutputTokens": CAP - 100, "thinkingConfig": {"thinkingBudget": 101}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": -1}}),
+        json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": "auto"}}),
+    ];
+    for config in refused {
+        assert_eq!(
+            refusal::<GeminiLiveEndpoint>(&setup(config.clone())).as_deref(),
+            Some("thinking_budget_above_limit"),
+            "{config}"
+        );
+    }
+    assert_eq!(
+        refusal::<GeminiLiveEndpoint>(&setup(json!({"thinkingConfig": {"thinkingBudget": 1, "level": "x"}}))).as_deref(),
+        Some("unknown_parameter")
+    );
+    let uncapped = SessionOverrides {
+        max_response_output_tokens: None,
+        ..capped()
+    };
+    let frame = setup(json!({"maxOutputTokens": 10, "thinkingConfig": {"thinkingBudget": 1}}))
+        .to_string();
+    assert!(
+        GeminiLiveEndpoint::refuse_client(
+            frame.as_bytes(),
+            ClientFrameKind::SessionUpdate,
+            &uncapped
+        )
+        .is_some(),
+        "no cap counts no thinking"
+    );
+}
+
+fn declaring(models: &[&str]) -> DeploymentParams {
+    DeploymentParams {
+        max_response_output_tokens: std::num::NonZeroU32::new(CAP),
+        realtime_transcription_models: models.iter().map(|m| (*m).to_owned()).collect(),
+        ..DeploymentParams::default()
+    }
+}
+
+/// `usage` priced under the real catalog row of `model`.
+fn catalog_cost(model: &str, usage: &Usage) -> Decimal {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(model).unwrap();
+    apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        usage,
+        &PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        },
+    )
+    .unwrap()
+    .total
+    .amount()
+}
+
+/// Ruling 132 (and ruling 71): a declared transcription model the catalog does not know refuses
+/// the session before anything is connected or armed.
+#[tokio::test]
+async fn a_declared_transcription_model_without_a_price_refuses_the_session() {
+    bounded(async {
+        let w = World::open_with(
+            "rt_transcription_unpriced",
+            Setup::default(),
+            MODEL,
+            &declaring(&["no-such-transcription-model"]),
+        )
+        .await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(run.finished().await.is_err());
+        assert_eq!(w.stub().connects.load(Ordering::SeqCst), 0, "nothing was connected");
+        assert!(w.ops(run.request).await.is_empty(), "no window was armed");
+        w.close().await;
+    })
+    .await;
+}
+
+/// Ruling 132: a conversation window reserves the dearest declared transcription model on top of
+/// its own bound, and settles the transcription it reports under the catalog row of the model the
+/// session named, beside the turn's own usage under the session model's row.
+#[tokio::test]
+async fn a_conversation_window_bills_its_transcription_under_the_declared_model() {
+    bounded(async {
+        let transcriber = DECLARED_TRANSCRIPTION[0];
+        let w = World::open_with(
+            "rt_transcription_priced",
+            Setup::default(),
+            MODEL,
+            &declaring(&[transcriber]),
+        )
+        .await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert!(
+            reserved > window_bound(&cfg(), false, 0).amount(),
+            "the window reserves the transcription too"
+        );
+        let before = w.stub().frames().len();
+        run.client
+            .send(json!({"type": "session.update", "session": {
+                "audio": {"input": {"transcription": {"model": transcriber}}}}}))
+            .await;
+        forwarded_after(&w, before).await;
+        w.stub().push_json(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "i1", "transcript": "hello",
+            "usage": {"type": "tokens", "input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+        }));
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(text_usage(100, 20)));
+        let rows = w
+            .until(run.request, "the turn settled", |r| {
+                r.first().is_some_and(|row| row.settled_as("authoritative"))
+            })
+            .await;
+        let mut turn = Usage::default();
+        turn.input_uncached = 100;
+        turn.output_text = 20;
+        let mut transcription = Usage::default();
+        transcription.audio_in = 12;
+        transcription.output_text = 3;
+        let expected = catalog_cost(MODEL, &turn) + catalog_cost(transcriber, &transcription);
+        assert_eq!(rows[0].amount, Some(expected), "{rows:?}");
+        assert_eq!(
+            rows[0].evidence.as_ref().unwrap()["transcription"]["model"],
+            transcriber
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The error code `S` refuses `frame` with, or `None` when the frame goes upstream.
+fn refusal<S: SessionEndpoint>(frame: &Value) -> Option<String> {
+    let bytes = frame.to_string();
+    let kind = S::classify_client(bytes.as_bytes());
+    assert_ne!(kind, ClientFrameKind::Invalid, "{frame}");
+    S::refuse_client(bytes.as_bytes(), kind, &capped()).map(|error| {
+        let error: Value = serde_json::from_slice(&error).unwrap();
+        error["error"]["code"].as_str().unwrap().to_owned()
+    })
+}
+
+/// User ruling 2026-12-06 (ruling 123): the OpenAI Realtime client events, GA and beta, go
+/// upstream with their documented fields; any other event type, any field outside the allowlist,
+/// a hosted tool, a stored prompt, a custom voice object or an image by URL is refused; and a
+/// `response.create` output cap above the deployment's is refused like a `session.update` one.
+#[test]
+fn realtime_client_events_go_upstream_only_inside_the_allowlist() {
+    let image = "data:image/png;base64,AAAA";
+    let forwarded = [
+        json!({"type": "session.update", "event_id": "e1", "session": {
+            "type": "realtime", "model": "gpt-realtime", "instructions": "be brief",
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 24000},
+                          "noise_reduction": {"type": "near_field"},
+                          "transcription": {"model": "gpt-4o-transcribe", "language": "en"},
+                          "turn_detection": {"type": "semantic_vad", "eagerness": "low"}},
+                "output": {"format": {"type": "audio/pcm"}, "voice": "marin", "speed": 1.0},
+            },
+            "output_modalities": ["audio"], "tool_choice": "auto", "max_output_tokens": CAP,
+            "tools": [{"type": "function", "name": "f", "description": "d",
+                       "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}],
+        }}),
+        json!({"type": "session.update", "session": {
+            "modalities": ["text", "audio"], "voice": "alloy", "input_audio_format": "pcm16",
+            "input_audio_transcription": {"model": "whisper-1"}, "temperature": 0.8,
+            "turn_detection": {"type": "server_vad", "threshold": 0.5},
+            "max_response_output_tokens": null,
+        }}),
+        json!({"type": "transcription_session.update", "session": {
+            "input_audio_format": "pcm16", "include": ["item.input_audio_transcription.logprobs"],
+            "input_audio_transcription": {"model": "gpt-4o-transcribe", "prompt": "names"},
+        }}),
+        json!({"type": "input_audio_buffer.append", "event_id": "e2", "audio": "AAAA"}),
+        json!({"type": "input_audio_buffer.commit"}),
+        json!({"type": "input_audio_buffer.clear"}),
+        json!({"type": "input_audio_buffer.end"}),
+        json!({"type": "output_audio_buffer.clear"}),
+        user_text("hi"),
+        json!({"type": "conversation.item.create", "previous_item_id": "root", "item": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_image", "image_url": image, "detail": "low"}]}}),
+        json!({"type": "conversation.item.create", "item": {
+            "type": "function_call_output", "call_id": "c1", "output": "https://example.com/a"}}),
+        json!({"type": "conversation.item.retrieve", "item_id": "i1"}),
+        json!({"type": "conversation.item.delete", "item_id": "i1"}),
+        json!({"type": "conversation.item.truncate", "item_id": "i1", "content_index": 0,
+               "audio_end_ms": 100}),
+        json!({"type": "response.create", "response": {
+            "instructions": "x", "output_modalities": ["text"], "max_output_tokens": CAP,
+            "conversation": "none", "metadata": {"topic": "t"}, "input": [{
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]}]}}),
+        json!({"type": "response.cancel", "response_id": "r1"}),
+    ];
+    for frame in &forwarded {
+        assert_eq!(refusal::<RealtimeEndpoint>(frame), None, "{frame}");
+    }
+    let mcp = json!([{"type": "mcp", "server_label": "x", "server_url": "https://example.com"}]);
+    let refused = [
+        (json!({"type": "session.close"}), "unknown_event_type"),
+        (json!({"type": "transcription_session.close"}), "unknown_event_type"),
+        (json!({"type": "session.update", "session": {}, "extra": 1}), "unknown_parameter"),
+        (json!({"type": "session.update", "session": {"prompt": {"id": "pmpt_1"}}}), "unknown_parameter"),
+        (json!({"type": "session.update", "session": {"tools": mcp}}), "unknown_parameter"),
+        (json!({"type": "session.update", "session": {"client_secret": {}}}), "unknown_parameter"),
+        (json!({"type": "session.update", "session": {"audio": {"output": {"voice": {"id": "voice_1"}}}}}), "unknown_parameter"),
+        (json!({"type": "session.update", "session": {"audio": {"input": {"unknown": 1}}}}), "unknown_parameter"),
+        (json!({"type": "input_audio_buffer.append", "audio": "AAAA", "extra": 1}), "unknown_parameter"),
+        (json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
+            "content": [{"type": "input_image", "image_url": "https://example.com/a.png"}]}}), "unknown_parameter"),
+        (json!({"type": "conversation.item.create", "item": {"type": "mcp_approval_response",
+            "approval_request_id": "a", "approve": true}}), "unknown_parameter"),
+        (json!({"type": "response.create", "response": {"prompt": {"id": "pmpt_1"}}}), "unknown_parameter"),
+        (json!({"type": "response.create", "response": {"tools": mcp}}), "unknown_parameter"),
+        (json!({"type": "response.create", "response": {"max_output_tokens": CAP + 1}}), "max_output_tokens_above_limit"),
+        (json!({"type": "response.create", "response": {"max_output_tokens": "inf"}}), "max_output_tokens_above_limit"),
+    ];
+    for (frame, code) in &refused {
+        assert_eq!(refusal::<RealtimeEndpoint>(frame).as_deref(), Some(*code), "{frame}");
+    }
+}
+
+/// User ruling 2026-12-06 (ruling 123): a Gemini Live frame carries exactly one known message
+/// whose fields are allowlisted and whose contents and tools pass the generateContent gate; a
+/// cached content, a resumption handle, more than one candidate, a `fileData` URI or a tool the
+/// gate does not know is refused.
+#[test]
+fn gemini_live_messages_go_upstream_only_inside_the_allowlist() {
+    let forwarded = [
+        json!({"setup": {
+            "model": "models/gemini-live-2.5-flash",
+            "generationConfig": {"maxOutputTokens": CAP, "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}}},
+            "systemInstruction": {"parts": [{"text": "see https://example.com"}]},
+            "tools": [{"functionDeclarations": [{"name": "f"}]}, {"googleSearch": {}}],
+            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}},
+            "sessionResumption": {}, "contextWindowCompression": {"slidingWindow": {}},
+            "inputAudioTranscription": {}, "outputAudioTranscription": {},
+        }}),
+        json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": "hi"}]}],
+                                 "turnComplete": true}}),
+        json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AAAA"}}}),
+        json!({"realtimeInput": {"text": "hi"}}),
+        json!({"realtimeInput": {"activityStart": {}}}),
+        json!({"realtimeInput": {"audioStreamEnd": true}}),
+        json!({"toolResponse": {"functionResponses": [
+            {"id": "1", "name": "f", "response": {"result": "https://example.com"}}]}}),
+    ];
+    for frame in &forwarded {
+        assert_eq!(refusal::<GeminiLiveEndpoint>(frame), None, "{frame}");
+    }
+    let file = json!({"fileData": {"fileUri": "gs://bucket/object", "mimeType": "audio/wav"}});
+    let refused = [
+        (json!({}), "unknown_event_type"),
+        (json!({"unknownMessage": {}}), "unknown_event_type"),
+        (json!({"setup": {}, "clientContent": {}}), "unknown_event_type"),
+        (json!({"setup": {"cachedContent": "cachedContents/abc"}}), "unknown_parameter"),
+        (json!({"setup": {"sessionResumption": {"handle": "h"}}}), "unknown_parameter"),
+        (json!({"setup": {"generationConfig": {"candidateCount": 2}}}), "unknown_parameter"),
+        (json!({"setup": {"tools": [{"retrieval": {"vertexRagStore": {}}}]}}), "unknown_parameter"),
+        (json!({"setup": {"systemInstruction": {"parts": [file.clone()]}}}), "unknown_parameter"),
+        (json!({"clientContent": {"turns": [{"role": "user", "parts": [file]}]}}), "unknown_parameter"),
+        (json!({"realtimeInput": {"mediaChunks": [{"mimeType": "audio/pcm", "data": "AAAA"}]}}), "unknown_parameter"),
+        (json!({"realtimeInput": {"audio": {"fileUri": "gs://bucket/object"}}}), "unknown_parameter"),
+        (json!({"toolResponse": {"functionResponses": [{"name": "f", "extra": 1}]}}), "unknown_parameter"),
+        (json!({"setup": {"generationConfig": {"maxOutputTokens": CAP + 1}}}), "max_output_tokens_above_limit"),
+    ];
+    for (frame, code) in &refused {
+        assert_eq!(refusal::<GeminiLiveEndpoint>(frame).as_deref(), Some(*code), "{frame}");
+    }
+}
+
+/// User ruling 2026-12-06 (ruling 123): refused frames never reach the upstream, the session stays
+/// open, and a refused audio frame counts toward nothing the window bills.
+#[tokio::test]
+async fn realtime_unknown_client_event_or_session_key_is_refused_unsent() {
+    bounded(async {
+        let w = open("rt_frame_allowlist").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        let mut greedy_audio = super::audio(1);
+        greedy_audio["extra"] = json!(1);
+        let refused = [
+            json!({"type": "session.close"}),
+            json!({"type": "session.update", "session": {"tools": [
+                {"type": "mcp", "server_label": "x", "server_url": "https://example.com"}]}}),
+            greedy_audio,
+        ];
+        for frame in &refused {
+            run.client.send(frame.clone()).await;
+            let error = run.client.next().await;
+            assert_eq!(error["type"], "error", "{frame}");
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{frame}");
+        }
+        assert_eq!(w.stub().frames().len(), before, "nothing reached the upstream");
+        run.client.send(json!({"type": "input_audio_buffer.commit"})).await;
+        assert_eq!(
+            forwarded_after(&w, before).await["type"],
+            "input_audio_buffer.commit",
+            "the session stays open"
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        let rows = w.ops(run.request).await;
+        assert!(rows[0].settled_as("proven_zero"), "{rows:?}");
+        assert_eq!(rows[0].amount, Some(Decimal::ZERO), "the refused audio billed nothing");
+        w.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06 (ruling 123): a Gemini Live message outside the allowlist or pointing at
+/// stored content is refused with an error and never forwarded; the session stays open.
+#[tokio::test]
+async fn gemini_live_unknown_frame_or_setup_key_is_refused_unsent() {
+    bounded(async {
+        let w = open("rt_gemini_allowlist").await;
+        let mut run = w.start::<GeminiLiveEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        let refused = [
+            json!({"unknownMessage": {}}),
+            json!({"setup": {"cachedContent": "cachedContents/abc"}}),
+            json!({"clientContent": {"turns": [{"role": "user", "parts": [
+                {"fileData": {"fileUri": "gs://bucket/object"}}]}]}}),
+        ];
+        for frame in &refused {
+            run.client.send(frame.clone()).await;
+            let error = run.client.next().await;
+            assert!(error["error"]["code"].is_string(), "{frame}: {error}");
+        }
+        assert_eq!(w.stub().frames().len(), before, "nothing reached the upstream");
+        run.client.send(json!({"realtimeInput": {"text": "hi"}})).await;
+        assert_eq!(forwarded_after(&w, before).await["realtimeInput"]["text"], "hi");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The gateway starts responses itself whichever `turn_detection` a `session.update` sets: the
+/// beta top level and the GA `audio.input` both go with `create_response = false`.
+#[test]
+fn a_ga_turn_detection_in_a_session_update_still_leaves_responses_to_the_gateway() {
+    let frame = json!({"type": "session.update", "session": {
+        "turn_detection": {"type": "server_vad", "create_response": true},
+        "audio": {"input": {"turn_detection": {"type": "semantic_vad", "create_response": true}}},
+    }});
+    let overrides = SessionOverrides {
+        can_disable_auto_reply: true,
+        ..capped()
+    };
+    let sent = RealtimeEndpoint::rewrite_client(
+        Bytes::from(frame.to_string()),
+        ClientFrameKind::SessionUpdate,
+        &overrides,
+    );
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(sent["session"]["turn_detection"]["create_response"], false);
+    assert_eq!(
+        sent["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        false
+    );
+}
+
 #[tokio::test]
 async fn unbounded_window_is_refused_under_a_hard_budget() {
     bounded(async {

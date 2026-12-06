@@ -8,10 +8,14 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use litellm_app::OsSecretRng;
 use litellm_app::oauth::OAuthErrorKind;
-use litellm_app::oauth::grants::{GrantService, IssuedTokens, NewGrant};
+use litellm_app::admin::failure::AdminFailure;
+use litellm_app::oauth::grants::{
+    GrantService, IssuedTokens, NewGrant, OAuthClientAdmin, OAuthClientFlows,
+};
 use litellm_app::oauth::registration::{ClientRecord, RegistrationService};
 use litellm_app::oauth::token::{CodeExchange, TokenService};
-use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{OAuthGrantId, OrgId, TeamId, UserId};
 use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_domain::oauth::grant::GrantKind;
 use litellm_infra_identity::{GatewayTokenSigner, GatewayTokenVerifier};
@@ -20,6 +24,7 @@ use litellm_infra_postgres::oauth::{PgGrants, PgOAuthClients};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisFlowStore, RedisMode};
 use litellm_ports::sessions::{FlowKind, FlowStore};
+use litellm_ports::tenancy::Actor;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
@@ -126,6 +131,8 @@ struct Setup {
     grants: Arc<GrantService<PgGrants>>,
     client: ClientRecord,
     issued: IssuedTokens,
+    /// The user who authorized the client.
+    user: UserId,
 }
 
 /// A grant family in PostgreSQL, served by a token service whose flow store is down.
@@ -192,6 +199,7 @@ async fn setup(e: &Env) -> Setup {
         grants,
         client,
         issued,
+        user,
     }
 }
 
@@ -284,6 +292,109 @@ async fn concurrent_refresh_of_the_same_token_yields_exactly_one_success() {
                 .unwrap_err()
                 .kind,
             OAuthErrorKind::InvalidGrant
+        );
+        e.close().await;
+    })
+    .await;
+}
+
+fn actor(caller: Caller, grants: Vec<RoleGrant>) -> Actor {
+    Actor {
+        subject: Subject { caller, grants },
+        audit_id: "suite".to_owned(),
+    }
+}
+
+async fn revocation_audits(pool: &PgPool) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM audit_log WHERE action = 'oauth_grant.revoke'"#
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn oauth_grants_are_listed_and_revoked_by_their_user_and_a_platform_admin_only() {
+    bounded(async {
+        let e = env("oauth_client_admin").await;
+        let s = setup(&e).await;
+        let admin = OAuthClientAdmin::new(PgGrants::new(&e.pools), Arc::new(Ids));
+        let grant = s.issued.grant;
+        let owner = actor(Caller::Session { user: s.user }, vec![]);
+        let stranger = actor(
+            Caller::Session {
+                user: UserId::new(Ulid::new()),
+            },
+            vec![],
+        );
+        let platform = |role| {
+            actor(
+                Caller::Session {
+                    user: UserId::new(Ulid::new()),
+                },
+                vec![RoleGrant {
+                    role,
+                    scope: RoleScope::Platform,
+                }],
+            )
+        };
+        let org_admin = actor(
+            Caller::Session {
+                user: UserId::new(Ulid::new()),
+            },
+            vec![RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(e.org("other").await),
+            }],
+        );
+        // The user lists its own grants without naming itself.
+        let own = admin.list(&owner, None).await.unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].id, grant);
+        assert!(!own[0].revoked);
+        // Another user's grants are refused to everyone but a platform admin.
+        for refused in [&stranger, &org_admin, &platform(Role::PlatformViewer)] {
+            assert_eq!(
+                admin.list(refused, Some(s.user)).await,
+                Err(AdminFailure::Forbidden)
+            );
+            assert_eq!(
+                admin.revoke(refused, grant).await,
+                Err(AdminFailure::NotFound)
+            );
+        }
+        assert_eq!(revocation_audits(&e.pool).await, 0);
+        assert!(s.grants.is_active(grant).await.unwrap());
+        let master = actor(Caller::MasterKey, vec![]);
+        assert!(matches!(
+            admin.list(&master, None).await,
+            Err(AdminFailure::InvalidRequest { .. })
+        ));
+        assert_eq!(
+            admin
+                .list(&platform(Role::PlatformAdmin), Some(s.user))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // The user revokes its own grant: the family ends at once and the revocation is audited;
+        // revoking it again succeeds. An unknown grant is absent.
+        admin.revoke(&owner, grant).await.unwrap();
+        assert!(!s.grants.is_active(grant).await.unwrap());
+        assert!(admin.list(&owner, None).await.unwrap()[0].revoked);
+        assert_eq!(revocation_audits(&e.pool).await, 1);
+        admin
+            .revoke(&platform(Role::PlatformAdmin), grant)
+            .await
+            .unwrap();
+        assert_eq!(revocation_audits(&e.pool).await, 2);
+        assert_eq!(
+            admin
+                .revoke(&owner, OAuthGrantId::new(Ulid::new()))
+                .await,
+            Err(AdminFailure::NotFound)
         );
         e.close().await;
     })

@@ -78,6 +78,8 @@ supported = [
   "prediction", "web_search_options", "verbosity", "prompt_cache_key", "safety_identifier",
 ]
 renames = { max_tokens = "max_completion_tokens" }
+# Nested keys beyond the chat types (user ruling 122): the definition of a custom tool.
+nested = ["tools.custom"]
 
 # o-series (reference `o_series_transformation.py`): no sampling penalties, top_p or logprobs.
 [[params.chat.model_rules]]
@@ -140,6 +142,18 @@ supported = [
   "max_output_tokens", "max_tool_calls", "instructions", "previous_response_id", "tools",
   "tool_choice", "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text",
   "include", "truncation", "user", "service_tier", "prompt_cache_key", "safety_identifier",
+]
+# Nested keys beyond the Responses types (user ruling 122): the settings of the built-in web
+# search, image generation and computer use tools and the grammar of a custom tool. Keys that name
+# something the upstream fetches or looks up with the gateway's account (vector store ids,
+# containers, image masks, remote MCP servers and their credentials) are not listed, so a tool
+# that needs one is refused.
+nested = [
+  "tools.background", "tools.display_height", "tools.display_width", "tools.environment",
+  "tools.filters", "tools.format", "tools.input_fidelity", "tools.max_num_results",
+  "tools.moderation", "tools.output_compression", "tools.output_format", "tools.partial_images",
+  "tools.quality", "tools.ranking_options", "tools.search_context_size", "tools.size",
+  "tools.user_location",
 ]
 
 [params.text_completion]

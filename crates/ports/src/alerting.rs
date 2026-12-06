@@ -556,7 +556,11 @@ pub trait AlertAdminRepo: Send + Sync {
         row: &'a ChannelRow,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 
-    fn channels(&self) -> BoxFuture<'_, Result<Vec<ChannelRow>, RepoError>>;
+    /// The channels `reach` covers: every channel, or those of its organizations.
+    fn channels(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> BoxFuture<'_, Result<Vec<ChannelRow>, RepoError>>;
 
     /// Removes the channel and, with it, the routes that point at it.
     fn delete_channel<'a>(
@@ -571,7 +575,12 @@ pub trait AlertAdminRepo: Send + Sync {
         route: &'a StoredRoute,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 
-    fn stored_routes(&self) -> BoxFuture<'_, Result<Vec<StoredRoute>, RepoError>>;
+    /// The routes `reach` covers: every route, or those scoped to its organizations or to their
+    /// teams.
+    fn stored_routes(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> BoxFuture<'_, Result<Vec<StoredRoute>, RepoError>>;
 
     fn delete_route<'a>(
         &'a self,
@@ -585,7 +594,12 @@ pub trait AlertAdminRepo: Send + Sync {
         silence: &'a StoredSilence,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 
-    fn stored_silences(&self) -> BoxFuture<'_, Result<Vec<StoredSilence>, RepoError>>;
+    /// The silences `reach` covers: every silence, or those scoped to its organizations or their
+    /// teams.
+    fn stored_silences(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> BoxFuture<'_, Result<Vec<StoredSilence>, RepoError>>;
 
     fn delete_silence<'a>(
         &'a self,
@@ -638,14 +652,19 @@ pub trait AlertAdminExtraRepo: Send + Sync {
         result: &'a str,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 
-    /// The newest deliveries first; with `owner` only those to channels of that organization.
+    /// The newest deliveries first, to the channels `reach` covers (every channel, or those of
+    /// its organizations).
     fn history(
         &self,
-        owner: Option<OrgId>,
+        reach: &crate::platform::AdminReach,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<HistoryRow>, RepoError>>;
 
-    fn detector_settings(&self) -> BoxFuture<'_, Result<Vec<DetectorSetting>, RepoError>>;
+    /// The detector settings `reach` covers: every setting, or those of its organizations.
+    fn detector_settings(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> BoxFuture<'_, Result<Vec<DetectorSetting>, RepoError>>;
 
     fn set_detector_setting<'a>(
         &'a self,

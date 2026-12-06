@@ -265,6 +265,7 @@ fn base_body() -> Value {
         "card": {"name": "agent"},
         "backend_kind": "a2a",
         "backend_url": "https://agent.example.com/",
+        "price": {"cost_per_query": "0"},
     })
 }
 
@@ -343,6 +344,74 @@ async fn an_update_needs_if_match_and_maps_credential_fields_to_edits() {
         assert_eq!(asked[2].edits.kill_switch, CredentialEdit::Set(id));
         assert_eq!(asked[2].spec.credential_id, Some(id));
         assert_eq!(asked[2].spec.card_version, CardVersion::V1_0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_create_or_update_without_a_full_price_is_refused_422_naming_price_and_free_states_zero()
+{
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let uri = path(&stub, "");
+        let unpriced = [
+            None,
+            Some(json!({})),
+            Some(json!({"input_cost_per_token": "0.001"})),
+            Some(json!({"output_cost_per_token": "0.001"})),
+        ];
+        for price in unpriced {
+            let mut body = base_body();
+            match &price {
+                Some(price) => body["price"] = price.clone(),
+                None => {
+                    body.as_object_mut().unwrap().remove("price");
+                }
+            }
+            let created = Req::post("/admin/v1/agents").json(&body).send(&app).await;
+            assert_eq!(
+                created.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{price:?}"
+            );
+            let error = body_json(created).await;
+            assert_eq!(error["error"]["code"], "validation_failed", "{price:?}");
+            assert_eq!(
+                error["error"]["details"]["fields"][0]["path"], "price",
+                "{price:?}"
+            );
+            let updated = Req::new(Method::PUT, &uri)
+                .json(&body)
+                .header("if-match", "3")
+                .send(&app)
+                .await;
+            assert_eq!(
+                updated.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{price:?}"
+            );
+        }
+        assert!(
+            stub.created
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "nothing unpriced reaches the service"
+        );
+        assert!(
+            stub.updates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+
+        let mut tokens = base_body();
+        tokens["price"] = json!({"input_cost_per_token": "0", "output_cost_per_token": "0.001"});
+        for body in [base_body(), tokens] {
+            let created = Req::post("/admin/v1/agents").json(&body).send(&app).await;
+            assert_eq!(created.status(), StatusCode::CREATED, "{body}");
+        }
     })
     .await;
 }

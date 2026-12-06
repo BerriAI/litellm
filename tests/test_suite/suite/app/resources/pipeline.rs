@@ -44,6 +44,10 @@ impl CallEndpoint for FileChat {
     const PROTOCOL: Protocol = Protocol::Chat;
     const DONE: Option<&'static [u8]> = <ChatEndpoint as CallEndpoint>::DONE;
 
+    fn unknown_keys(req: &chat::Request) -> Vec<String> {
+        ChatEndpoint::unknown_keys(req)
+    }
+
     fn model(req: &chat::Request) -> &str {
         ChatEndpoint::model(req)
     }

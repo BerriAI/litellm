@@ -669,8 +669,8 @@ async fn agent(pool: &PgPool, owner: Option<Uuid>, name: &str) -> Result<Uuid, s
 async fn sandbox_profile(pool: &PgPool, image: Option<&str>) -> Result<Uuid, sqlx::Error> {
     let id = new_id();
     sqlx::query!(
-        "INSERT INTO sandbox_profiles (id, name, backend, image, max_session_seconds, max_turn_seconds)
-         VALUES ($1, $2, 'docker', $3, 600, 60)",
+        "INSERT INTO sandbox_profiles (id, name, backend, image, max_session_seconds, max_turn_seconds, price_per_second, price_per_session)
+         VALUES ($1, $2, 'docker', $3, 600, 60, 0, 0)",
         id,
         format!("profile-{id}"),
         image
@@ -692,8 +692,8 @@ async fn agent_name_unique_per_owner_org() {
     );
     named_table_is_unique_among_live_rows!(
         &pool,
-        "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds)
-         VALUES ($1, $2, $3, 'docker', 600, 60)",
+        "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds, price_per_second, price_per_session)
+         VALUES ($1, $2, $3, 'docker', 600, 60, 0, 0)",
         "UPDATE sandbox_profiles SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL"
     );
 }
@@ -756,8 +756,8 @@ async fn harness_session_status_accepts_lost_and_rejects_unknown() {
         .map(|state| state.name())
     {
         sqlx::query!(
-            "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-             VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour')",
+            "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+             VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour', 3600)",
             new_id(),
             to_uuid(ids.org),
             to_uuid(ids.team),
@@ -769,8 +769,8 @@ async fn harness_session_status_accepts_lost_and_rejects_unknown() {
         .unwrap();
     }
     let err = sqlx::query!(
-        "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-         VALUES ($1, $2, $3, 'principal', 'claude_code', $4, 'zombie', now() + interval '1 hour')",
+        "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+         VALUES ($1, $2, $3, 'principal', 'claude_code', $4, 'zombie', now() + interval '1 hour', 3600)",
         new_id(),
         to_uuid(ids.org),
         to_uuid(ids.team),

@@ -413,6 +413,38 @@ async fn ptu_and_tpm_must_be_positive_and_schema_check_maps_to_validation() {
     );
 }
 
+/// Ruling 132: a declared realtime transcription model without a price is refused at write.
+#[tokio::test]
+async fn realtime_transcription_model_without_price_is_validation_error() {
+    let unpriced = Rig::new("models_transcription_unpriced", false).await;
+    let group = unpriced.group(&unpriced.root, None, "global").await;
+    let mut draft = deployment_draft(group.id, "https://api.example.com");
+    draft.params = DeploymentParams {
+        realtime_transcription_models: BTreeSet::from(["gpt-4o-transcribe".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let refused = unpriced
+        .models
+        .create_deployment(&unpriced.root, draft.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        paths(&refused)
+            .iter()
+            .any(|path| path == "params.realtime_transcription_models"),
+        "{:?}",
+        paths(&refused)
+    );
+    let priced = Rig::new("models_transcription_priced", true).await;
+    let group = priced.group(&priced.root, None, "global").await;
+    draft.group = group.id;
+    priced
+        .models
+        .create_deployment(&priced.root, draft)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn extra_endpoint_without_price_is_validation_error() {
     let unpriced = Rig::new("models_unpriced", false).await;
@@ -709,6 +741,38 @@ async fn delete_global_group_referenced_by_fallback_is_refused() {
             .await
             .unwrap_err(),
         AdminFailure::NotFound
+    );
+}
+
+/// Design §8.3 and §8.23.18, ruling 126: a group a budget chain names is referenced like one any
+/// other chain names; the chain round-trips through the fallbacks resource.
+#[tokio::test]
+async fn delete_group_named_only_by_a_budget_chain_is_refused() {
+    let rig = Rig::new("models_delete_budget_fallback", false).await;
+    let primary = rig.group(&rig.root, None, "primary").await;
+    let backup = rig.group(&rig.root, None, "backup").await;
+    let draft = litellm_app::admin::routing::FallbackDraft {
+        budget: vec![litellm_app::admin::routing::GroupRef::Name(
+            "backup".to_owned(),
+        )],
+        ..Default::default()
+    };
+    let (chains, _) = rig
+        .routing
+        .put_fallbacks(&rig.root, primary.id, 1, draft)
+        .await
+        .unwrap();
+    assert_eq!(chains.budget, vec![backup.id]);
+    assert!(chains.generic.is_empty());
+    assert_eq!(
+        rig.models
+            .delete_group(&rig.root, backup.id)
+            .await
+            .unwrap_err(),
+        AdminFailure::CascadeConflict {
+            kind: "fallback".to_owned(),
+            count: 1
+        }
     );
 }
 

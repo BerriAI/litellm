@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ::xtask::replay_gate::manifest::{ReconciliationStatus, load};
 use ::xtask::replay_gate::o2::{O2Outcome, cost_within, estimated_usage_within, usage_within};
@@ -106,13 +106,67 @@ fn discount_factor_scales_the_gateway_sum() {
     );
 }
 
+/// What keeps one committed batch manifest from passing adr_010 section 6: its `[reconciliation]`
+/// record must be filled in (`reconciled` with the export figures of section 5, or
+/// `not_reconcilable` with the reason and the reviewer's price evidence) and the raw O2 export must
+/// sit in the batch's `o2/` directory. `None` when the batch is reconciled.
+fn unreconciled(manifest: &Path) -> Option<String> {
+    let loaded = match load(manifest) {
+        Ok(loaded) => loaded,
+        Err(err) => return Some(err.to_string()),
+    };
+    let subject = format!("{}/{}", loaded.provider, loaded.batch_id);
+    let o2_files = manifest
+        .parent()
+        .and_then(|batch| std::fs::read_dir(batch.join("o2")).ok())
+        .map_or(0, |entries| entries.filter_map(Result::ok).count());
+    if let Some(gap) = loaded.reconciliation_gap() {
+        return Some(format!("{subject}: {gap}"));
+    }
+    let reconciled = loaded
+        .reconciliation
+        .as_ref()
+        .is_some_and(|record| record.status == ReconciliationStatus::Reconciled);
+    (reconciled && o2_files == 0).then(|| format!("{subject}: no raw O2 export in o2/"))
+}
+
+/// The O2 reconciliation of every recorded batch (plan P3 Task 33 Step 3, adr_010 sections 5 and
+/// 6, register group G17): it needs the provider's own export, read no earlier than 72 hours after
+/// the window. Without a recorded batch, or while a batch waits for its export, the case is
+/// skipped (`local`) or fails (`release`).
+#[test]
+fn every_recorded_batch_is_reconciled_with_the_providers_own_export() {
+    let test = litellm_test_suite::test_id!();
+    let fixtures = litellm_test_suite::workspace_root().join("tests/test_suite/fixtures/replay");
+    let manifests: Vec<PathBuf> = std::fs::read_dir(&fixtures)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|provider| std::fs::read_dir(provider.path().join("batches")).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|batch| batch.path().join("manifest.toml"))
+        .filter(|manifest| manifest.is_file())
+        .collect();
+    let mut missing: Vec<String> = manifests
+        .iter()
+        .filter_map(|manifest| unreconciled(manifest.as_path()))
+        .collect();
+    if manifests.is_empty() {
+        missing.push("a recorded batch under tests/test_suite/fixtures/replay".to_owned());
+    }
+    let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+    let mode = litellm_test_suite::live::mode().unwrap();
+    let log = litellm_test_suite::live::skip_log().unwrap();
+    litellm_test_suite::live::evaluate(mode, &test, &names, log).unwrap();
+}
+
 mod gate {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use ::xtask::parity::ledger::Approvers;
     use ::xtask::parity::rows::{Row, RowId, RowStatus, extract_a1_a2};
-    use ::xtask::replay_gate::manifest::{Manifest, WaiverRecord, load};
+    use ::xtask::replay_gate::manifest::{Manifest, ReconciliationStatus, WaiverRecord, load};
     use ::xtask::replay_gate::{
         CellFacts, CheckInputs, NMin, OpenInput, ReplayFinding, ReplayResult, ReplayResults,
         ReplayRule, Scope, check, evaluate_scope, load_manifests, load_rehearsal, load_results,
@@ -483,6 +537,48 @@ mod gate {
         let mut fixture = Fixture::new("replay_gate_same_person");
         fixture.manifests[0].reviewer = fixture.manifests[0].recorder.clone();
         assert_eq!(rules(&fixture.run()), [ReplayRule::RecorderIsReviewer]);
+    }
+
+    /// adr_010 section 6 and ruling 130: a batch passes only with a complete O2 record, so a
+    /// missing or pending `[reconciliation]` record refuses the cut-over, as does a record that
+    /// claims a status without its figures or evidence.
+    #[test]
+    fn a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover() {
+        let mut fixture = Fixture::new("replay_gate_unreconciled");
+        assert!(fixture.run().is_empty(), "the reconciled fixture passes");
+        let complete = fixture.manifests[0].reconciliation.clone().unwrap();
+        fixture.manifests[0].reconciliation = None;
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut pending = complete.clone();
+        pending.status = ReconciliationStatus::Pending;
+        fixture.manifests[0].reconciliation = Some(pending);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut no_figures = complete.clone();
+        no_figures.usage_rows = None;
+        fixture.manifests[0].reconciliation = Some(no_figures);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        let mut cost_without_quantum = complete.clone();
+        cost_without_quantum.billed_cost = Some(12.0);
+        fixture.manifests[0].reconciliation = Some(cost_without_quantum);
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+    }
+
+    #[test]
+    fn a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence() {
+        let mut fixture = Fixture::new("replay_gate_not_reconcilable");
+        let mut record = fixture.manifests[0].reconciliation.clone().unwrap();
+        record.status = ReconciliationStatus::NotReconcilable;
+        record.not_reconcilable_reason = Some("bill under USD 5.00".to_owned());
+        record.price_evidence = Vec::new();
+        fixture.manifests[0].reconciliation = Some(record.clone());
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        record.not_reconcilable_reason = Some("  ".to_owned());
+        record.price_evidence = vec!["price page snapshot".to_owned()];
+        fixture.manifests[0].reconciliation = Some(record.clone());
+        assert_eq!(rules(&fixture.run()), [ReplayRule::BatchUnreconciled]);
+        record.not_reconcilable_reason = Some("bill under USD 5.00".to_owned());
+        fixture.manifests[0].reconciliation = Some(record);
+        assert!(fixture.run().is_empty());
     }
 
     #[test]

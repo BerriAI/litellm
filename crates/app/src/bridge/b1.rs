@@ -1214,7 +1214,9 @@ pub(super) struct Sampling {
 
 /// The requested thinking, removed (Lossy) where Anthropic would refuse the request: a forced
 /// tool choice, tool calls in history without any thinking block, or no room under
-/// `max_tokens`; otherwise the budget is kept below `max_tokens`. While thinking stays on,
+/// `max_tokens`; otherwise a budget the target model's effort table chose is kept below
+/// `max_tokens` (a budget the client stated was refused earlier unless already below it,
+/// ruling 125). While thinking stays on,
 /// `temperature` other than 1, `top_k` and a `top_p` outside [0.95, 1] are removed (Lossy) as
 /// well (E-T12-1 ②④⑦, E-T13-1 ③, E-T13-2 ⑨).
 pub(super) fn sendable_thinking(

@@ -237,6 +237,19 @@ fn the_transcription_bound_is_the_input_window_and_the_output_limit_of_the_model
         .bound(&chat_model.view(), &frozen_transcription(), &price())
         .unwrap_err();
     assert_eq!((error.unit, error.reason), ("media", "protocol_not_served"));
+    // Ruling 118: a model with no price is refused for it before the protocol is read.
+    let unpriced = Target::of(row(
+        "gemini",
+        "http://127.0.0.1:1",
+        "no-such-model-anywhere",
+        &[],
+    ));
+    let refused = gemini
+        .bound
+        .bound(&unpriced.view(), &frozen_transcription(), &price())
+        .unwrap_err();
+    assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
+    assert!(refused.refused_under_every_scope());
 }
 
 #[test]

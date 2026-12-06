@@ -360,6 +360,26 @@ async fn a_url_in_the_request_never_reaches_the_provider() {
     w.rig.close().await;
 }
 
+/// User ruling 122: a key the provider of the tool does not take is refused at the gateway.
+#[tokio::test]
+async fn search_unknown_field_is_refused_at_the_gateway() {
+    let w = world("search_unknown_field", Some(1)).await;
+    w.tool("web", PRICED).await;
+    let refused = w
+        .search(
+            Some("web"),
+            json!({"query": "a", "topic": "news"}),
+            &w.principal,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, AppError::InvalidRequest { reason } if reason.contains("`topic`")),
+        "{refused:?}"
+    );
+    w.rig.close().await;
+}
+
 #[tokio::test]
 async fn a_tool_outside_the_principals_allowance_does_not_exist_for_it() {
     let w = world("search_allowance", Some(1)).await;

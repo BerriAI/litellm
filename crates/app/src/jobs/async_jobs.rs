@@ -20,7 +20,9 @@ use litellm_domain::billing::{
     CallEnd, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
-use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{
+    BilledUnits, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound, require_prices,
+};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal, deadline};
@@ -529,14 +531,16 @@ pub(crate) fn current_price_version(snapshot: &Snapshot) -> Result<PriceVersion,
     })
 }
 
-/// The money bound of `service` units on the model `deployment` serves, at the catalog price of
-/// the version the job is admitted under. A unit the catalog does not price makes the bound
-/// unboundable, which a hard budget refuses.
+/// The money bound of `quantity` of the `unit` a job on the model `deployment` serves bills, at the
+/// catalog price of the version the job is admitted under. A unit the catalog does not price is
+/// refused with `price_missing` under every scope, and is checked before the quantity
+/// ([协调方按推荐裁定 2026-12-06：ruling 118]), so an unknown quantity never masks it.
 pub(crate) fn service_bound(
     snapshot: &Snapshot,
     deployment: &DeploymentRow,
     model: &str,
-    service: BTreeMap<ServiceUnit, Quantity>,
+    unit: ServiceUnit,
+    quantity: Result<Quantity, Unboundable>,
     version: PriceVersion,
     now: Timestamp,
 ) -> Result<UpperBound, Unboundable> {
@@ -551,16 +555,15 @@ pub(crate) fn service_bound(
         explicit_cache: false,
         price_version: version,
     };
+    let prices = &entry.lowered.prices;
+    let adjustments = &entry.lowered.adjustments;
+    let billed = BilledUnits::of(&Usage::estimated()).service(unit.clone());
+    require_prices(prices, adjustments, &billed, &ctx)?;
     let usage = Usage {
-        service,
+        service: BTreeMap::from([(unit, quantity?)]),
         ..Usage::estimated()
     };
-    price_upper_bound(
-        &entry.lowered.prices,
-        &entry.lowered.adjustments,
-        &usage,
-        &ctx,
-    )
+    price_upper_bound(prices, adjustments, &usage, &ctx)
 }
 
 impl JobAdmission {
@@ -1277,13 +1280,7 @@ impl AsyncJobService {
     }
 
     async fn observe<E: JobEndpoint>(&self, endpoint: &E, row: &AsyncJobRow) -> Option<E::Status> {
-        if !matches!(
-            row.state,
-            AsyncJobState::Running
-                | AsyncJobState::AwaitingInput
-                | AsyncJobState::Cancelling
-                | AsyncJobState::Finalizing
-        ) {
+        if !row.state.in_flight() {
             return None;
         }
         let open = match self.access.open(row).await {
@@ -1359,13 +1356,7 @@ impl AsyncJobService {
         principal: &Principal,
     ) -> Result<(), AppError> {
         let row = self.visible(raw, kind, principal).await?;
-        if matches!(
-            row.state,
-            AsyncJobState::Running
-                | AsyncJobState::AwaitingInput
-                | AsyncJobState::Cancelling
-                | AsyncJobState::Finalizing
-        ) {
+        if row.state.in_flight() {
             return Err(AppError::ResourceNotReady);
         }
         self.resources.delete(raw, principal).await

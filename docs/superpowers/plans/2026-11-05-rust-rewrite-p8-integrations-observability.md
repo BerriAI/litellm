@@ -2138,3 +2138,43 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 ### 双向审查结论（ruling 111 补行）
 
 **核对范围**：设计附录 A.2 "运行时注册路由（不计入总数）"逐条清单中的 metrics 端口 `GET /health` 行；本计划 OD-7 与 Task 32。**正向**：该行有一行对应。**反向**：无新增任务、无代码改动。该清单不计入总数，parity gate 不读取（`xtask/src/parity/rows.rs:284` 跳过"不计入总数"的小节），因此不需要 waiver 记录或第二个标记；不写 `[用户决定]`，因为这是协调方裁定。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 120，unpriced-families lane，re-audit I4）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.20.5 ruling 120 契约：`GuardrailDriver::metering` 无缺省，返回 `DriverMetering::{Metered, Unmetered(InProcess / FreeVendorApi / OperatorBorne)}` | `ports::guardrail::{DriverMetering, Unmetered}`；app 调用点 `runner::metering`、`admin` 价格覆盖校验取 `.metered()`；全部 66 个驱动实现与测试替身声明类别 | 已实现，待编译验证 |
+| §8.20.5 ruling 120 按单元计价的云接口：`azure/text_moderations` 计 `text_records`、`google_text_moderation` 计 `text_units`、`model_armor` 计 `tokens`，每次调用上报单元，目录无价准入拒绝 | `infra-guardrails-cloud::azure::text_record_metering`（与 Prompt Shield 共用）、`google::chars_metering`；`manifest.toml` `cost_units` 同步 | 已实现，待编译验证；目录条目缺失为 live 债 |
+| §8.20.5 ruling 120 Prompt Shield 配置无法解析时按付费档计量 | `azure_prompt_shield::metering`；测试 `infra_guardrails::cloud_b`（unknown tier 断言改为目录定价） | 已实现，待编译验证 |
+| §8.20.5 ruling 120 夹具 | `tests/test_suite/fixtures/guardrails/metering.toml`；测试 `infra_guardrails::driver_names::every_gateway_owned_driver_states_its_metering_kind_as_the_fixture_lists_it` | 已实现，待编译验证 |
+| §8.20.5 ruling 118 guardrail 上界价格优先 | `app::guardrails::billing::priced_bound` 先 `require_prices`（helper 取自 price-first-bounds 分支 8061df13169，原样） | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 120 补行）
+
+**核对范围**：本节五行与设计 §8.20.5 ruling 120 条。**正向**：契约、云接口计量、Prompt Shield、夹具、价格优先各一行。**反向**：提交 24c5601b8b9 的改动（ports、app guardrails、三个驱动 crate、manifest、测试替身与夹具、`cost/bound.rs` helper）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.5 `disable_global_guardrails`、`opted_out_global_guardrails`：许可下的退出每次使用按被移除的 guardrail 各写一行审计 | `GuardrailResolver::new` 注入 `AuditSink`（生产 `PgAuditSink`，`server::p8_wiring`）；`GuardrailResolver::audited_opt_out`（action `guardrail.opt_out`）；测试 `app::guardrails::resolver::licensed_opt_out_removes_the_default_on_guardrail_keeps_the_enforced_one_and_audits_each_use` | 已实现，待编译验证 |
+| §A.3.13.5 enforced（fail_closed / 合规类）与策略附件不可退出；不建逐挂载 `opt_out_allowed` | 不变：`MountSource::removable_by_opt_out`；无 DDL | 已回写 |
+| §A.3.13.5 审计写不进时不执行退出（失败关闭） | `audited_opt_out` 返回默认选项并记 ERROR `guardrail_opt_out_unaudited` | 已实现，待编译验证 |
+| 测试装配 | `GuardrailWorld::resolver_with`、`suite/app/guardrails/{apply,binder,logging_only}.rs` 传入 `PgAuditSink` | 已改 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节四行与设计 §A.3.13.5 退出行的 ruling 138 注。**正向**：审计、不可退出范围、失败路径与装配各一行。**反向**：改动文件（`app/guardrails/resolver.rs`、`server/p8_wiring.rs`、上述测试装配）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 104 的 guardrail 判据，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M9（T11）：billing-controls lane 的上表行没有引用 ruling 104，`include_guardrail_response` 的两处判据没有用例。本节补行，用例列给 lane closure-tests。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| 附录 A.3.13.5 `include_guardrail_response`（[协调方按推荐裁定 2026-12-06：ruling 104] ①）：`Route` 判定报告为 `rewrite` | Task 16b 补丁（lane billing-controls）；`crates/app/src/guardrails/runner.rs` 的判定映射 | 用例未写：一个返回 `Route` 的 guardrail 在 guardrail 信息中报告 `rewrite`，列给 lane closure-tests（`tests/test_suite/suite/app/guardrails/plugin.rs`） |
+| 附录 A.3.13.5 ruling 104 ②：每个运行过的 guardrail 只列一项，`verdict` 取各模式中最重者（`block` > `rewrite` > `pass`） | Task 16b 补丁（lane billing-controls） | 用例未写：同一 guardrail 在两个模式给出不同判定时只列一项且取最重者，列给 lane closure-tests |
+
+### 双向审查结论（ruling 104 补行）
+
+**核对范围**：设计附录 A.3.13.5 ruling 104 段的 ①②；本计划 Task 16b（lane billing-controls 补丁）。ruling 104 的 sandbox 派生价格与存量提示两句属 P9（sandbox 定价由 ruling 121 的 lane 处理），不在本节。**正向**：①②各一行。**反向**：两行都回指该段。**不匹配清单**：①②都没有用例，列给 lane closure-tests。

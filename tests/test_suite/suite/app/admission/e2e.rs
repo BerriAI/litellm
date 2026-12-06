@@ -1747,6 +1747,42 @@ async fn an_end_user_on_the_organization_blocked_list_is_refused_at_admission() 
     .await;
 }
 
+/// A.3.2 `blocked_user_list` [ENT] is core (§8.20.11, §8.17.4 table A): without any license the
+/// organization's blocked list still refuses the listed end user at admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn without_a_license_an_end_user_on_the_blocked_list_is_still_refused_at_admission() {
+    bounded(async {
+        let mut s = Stack::open(
+            "adm_end_user_blocked_unlicensed",
+            Setup {
+                team_policy: Some(team_limits()),
+                licensed: false,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        s.block_end_users(&["u-1"]).await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::Blocked(scope) = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(scope.kind, ScopeKind::EndUser);
+        assert_eq!(s.operations().await, 0);
+        s.service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-2")))
+            .await
+            .unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn end_user_failures_map_explicitly_through_admission() {

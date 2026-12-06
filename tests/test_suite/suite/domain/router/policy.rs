@@ -51,6 +51,7 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
             generic: vec![ModelGroupId::new(Ulid::from(1u128))],
             context_window: vec![ModelGroupId::new(Ulid::from(2u128))],
             content_policy: vec![ModelGroupId::new(Ulid::from(3u128))],
+            budget: vec![ModelGroupId::new(Ulid::from(4u128))],
         },
         cooldown: CooldownPolicy {
             cooldown_ms: NonZeroU64::new(9_000).unwrap(),
@@ -138,6 +139,7 @@ pub(crate) fn full_deployment_params() -> DeploymentParams {
         compact: true,
         conversation_store: true,
         max_response_output_tokens: Some(nz(2048)),
+        realtime_transcription_models: BTreeSet::from(["gpt-4o-transcribe".to_owned()]),
         agent_max_cost: Some(rust_decimal::Decimal::new(25, 1)),
         failed_job_billing: Some(FailedJobBilling::Charged),
         tag_routing: DeploymentTagRouting {

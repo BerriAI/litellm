@@ -80,6 +80,7 @@ pub mod spend_exports;
 pub mod subscription;
 pub mod system_admin;
 pub mod telemetry;
+pub mod telemetry_reports;
 pub mod tenancy;
 pub mod tokenizer;
 pub mod ui_plugins;

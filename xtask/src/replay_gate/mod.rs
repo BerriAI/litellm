@@ -707,6 +707,8 @@ pub enum ReplayRule {
     SampleFailed,
     UnmatchedOutbound,
     BatchStale,
+    /// The batch's O2 reconciliation record is missing, pending or incomplete at cut-over.
+    BatchUnreconciled,
     RecorderIsReviewer,
     WaiverAnchorMissing,
     WaiverApproverIsProposer,
@@ -835,6 +837,9 @@ fn manifest_findings(inputs: &CheckInputs<'_>) -> Vec<ReplayFinding> {
                 &subject,
                 format!("recorded {} days before the run", age / SECONDS_PER_DAY),
             ));
+        }
+        if let Some(gap) = manifest.reconciliation_gap() {
+            findings.push(finding(ReplayRule::BatchUnreconciled, &subject, gap));
         }
         if manifest.recorder == manifest.reviewer
             && !inputs.approvers.holds_every_role(&manifest.recorder)

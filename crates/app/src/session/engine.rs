@@ -4,7 +4,7 @@
 //! transaction that arms the next one. Every way a session can end converges on [`Driver::finish`]
 //! or [`Driver::refused`], the two places that close the upstream and settle the open window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use litellm_domain::billing::{
     CallEnd, OperationRole, PartialEvidence, PartialReason, SafetyFactor, SettlementBasis,
     SettlementContract, Slot, UsageOrigin,
 };
-use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::apply::{PricingContext, apply};
+use litellm_domain::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::price::{Adjustments, Price, Prices, When};
 use litellm_domain::cost::version::PriceVersion;
@@ -31,10 +31,12 @@ use litellm_domain::session::limits::{
     LimitHit, SessionLimits, SessionProgress, check, window_expired,
 };
 use litellm_domain::session::settle::{Finding, Situation, WindowFacts, disposition};
-use litellm_domain::session::turn_bound::{TurnCtx, gateway_metered, window_seconds};
+use litellm_domain::session::turn_bound::{
+    TurnCtx, gateway_metered, transcription_bound, window_seconds,
+};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_ports::billing::{OperationKey, SettleItem};
+use litellm_ports::billing::{AdmittedOp, OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{DeploymentView, ProviderId, upstream_model_of};
 use litellm_ports::session::{ClientFrameBytes, SessionOpen, UpstreamEvents, UpstreamSession};
@@ -63,6 +65,31 @@ use crate::router::{
 };
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::provider::Protocol;
+
+/// A declared transcription model the catalog has no entry for (ruling 132, ruling 71).
+const TRANSCRIPTION_UNPRICED: Unboundable = Unboundable {
+    unit: "transcription",
+    reason: PRICE_REQUIRED,
+};
+
+/// The dearest transcription bound of one window over the declared transcription models, each
+/// under its own catalog entry (ruling 132); `None` when none is declared. A model whose
+/// transcription is unpriced refuses the window (`PRICE_REQUIRED`).
+fn dearest_transcription(
+    ctx: &TurnCtx<'_>,
+    tables: &BTreeMap<String, (Prices, Adjustments)>,
+    price: &PriceVersion,
+) -> Result<Option<UpperBound>, Unboundable> {
+    tables
+        .values()
+        .try_fold(None, |dearest: Option<UpperBound>, (prices, adjustments)| {
+            let bound = transcription_bound(ctx, prices, adjustments, price)?;
+            Ok(Some(match dearest {
+                Some(held) if held.amount >= bound.amount => held,
+                _ => bound,
+            }))
+        })
+}
 
 /// The `code` of the error event a session that reached a limit ends with (§6.5); the limit is
 /// in the summary and the message.
@@ -144,6 +171,11 @@ struct Live {
     /// settled under them, and records it.
     priced_at: jiff::Timestamp,
     context_tokens: Option<u64>,
+    /// The catalog entry of each declared transcription model (ruling 132), which prices the
+    /// transcription a conversation window reports.
+    transcription_tables: BTreeMap<String, (Prices, Adjustments)>,
+    /// The transcription model the last forwarded `session.update` named.
+    transcription_model: Option<String>,
     bound: UpperBound,
     unboundable: Option<Unboundable>,
     upstream: Option<UpstreamSession>,
@@ -270,6 +302,17 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             .map(|e| e.lowered.adjustments.clone())
             .unwrap_or_default();
         let context_tokens = entry.as_ref().and_then(|e| e.capabilities.max_input_tokens);
+        let transcription_tables = deployment
+            .params
+            .realtime_transcription_models
+            .iter()
+            .map(|model| {
+                snapshot
+                    .priced_entry(&deployment, model, priced_at)
+                    .map(|e| (model.clone(), (e.lowered.prices, e.lowered.adjustments)))
+                    .ok_or(AdmissionFailure::Unboundable(TRANSCRIPTION_UNPRICED))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let mut live = Live {
             request_id: inbound.request_id,
             principal,
@@ -281,6 +324,8 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             adjustments,
             priced_at,
             context_tokens,
+            transcription_tables,
+            transcription_model: None,
             bound: zero_bound(price),
             unboundable: None,
             upstream: None,
@@ -472,7 +517,14 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             transcription: live.overrides.transcription_only,
             injected_audio_seconds: live.injected_audio_seconds,
         };
-        match S::turn_bound(&ctx, &live.price) {
+        let bounded = S::turn_bound(&ctx, &live.price).and_then(|bound| {
+            let transcription = dearest_transcription(&ctx, &live.transcription_tables, &live.price)?;
+            match transcription {
+                Some(extra) if !live.overrides.transcription_only => bound.checked_plus(&extra),
+                _ => Ok(bound),
+            }
+        });
+        match bounded {
             Ok(bound) => {
                 live.bound = bound;
                 live.unboundable = None;
@@ -610,12 +662,92 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
     fn item_on(
         &self,
         live: &Live,
-        observation: TurnObservation,
+        mut observation: TurnObservation,
         basis: SettlementBasis,
         evidence: serde_json::Value,
     ) -> Option<SettleItem> {
         let ticket = live.turn.as_ref()?;
         let admitted = ticket.operations().first()?;
+        // A conversation window's input transcription bills under the transcription model's own
+        // catalog entry, not the session model's (ruling 132).
+        let transcription = if live.overrides.transcription_only {
+            None
+        } else {
+            observation.transcription.take()
+        };
+        let item = self.window_item(live, observation, basis, evidence, admitted)?;
+        let Some(usage) = transcription.filter(|_| {
+            matches!(
+                basis,
+                SettlementBasis::Authoritative | SettlementBasis::ContractEstimated
+            )
+        }) else {
+            return Some(item);
+        };
+        Some(self.with_transcription(live, item, &usage, admitted))
+    }
+
+    /// `item` with the cost of `usage` under the transcription model the session named. A
+    /// transcription the gateway cannot price that way (no model named, or a meter the model's
+    /// entry does not price) settles the window at its reservation, which bounded the dearest
+    /// declared model (ruling 132, user ruling 2026-12-05).
+    fn with_transcription(
+        &self,
+        live: &Live,
+        mut item: SettleItem,
+        usage: &Usage,
+        admitted: &AdmittedOp,
+    ) -> SettleItem {
+        let model = live.transcription_model.as_deref();
+        let table = model.and_then(|model| live.transcription_tables.get(model));
+        let cost = table.and_then(|(prices, adjustments)| {
+            let ctx = PricingContext {
+                at: admitted.event_at,
+                explicit_cache: false,
+                price_version: live.price,
+            };
+            apply(prices, adjustments, usage, &ctx).ok()
+        });
+        let merged = cost.filter(|cost| cost.is_complete()).and_then(|cost| {
+            let total = item.cost.total.checked_add(cost.total).ok()?;
+            item.cost.total = total;
+            item.cost.lines.extend(cost.lines);
+            Some(())
+        });
+        if merged.is_some() {
+            let evidence = item.evidence.take().unwrap_or(serde_json::Value::Null);
+            item.evidence = Some(serde_json::json!({
+                "window": evidence,
+                "transcription": {"model": model, "usage": usage},
+            }));
+            return item;
+        }
+        tracing::warn!(event = "session_transcription_unpriced", model = ?model);
+        let pricing = Pricing {
+            prices: &live.prices,
+            adjustments: &live.adjustments,
+            ctx: PricingContext {
+                at: admitted.event_at,
+                explicit_cache: false,
+                price_version: live.price,
+            },
+        };
+        settle_item_at_reservation(
+            admitted.id,
+            item.usage_detail,
+            &pricing,
+            Some(serde_json::json!({"transcription_unpriced": {"model": model}})),
+        )
+    }
+
+    fn window_item(
+        &self,
+        live: &Live,
+        observation: TurnObservation,
+        basis: SettlementBasis,
+        evidence: serde_json::Value,
+        admitted: &AdmittedOp,
+    ) -> Option<SettleItem> {
         let pricing = Pricing {
             prices: &live.prices,
             adjustments: &live.adjustments,
@@ -852,14 +984,23 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
     async fn on_client(&mut self, frame: Bytes) -> Option<SessionEnd> {
         self.live.last_activity = Instant::now();
         let kind = S::classify_client(&frame);
-        match kind {
-            ClientFrameKind::Invalid => {
-                let error = S::error_frame("invalid_event", "the event is not valid");
-                if !self.send_client(error).await {
-                    return Some(self.finish(Close::ClientGone).await);
-                }
-                return None;
+        if kind == ClientFrameKind::Invalid {
+            let error = S::error_frame("invalid_event", "the event is not valid");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
             }
+            return None;
+        }
+        // A refused frame never reaches the upstream and counts toward nothing the window bills
+        // (user rulings 2026-12-06, ruling 100 and ruling 123).
+        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
+            tracing::warn!(event = "session_client_frame_refused");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
+            }
+            return None;
+        }
+        match kind {
             ClientFrameKind::AudioAppend { bytes } => {
                 self.live.window.audio_in_bytes =
                     self.live.window.audio_in_bytes.saturating_add(bytes);
@@ -875,17 +1016,19 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             ClientFrameKind::SessionUpdate
             | ClientFrameKind::AudioCommit
             | ClientFrameKind::ResponseCreate
-            | ClientFrameKind::Other => {}
+            | ClientFrameKind::Other
+            | ClientFrameKind::Invalid => {}
         }
-        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
-            tracing::warn!(event = "session_client_frame_refused");
-            if !self.send_client(error).await {
-                return Some(self.finish(Close::ClientGone).await);
-            }
-            return None;
-        }
+        let named = if kind == ClientFrameKind::SessionUpdate {
+            S::transcription_model(&frame)
+        } else {
+            None
+        };
         let forwarded = S::rewrite_client(frame, kind, &self.live.overrides);
         if self.send_upstream(forwarded).await {
+            if named.is_some() {
+                self.live.transcription_model = named;
+            }
             None
         } else {
             Some(self.finish(Close::UpstreamEnded).await)

@@ -9,7 +9,8 @@
 //! strings of the categories on the wire (the reference shows display names), the error body
 //! shape, and the per-request character bound (the reference limits a request to one million
 //! bytes, so the default chunk is a quarter of that in characters at worst). What a call
-//! costs is not on the pages read, so the driver declares no metering. Calls that are not
+//! costs is not on the pages read; it is a per-unit priced cloud API, so it meters text units of
+//! 1000 characters (ruling 120, unverified as a vendor fact). Calls that are not
 //! conversations never reach it: the scan scope leaves embeddings out unless an instance asks
 //! for them.
 
@@ -21,23 +22,28 @@ use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::google::{authorization, check_account, check_credential};
+use crate::google::{authorization, chars_metering, check_account, check_credential, units_of};
 use litellm_infra_guardrails_core::native::{
     blocked, checked_base, json_answer, max_calls, pieces, send_json, within_bound,
 };
 
 const CATEGORY: &str = "google_text_moderation";
+const CATALOG_MODEL: &str = "text_moderation";
+/// Cloud Natural Language bills text in units of up to 1000 characters (unverified).
+const CHARS_PER_UNIT: u64 = 1000;
+const TEXT_UNIT: &str = "text_units";
 const DEFAULT_THRESHOLD: f64 = 0.8;
 const DEFAULT_CHUNK_CHARS: usize = 100_000;
 const CHUNK_RANGE: std::ops::RangeInclusive<usize> = 100..=250_000;
@@ -146,6 +152,12 @@ impl GuardrailDriver for GoogleTextModerationDriver {
         }
     }
 
+    /// A per-unit priced cloud API (ruling 120): text units, priced by the catalog entry
+    /// `google`/`text_moderation` or the instance's `price_override`.
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(chars_metering(CATALOG_MODEL, TEXT_UNIT, CHARS_PER_UNIT))
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -165,6 +177,10 @@ impl GuardrailDriver for GoogleTextModerationDriver {
                 let body = json!({ "document": { "type": "PLAIN_TEXT", "content": piece.body } });
                 let credential = authorization(cx.cfg, &self.identities).await?;
                 let response = send_json(cx.egress, &url, vec![credential], &body).await?;
+                cx.units.report(
+                    GuardrailUnitName::new(TEXT_UNIT),
+                    units_of(piece.body.chars().count(), CHARS_PER_UNIT),
+                );
                 match over_threshold(&json_answer(&response)?, &s) {
                     Some(true) => return Ok(blocked(self.name(), CATEGORY)),
                     Some(false) => {}

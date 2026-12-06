@@ -351,6 +351,20 @@ fn a_priced_model_is_still_unbounded_and_an_unpriced_one_is_refused_for_its_pric
             .bound(&view, &frozen(request(json!({}))), &price())
             .unwrap_err();
         assert_eq!(error.reason, reason, "{model}");
+        // Ruling 118: an unpriced model is refused for its price before a body it does not serve.
+        let chat = FrozenRequest {
+            body: FrozenBody::Chat(
+                serde_json::from_value(json!({"model": "m", "messages": []})).unwrap(),
+            ),
+            ..frozen(request(json!({})))
+        };
+        let refused = adapter.bound(&view, &chat, &price()).unwrap_err();
+        let expected = if model == "parse-unlisted" {
+            "price_missing"
+        } else {
+            "protocol_not_served"
+        };
+        assert_eq!(refused.reason, expected, "{model}");
     }
 }
 

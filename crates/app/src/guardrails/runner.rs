@@ -392,7 +392,7 @@ impl GuardrailRunner {
     pub fn metering(&self, instance: &GuardrailInstance) -> Option<Metering> {
         self.registry
             .driver(&instance.cfg.driver)
-            .and_then(|driver| driver.metering(&instance.cfg))
+            .and_then(|driver| driver.metering(&instance.cfg).metered())
     }
 
     /// The retrieve tool `instance` asks the gateway to offer for the texts it shortens.

@@ -1357,6 +1357,18 @@ impl Rig {
         ));
         let smart = Arc::new(SwitchSmart::default());
         let shadow = Arc::new(SwitchShadow::default());
+        let agents = Arc::new(litellm_app::agents::AgentReach {
+            repo: Arc::new(litellm_infra_postgres::agents::PgAgentRepo::new(
+                &stack.pools,
+                litellm_app::agents::SystemTeamSealer::new(
+                    Arc::clone(&semantic_sealer),
+                    handle.clone(),
+                ),
+            )),
+            grants: Arc::new(litellm_infra_postgres::agents::PgAgentGrants::new(
+                &stack.pools,
+            )),
+        });
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -1424,6 +1436,7 @@ impl Rig {
             smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
             shadow: Arc::clone(&shadow)
                 as Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+            agents,
         };
         let svc = Arc::new(svc);
         Rig {
@@ -2056,6 +2069,23 @@ impl litellm_ports::provider::Provider for StubChat {
         _: &litellm_ports::provider::DeploymentView<'_>,
     ) -> std::collections::BTreeSet<u16> {
         [422].into_iter().collect()
+    }
+
+    /// Like a compat chat spec (user ruling 122): its matrix, and the client's `cache_control`
+    /// markers on messages and their parts.
+    fn accepted_extra(
+        &self,
+        protocol: litellm_ports::provider::Protocol,
+        d: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut accepted = self.capabilities(d).params.supported;
+        if protocol == litellm_ports::provider::Protocol::Chat {
+            accepted.extend(
+                ["messages.cache_control", "messages.content.cache_control"]
+                    .map(str::to_owned),
+            );
+        }
+        accepted
     }
 
     fn capabilities(

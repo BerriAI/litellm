@@ -532,7 +532,7 @@ pub(super) fn messages_request(
     };
     let reasoning_field = dialog.reasoning.as_ref().map_or("reasoning", |r| r.field);
     let requested = match dialog.reasoning {
-        Some(reasoning) => messages_thinking(reasoning, cx, rec)?,
+        Some(reasoning) => messages_thinking(reasoning, max_tokens, cx, rec)?,
         None => None,
     };
     let sampling = sendable_thinking(
@@ -583,9 +583,12 @@ pub(super) fn messages_request(
     })
 }
 
-/// A budget below Anthropic's minimum is raised to it (Lossy); a tier goes through the table.
+/// A budget below Anthropic's minimum is raised to it (Lossy); a tier goes through the table. A
+/// budget the client states at or above `max_tokens` is refused with the limit named, never
+/// lowered (ruling 125).
 fn messages_thinking(
     reasoning: Named<Reasoning>,
+    max_tokens: u64,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<messages::ThinkingConfig>, BridgeError> {
@@ -597,6 +600,13 @@ fn messages_thinking(
         Reasoning::Budget(_) if !cx.target_model_caps.reasoning => {
             rec.unsupported(field)?;
             Ok(None)
+        }
+        Reasoning::Budget(budget) if budget >= max_tokens => {
+            Err(BridgeError::ThinkingBudgetNotBelowOutputCap {
+                field: field.to_owned(),
+                budget,
+                max_tokens,
+            })
         }
         Reasoning::Budget(budget) => {
             match budget < MIN_THINKING_BUDGET {

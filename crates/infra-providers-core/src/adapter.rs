@@ -1913,6 +1913,19 @@ impl Provider for CompatAdapter {
         self.upstream.spec.capabilities(d)
     }
 
+    /// A generative protocol takes what its spec table lists; a declared service takes what its
+    /// native implementation reads, or no key at all on the OpenAI wire (user ruling 122).
+    fn accepted_extra(
+        &self,
+        protocol: Protocol,
+        d: &DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        match SpecService::of(protocol) {
+            Some(service) => self.service_accepted_extra(service),
+            None => self.upstream.spec.accepted_extra(protocol, d),
+        }
+    }
+
     fn proven_zero_statuses(&self, _d: &DeploymentView<'_>) -> std::collections::BTreeSet<u16> {
         let settlement = &self.upstream.spec.spec().settlement;
         settlement

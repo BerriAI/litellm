@@ -242,13 +242,11 @@ pub fn parse(body: &Value) -> Result<OpenAiRequest, DecisionsError> {
 }
 
 fn question_to_ir(question: &OpenAiQuestion) -> IrQuestion {
-    let no_extra = Map::new();
     match question {
         OpenAiQuestion::Predicate { name, instructions } => IrQuestion::Predicate {
             name: name.clone(),
             instructions: Some(Value::String(instructions.clone())),
             criteria: None,
-            extra: no_extra,
         },
         OpenAiQuestion::Choice {
             name,
@@ -264,7 +262,6 @@ fn question_to_ir(question: &OpenAiQuestion) -> IrQuestion {
                     description: description.clone().map(Value::String),
                 })
                 .collect(),
-            extra: no_extra,
         },
         OpenAiQuestion::Score {
             name,
@@ -280,12 +277,10 @@ fn question_to_ir(question: &OpenAiQuestion) -> IrQuestion {
                     description: description.clone(),
                 })
                 .collect(),
-            extra: no_extra,
         },
         OpenAiQuestion::Box { name, instructions } => IrQuestion::Box {
             name: name.clone(),
             instructions: Value::String(instructions.clone()),
-            extra: no_extra,
         },
     }
 }

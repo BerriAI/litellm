@@ -94,6 +94,25 @@ fn turn_table_is_exhaustive() {
     );
 }
 
+/// Ruling 130: the one list of the states a job is still in flight in (read live, never deleted),
+/// with the wait for client input among them.
+#[test]
+fn a_job_is_in_flight_while_running_awaiting_input_cancelling_or_finalizing_and_only_then() {
+    for (state, in_flight) in [
+        (JS::Submitting, false),
+        (JS::Running, true),
+        (JS::AwaitingInput, true),
+        (JS::Cancelling, true),
+        (JS::Finalizing, true),
+        (JS::Finished, false),
+        (JS::FailedToSubmit, false),
+        (JS::TimedOut, false),
+        (JS::Lost, false),
+    ] {
+        assert_eq!(state.in_flight(), in_flight, "{state:?}");
+    }
+}
+
 #[test]
 fn async_job_table_is_exhaustive() {
     assert_table(

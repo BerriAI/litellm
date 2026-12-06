@@ -1614,3 +1614,30 @@ Reconciled 2026-12-06 with the parallel lanes (coordinator request; 215 debts in
 - Not added: lane gateway-rigs has no `server::mcp_wiring::draft_relay_console_callback_against_a_public_authorization_server` test.
 
 Measurements owed (not test ids, so not in `live_debts.toml`; owner the user, environment G14, the adr_007 section 2 benchmark environment): the formal P2 G3 hot-account measurement (`docs/bench/2026-p2-g3-hot-account.md`, absent; roadmap P2 exit precondition) and the formal P3 G3 k6 run (`docs/bench/2026-p3-g3-k6.md`, blank; only `bench_g3::g3_k6_smoke` is a debt). Both feed the P12 benchmark verdict (`docs/bench/p12-gates-template.md`), which the cutover BenchVerdicts stage refuses unless every gate g1 to g9 (with g6a, g6b, g6c and the g6 aggregate) is present and passes.
+
+## (number at merge) Live debts added 2026-12-06 for ruling 127 (lane closure-tests, closure audit T5)
+
+[协调方按推荐裁定 2026-12-06：ruling 127] Every live acceptance without a debt id gets a written case in `docs/parity/live_debts.toml`, so the release live-debt stage fails closed on it; benches and replay cells name their gate stage instead. The 12 cases below are new debts (227 in `live_debts.toml`). Each skips with `litellm_test_suite::test_id!()` as its id (`local`) and fails without its environment (`release`). Owner of every debt is the user (`aidenpan`, ruling 57).
+
+| Rows (design appendix or plan step) | Group | Cases (`live_debts.toml` ids) |
+|---|---|---|
+| A.2 Chat `POST [/v1]/chat/completions` | G15 | `e2e::ollama::chat_through_gateway_settles_authoritative` (an existing debt; the row now cites it) |
+| A.2 Chat `POST [/v1]/completions`, `POST /engines/{model}/completions`, `POST /openai/deployments/{model}/completions` | G15 | `e2e::ollama::completions_on_every_path_settle_the_real_providers_counts_live` |
+| A.2 Chat `POST /engines/{model}/chat/completions`, `POST /openai/deployments/{model}/chat/completions` | G15 | `e2e::ollama::chat_on_the_alias_paths_settles_the_real_providers_counts_live` |
+| A.2 Chat `POST [/v1]/embeddings`, `POST /engines/{model}/embeddings`, `POST /openai/deployments/{model}/embeddings` | G15 (also `LITELLM_TEST_OLLAMA_EMBED_MODEL`) | `e2e::ollama::embeddings_on_every_path_settle_the_real_providers_counts_live` |
+| A.2 Anthropic `POST /v1/messages` | G15 | `e2e::ollama::messages_route_answers_in_the_anthropic_shape_and_settles_the_real_providers_counts_live` |
+| A.2 Anthropic `POST /v1/messages/count_tokens` | G15 | `e2e::ollama::count_tokens_over_a_real_deployment_is_estimated_and_never_billed_live` |
+| A.2 Google `GET /v1beta/agents`, `POST /v1beta/agents`, `DELETE /v1beta/agents/{name}`, `GET /v1beta/agents/{name}` (section 110: id echo, id rule, delete of a missing agent) | G16 (`LITELLM_TEST_GEMINI_API_KEY`) | `infra_providers::google::gemini_agents::live_agent_is_created_under_the_gateway_id_read_back_and_a_second_delete_is_already_gone` |
+| A.2 Google `GET /v1beta/agents/{name}/versions` (section 110: version names, page token) | G16 | `infra_providers::google::gemini_agents::live_agent_versions_are_named_under_the_agent_and_page_with_a_safe_token` |
+| A.3.6 `continuation_prefill` (P3 Task 22b, 42) | G16 (recordings) | `e2e::recorded::streaming::mid_stream_continuation_chat_is_seamless`, `e2e::recorded::streaming::mid_stream_continuation_messages_is_seamless`, `e2e::recorded::streaming::mid_stream_continuation_disabled_ends_with_error` |
+| A.4.1 `completion`/`text_completion`/`embedding` and the other SDK calls (defers to A.2) | G15, G16 | the A.2 cases above, plus the existing P4 live debts of the families it lists (`e2e::p4_media_live::*`, `e2e::p4_responses_live::*`, `e2e::p4_batches_live::openai_roundtrip`, `e2e::p4_jobs_live::*`, `e2e::p4_openai_live::*`, `e2e::p4_native_live::*`) |
+| P3 Task 33 Step 3 (O2 export reconciliation, plan p3:884) | G17 | `xtask::replay_gate::every_recorded_batch_is_reconciled_with_the_providers_own_export` |
+| P2 Task 9 Step 6 (formal G3 hot-account run, plan p2:712) | G14 | `bench::hot_account_measurement_is_recorded_on_a_conforming_environment` |
+
+Notes:
+- The A.2 cases run the real `litellm-server` process over a real Ollama and settle on the counts Ollama reported to the client. Ollama is the one real provider of group G15. It needs no paid credential, so these rows are no longer blocked on the G16 recordings.
+- This supersedes the statement in section 110 that the Gemini agents have no live case. The agent list is answered from the gateway's own resource rows, so its live part is the create answer that the first agents case checks.
+- The continuation cases already failed in `release` without their recordings. They are debts now so the rc live-debt stage requires them to pass. The `missing: recorded sample` exemption of `live_skip_findings` applies only to cases that are not debts.
+- The O2 case judges each committed batch manifest against the adr_010 section 6 batch rule: a complete `[reconciliation]` record, and the raw export in `o2/`. `xtask replay-gate` (`manifest_findings`, xtask/src/replay_gate/mod.rs:827) does not read the reconciliation record, so before this case nothing watched it.
+- The hot-account case requires the committed record to name a `conforming` environment. The cutover BenchVerdicts stage also watches the run through the P12 verdict. This case makes the P2 step itself fail closed in `release`.
+- Plan p2:1317 (P2 Task 46 Step 7) already names two debts: `app::billing::live::pg_failover_long_stream` and `app::admission::live::redis_replica_switch_long_stream`. No new case is needed.

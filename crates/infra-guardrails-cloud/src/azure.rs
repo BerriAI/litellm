@@ -3,11 +3,16 @@
 //! (the `Ocp-Apim-Subscription-Key` header or an OAuth2 bearer token). The instance's own
 //! secrets are the only credentials ever used.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
 use http::header::{HeaderName, HeaderValue};
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::money::UnitPrice;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::vendor_http::{endpoint, secret_header_value};
 use litellm_ports::egress::Egress;
-use litellm_ports::guardrail::ResolvedGuardrail;
+use litellm_ports::guardrail::{Metering, ResolvedGuardrail, UnitBasis, UnitRule};
 use litellm_ports::integration::ConfigError;
 use serde_json::Value;
 use url::Url;
@@ -23,6 +28,42 @@ pub(crate) const DEFAULT_CHUNK_CHARS: usize = 10_000;
 const KEY_HEADER: &str = "ocp-apim-subscription-key";
 const API_KEY: &str = "api_key";
 const BEARER_TOKEN: &str = "bearer_token";
+
+/// Characters in one text record, the unit both text operations are billed in (unverified as a
+/// vendor fact, design §8.20.10).
+pub(crate) const CHARS_PER_TEXT_RECORD: u64 = 1000;
+pub(crate) const TEXT_RECORD_UNIT: &str = "text_records";
+pub(crate) const CATALOG_PROVIDER: &str = "azure";
+
+/// The text records one call of `chars` characters is billed, at least one.
+pub(crate) fn text_records(chars: usize) -> u64 {
+    u64::try_from(chars)
+        .unwrap_or(u64::MAX)
+        .div_ceil(CHARS_PER_TEXT_RECORD)
+        .max(1)
+}
+
+/// The metering of a text operation: text records of [`CHARS_PER_TEXT_RECORD`] characters,
+/// priced by the catalog entry `azure`/`model` and the given unit prices over it.
+pub(crate) fn text_record_metering(
+    model: &str,
+    in_spend: bool,
+    unit_prices: BTreeMap<GuardrailUnitName, UnitPrice>,
+) -> Metering {
+    Metering {
+        provider: CATALOG_PROVIDER.to_owned(),
+        model: model.to_owned(),
+        units: vec![UnitRule {
+            unit: GuardrailUnitName::new(TEXT_RECORD_UNIT),
+            basis: UnitBasis::Chars {
+                per_unit: NonZeroU64::new(CHARS_PER_TEXT_RECORD).unwrap_or(NonZeroU64::MIN),
+            },
+        }],
+        in_spend,
+        free_on_failure: false,
+        unit_prices,
+    }
+}
 
 /// Exactly one of `api_key` and `bearer_token` must be set, so which credential goes out is
 /// never a guess.

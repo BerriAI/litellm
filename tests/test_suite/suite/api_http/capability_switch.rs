@@ -78,7 +78,7 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/v1/models/gpt", None),
         ("/health/ready", None),
         ("/admin/v1/keys", None),
-        ("/utils/token_counter", None),
+        ("/v1/utils/token_counter", None),
         ("/", None),
         ("", None),
     ];
@@ -242,6 +242,7 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
 const NOT_FAMILY_PATHS: &[&str] = &[
     "/v1/models",
     "/utils/",
+    "/v1/utils/",
     "/api/event_logging/",
     "/harness/v1/models",
     "/rag/",

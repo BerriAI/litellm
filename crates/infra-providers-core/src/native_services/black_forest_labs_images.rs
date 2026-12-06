@@ -110,6 +110,16 @@ impl ServiceImpl for BlackForestLabsImages {
         SpecService::ImagesGenerate
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[
+            "seed",
+            "safety_tolerance",
+            "prompt_upsampling",
+            "raw",
+            "aspect_ratio",
+        ]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

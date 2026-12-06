@@ -35,7 +35,8 @@ use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::native::{bearer_header, checked_base, secret, send_json};
 use litellm_infra_guardrails_core::vendor_http::{MAX_RESPONSE_BYTES, endpoint};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -235,6 +236,11 @@ impl GuardrailDriver for ConductDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// The vendor's charge is the operator's, under its own contract or deployment (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::OperatorBorne)
     }
 
     fn check<'a>(

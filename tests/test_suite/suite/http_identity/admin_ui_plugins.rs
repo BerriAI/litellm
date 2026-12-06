@@ -269,6 +269,108 @@ async fn callers_who_are_not_the_platform_administrator_are_refused_with_403() {
     );
 }
 
+/// `GET /api/plugins` as `who` sees it: 200 and the plugins by name.
+async fn public_list(rig: &AdminRig, who: &Browser) -> Vec<Value> {
+    let resp = who.get("/api/plugins").send(&rig.app).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut listed = body_json(resp).await.as_array().unwrap().clone();
+    listed.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    listed
+}
+
+#[tokio::test]
+async fn the_plugin_list_shows_every_signed_in_caller_the_enabled_plugins_without_their_key() {
+    let rig = AdminRig::new("ui_plugins_public_list").await;
+    let admin = platform(&rig).await;
+    let key = key_credential(&rig, "plugin-key", "plugin-key-0001").await;
+    let one = make(&rig, &admin, "one", None).await;
+    let (status, two) = create(
+        &rig,
+        &admin,
+        &json!({"name": "two", "display_name": "Second Plugin",
+                "url": "https://two.example.test/", "credential_id": key.to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{two}");
+    let (status, off) = create(
+        &rig,
+        &admin,
+        &json!({"name": "off", "url": PLUGIN_URL, "enabled": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{off}");
+
+    let expected = json!([
+        {"name": "one", "display_name": "one", "url": PLUGIN_URL},
+        {"name": "two", "display_name": "Second Plugin", "url": "https://two.example.test/"},
+    ]);
+    // Any signed-in principal lists them (design 8.23.21): a plain user with no role, an
+    // organization's administrator, a platform viewer and the platform administrator. Each entry
+    // is exactly name, display_name (the name when unset) and url: never the key or its credential.
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let org = org_admin(&rig).await;
+    let look = viewer(&rig).await;
+    for (who, name) in [
+        (&plain, "plain user"),
+        (&org, "organization administrator"),
+        (&look, "platform viewer"),
+        (&admin, "platform administrator"),
+    ] {
+        let listed = public_list(&rig, who).await;
+        assert_eq!(Value::Array(listed.clone()), expected, "{name}");
+        let wire = Value::Array(listed).to_string();
+        assert!(
+            !wire.contains("plugin-key-0001") && !wire.contains(&key.to_string()),
+            "{name}: {wire}"
+        );
+    }
+
+    // A plugin switched off leaves the list, and comes back when switched on.
+    let uri = format!("/admin/v1/ui-plugins/{}", one["id"].as_str().unwrap());
+    let switched = admin
+        .write(Method::PATCH, &uri)
+        .header("if-match", "\"1\"")
+        .json(&json!({"enabled": false}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(switched.status(), StatusCode::OK);
+    let names = |listed: Vec<Value>| -> Vec<String> {
+        listed
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(public_list(&rig, &plain).await), ["two"]);
+    let off_uri = format!("/admin/v1/ui-plugins/{}", off["id"].as_str().unwrap());
+    let switched = admin
+        .write(Method::PATCH, &off_uri)
+        .header("if-match", "\"1\"")
+        .json(&json!({"enabled": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(switched.status(), StatusCode::OK);
+    assert_eq!(names(public_list(&rig, &plain).await), ["off", "two"]);
+}
+
+#[tokio::test]
+async fn the_plugin_list_refuses_a_caller_who_is_not_signed_in() {
+    let rig = AdminRig::new("ui_plugins_public_list_anonymous").await;
+    let admin = platform(&rig).await;
+    make(&rig, &admin, "one", None).await;
+    let anonymous = super::Req::get("/api/plugins").send(&rig.app).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let wrong_key = super::Req::get("/api/plugins")
+        .header(
+            "authorization",
+            "Bearer not-the-master-key-0000000000000000",
+        )
+        .send(&rig.app)
+        .await;
+    assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+    let wire = body_json(wrong_key).await.to_string();
+    assert!(!wire.contains(PLUGIN_URL), "{wire}");
+}
+
 #[tokio::test]
 async fn the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses() {
     let rig = AdminRig::new("ui_plugins_proxy").await;

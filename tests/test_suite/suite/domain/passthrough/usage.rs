@@ -12,7 +12,7 @@
 //! replace or confirm them when credentials arrive.
 
 use litellm_domain::money::Quantity;
-use litellm_domain::passthrough::route::HttpMethod::{self, Delete, Get, Post};
+use litellm_domain::passthrough::route::HttpMethod::{self, Delete, Get, Post, Put};
 use litellm_domain::passthrough::usage::{
     BatchCreated, Exchange, Facts, Handler, JsonPathError, JsonUsageSpec, MAX_FRAME_BYTES,
     ParseResult, Pricing, SseFrames, SseUsage, Unparsed, parser,
@@ -679,38 +679,45 @@ fn usage_parser_comprehend_medical_extracts_tokens_or_units() {
 }
 
 #[test]
-fn usage_parser_cursor_extracts_tokens_or_units() {
+fn usage_parser_cursor_meters_reads_as_free_and_does_not_claim_writes() {
     let f = fixture(Handler::Cursor);
     let parsed = facts(f.parse());
     assert_eq!(parsed.pricing, Pricing::Free);
     assert_eq!(parsed.model.as_deref(), Some("cursor:agent:status"));
     let sent = headers(&[]);
-    let cases = [
-        (Post, "/v0/agents", "cursor:agent:create"),
-        (Get, "/v0/agents", "cursor:agent:list"),
-        (Post, "/v0/agents/bc_1/followup", "cursor:agent:followup"),
-        (Delete, "/v0/agents/bc_1", "cursor:agent:delete"),
-        (
-            Get,
-            "/v0/agents/bc_1/conversation",
-            "cursor:agent:conversation",
-        ),
-        (Get, "/v0/models", "cursor:models:list"),
-        (Get, "/v0/unknown/", "cursor:get:/v0/unknown"),
+    let exchange = |method, path| Exchange {
+        method,
+        path,
+        query: None,
+        request_headers: &sent,
+        request_body: b"",
+        request_truncated: false,
+        status: 200,
+    };
+    let reads = [
+        ("/v0/agents", "cursor:agent:list"),
+        ("/v0/agents/bc_1/conversation", "cursor:agent:conversation"),
+        ("/v0/models", "cursor:models:list"),
+        ("/v0/unknown/", "cursor:get:/v0/unknown"),
     ];
-    for (method, path, operation) in cases {
-        let ex = Exchange {
-            method,
-            path,
-            query: None,
-            request_headers: &sent,
-            request_body: b"",
-            request_truncated: false,
-            status: 200,
-        };
-        assert!(parser(Handler::Cursor).applies(&ex));
+    for (path, operation) in reads {
+        let ex = exchange(Get, path);
+        assert!(parser(Handler::Cursor).applies(&ex), "{path}");
         let parsed = facts(parser(Handler::Cursor).parse(&ex, b"{}"));
+        assert_eq!(parsed.pricing, Pricing::Free, "{path}");
         assert_eq!(parsed.model.as_deref(), Some(operation), "{path}");
+    }
+    for (method, path) in [
+        (Post, "/v0/agents"),
+        (Post, "/v0/agents/bc_1/followup"),
+        (Post, "/v0/agents/bc_1/stop"),
+        (Delete, "/v0/agents/bc_1"),
+        (Put, "/v0/agents/bc_1"),
+    ] {
+        assert!(
+            !parser(Handler::Cursor).applies(&exchange(method, path)),
+            "a write is billed per run and has no price, so it is not claimed as free: {path}"
+        );
     }
 }
 

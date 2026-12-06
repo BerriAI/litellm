@@ -66,6 +66,7 @@ pub(super) struct FakeRunner {
     pub(super) alive_state: Mutex<Option<String>>,
     pub(super) approvals: Mutex<Vec<(String, bool)>>,
     pub(super) files: Mutex<Vec<String>>,
+    pub(super) turn_refusal: Mutex<Option<String>>,
 }
 
 /// What the next turn on the runner does: the events it emits, then it ends or stays silent.
@@ -139,6 +140,15 @@ impl HarnessRunner for Runner {
         &self,
         _request: &HarnessTurnRequest,
     ) -> Result<HarnessEventStream, RunnerError> {
+        if let Some(code) = self
+            .0
+            .turn_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Err(RunnerError::Rejected(code));
+        }
         let script = self
             .0
             .script
@@ -215,6 +225,7 @@ impl HarnessRunner for Runner {
 #[derive(Default)]
 pub(super) struct FakeBilling {
     reserved: Mutex<Vec<HarnessSessionId>>,
+    reserved_seconds: Mutex<Vec<u32>>,
     released: Mutex<Vec<HarnessSessionId>>,
     ended: Mutex<Vec<(HarnessSessionId, SessionEnd)>>,
     turn: Mutex<Option<TurnSettlement>>,
@@ -230,9 +241,14 @@ impl SessionBilling for Billing {
     async fn reserve(
         &self,
         _scope: &BillingScope,
-        _terms: &SandboxTerms,
+        terms: &SandboxTerms,
         session: HarnessSessionId,
     ) -> Result<SessionBillingState, SandboxBillingError> {
+        self.0
+            .reserved_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(terms.max_session_seconds);
         self.0
             .reserved
             .lock()
@@ -404,8 +420,16 @@ pub(super) fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> Sessio
         project: None,
         user: Some(UserId::new(ids.user)),
         key: Some(ApiKeyId::new(key)),
+        service_account: None,
         identity: format!("user:{}", UserId::new(ids.user)),
-        team_admin,
+        grants: if team_admin {
+            vec![RoleGrant {
+                role: Role::TeamAdmin,
+                scope: RoleScope::Team(TeamId::new(ids.team)),
+            }]
+        } else {
+            Vec::new()
+        },
         membership: None,
         facts: caller_facts(ids),
     }
@@ -441,7 +465,11 @@ pub(super) async fn env(case: &str, cfg: SessionConfig) -> Env {
         },
         audit_id: "test".to_owned(),
     };
-    let profiles = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let profiles = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&pools),
+        UlidGen,
+        litellm_app::sandbox::session::DEFAULT_SESSION_TTL,
+    );
     let profile = profiles
         .register(
             &platform,
@@ -735,7 +763,9 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
             .await
             .unwrap();
         let mut stranger = env.caller.clone();
-        stranger.identity = "user:someone-else".to_owned();
+        let someone = UserId::new(Ulid::new());
+        stranger.user = Some(someone);
+        stranger.identity = format!("user:{someone}");
         assert_eq!(
             env.svc.get(&stranger, session.id).await.unwrap_err(),
             SessionError::NotFound
@@ -746,7 +776,10 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
         );
         assert!(env.svc.list(&stranger).await.unwrap().is_empty());
         let mut admin = stranger.clone();
-        admin.team_admin = true;
+        admin.grants = vec![RoleGrant {
+            role: Role::TeamAdmin,
+            scope: RoleScope::Team(admin.team),
+        }];
         assert_eq!(
             env.svc.get(&admin, session.id).await.unwrap().id,
             session.id
@@ -755,6 +788,30 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
         foreign.team = TeamId::new(Ulid::new());
         assert_eq!(
             env.svc.get(&foreign, session.id).await.unwrap_err(),
+            SessionError::NotFound
+        );
+        // The §8.15 rule: an administrator of the organization and of the platform also reads it.
+        for grant in [
+            RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(stranger.org),
+            },
+            RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            },
+        ] {
+            let mut lead = stranger.clone();
+            lead.grants = vec![grant];
+            assert_eq!(env.svc.get(&lead, session.id).await.unwrap().id, session.id);
+        }
+        let mut other_org_admin = stranger.clone();
+        other_org_admin.grants = vec![RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(OrgId::new(Ulid::new())),
+        }];
+        assert_eq!(
+            env.svc.get(&other_org_admin, session.id).await.unwrap_err(),
             SessionError::NotFound
         );
         env.close().await;
@@ -958,12 +1015,12 @@ async fn second_turn_while_one_is_running_is_refused() {
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        let running = env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        let running = env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         assert_eq!(running.status, HarnessSessionState::Running);
         assert!(running.turn_started_at.is_some());
         let second = env
             .svc
-            .begin_turn(&env.caller, session.id)
+            .begin_turn(&env.caller, session.id, None)
             .await
             .unwrap_err();
         assert_eq!(second, SessionError::TurnInProgress);
@@ -981,7 +1038,7 @@ async fn a_settled_turn_moves_the_billing_cursor_and_returns_the_session_to_idle
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         let next = armed();
         *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
             charged_seconds: 7,
@@ -1011,7 +1068,7 @@ async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
             charged_seconds: 3600,
             clamped: false,
@@ -1030,7 +1087,7 @@ async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its
         );
         let refused = env
             .svc
-            .begin_turn(&env.caller, session.id)
+            .begin_turn(&env.caller, session.id, None)
             .await
             .unwrap_err();
         assert_eq!(refused, SessionError::NoTurnBudget);
@@ -1050,8 +1107,7 @@ async fn only_the_owner_can_report_a_turn() {
             .unwrap();
         let admin = SessionCaller {
             identity: "user:someone-else".to_owned(),
-            team_admin: true,
-            ..env.caller.clone()
+            ..caller_of(&env.ids, env.ids.key, true)
         };
         let refused = env
             .svc
@@ -1106,6 +1162,98 @@ async fn revoking_the_parent_revokes_the_session_key_even_when_settlement_fails(
 }
 
 #[tokio::test]
+async fn a_stored_profile_above_the_session_ttl_starts_no_session_and_reserves_nothing() {
+    bounded(async {
+        let cfg = SessionConfig {
+            max_ttl: Duration::from_secs(1800),
+            ..session_config()
+        };
+        let env = env("harness_profile_above_ttl", cfg).await;
+
+        let refused = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused,
+            SessionError::Invalid(
+                "max_session_seconds cannot exceed the harness session_ttl of 1800 seconds"
+                    .to_owned()
+            )
+        );
+        assert!(env.runner.created.lock().unwrap().is_empty());
+        assert!(env.billing.reserved.lock().unwrap().is_empty());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_timeout_narrows_the_lifetime_it_reserves_runs_and_expires_for() {
+    bounded(async {
+        let env = env("harness_session_timeout_narrows", session_config()).await;
+        let mut request = env.request(Harness::ClaudeCode, &[]);
+        request.request.timeout_seconds = Some(900);
+
+        let session = env.svc.create(&env.caller, request).await.unwrap();
+
+        assert_eq!(session.max_session_seconds, 900);
+        let lifetime = session.expires_at.duration_since(session.created_at).as_secs();
+        assert!(
+            (890..=900).contains(&lifetime),
+            "the session expires at the asked time, not the profile's 3600 seconds: {lifetime}"
+        );
+        assert_eq!(*env.billing.reserved_seconds.lock().unwrap(), [900]);
+        let created = env.runner.created.lock().unwrap().clone();
+        assert_eq!(created[0].resources.max_lifetime_secs, 900);
+        assert_eq!(created[0].max_turn_seconds, 600);
+
+        let mut short = env.request(Harness::ClaudeCode, &[]);
+        short.request.timeout_seconds = Some(300);
+        env.svc.create(&env.caller, short).await.unwrap();
+        let created = env.runner.created.lock().unwrap().clone();
+        assert_eq!(
+            created[1].max_turn_seconds, 300,
+            "a turn cannot outlive the narrowed session"
+        );
+        assert_eq!(*env.billing.reserved_seconds.lock().unwrap(), [900, 300]);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_timeout_of_zero_or_above_the_profile_is_refused_before_anything_is_reserved() {
+    bounded(async {
+        let env = env("harness_session_timeout_refused", session_config()).await;
+        for (asked, reason) in [
+            (
+                3601,
+                "timeout_s 3601 is above the profile's max_session_seconds 3600",
+            ),
+            (0, "timeout_s must be greater than 0"),
+        ] {
+            let mut request = env.request(Harness::ClaudeCode, &[]);
+            request.request.timeout_seconds = Some(asked);
+
+            let refused = env.svc.create(&env.caller, request).await.unwrap_err();
+
+            assert_eq!(refused, SessionError::Invalid(reason.to_owned()));
+        }
+        assert!(env.billing.reserved.lock().unwrap().is_empty());
+        assert!(env.runner.created.lock().unwrap().is_empty());
+        let mut at_profile = env.request(Harness::ClaudeCode, &[]);
+        at_profile.request.timeout_seconds = Some(3600);
+        let session = env.svc.create(&env.caller, at_profile).await.unwrap();
+        assert_eq!(session.max_session_seconds, 3600);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_session_key_cannot_start_a_session() {
     bounded(async {
         let env = env("harness_session_key_creates", session_config()).await;
@@ -1135,7 +1283,7 @@ async fn turn_seconds_are_held_to_the_time_the_turn_has_been_open() {
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         env.svc
             .end_turn(&env.caller, session.id, &report(0, 100_000))
             .await

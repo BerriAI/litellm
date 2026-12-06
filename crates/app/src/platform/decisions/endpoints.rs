@@ -269,6 +269,12 @@ macro_rules! decisions_endpoint {
             no_output_cap!($request);
             never_streams!($request);
 
+            /// None: `check` reads the body into the decisions format, which refuses every key it
+            /// does not define, nested ones included (user ruling 122).
+            fn unknown_keys(_: &$request) -> Vec<String> {
+                Vec::new()
+            }
+
             fn model(req: &$request) -> &str {
                 &req.model
             }
@@ -407,6 +413,12 @@ impl CallEndpoint for ExtractionEndpoint {
 
     no_output_cap!(ExtractionRequest);
     never_streams!(ExtractionRequest);
+
+    /// None: `check` reads the body into the extraction format, which refuses every key it does
+    /// not define, nested ones included (user ruling 122).
+    fn unknown_keys(_: &ExtractionRequest) -> Vec<String> {
+        Vec::new()
+    }
 
     fn model(req: &ExtractionRequest) -> &str {
         &req.model

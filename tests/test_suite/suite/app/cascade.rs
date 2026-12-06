@@ -1826,8 +1826,8 @@ async fn delete_org_retires_the_organizations_sandbox_profiles() {
         let (mine, theirs, tool) = (Ulid::new(), Ulid::new(), Ulid::new());
         for (id, owner) in [(mine, org), (theirs, other)] {
             sqlx::query!(
-                "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds)
-                 VALUES ($1, $2, 'dev', 'docker', 60, 30)",
+                "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds, price_per_second, price_per_session)
+                 VALUES ($1, $2, 'dev', 'docker', 60, 30, 0, 0)",
                 to_uuid(id),
                 to_uuid(owner.ulid())
             )

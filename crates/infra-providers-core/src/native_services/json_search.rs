@@ -72,6 +72,10 @@ impl ServiceImpl for JsonSearch {
         SpecService::Search
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        self.extras
+    }
+
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {
         let request: search::Request =
             serde_json::from_value(request).map_err(|_| unsupported())?;
@@ -130,6 +134,10 @@ pub(super) struct GetSearch(pub JsonSearch);
 impl ServiceImpl for GetSearch {
     fn service(&self) -> SpecService {
         self.0.service()
+    }
+
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        self.0.extras
     }
 
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {

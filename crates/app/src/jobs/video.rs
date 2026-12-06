@@ -762,7 +762,8 @@ impl VideoService {
             &snapshot,
             &job.deployment,
             &job.upstream_model,
-            BTreeMap::from([(job.unit.clone(), Quantity::from_u64(job.seconds))]),
+            job.unit.clone(),
+            Ok(Quantity::from_u64(job.seconds)),
             version,
             priced_at,
         );

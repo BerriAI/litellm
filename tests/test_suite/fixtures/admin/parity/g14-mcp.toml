@@ -18,6 +18,7 @@ rows = [
   ["POST", "/v1/mcp/server/{server_id}/user-credential", "route", "PUT /admin/v1/me/mcp-servers/{id}/credential"],
   ["DELETE", "/v1/mcp/server/{server_id}/user-credential", "route", "DELETE /admin/v1/me/mcp-servers/{id}/credential"],
   ["DELETE", "/v1/mcp/server/{server_id}/oauth-user-credential", "route", "DELETE /admin/v1/me/mcp-servers/{id}/oauth-credential"],
+  ["POST", "/v1/mcp/server/{server_id}/oauth-user-credential", "route", "POST /authorize/connect"],
   ["GET", "/v1/mcp/server/{server_id}/oauth-user-credential/status", "route", "GET /admin/v1/me/mcp-servers/{id}/oauth-credential/status"],
   ["GET", "/v1/mcp/server/{server_id}/user-env-vars", "route", "GET /admin/v1/me/mcp-servers/{id}/variables"],
   ["POST", "/v1/mcp/server/{server_id}/user-env-vars", "route", "PUT /admin/v1/me/mcp-servers/{id}/variables"],

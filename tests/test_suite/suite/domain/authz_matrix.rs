@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant, RoleScope,
-    Subject, Target, authorize,
+    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, OwnerReach, ProviderScope, Role,
+    RoleGrant, RoleScope, Subject, Target, authorize,
 };
 use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, TeamId, UserId};
 use litellm_test_suite::workspace_root;
@@ -80,7 +80,47 @@ fn target_of(relation: &str) -> Target {
             owner_user: Some(UserId::new(u(999))),
             ..base
         },
+        // Identity resources: the owning provider row decides (`ProviderScope`), and the
+        // organization is that provider's.
+        "own_org_provider" => Target {
+            org: org(1),
+            provider_scope: Some(ProviderScope::Org(OrgId::new(u(1)))),
+            ..Target::default()
+        },
+        "other_org_provider" => Target {
+            org: org(2),
+            provider_scope: Some(ProviderScope::Org(OrgId::new(u(2)))),
+            ..Target::default()
+        },
+        "platform_provider" => Target {
+            provider_scope: Some(ProviderScope::Platform),
+            ..Target::default()
+        },
+        // Another user's records in organization 1, by where that user holds roles (`owner_reach`).
+        "own_org_owner_org_only" => owned_in_org_1(OwnerReach::OrgOnly, None),
+        "own_org_owner_other_orgs_too" => owned_in_org_1(OwnerReach::AlsoOtherOrgs, None),
+        "own_org_owner_platform" => owned_in_org_1(OwnerReach::Platform, None),
+        "own_org_provider_owner_org_only" => owned_in_org_1(
+            OwnerReach::OrgOnly,
+            Some(ProviderScope::Org(OrgId::new(u(1)))),
+        ),
+        "own_org_provider_owner_other_orgs_too" => owned_in_org_1(
+            OwnerReach::AlsoOtherOrgs,
+            Some(ProviderScope::Org(OrgId::new(u(1)))),
+        ),
         other => panic!("unknown relation {other}"),
+    }
+}
+
+/// A record of user 999 (not the caller) in organization 1, whose owner holds roles as `reach`
+/// says, reached through `provider` when the record is an identity resource.
+fn owned_in_org_1(reach: OwnerReach, provider: Option<ProviderScope>) -> Target {
+    Target {
+        org: Some(OrgId::new(u(1))),
+        owner_user: Some(UserId::new(u(999))),
+        provider_scope: provider,
+        owner_reach: Some(reach),
+        ..Target::default()
     }
 }
 

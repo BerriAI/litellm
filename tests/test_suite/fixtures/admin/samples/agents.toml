@@ -16,7 +16,7 @@ capture = { agents_user = "user_id" }
 [[step]]
 method = "POST"
 path = "/admin/v1/agents"
-body = { owner_org_id = "${org}", name = "samples-agent", card = { name = "samples-agent", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
+body = { owner_org_id = "${org}", name = "samples-agent", card = { name = "samples-agent", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", price = { cost_per_query = "0" }, kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
 status = 201
 audit_rows = 1
 audit = { action = "agent.create", target_kind = "agent", actor_kind = "user", actor_id = "${agents_user}" }
@@ -26,7 +26,7 @@ capture = { agent = "id", agent_version = "version" }
 method = "PUT"
 path = "/admin/v1/agents/${agent}"
 if_match = "${agent_version}"
-body = { name = "samples-agent-renamed", card = { name = "samples-agent-renamed", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
+body = { name = "samples-agent-renamed", card = { name = "samples-agent-renamed", description = "an agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://agent.example.com/", price = { cost_per_query = "0" }, kill_switch = { url = "https://hooks.example.com/stop", method = "POST" } }
 status = 200
 audit_rows = 1
 audit = { action = "agent.update", target_kind = "agent", target_id = "${agent}", actor_kind = "user", actor_id = "${agents_user}" }
@@ -98,7 +98,7 @@ audit = { action = "agent.delete", target_kind = "agent", target_id = "${agent}"
 method = "POST"
 path = "/admin/v1/agents"
 caller = "platform"
-body = { name = "samples-global-agent", card = { name = "samples-global-agent", description = "a gateway-wide agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://global-agent.example.com/" }
+body = { name = "samples-global-agent", card = { name = "samples-global-agent", description = "a gateway-wide agent of the samples", skills = [] }, backend_kind = "a2a", backend_url = "https://global-agent.example.com/", price = { cost_per_query = "0" } }
 status = 201
 audit_rows = 1
 audit = { action = "agent.create", target_kind = "agent", actor_kind = "user", actor_id = "${platform_user}" }

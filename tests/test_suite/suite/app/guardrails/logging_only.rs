@@ -29,8 +29,9 @@ use litellm_domain::usage::event::{EventControls, UsageEvent};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
-    ModeSet, ResolvedGuardrail, UnitBasis, UnitRule, VerdictWriteError,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, GuardrailVerdict,
+    GuardrailVerdictWriter, Metering, ModeSet, ResolvedGuardrail, UnitBasis, UnitRule, Unmetered,
+    VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::provider::Protocol;
@@ -75,20 +76,25 @@ impl GuardrailDriver for Scripted {
         }
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        self.model.map(|model| Metering {
-            provider: "bedrock".to_owned(),
-            model: model.to_owned(),
-            units: vec![UnitRule {
-                unit: GuardrailUnitName::new(UNIT),
-                basis: UnitBasis::Chars {
-                    per_unit: NonZeroU64::new(1000).unwrap(),
-                },
-            }],
-            in_spend: true,
-            free_on_failure: false,
-            unit_prices: BTreeMap::new(),
-        })
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        self.model
+            .map(|model| Metering {
+                provider: "bedrock".to_owned(),
+                model: model.to_owned(),
+                units: vec![UnitRule {
+                    unit: GuardrailUnitName::new(UNIT),
+                    basis: UnitBasis::Chars {
+                        per_unit: NonZeroU64::new(1000).unwrap(),
+                    },
+                }],
+                in_spend: true,
+                free_on_failure: false,
+                unit_prices: BTreeMap::new(),
+            })
+            .map_or(
+                DriverMetering::Unmetered(Unmetered::InProcess),
+                DriverMetering::Metered,
+            )
     }
 
     fn check<'a>(
@@ -815,6 +821,7 @@ async fn billed_with(
             Arc::new(NoPolicySource),
             Arc::new(Facts),
             Arc::new(OsRandom),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
         )),
         runner,
         drivers: Arc::new(Facts),

@@ -4,7 +4,7 @@
 //! SIGTERM does to new background Responses and new WebSockets.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use litellm_infra_telemetry::metrics::{MetricsRegistry, closed_label};
 use litellm_ports::async_jobs::{JobMetrics, PollOutcome};
 use litellm_test_suite::tenant::TenantFixture;
 use litellm_test_suite::workspace_root;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1804,4 +1805,580 @@ async fn eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_
         );
         assert!(sent.body.get("model").is_none(), "{:?}", sent.body);
     }
+}
+
+// ---- Stored background interactions and video characters over the real server ----
+
+/// One request a [`JobPeer`] was sent, with the credential header it carried (`x-goog-api-key`
+/// or `authorization`) and the body as text (a multipart body included).
+#[derive(Clone, Debug)]
+struct JobPeerRequest {
+    method: String,
+    path: String,
+    body: String,
+    credential: Option<String>,
+}
+
+/// The documented answer of a [`JobPeer`] to `method path`, `None` for a route it does not serve.
+type JobPeerAnswer = fn(&JobPeerState, &str, &str) -> Option<Value>;
+
+struct JobPeerState {
+    requests: Mutex<Vec<JobPeerRequest>>,
+    /// Set once the peer was asked to cancel; its interaction then reads as cancelled.
+    cancelled: AtomicBool,
+    answer: JobPeerAnswer,
+}
+
+/// A local protocol peer of one provider's job routes (D2 narrow exception, as
+/// [`OpenAiResourcePeer`]): its answers are documented object shapes, not recordings, and every
+/// id it hands out contains `peer`, so a case can prove that no provider id reaches a client and
+/// that another organization's request never reaches the provider. The real provider bytes stay
+/// live debt (`e2e::p4_native_live`, `e2e::p4_jobs_live`).
+struct JobPeer {
+    base: String,
+    state: Arc<JobPeerState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn job_peer_route(
+    axum::extract::State(state): axum::extract::State<Arc<JobPeerState>>,
+    method: http::Method,
+    headers: http::HeaderMap,
+    uri: http::Uri,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path().to_owned();
+    let credential = ["x-goog-api-key", "authorization"]
+        .iter()
+        .find_map(|name| headers.get(*name))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    state
+        .requests
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(JobPeerRequest {
+            method: method.to_string(),
+            path: path.clone(),
+            body: String::from_utf8_lossy(&body).into_owned(),
+            credential,
+        });
+    let (status, answer) = match (state.answer)(&state, method.as_str(), &path) {
+        Some(answer) => (http::StatusCode::OK, answer),
+        None => (
+            http::StatusCode::NOT_FOUND,
+            json!({"error": {"code": 404, "message": "No such route.", "status": "NOT_FOUND"}}),
+        ),
+    };
+    (
+        status,
+        [(http::header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
+}
+
+impl JobPeer {
+    async fn start(answer: JobPeerAnswer) -> JobPeer {
+        let state = Arc::new(JobPeerState {
+            requests: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+            answer,
+        });
+        let app = axum::Router::new()
+            .fallback(job_peer_route)
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        JobPeer { base, state, task }
+    }
+
+    /// The requests of `method` to exactly `path`.
+    fn sent(&self, method: &str, path: &str) -> Vec<JobPeerRequest> {
+        self.state
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|request| request.method == method && request.path == path)
+            .cloned()
+            .collect()
+    }
+
+    fn all(&self) -> Vec<JobPeerRequest> {
+        self.state
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Waits until the peer was sent `method path`.
+    async fn wait_for(&self, method: &str, path: &str, gateway_output: impl Fn() -> String) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.sent(method, path).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the peer was not sent {method} {path}; it got {:?}; the gateway wrote:\n{}",
+                self.all(),
+                gateway_output()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for JobPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A gateway over `seed` (which defines [`RESOURCE_GROUP`]), with the price override version
+/// `prices` when given, and the key of a second organization that the restarted server knows.
+async fn second_org_gateway(case: &str, seed: &str, prices: Option<Value>) -> (Gateway, String) {
+    let mut gateway = match prices {
+        Some(prices) => Gateway::open_seeded_priced(case, seed, prices).await,
+        None => Gateway::open_seeded_configured(case, seed, None, |_, _| {}).await,
+    };
+    let other = test_key();
+    TenantFixture::insert_org_team_key_with_secret(gateway.pool(), &other)
+        .await
+        .unwrap();
+    gateway.restart(&format!("{case}_restart"), |_| {}).await;
+    (gateway, other)
+}
+
+/// One billing operation as the ledger holds it.
+struct LedgerOp {
+    state: String,
+    basis: Option<String>,
+    upper_bound: Decimal,
+    settled: Option<Decimal>,
+}
+
+async fn ledger_ops(pool: &sqlx::PgPool) -> Vec<LedgerOp> {
+    sqlx::query!(
+        "SELECT state, settlement_basis, upper_bound, settled_amount FROM billing_operations ORDER BY created_at"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| LedgerOp {
+        state: row.state,
+        basis: row.settlement_basis,
+        upper_bound: row.upper_bound,
+        settled: row.settled_amount,
+    })
+    .collect()
+}
+
+/// Waits until the ledger holds exactly one operation and it is settled.
+async fn one_settled_op(gateway: &Gateway) -> LedgerOp {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut ops = ledger_ops(gateway.pool()).await;
+        assert!(ops.len() <= 1, "more than one operation was opened");
+        if ops.first().is_some_and(|op| op.state == "settled") {
+            return ops.remove(0);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the operation did not settle: {:?}\n{}",
+            ops.iter().map(|op| op.state.as_str()).collect::<Vec<_>>(),
+            gateway.server.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The interaction id the Gemini peer hands out.
+const PEER_INTERACTION: &str = "int_peer_1";
+/// A real catalog row of the gemini provider with token prices and an output cap.
+const INTERACTION_MODEL: &str = "gemini-2.5-flash";
+
+/// A Gemini interaction in `status`; a cancelled one reports the tokens it used, within what the
+/// case's create reserves (its input at one byte per token, an output cap of 64). Shape of the
+/// Interactions OpenAPI (https://ai.google.dev/static/api/interactions.openapi.json, Api-Revision
+/// 2026-05-20), doc example, not recorded.
+fn peer_interaction(status: &str) -> Value {
+    let mut interaction = json!({
+        "id": PEER_INTERACTION, "object": "interaction", "model": INTERACTION_MODEL,
+        "status": status
+    });
+    if status == "cancelled" {
+        interaction["usage"] = json!({
+            "total_input_tokens": 5, "total_output_tokens": 4, "total_tokens": 9
+        });
+    }
+    interaction
+}
+
+/// The Gemini Interactions routes the adapter calls for a background interaction: create,
+/// get, cancel and delete under `/v1beta/interactions`.
+fn gemini_interactions_answer(state: &JobPeerState, method: &str, path: &str) -> Option<Value> {
+    let item = format!("/v1beta/interactions/{PEER_INTERACTION}");
+    let cancel = format!("{item}/cancel");
+    let cancelled = state.cancelled.load(Ordering::SeqCst);
+    match method {
+        "POST" if path == "/v1beta/interactions" => Some(peer_interaction("in_progress")),
+        "GET" if path == item => Some(peer_interaction(if cancelled {
+            "cancelled"
+        } else {
+            "in_progress"
+        })),
+        "POST" if path == cancel => {
+            state.cancelled.store(true, Ordering::SeqCst);
+            Some(peer_interaction("cancelled"))
+        }
+        "DELETE" if path == item => Some(json!({})),
+        _ => None,
+    }
+}
+
+/// A stored (background) Gemini interaction over the real server (design §8.18.3 A and D tables,
+/// appendix A.2 g04 `GET`/`DELETE /interactions/{id}` and `POST /interactions/{id}/cancel`): the
+/// owner reads it under the gateway id while the provider runs it, a delete while it runs is
+/// refused and reaches no provider, the cancel reaches the provider through the poller and the
+/// interaction settles once, on the tokens the provider reported; the owner then reads it as
+/// cancelled and deletes it at the provider and here, after which it is a 404. Another
+/// organization gets one 404 for every read, cancel and delete, none of which reaches the
+/// provider, and no read, cancel or delete opens a billing operation of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_stored_interaction_is_read_cancelled_and_deleted_by_its_owner_only_and_billed_once() {
+    let peer = JobPeer::start(gemini_interactions_answer).await;
+    let seed = format!(
+        r#"
+[[credentials]]
+name = "gemini-main"
+kind = "api_key"
+payload = {{ api_key = "{UPSTREAM_KEY}" }}
+
+[[model_groups]]
+name = "{RESOURCE_GROUP}"
+
+[[deployments]]
+model_group = "{RESOURCE_GROUP}"
+provider = "gemini"
+endpoint = {{ kind = "url", base_url = "{}" }}
+upstream_model = "{INTERACTION_MODEL}"
+credential = "gemini-main"
+"#,
+        peer.base
+    );
+    let (gateway, other) = second_org_gateway("server_stored_interaction", &seed, None).await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let output = || gateway.server.output_text();
+    let item_upstream = format!("/v1beta/interactions/{PEER_INTERACTION}");
+    let cancel_upstream = format!("{item_upstream}/cancel");
+
+    let body = json!({
+        "model": RESOURCE_GROUP, "input": "Hello", "background": true, "store": true,
+        "generation_config": {"max_output_tokens": 64}
+    });
+    let id = created_id(&gateway, &key, "/v1beta/interactions", &body).await;
+    let submitted = peer.sent("POST", "/v1beta/interactions");
+    assert_eq!(submitted.len(), 1, "{:?}", peer.all());
+    let sent: Value = serde_json::from_str(&submitted[0].body).unwrap();
+    assert_eq!(
+        sent["model"], INTERACTION_MODEL,
+        "the provider gets the deployment's model, not the group name"
+    );
+    assert_eq!(sent["background"], json!(true));
+    assert_eq!(submitted[0].credential.as_deref(), Some(UPSTREAM_KEY));
+    let item = format!("/v1beta/interactions/{id}");
+    let cancel = format!("{item}/cancel");
+
+    let running = send(port, &call_request("GET", &item, Some(&key), "")).await;
+    assert_eq!(running.status, 200, "{}\n{}", running.body, output());
+    assert_eq!(running.json()["id"], id.as_str());
+    assert_eq!(running.json()["status"], "in_progress");
+    assert!(!running.body.contains("peer"), "{}", running.body);
+
+    let early = send(port, &call_request("DELETE", &item, Some(&key), "")).await;
+    assert_eq!(
+        early.status, 409,
+        "a running interaction is cancelled before it is deleted: {}",
+        early.body
+    );
+    for (method, path) in [("POST", &cancel), ("DELETE", &item)] {
+        let foreign = send(port, &call_request(method, path, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "{method} {path} elsewhere: {}",
+            foreign.body
+        );
+    }
+    assert!(
+        peer.sent("POST", &cancel_upstream).is_empty()
+            && peer.sent("DELETE", &item_upstream).is_empty(),
+        "an early delete or another organization's request reached the provider: {:?}",
+        peer.all()
+    );
+
+    let cancelled = send(port, &call_request("POST", &cancel, Some(&key), "")).await;
+    assert_eq!(cancelled.status, 200, "{}\n{}", cancelled.body, output());
+    assert_eq!(cancelled.json()["id"], id.as_str());
+    assert!(!cancelled.body.contains("peer"), "{}", cancelled.body);
+    peer.wait_for("POST", &cancel_upstream, output).await;
+    let op = one_settled_op(&gateway).await;
+    assert_eq!(
+        op.basis.as_deref(),
+        Some("authoritative"),
+        "a cancelled interaction settles on the tokens the provider reported"
+    );
+    assert!(
+        op.settled
+            .is_some_and(|amount| amount > Decimal::ZERO && amount <= op.upper_bound),
+        "the settled amount is the reported usage within the reservation"
+    );
+
+    let shown = send(port, &call_request("GET", &item, Some(&key), "")).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.json()["id"], id.as_str());
+    assert_eq!(shown.json()["status"], "cancelled");
+    assert!(!shown.body.contains("peer"), "{}", shown.body);
+
+    let polled = peer.sent("GET", &item_upstream).len();
+    for (method, path) in [("GET", &item), ("POST", &cancel), ("DELETE", &item)] {
+        let foreign = send(port, &call_request(method, path, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "{method} {path} elsewhere: {}",
+            foreign.body
+        );
+    }
+    assert_eq!(
+        peer.sent("GET", &item_upstream).len(),
+        polled,
+        "another organization's read reached the provider"
+    );
+    assert_eq!(peer.sent("POST", &cancel_upstream).len(), 1);
+    assert!(peer.sent("DELETE", &item_upstream).is_empty());
+
+    let deleted = send(port, &call_request("DELETE", &item, Some(&key), "")).await;
+    assert_eq!(deleted.status, 200, "{}\n{}", deleted.body, output());
+    assert_eq!(deleted.json()["id"], id.as_str());
+    assert_eq!(deleted.json()["deleted"], json!(true));
+    let removed = peer.sent("DELETE", &item_upstream);
+    assert_eq!(removed.len(), 1, "the provider's copy is deleted too");
+    assert_eq!(removed[0].credential.as_deref(), Some(UPSTREAM_KEY));
+    let gone = send(port, &call_request("GET", &item, Some(&key), "")).await;
+    assert_eq!(gone.status, 404, "{}", gone.body);
+
+    let ops = ledger_ops(gateway.pool()).await;
+    assert_eq!(
+        ops.len(),
+        1,
+        "reads, cancel and delete open no billing operation of their own"
+    );
+    assert_eq!(
+        ops[0].settled, op.settled,
+        "nothing is billed after the settlement"
+    );
+}
+
+/// The character id the OpenAI peer hands out.
+const PEER_CHARACTER: &str = "char_peer_1";
+/// A real catalog row of the openai provider for video; the case prices its input seconds.
+const VIDEO_MODEL: &str = "sora-2";
+
+fn peer_character() -> Value {
+    json!({"id": PEER_CHARACTER, "object": "character", "created_at": PEER_CREATED_AT,
+           "name": "hero"})
+}
+
+/// The OpenAI video character routes (https://platform.openai.com/docs/api-reference/videos,
+/// doc example, not recorded): `POST /v1/videos/characters` and `GET
+/// /v1/videos/characters/{id}`.
+fn openai_characters_answer(_: &JobPeerState, method: &str, path: &str) -> Option<Value> {
+    let item = format!("/v1/videos/characters/{PEER_CHARACTER}");
+    match method {
+        "POST" if path == "/v1/videos/characters" => Some(peer_character()),
+        "GET" if path == item => Some(peer_character()),
+        _ => None,
+    }
+}
+
+/// An ISO base media file whose `mvhd` header declares `seconds` at a time scale of 1. Every
+/// byte is below 0x80, so the multipart body travels as text.
+fn ascii_mp4(seconds: u8) -> String {
+    fn boxed(kind: &str, payload: &str) -> String {
+        let size = u8::try_from(payload.len() + 8).unwrap();
+        format!("\0\0\0{}{kind}{payload}", char::from(size))
+    }
+    let mut mvhd = vec!['\0'; 100];
+    mvhd[15] = char::from(1u8);
+    mvhd[19] = char::from(seconds);
+    let mvhd: String = mvhd.into_iter().collect();
+    let moov = boxed("moov", &boxed("mvhd", &mvhd));
+    format!("{}{moov}", boxed("ftyp", "isom\0\0\0\0isom"))
+}
+
+fn character_request(path: &str, key: Option<&str>, clip: &str) -> String {
+    let boundary = "characterboundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{RESOURCE_GROUP}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"hero.mp4\"\r\n\
+         Content-Type: video/mp4\r\n\r\n{clip}\r\n--{boundary}--\r\n"
+    );
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(key) = key {
+        head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    format!("{head}\r\n{body}")
+}
+
+/// `POST [/v1]/videos/characters` and `GET [/v1]/videos/characters/{id}` over the real server
+/// (design §8.18.3 D, appendix A.2 videos rows): they authenticate first; a character is made on
+/// the deployment of the named group from a multipart clip, reserved and settled at the seconds
+/// its header declares times the input price (3 s at 0.05 is 0.15), and answered under a gateway
+/// id only; its owner reads it back under both prefixes from the provider that made it, and
+/// another organization gets the 404 of an unknown id without the provider being asked; read as a
+/// video, a character is a 404.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_video_character_is_made_from_a_clip_billed_by_its_seconds_and_read_back_by_its_owner_only()
+ {
+    let peer = JobPeer::start(openai_characters_answer).await;
+    let seed = format!(
+        r#"
+[[credentials]]
+name = "openai-main"
+kind = "api_key"
+payload = {{ api_key = "{UPSTREAM_KEY}" }}
+
+[[model_groups]]
+name = "{RESOURCE_GROUP}"
+
+[[deployments]]
+model_group = "{RESOURCE_GROUP}"
+provider = "openai"
+endpoint = {{ kind = "url", base_url = "{}/v1" }}
+upstream_model = "{VIDEO_MODEL}"
+credential = "openai-main"
+"#,
+        peer.base
+    );
+    let prices = json!({ "model_price_overrides": {
+        VIDEO_MODEL: { "input_cost_per_video_per_second": 0.05 }
+    }});
+    let (gateway, other) = second_org_gateway("server_video_characters", &seed, Some(prices)).await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let output = || gateway.server.output_text();
+    let clip = ascii_mp4(3);
+    let item_upstream = format!("/v1/videos/characters/{PEER_CHARACTER}");
+
+    for prefix in ["/v1/videos", "/videos"] {
+        let path = format!("{prefix}/characters");
+        let anonymous = send(port, &character_request(&path, None, &clip)).await;
+        assert_eq!(anonymous.status, 401, "POST {path}");
+        let unknown = ManagedId::generate("video", ulid::Ulid::new()).unwrap();
+        let read = format!("{path}/{unknown}");
+        let anonymous = send(port, &call_request("GET", &read, None, "")).await;
+        assert_eq!(anonymous.status, 401, "GET {read}");
+        let missing = send(port, &call_request("GET", &read, Some(&key), "")).await;
+        assert_eq!(missing.status, 404, "GET {read}: {}", missing.body);
+    }
+    assert!(
+        peer.all().is_empty(),
+        "nothing reached the provider: {:?}",
+        peer.all()
+    );
+
+    let made = send(
+        port,
+        &character_request("/v1/videos/characters", Some(&key), &clip),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}\n{}", made.body, output());
+    assert!(
+        !made.body.contains("peer"),
+        "a provider id reached the client: {}",
+        made.body
+    );
+    let character = made.json();
+    let id = character["id"].as_str().unwrap().to_owned();
+    assert!(ManagedId::parse(&id).is_ok(), "{id}");
+    assert_eq!(character["object"], "character");
+    assert_eq!(character["name"], "hero");
+
+    let uploaded = peer.sent("POST", "/v1/videos/characters");
+    assert_eq!(uploaded.len(), 1, "{:?}", peer.all());
+    assert!(
+        uploaded[0].body.contains("name=\"name\"\r\n\r\nhero\r\n"),
+        "the name reaches the provider: {}",
+        uploaded[0].body
+    );
+    assert!(
+        uploaded[0].body.contains("isom"),
+        "the clip reaches the provider"
+    );
+    assert_eq!(
+        uploaded[0].credential.as_deref(),
+        Some(format!("Bearer {UPSTREAM_KEY}").as_str())
+    );
+
+    let op = one_settled_op(&gateway).await;
+    let charge = Decimal::new(15, 2);
+    assert_eq!(op.upper_bound, charge, "3 seconds at 0.05 are reserved");
+    assert_eq!(op.settled, Some(charge), "and settled");
+
+    let polled = peer.sent("GET", &item_upstream).len();
+    for prefix in ["/v1/videos", "/videos"] {
+        let read = format!("{prefix}/characters/{id}");
+        let foreign = send(port, &call_request("GET", &read, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "GET {read} elsewhere: {}",
+            foreign.body
+        );
+    }
+    assert_eq!(
+        peer.sent("GET", &item_upstream).len(),
+        polled,
+        "another organization's read reached the provider"
+    );
+    for prefix in ["/v1/videos", "/videos"] {
+        let read = format!("{prefix}/characters/{id}");
+        let shown = send(port, &call_request("GET", &read, Some(&key), "")).await;
+        assert_eq!(
+            shown.status,
+            200,
+            "GET {read}: {}\n{}",
+            shown.body,
+            output()
+        );
+        assert_eq!(shown.json()["id"], id.as_str(), "GET {read}");
+        assert_eq!(shown.json()["name"], "hero", "GET {read}");
+        assert!(!shown.body.contains("peer"), "GET {read}: {}", shown.body);
+    }
+    assert_eq!(
+        peer.sent("GET", &item_upstream).len(),
+        polled + 2,
+        "the owner's reads are answered by the provider that made the character"
+    );
+    for prefix in ["/v1/videos", "/videos"] {
+        let as_video = format!("{prefix}/{id}");
+        let hidden = send(port, &call_request("GET", &as_video, Some(&key), "")).await;
+        assert_eq!(
+            hidden.status, 404,
+            "a character is not a video: GET {as_video}: {}",
+            hidden.body
+        );
+    }
+    let ops = ledger_ops(gateway.pool()).await;
+    assert_eq!(ops.len(), 1, "a read opens no billing operation");
+    assert_eq!(ops[0].settled, Some(charge));
 }

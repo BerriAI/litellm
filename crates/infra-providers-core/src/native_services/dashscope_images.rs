@@ -175,6 +175,10 @@ impl ServiceImpl for DashscopeImageEdit {
         SpecService::ImagesEdit
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &["negative_prompt", "prompt_extend", "watermark", "seed"]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

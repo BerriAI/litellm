@@ -34,6 +34,10 @@ impl ServiceImpl for DeepinfraRerank {
         SpecService::Rerank
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[INSTRUCTION]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

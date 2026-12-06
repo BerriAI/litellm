@@ -288,6 +288,14 @@ impl CallEndpoint for ImageGenerationEndpoint {
     no_output_cap!(GenerateRequest);
     image_stream!(GenerateRequest, "image_generation", generate_tier);
 
+    fn unknown_keys(req: &GenerateRequest) -> Vec<String> {
+        super::extra_gate::top_level(&req.extra)
+    }
+
+    fn top_extra(req: &mut GenerateRequest) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &GenerateRequest) -> &str {
         &req.model
     }
@@ -378,6 +386,14 @@ impl CallEndpoint for ImageEditEndpoint {
 
     no_output_cap!(Staged<EditRequest>);
     image_stream!(Staged<EditRequest>, "image_edit", edit_tier);
+
+    fn unknown_keys(req: &Staged<EditRequest>) -> Vec<String> {
+        super::extra_gate::top_level(&req.fields.extra)
+    }
+
+    fn top_extra(req: &mut Staged<EditRequest>) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.fields.extra)
+    }
 
     fn model(req: &Staged<EditRequest>) -> &str {
         &req.fields.model
@@ -472,6 +488,14 @@ impl CallEndpoint for ImageVariationEndpoint {
 
     no_output_cap!(Staged<VariationRequest>);
     never_streams!(Staged<VariationRequest>);
+
+    fn unknown_keys(req: &Staged<VariationRequest>) -> Vec<String> {
+        super::extra_gate::top_level(&req.fields.extra)
+    }
+
+    fn top_extra(req: &mut Staged<VariationRequest>) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.fields.extra)
+    }
 
     fn model(req: &Staged<VariationRequest>) -> &str {
         req.fields

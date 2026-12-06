@@ -66,6 +66,8 @@ async fn permissions_equal_permissions_of_for_every_role() {
             [
                 "entitlements:read",
                 "mcp:manage_own_credential",
+                "oauth_clients:read",
+                "oauth_clients:write",
                 "provider_connections:read",
                 "provider_connections:write",
                 "sessions:read",
@@ -74,7 +76,7 @@ async fn permissions_equal_permissions_of_for_every_role() {
             ]
             .map(str::to_owned)
         ),
-        "a user without a role holds only the personal rights (design 8.11.1: entitlements for every session, the own sessions, identities, MCP credentials and provider connections)"
+        "a user without a role holds only the personal rights (design 8.11.1: entitlements for every session, the own sessions, identities, MCP credentials, provider connections and, ruling 137, the own oauth-clients grants)"
     );
 }
 

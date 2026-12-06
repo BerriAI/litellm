@@ -31,6 +31,7 @@ use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
+use litellm_app::agents::{AgentReach, SystemTeamSealer};
 use litellm_app::alerting::{AlertSidecar, DbFailure};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
@@ -109,7 +110,7 @@ use litellm_infra_http::{HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
-use litellm_infra_postgres::agents::PgAgentRepo;
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
@@ -156,6 +157,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_postgres::telemetry_reports::PgTelemetryReportStore;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_providers_anthropic::{BetaPolicy, SkillsDeps};
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -1322,6 +1324,7 @@ async fn start(
             |serving| Arc::clone(&serving.services.smart),
         ),
         test_routing_timeout: cfg.smart_routing.test_routing_timeout,
+        harness_session_ttl: p9_wiring::harness_session_ttl(cfg),
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {
@@ -2196,6 +2199,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             prompt_cache,
         }),
         shadow: shadow_staging,
+        agents: Arc::new(AgentReach {
+            repo: Arc::new(PgAgentRepo::new(
+                pools,
+                SystemTeamSealer::new(Arc::clone(&team_sealer), snapshot.clone()),
+            )),
+            grants: Arc::new(PgAgentGrants::new(pools)),
+        }),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
@@ -3157,10 +3167,12 @@ fn scheduler(
     jobs.register(Box::new(PlatformRetention {
         baseline: PgAutorouterBaselineStore::new(pools),
         rollups: PgSmartRollupStore::new(pools),
+        telemetry: PgTelemetryReportStore::new(pools),
         clock: SystemClock,
         days: PlatformRetentionDays {
             autorouter_baseline: cfg.retention.autorouter_baseline_days,
             smart_rollup_events: cfg.retention.smart_rollup_event_days,
+            telemetry_reports: cfg.retention.telemetry_report_days,
         },
     }));
     jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {

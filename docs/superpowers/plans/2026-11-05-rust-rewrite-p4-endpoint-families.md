@@ -693,7 +693,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - Consumes: Task 27；P3 Task 29 的 `sdk.rs`（`npm ci --ignore-scripts`、锁定的 `openai` 与 `@anthropic-ai/sdk`，不新增 SDK 依赖）。
 - Produces：SDK 用例（依赖真实上游或录制的用例按 E-LIVE-1 skip）：Responses create、retrieve、delete、流式、续接、`background` 轮询与 `starting_after` 续传、错误形态被官方 SDK 正确解析，files 与 batches 创建与轮询，realtime 的 SDK 连接与错误。§11 P4 行的端到端用例，各自在 `p4_exit.rs` 命名：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`legacy_response_id_is_404`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`realtime_turn_billing_matrix`、`background_responses_poll_resume_cancel_and_kill_9`、`async_jobs_create_poll_cancel_deadline_and_stale_poller`、`managed_files_three_deployments_partial_failure_and_delete`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`（以 `pg_stat_database.xact_commit` 差值断言，P3 Task 23 已有 fan-out 行为用例，本用例补事务次数，已存在同名断言则只引用）。G3 完整混合负载：`g3_hot_account.js` 增加 Background Responses、Resource、AsyncJob 与并行 realtime 会话场景（占 adr_007 G3 规定的 16.5% 份额），并保留 E-T31-2 ② 的背景负载与 outbox 注入器，本机冒烟标 `non_conforming`，正式运行由用户在 adr_007 §2 环境执行，结论取代 P3 的临时结论。
 
-- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（断言 k6 脚本含四个新场景并占 16.5% 份额）。
+- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（该用例在 `bench_g3` 模块：`bench_g3::g3_mix_scenarios_are_declared`）[closure-docs 2026-12-06，复审 2026-12-06c T15]（断言 k6 脚本含四个新场景并占 16.5% 份额）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 编写 Node 用例与端到端用例，更新 k6 脚本**，不新增 npm 依赖。
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p4_exit sdk_p4 bench::g3`，期望本机可运行部分 PASS，需上游的用例 skipped，列出被跳过用例名。
@@ -1147,7 +1147,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
 
-## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|
@@ -1210,3 +1210,72 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 114 补行）
 
 **核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 119，unpriced-families lane，re-audit I3）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 ruling 119 解析器：`Cursor` 只认领 `/v0/` 下的 GET（免费），写操作不认领 | `domain::passthrough::usage::unit::Cursor::applies`、`CURSOR_READS`（取代按方法匹配的 `CURSOR_OPERATIONS`）；测试 `domain::passthrough::usage::usage_parser_cursor_meters_reads_as_free_and_does_not_claim_writes` | 已实现，待编译验证 |
+| §8.18.9 ruling 119 拒绝：Cursor 写操作在读模型、取凭证、准入、上游之前以 `PRICE_REQUIRED` 拒绝；ruling 114 非计量写检查前移（ruling 118 价格存在性优先） | `app::passthrough::provider::metered_or_refused`（从 `priced_model` 拆出，`provider_target` 中先于 `request_model`）；测试 `app::passthrough::provider::a_cursor_write_is_refused_price_required_and_nothing_is_sent` | 已实现，待编译验证 |
+| §8.18.9 现状记录：Cursor GET 不点名模型，目前在 `provider_target` 以 400 拒绝 | 无改动（不在 ruling 119 内，设计已登记） | 已回写 |
+
+### 双向审查结论（ruling 119 补行）
+
+**核对范围**：本节三行与设计 §8.18.9 ruling 119 条。**正向**：解析器、拒绝、现状记录各一行。**反向**：改动文件（`domain/passthrough/usage/unit.rs`、`app/passthrough/provider.rs`、上述两个测试文件）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 123、ruling 125 与 ruling 100 的 Gemini 方言，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 白名单 ruling 123 前置：引擎先拒绝后计数，被拒帧不转发、不计入窗口，会话保持 | `session::engine` 客户端帧处理（`refuse_client` 移到计数之前）、`session::SessionEndpoint::refuse_client` 文档；测试 `app::session::realtime::realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：OpenAI Realtime 事件类型闭集与逐层字段白名单（拒绝 mcp 工具与 item、`prompt`、自定义音色、URL 图片） | `session::realtime::{REALTIME_EVENTS, Shape, refused_field, realtime_refusal}`、`RealtimeEndpoint::refuse_client`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist`、`realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`response.create` 输出上限超过 deployment 上限拒绝（ruling 100 补齐） | `session::realtime::realtime_refusal`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：GA `audio.input.turn_detection` 也改写为 `create_response = false` | `RealtimeEndpoint::rewrite_client`（`TURN_DETECTION_PATHS`）；测试 `app::session::realtime::a_ga_turn_detection_in_a_session_update_still_leaves_responses_to_the_gateway` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`session.model` 改写为 deployment 上游模型 | `infra_providers_openai::realtime::pin_session_model`；测试 `infra_providers::openai_responses_realtime::a_session_update_naming_another_model_goes_upstream_with_the_deployment_model` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini Live 恰好一条已知消息、逐层字段白名单、内容与工具走 generateContent 闸门 | `session::realtime::{LIVE_MESSAGES, live_refusal}`、`GeminiLiveEndpoint::refuse_client`、`inference::gemini_native::reject_live_pointers`（`inference::media_gate::is_data_url` 改为 `pub(crate)`）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist`、`gemini_live_unknown_frame_or_setup_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini `maxOutputTokens` 超过上限拒帧不收紧（重审 I7，ruling 100） | `GeminiLiveEndpoint::{refuse_client, rewrite_client}`（删除 `.min(cap)`）；测试 `app::session::realtime::gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ③：`client_secrets`、`transcription_sessions` 请求体白名单，准入前 400 | `session::realtime::helper_body_refusal`、`session::helpers::RealtimeHelpers::named`；测试 `api_http::realtime_routes::realtime_client_secret_unknown_session_key_is_refused`，既有 `helper_bodies_are_judged_as_the_one_document_the_upstream_reads` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 125：短期密钥寿命超出 `10 ..= max(max_call_seconds, 10)` 准入前 400，不截断 | `session::helpers::{check_key_lifetime, key_seconds, constrain}`（删除 `clamp_number`）；测试 `api_http::realtime_routes::a_short_lived_key_outside_the_longest_call_is_refused_not_shortened`，既有 `short_lived_key_requests_are_refused_unless_unambiguous_and_bounded`（请求体寿命改为 60） | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 123、125 补行）
+
+**核对范围**：本节九行与设计 §8.18.5.5"客户端帧与 helper 请求体白名单"条（① ② ③ 与 ruling 125 句）。**正向**：前置规则、OpenAI 白名单、`response.create` 上限、GA turn detection、模型改写、Gemini 白名单、Gemini 上限、helper 白名单、密钥寿命各一行。**反向**：改动文件（`app/session/{realtime,engine,helpers,mod}.rs`、`app/inference/{gemini_native,media_gate,mod}.rs`、`infra-providers-openai/src/realtime.rs` 与上述测试）都追溯到上表。`infra-providers-google/src/live.rs` 未改：`pin_model` 已把 `setup.model` 固定为 deployment 模型，其余字段由 app 层白名单把关。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 132，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 ruling 132 ①：`sessionResumption.handle` 保持拒绝 | `session::realtime::LIVE_RESUMPTION`（未改）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：参数 `realtime_transcription_models` 与写入校验（名称、有价） | `domain::router::policy::{DeploymentParams.realtime_transcription_models, DeploymentParams::validate, check_transcription_models, PolicyError::{TranscriptionModelName, TranscriptionModelUnpriced}}`、`app::admin::models::check_deployment`；测试 `domain::router::p4_params::realtime_transcription_models_must_be_named_and_priced`、`app::admin::models_admin::realtime_transcription_model_without_price_is_validation_error` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：未声明或未指名的转写模型拒帧并写明字段 | `session::realtime::{transcription_refusal, TRANSCRIPTION_MODEL_REFUSED}`、`SessionOverrides.transcription_models`；测试 `app::session::realtime::a_transcription_model_the_deployment_does_not_declare_is_refused` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：已声明模型缺目录条目时会话打开即拒绝 | `session::engine::{SessionPipeline::open, TRANSCRIPTION_UNPRICED}`；测试 `app::session::realtime::a_declared_transcription_model_without_a_price_refuses_the_session` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：窗口上界加最贵转写上界，转写 usage 按指名模型计价 | `domain::session::turn_bound::transcription_bound`、`session::engine::{dearest_transcription, bound_turn, item_on, with_transcription, window_item}`、`SessionEndpoint::transcription_model`；测试 `app::session::realtime::a_conversation_window_bills_its_transcription_under_the_declared_model` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ③：`transcription_sessions` 缺寿命填最长通话 | `session::helpers::{fill_expiry, constrain}`；测试 `api_http::realtime_routes::a_transcription_session_without_a_lifetime_lives_the_longest_call` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ④：Gemini `thinkingConfig` 需显式预算且与输出上限之和不超 deployment 上限 | `session::realtime::{thinking_refusal, LIVE_THINKING, THINKING_REFUSED}`；测试 `app::session::realtime::gemini_live_thinking_goes_only_within_the_output_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 132 补行）
+
+**核对范围**：本节七行与设计 §8.18.5.5"转写模型、续接句柄、密钥寿命与 Gemini 思考"条的 ① 至 ④。**正向**：① 一行，② 四行（参数与校验、拒帧、打开时缺价、上界与计价），③ 一行，④ 一行。**反向**：改动文件（`domain/src/router/policy.rs`、`domain/src/session/turn_bound.rs`、`app/src/admin/models.rs`、`app/src/session/{realtime,engine,helpers,mod}.rs` 与上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.6.8 `awaiting_input` 属"进行中"：读取回读、删除 409 `ResourceNotReady`（interactions 删除先于 provider 删除拒绝） | `domain::state::async_job::AsyncJobState::in_flight`（唯一列表），`app::jobs::async_jobs::{observe, delete}` 与 `app::jobs::runs`（删除 `running_states`）改用；测试 `domain::state_lifecycle::a_job_is_in_flight_while_running_awaiting_input_cancelling_or_finalizing_and_only_then`、`app::async_jobs::runs::deleting_an_interaction_awaiting_input_is_refused_before_the_provider_is_asked` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节一行与设计 §8.18.6.8 第 2 点的 ruling 130 注。**正向**：进行中列表、读取、删除与提交 tool outputs 的拒绝由一行覆盖。**反向**：改动文件（`domain/state/async_job.rs`、`app/jobs/{async_jobs,runs}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 76 seed 与 check-config 半，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M3（T11）：上文 ruling 78 与 ruling 101 补行只登记了管理 API 的 422 一半，seed 文件与启动校验一半没有行。代码与用例已在树中，本节只补行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.3 D 表 video 行（[用户裁定 2026-12-06：ruling 76]）：seed 文件中未声明 `failed_job_billing` 的视频类 deployment 由 `check-config --seed` 以退出码 2 拒绝 | Task 19（`failed_job_billing`）；用例 `server::seed::check_config_refuses_seed_video_deployment_without_failed_job_billing` | 已实现，待 RC 运行 |
+| §8.18.3 D 表 video 行（ruling 76）：启动时在 `bootstrap_config` 步骤以退出码 2 拒绝同样的 seed；seed 判定用内嵌目录 | Task 19；用例 `server::seed::seed_video_deployment_without_failed_job_billing_refuses_to_start`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused` | 已实现，待 RC 运行 |
+
+### 双向审查结论（ruling 76 seed 补行）
+
+**核对范围**：设计 §8.18.3 D 表 video 行 ruling 76 段中"seed 文件由 `check-config --seed` 以退出码 2 拒绝，启动时在 `bootstrap_config` 步骤以退出码 2 拒绝"一句；本计划 Task 19。**正向**：check-config 与启动两条各有一行与用例。**反向**：两行都回指该句，无新增任务。**不匹配清单**：无。

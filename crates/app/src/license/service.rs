@@ -22,6 +22,7 @@ use litellm_ports::license::{
     LicenseImport, LicenseRejection, LicenseRepo, LicenseRepoError, LicenseVerifier, NewLicenseRow,
     NewSrlRow, VerifiedLicense, VerifiedSrl,
 };
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -30,6 +31,7 @@ use super::{
     GateCounters, GatedConfigEntry, GatedConfigSource, LicenseError, LicenseHandle, LicenseSummary,
 };
 use crate::admin::tenancy::audit_entry;
+use crate::platform::admin_reach;
 
 const IDEMPOTENCY_KEY_MAX: usize = 255;
 
@@ -496,22 +498,19 @@ where
         actor: &Actor,
         org: Option<OrgId>,
     ) -> Result<Vec<GatedConfigEntry>, LicenseError> {
-        let org_scopes = actor
-            .subject
-            .grants
-            .iter()
-            .filter_map(|grant| match grant.scope {
-                RoleScope::Org(org) => Some(org),
-                RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-            });
-        let may_list = may_read_gated(actor, None)
-            || org_scopes
-                .into_iter()
-                .any(|own| may_read_gated(actor, Some(own)));
-        if !may_list {
-            return Err(LicenseError::Forbidden);
-        }
-        let entries = self.sources.gated_configs(org).await?;
+        // The visible scope of gated configs (`admin_reach`): every entry for a platform reader,
+        // the entries of each organization it reads otherwise (narrowed to `org` when named).
+        let entries = match admin_reach(actor, AdminResource::GatedConfigs) {
+            Some(AdminReach::All) => self.sources.gated_configs(org).await?,
+            Some(AdminReach::Orgs(orgs)) if !orgs.is_empty() => {
+                let mut entries = Vec::new();
+                for own in orgs.into_iter().filter(|own| org.is_none_or(|o| o == *own)) {
+                    entries.extend(self.sources.gated_configs(Some(own)).await?);
+                }
+                entries
+            }
+            Some(AdminReach::Orgs(_)) | None => return Err(LicenseError::Forbidden),
+        };
         Ok(entries
             .into_iter()
             .filter(|entry| may_read_gated(actor, entry.owner_org))

@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use super::grants;
 use crate::admin::tenancy::audit_entry;
-use crate::platform::{acting_user, actor_orgs, allowed};
+use crate::platform::{acting_user, allowed};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchToolError {
@@ -120,6 +120,21 @@ fn org_scope(org: OrgId) -> AgentScope {
     }
 }
 
+/// The organizations and teams of `actor`'s visible scope of search tools (`visible_scope`, the
+/// rules `authorize` applies); `None` is every tool (a platform reader). `list`, `list_callable`,
+/// `can_read` and `grants` all read it, so they cannot disagree.
+fn tool_reach(actor: &Actor) -> Option<(BTreeSet<OrgId>, BTreeSet<TeamId>)> {
+    match visible_scope(&actor.subject, AdminResource::SearchTools) {
+        VisibleScope::Platform => None,
+        VisibleScope::Orgs(orgs) => Some((orgs, BTreeSet::new())),
+        VisibleScope::Teams(teams) => Some((BTreeSet::new(), teams)),
+        VisibleScope::Scoped { orgs, teams, .. } => Some((orgs, teams)),
+        VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
+            Some((BTreeSet::new(), BTreeSet::new()))
+        }
+    }
+}
+
 impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
     /// `providers` are the providers that serve the search protocol. A tool of any other provider
     /// is refused, so an empty set registers nothing.
@@ -175,14 +190,14 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         if tool.owner_org.is_some() {
             return Ok(false);
         }
-        for org in actor_orgs(actor) {
-            if allowed(actor, read, Some(org))
-                && self
-                    .repo
-                    .list_visible(org_scope(org))
-                    .await?
-                    .iter()
-                    .any(|visible| visible.id == tool.id)
+        let orgs = tool_reach(actor).map(|(orgs, _)| orgs).unwrap_or_default();
+        for org in orgs {
+            if self
+                .repo
+                .list_visible(org_scope(org))
+                .await?
+                .iter()
+                .any(|visible| visible.id == tool.id)
             {
                 return Ok(true);
             }
@@ -268,16 +283,14 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         self.load(actor, id).await
     }
 
+    /// The tools of the organizations the caller reads, with every field. A team's reader lists
+    /// its tools through [`SearchToolService::list_callable`].
     pub async fn list(&self, actor: &Actor) -> Result<Vec<StoredSearchTool>, SearchToolError> {
-        let read = Action::Read(AdminResource::SearchTools);
-        if allowed(actor, read, None) {
+        let Some((orgs, _)) = tool_reach(actor) else {
             return Ok(self.repo.list_all().await?);
-        }
+        };
         let mut visible = BTreeMap::new();
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
-                continue;
-            }
+        for org in orgs {
             for tool in self.repo.list_visible(org_scope(org)).await? {
                 visible.insert(tool.id, tool);
             }
@@ -294,17 +307,9 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         &self,
         actor: &Actor,
     ) -> Result<Vec<CallableSearchTool>, SearchToolError> {
-        let (orgs, teams) = match visible_scope(&actor.subject, AdminResource::SearchTools) {
-            VisibleScope::Platform => {
-                let all = self.repo.list_all().await?;
-                return Ok(all.into_iter().map(CallableSearchTool::of).collect());
-            }
-            VisibleScope::Orgs(orgs) => (orgs, BTreeSet::new()),
-            VisibleScope::Teams(teams) => (BTreeSet::new(), teams),
-            VisibleScope::Scoped { orgs, teams, .. } => (orgs, teams),
-            VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
-                return Err(SearchToolError::Forbidden);
-            }
+        let Some((orgs, teams)) = tool_reach(actor) else {
+            let all = self.repo.list_all().await?;
+            return Ok(all.into_iter().map(CallableSearchTool::of).collect());
         };
         if orgs.is_empty() && teams.is_empty() {
             return Err(SearchToolError::Forbidden);
@@ -390,10 +395,7 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         if sees_all {
             return Ok(all);
         }
-        let own: Vec<OrgId> = actor_orgs(actor)
-            .into_iter()
-            .filter(|org| allowed(actor, read, Some(*org)))
-            .collect();
+        let own = tool_reach(actor).map(|(orgs, _)| orgs).unwrap_or_default();
         Ok(all
             .into_iter()
             .filter(|grant| own.contains(&grant.org))

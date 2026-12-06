@@ -12,23 +12,31 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::authz::{AuthMethod, KeyScope, gateway_token_key_scopes};
-use litellm_domain::ids::{ApiKeyId, McpServerId, OAuthGrantId, TeamId, UserId};
+use litellm_domain::authz::{
+    Action, AdminResource, AuthMethod, KeyScope, Target, gateway_token_key_scopes,
+};
+use litellm_domain::ids::{ApiKeyId, EventId, McpServerId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome, access_ttl, refresh_ttl};
 use litellm_domain::oauth::scope::{OAuthScope, audience_ok};
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
+pub use litellm_ports::oauth::GrantSummary;
 use litellm_ports::oauth::{
-    AccessClaims, AccessTokenSigner, AccessTokenVerifier, GrantRecord, GrantRepo, VerifiedAccess,
-    VerifyError,
+    AccessClaims, AccessTokenSigner, AccessTokenVerifier, GrantAdminRepo, GrantRecord, GrantRepo,
+    OAuthStoreError, VerifiedAccess, VerifyError,
 };
+use litellm_ports::tenancy::Actor;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
 use super::envelope::{BridgeEnvelopes, EnvelopeKind, EnvelopeRefusal, Opened};
 use super::registration::ClientRecord;
 use super::{OAuthConfig, OAuthError, random_token, sha256};
+use crate::admin::failure::AdminFailure;
+use crate::admin::scope::permit;
+use crate::admin::tenancy::audit_entry;
 use crate::auth::{ApiCredentials, AuthError, Credentials, Selected, Selection};
+use crate::platform::acting_user;
 use crate::identity::api_auth::{AdminTokens, GrantedMcp};
 use crate::mcp::session::{Admission, McpAdmission};
 
@@ -342,6 +350,94 @@ impl<G: GrantRepo + 'static> crate::identity::sessions::LogoutHook for RevokeGra
                 tracing::error!(%user, error = %error.description, "oauth_grants_not_revoked_on_logout");
             }
         })
+    }
+}
+
+/// The authorizations given to the gateway's authorization server, as the management API shows
+/// them (design §8.11.1 `oauth-clients`, `oauth_clients:read/write` scope P;M, ruling 137): every
+/// user lists and revokes its own grant families; a platform administrator any user's. A grant
+/// the caller may not revoke is a 404, so the route is no oracle on other users' grants.
+pub trait OAuthClientFlows: Send + Sync + 'static {
+    /// The grant families of `user`, the caller's own when `None`.
+    fn list(
+        &self,
+        actor: &Actor,
+        user: Option<UserId>,
+    ) -> impl std::future::Future<Output = Result<Vec<GrantSummary>, AdminFailure>> + Send;
+
+    /// Revokes the whole family `grant`; revoking a family that is already revoked succeeds.
+    fn revoke(
+        &self,
+        actor: &Actor,
+        grant: OAuthGrantId,
+    ) -> impl std::future::Future<Output = Result<(), AdminFailure>> + Send;
+}
+
+pub struct OAuthClientAdmin<G> {
+    grants: G,
+    ids: Arc<dyn IdGen>,
+}
+
+impl<G: GrantRepo + GrantAdminRepo> OAuthClientAdmin<G> {
+    pub fn new(grants: G, ids: Arc<dyn IdGen>) -> OAuthClientAdmin<G> {
+        OAuthClientAdmin { grants, ids }
+    }
+}
+
+/// The Target of a grant family: it belongs to its user and to no organization, so a platform
+/// administrator or the user itself reaches it.
+fn grant_target(owner: UserId) -> Target {
+    Target {
+        owner_user: Some(owner),
+        ..Target::default()
+    }
+}
+
+fn store_failure(error: OAuthStoreError) -> AdminFailure {
+    tracing::error!(%error, "oauth_client_admin_store_failed");
+    AdminFailure::Persistence
+}
+
+impl<G: GrantRepo + GrantAdminRepo + 'static> OAuthClientFlows for OAuthClientAdmin<G> {
+    async fn list(
+        &self,
+        actor: &Actor,
+        user: Option<UserId>,
+    ) -> Result<Vec<GrantSummary>, AdminFailure> {
+        let owner = user
+            .or_else(|| acting_user(actor))
+            .ok_or_else(|| AdminFailure::InvalidRequest {
+                reason: "`user` is required for a caller without a user".to_owned(),
+            })?;
+        permit(
+            actor,
+            &Action::Read(AdminResource::OauthClients),
+            &grant_target(owner),
+        )?;
+        self.grants.list(owner).await.map_err(store_failure)
+    }
+
+    async fn revoke(&self, actor: &Actor, grant: OAuthGrantId) -> Result<(), AdminFailure> {
+        let record = self
+            .grants
+            .get(grant)
+            .await
+            .map_err(store_failure)?
+            .ok_or(AdminFailure::NotFound)?;
+        permit(
+            actor,
+            &Action::Write(AdminResource::OauthClients),
+            &grant_target(record.user),
+        )
+        .map_err(|_| AdminFailure::NotFound)?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let revoked = self
+            .grants
+            .revoke_audited(&audit, grant, record.user)
+            .await
+            .map_err(store_failure)?;
+        tracing::info!(event = "oauth_grant_revoked", %grant, revoked, by = %actor.audit_id);
+        Ok(())
     }
 }
 

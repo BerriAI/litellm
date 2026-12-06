@@ -62,6 +62,7 @@ use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::{RouterProfileAdmin, RouterRoutingTest};
 use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
@@ -497,6 +498,8 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) smart: Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
     /// How long a routing test lets the router (its classifier calls included) take.
     pub(crate) test_routing_timeout: Duration,
+    /// The longest a harness session lives; no sandbox profile may promise longer.
+    pub(crate) harness_session_ttl: Duration,
 }
 
 /// What the beta header catalog management routes need besides the pools.
@@ -563,6 +566,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         seats,
         smart,
         test_routing_timeout,
+        harness_session_ttl,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(
@@ -623,6 +627,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SandboxProfileService::new(
             PgSandboxProfileRepo::new(pools),
             UlidGen,
+            harness_session_ttl,
         )),
         identity.edge(),
     );
@@ -890,6 +895,12 @@ pub(crate) async fn runner_client(
 }
 
 /// What the harness session service is assembled from.
+/// The longest a harness session lives: `harness.session_ttl`, or the default. Sessions and
+/// sandbox profile writes are held to this one value.
+pub(crate) fn harness_session_ttl(cfg: &BootstrapConfig) -> Duration {
+    cfg.harness.session_ttl().unwrap_or(DEFAULT_SESSION_TTL)
+}
+
 pub(crate) struct HarnessParts<'a> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
@@ -924,7 +935,7 @@ pub(crate) async fn harness_service(
             .harness
             .heartbeat_timeout()
             .unwrap_or(defaults.heartbeat_timeout),
-        max_ttl: cfg.harness.session_ttl().unwrap_or(defaults.max_ttl),
+        max_ttl: harness_session_ttl(cfg),
         ..defaults
     };
     tracing::info!(
@@ -1024,6 +1035,7 @@ where
     let service = AgentService::new(
         AgentDeps {
             repo: PgAgentRepo::new(pools, SystemTeamSealer::new(sealer, snapshot.clone())),
+            grants: Arc::new(PgAgentGrants::new(pools)),
             outbound: HttpAgentOutbound::new(Arc::new(http.clone()), cfg.http.private_networks()),
             credentials: SnapshotAgentCredentials::new(
                 Arc::clone(credentials),

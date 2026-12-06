@@ -5,15 +5,18 @@
 //! nothing, and the enterprise names carry their license feature. The driver behaviour itself
 //! is covered by the per-family suites of this directory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ::xtask::gen_integrations::{DriverEntry, GUARDRAIL_MANIFEST, Owner, parse_manifest};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::driver_kind::DriverKind;
+use litellm_domain::ids::GuardrailId;
 use litellm_ports::egress::GuardrailRegistry;
-use litellm_ports::guardrail::GuardrailDriver;
+use litellm_ports::guardrail::{DriverMetering, GuardrailDriver, ResolvedGuardrail, Unmetered};
 use litellm_test_suite::workspace_root;
 use serde::Deserialize;
+use serde_json::json;
+use ulid::Ulid;
 
 use super::production_registry::guardrail_registry;
 
@@ -151,4 +154,69 @@ fn a_license_feature_is_declared_by_the_manifest_and_the_domain_for_the_same_dri
         );
     }
     assert!(!licensed.contains("cel_rule"), "the CEL driver is open");
+}
+
+#[derive(Deserialize)]
+struct MeteringFixture {
+    drivers: BTreeMap<String, String>,
+}
+
+fn metering_kind(metering: &DriverMetering) -> &'static str {
+    match metering {
+        DriverMetering::Metered(_) => "metered",
+        DriverMetering::Unmetered(Unmetered::InProcess) => "in_process",
+        DriverMetering::Unmetered(Unmetered::FreeVendorApi) => "free_vendor_api",
+        DriverMetering::Unmetered(Unmetered::OperatorBorne) => "operator_borne",
+    }
+}
+
+/// Ruling 120: no driver has a metering default. Every gateway-owned driver states its kind as the
+/// fixture lists it, a metered one bills the manifest's `cost_units`, and the fixture names no
+/// driver the manifest does not, so a new driver cannot be added without stating what it costs.
+#[test]
+fn every_gateway_owned_driver_states_its_metering_kind_as_the_fixture_lists_it() {
+    let registry = guardrail_registry().unwrap();
+    let text = std::fs::read_to_string(
+        workspace_root().join("tests/test_suite/fixtures/guardrails/metering.toml"),
+    )
+    .unwrap();
+    let fixture: MeteringFixture = toml::from_str(&text).unwrap();
+    let owned: Vec<DriverEntry> = entries()
+        .into_iter()
+        .filter(|e| e.owner == Owner::P8)
+        .collect();
+    assert_eq!(
+        owned.iter().map(|e| e.id.as_str()).collect::<BTreeSet<_>>(),
+        fixture
+            .drivers
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        "the fixture lists exactly the gateway-owned drivers"
+    );
+    for entry in owned {
+        let driver = registry.driver(&entry.id).unwrap();
+        let metering = driver.metering(&ResolvedGuardrail {
+            id: GuardrailId::new(Ulid::from_parts(1, 1)),
+            driver: entry.id.clone(),
+            config: json!({}),
+            secrets: BTreeMap::new(),
+        });
+        assert_eq!(
+            Some(metering_kind(&metering)),
+            fixture.drivers.get(&entry.id).map(String::as_str),
+            "`{}` metering kind",
+            entry.id
+        );
+        let units: Vec<String> = metering
+            .metered()
+            .map(|m| {
+                m.units
+                    .into_iter()
+                    .map(|rule| rule.unit.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(units, entry.cost_units, "`{}` billed units", entry.id);
+    }
 }

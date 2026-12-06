@@ -11,21 +11,26 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::azure::{DEFAULT_CHUNK_CHARS, check_credential, post};
+use crate::azure::{
+    DEFAULT_CHUNK_CHARS, TEXT_RECORD_UNIT, check_credential, post, text_record_metering,
+    text_records,
+};
 use litellm_infra_guardrails_core::native::{
     blocked, checked_base, max_calls, pieces, within_bound,
 };
 
 const CATEGORY: &str = "azure_text_moderation";
+const CATALOG_MODEL: &str = "text_moderations";
 const CATEGORIES: [&str; 4] = ["Hate", "SelfHarm", "Sexual", "Violence"];
 const SEVERITY_MAX: u8 = 7;
 const DEFAULT_SEVERITY_THRESHOLD: u8 = 4;
@@ -158,6 +163,12 @@ impl GuardrailDriver for AzureTextModerationDriver {
         }
     }
 
+    /// A per-unit priced cloud API (ruling 120): text records, priced by the catalog entry
+    /// `azure`/`text_moderations` or the instance's `price_override`.
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(text_record_metering(CATALOG_MODEL, true, BTreeMap::new()))
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -181,6 +192,10 @@ impl GuardrailDriver for AzureTextModerationDriver {
                     &request_body(&s, &piece.body),
                 )
                 .await?;
+                cx.units.report(
+                    GuardrailUnitName::new(TEXT_RECORD_UNIT),
+                    text_records(piece.body.chars().count()),
+                );
                 match reaches_threshold(&answer, &s) {
                     Some(true) => return Ok(blocked(self.name(), CATEGORY)),
                     Some(false) => {}

@@ -630,6 +630,39 @@ async fn vector_store_create_and_search_build_expected_requests() {
     );
 }
 
+/// User ruling 122: a key the vector store types do not name never goes on under the key.
+#[tokio::test]
+async fn vector_store_create_attach_search_with_unknown_field_are_refused() {
+    let rig = Rig::new().await;
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let store = ProviderResourceRef::new("vs_1");
+    let create: vector_stores::CreateRequest =
+        serde_json::from_value(json!({"name": "docs", "__unknown__": 1})).unwrap();
+    assert!(
+        VectorStoresProvider::create_on(&rig.adapter, call(create, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    let attach: vector_stores::CreateFileRequest =
+        serde_json::from_value(json!({"file_id": "file-1", "__unknown__": 1})).unwrap();
+    assert!(
+        rig.adapter
+            .create_file_on(&store, call(attach, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    let search: vector_stores::SearchRequest =
+        serde_json::from_value(json!({"query": "q", "__unknown__": 1})).unwrap();
+    assert!(
+        rig.adapter
+            .search_on(&store, call(search, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    assert!(rig.server.requests().is_empty(), "nothing was sent");
+}
+
 #[tokio::test]
 async fn vector_store_files_are_addressed_below_their_store() {
     let rig = Rig::new().await;

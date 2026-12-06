@@ -6,7 +6,10 @@
 
 use std::sync::Arc;
 
+use litellm_app::admission::AdmissionFailure;
+use litellm_app::error::AppError;
 use litellm_domain::billing::SettlementBasis;
+use litellm_domain::cost::bound::PRICE_MISSING;
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{AgentSpec, SpecInvalid};
@@ -194,12 +197,23 @@ async fn a_bridged_agent_that_cannot_be_called_is_refused_before_anything_is_adm
         attachment.price = Some(flat("0.25"));
         w.add(attachment).await;
 
-        for (name, status) in [("unconfigured", 503), ("halfpriced", 503), ("unbridged", 501)] {
+        for (name, status) in [("unconfigured", 503), ("unbridged", 501)] {
             let (got, value) =
                 json_body(w.call(name, &message("message/send"), &[]).await.unwrap());
             assert_eq!(got, status, "{name}");
             assert!(value["error"]["code"].is_i64(), "{name}");
         }
+        let half = w
+            .call("halfpriced", &message("message/send"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                half,
+                AppError::Admission(AdmissionFailure::Unboundable(reason)) if reason.reason == PRICE_MISSING
+            ),
+            "a token price with one side missing is refused as unpriced: {half:?}"
+        );
         let with_file = rpc(
             "message/send",
             json!({"message": {"role": "user", "messageId": "m1", "parts": [

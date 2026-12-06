@@ -1161,3 +1161,32 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.4.1 数据面工具端点只提供 `/v1/utils/*` 一种形式；旧 `/utils/token_counter`、`/utils/supported_openai_params`、`/utils/transform_request` 不再挂载，`/utils/model_info` 保留 | `api_http::inference::router`（`UtilCall`、`utils_route`）、`api_http::data_plane_openapi`、`server::p4_wiring::builtin_routes`；控制台 `TransformRequest.tsx` 与 `pages.json` 改新路径；测试 `api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes`、`api_http::capability_switch::*` 改新路径 | 已实现，待编译验证 |
+| §A.4.1 `encode`/`decode` → `POST /v1/utils/tokenize`、`/v1/utils/detokenize`：只用 deployment 声明的公开 tokenizer，未声明 400，未知 id 400 | `ports::tokenizer::Tokenizer::{encode, decode}`（tiktoken、HF 实现；仅计数的 tokenizer 拒绝）；`app::inference::utils::Utils::{tokenize, detokenize}` | 已实现，待编译验证 |
+| §A.4.1 `completion_cost` → `POST /v1/utils/cost`：可见 deployment 的目录价与 active `price_version`，无价计量列入 `price_missing` | `Utils::cost`（`usage_of`：chat、Responses、Messages 三种 usage） | 已实现，待编译验证 |
+| §8.2（第 1712 行）工具端点只计 rpm、不建 billing operation | 三个新端点经 `counted_in_rate` | 已实现，待编译验证 |
+| 真实网关验收 | 测试 `client::sdk_replacement::every_a41_replacement_endpoint_answers_through_the_client_from_a_real_gateway` | 待编译验证 |
+| 生成产物 | `console/openapi/data_plane.json` 与相关客户端类型由生成命令重建 | 待重建 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节六行与设计附录 A.4.1 引言与 token_counter、encode/decode、completion_cost、supported_params、transform_request 各行，以及附录 A.2 g10 三行的 ruling 138 注。**正向**：路由形态、tokenize/detokenize、cost、计费规则、验收与生成产物各一行。**反向**：改动文件（`ports/tokenizer.rs`、`infra-tokenizer/{tiktoken,hf}.rs`、`app/inference/utils.rs`、`api-http/{inference,data_plane_openapi}.rs`、`server/p4_wiring.rs`、控制台两处、上述测试）都追溯到上表。**不匹配清单**：`app::admin::public_catalog` 的 `count_tokens` 端点标签仍写参考实现的 `/utils/token_counter`（目录展示用词，不是挂载声明），不在本计划内改动，报告中列出待裁定。
+
+## 设计 ↔ 计划对照表补行（ruling 103 的 statusline 与 release-check，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M8（T11）：ruling 103 只有 A.3.9 拆行一行（P7），Codex statusline 与 release-check 两部分没有行。设计 §8.27.3 本 lane 补写"版本"条。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.27.1 Codex Stop hook（[协调方按推荐裁定 2026-12-06：ruling 103]）：hook 输入取 Python 参考形状；成功只输出 `{"systemMessage":...}`，任何失败什么都不输出，退出码恒为 0 | Task 23（`statusline`）；用例 `cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down` | 已实现 |
+| §8.27.3 版本（ruling 103）：provider 不设版本文件；`xtask release-check versions --tag` 断言 tag 为 `v<workspace 版本>` | Task 42b；`xtask/src/release_check.rs` 的 `check_release_tag`；用例 `xtask::release_check::versions::the_release_tag_must_be_v_followed_by_the_workspace_version` | 已实现 |
+| §8.27.3 验收（ruling 103）：testcontainers 变体与 `client::terraform::acceptance_against_a_containerized_gateway` 删除 | Task 31；provider 验收由 `client::terraform::acceptance_against_a_real_gateway`（live 欠账）承担 | 已实现 |
+
+### 双向审查结论（ruling 103 补行）
+
+**核对范围**：设计 §8.27.1 Codex Stop hook 条与 §8.27.3 验收、版本两条中 ruling 103 段；本计划 Task 23、31、42b。**正向**：三部分各一行。**反向**：三行都回指上述段落。**不匹配清单**：无。

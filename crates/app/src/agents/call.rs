@@ -22,17 +22,17 @@ use litellm_domain::billing::{
     Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, CostLine};
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity, UnitPrice};
-use litellm_domain::platform::agent::access::{NarrowHeaders, Restriction, agent_access};
+use litellm_domain::platform::agent::access::{AccessSet, NarrowHeaders, Restriction, agent_access};
 use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::price::{
-    AgentPrice, Estimate, cost, estimate_tokens, upper_bound,
+    AgentRate, Estimate, cost, estimate_tokens, rate, upper_bound,
 };
 use litellm_domain::platform::agent::record::{
     A2A_BACKEND, Agent, AgentMcpTool, CardVersion, MODEL_GROUP_BACKEND, ModelGroupRef,
@@ -52,7 +52,7 @@ use litellm_ports::a2a::{
 };
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::platform::{AgentGrants, AgentRepo, AgentScope, NetworkScope};
+use litellm_ports::platform::{AgentGrantFacts, AgentGrants, AgentRepo, AgentScope, NetworkScope};
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
 use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::a2a::{
@@ -73,7 +73,7 @@ use url::Url;
 use super::guardrails::{AgentGuardrails, GuardrailAnswer};
 use super::session;
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
-use crate::auth::{Credentials, Principal, RequestContext};
+use crate::auth::{AuthError, Credentials, Principal, RequestContext};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CallAdmission, Inbound, settle_with_retries};
@@ -89,6 +89,12 @@ const STREAM_BROKEN: &str = "the agent stream was interrupted";
 const UNBOUNDABLE: Unboundable = Unboundable {
     unit: "agent_query",
     reason: "max_output_tokens_missing",
+};
+/// An agent whose price leaves a unit a call is metered by without a rate: refused under every
+/// scope (ruling 71), never billed as 0.
+const UNPRICED: Unboundable = Unboundable {
+    unit: "agent_query",
+    reason: PRICE_MISSING,
 };
 
 /// A call to an agent is counted in the request and token rates and takes a concurrency permit;
@@ -226,6 +232,108 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+/// The top-level params each forwarded method takes besides `message/send` and `message/stream`,
+/// whose params are read into their protocol type (A2A 0.3 §7).
+fn method_params(method: Method) -> &'static [&'static str] {
+    match method {
+        Method::MessageSend | Method::MessageStream => &[],
+        Method::TasksGet => &["id", "historyLength", "metadata"],
+        Method::TasksList => &[
+            "contextId",
+            "status",
+            "pageSize",
+            "pageToken",
+            "historyLength",
+            "lastUpdatedAfter",
+            "includeArtifacts",
+            "metadata",
+        ],
+        Method::TasksCancel | Method::TasksResubscribe | Method::PushConfigList => {
+            &["id", "metadata"]
+        }
+        Method::PushConfigSet => &["taskId", "pushNotificationConfig"],
+        Method::PushConfigGet | Method::PushConfigDelete => {
+            &["id", "pushNotificationConfigId", "metadata"]
+        }
+        Method::GetAuthenticatedExtendedCard => &[],
+    }
+}
+
+/// Whether the card the administrator stored for `agent` declares push notifications.
+fn pushes(agent: &Agent) -> bool {
+    agent.spec.card.pointer("/capabilities/pushNotifications") == Some(&Value::Bool(true))
+}
+
+/// The first key `extra` holds below `at`, as the refusal names it.
+fn unknown_in(at: &str, extra: &litellm_protocol::Extra) -> Result<(), String> {
+    match extra.keys().next() {
+        Some(key) if at.is_empty() => Err(format!("Invalid params: `{key}` is not accepted")),
+        Some(key) => Err(format!("Invalid params: `{at}.{key}` is not accepted")),
+        None => Ok(()),
+    }
+}
+
+/// Why the params of a request for a native A2A agent may not go to it under the agent's
+/// credential headers (user ruling 122): a key its method does not take, at the top level or in
+/// the message, its parts and its configuration; or a push notification configuration (a
+/// callback the agent would call) for an agent whose stored card does not declare push
+/// notifications.
+fn screened_params(agent: &Agent, request: &RpcRequest) -> Result<(), String> {
+    let push = matches!(
+        request.method,
+        Method::PushConfigSet
+            | Method::PushConfigGet
+            | Method::PushConfigList
+            | Method::PushConfigDelete
+    );
+    if push && !pushes(agent) {
+        return Err("Invalid params: this agent takes no push notifications".to_owned());
+    }
+    if !matches!(request.method, Method::MessageSend | Method::MessageStream) {
+        let allowed = method_params(request.method);
+        let unknown = request
+            .params
+            .as_object()
+            .and_then(|fields| fields.keys().find(|key| !allowed.contains(&key.as_str())));
+        return match unknown {
+            Some(key) => Err(format!("Invalid params: `{key}` is not accepted")),
+            None => Ok(()),
+        };
+    }
+    let params: litellm_protocol::a2a::MessageSendParams =
+        serde_json::from_value(request.params.clone())
+            .map_err(|_| "Invalid params: the message cannot be read".to_owned())?;
+    unknown_in("", &params.extra)?;
+    unknown_in("message", &params.message.extra)?;
+    for part in &params.message.parts {
+        match part {
+            litellm_protocol::a2a::Part::Text(text) => unknown_in("message.parts", &text.extra)?,
+            litellm_protocol::a2a::Part::Data(data) => unknown_in("message.parts", &data.extra)?,
+            litellm_protocol::a2a::Part::File(file) => {
+                unknown_in("message.parts", &file.extra)?;
+                match &file.file {
+                    litellm_protocol::a2a::File::Bytes(inline) => {
+                        unknown_in("message.parts.file", &inline.extra)?;
+                    }
+                    litellm_protocol::a2a::File::Uri(uri) => {
+                        unknown_in("message.parts.file", &uri.extra)?;
+                    }
+                }
+            }
+            litellm_protocol::a2a::Part::Other(_) => {
+                return Err("Invalid params: a message part kind is not accepted".to_owned());
+            }
+        }
+    }
+    if let Some(configuration) = &params.configuration {
+        unknown_in("configuration", &configuration.extra)?;
+        if configuration.push_notification_config.is_some() && !pushes(agent) {
+            return Err("Invalid params: this agent takes no push notifications".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn rpc(status: u16, id: &Value, code: ErrorCode, message: &str) -> AgentBody {
@@ -476,66 +584,126 @@ impl BridgeTarget {
     }
 }
 
+/// The agents the grants of a caller's key and team allow: the two allowlists intersect, and a
+/// column that is NULL restricts nothing (§8.23.7).
+pub(crate) fn granted_agents(facts: &AgentGrantFacts) -> AccessSet {
+    let restriction = |list: &Option<Vec<AgentId>>| match list {
+        None => Restriction::Unrestricted,
+        Some(ids) => Restriction::Restricted(ids.iter().copied().collect()),
+    };
+    agent_access(
+        restriction(&facts.key),
+        restriction(&facts.team),
+        false,
+        &NarrowHeaders::default(),
+    )
+}
+
+/// Whether a data-plane caller reaches `agent`, one of the agents visible to its organization,
+/// team and project: enabled, not identity-managed, inside the agent's owner scope, and allowed
+/// by `granted`. The A2A card and call and the `/v1/agents` listing share this one rule, so a
+/// listed agent is always reachable (design §8.23.7, ruling 124).
+pub(crate) fn reachable_by(agent: &Agent, principal: &Principal, granted: &AccessSet) -> bool {
+    agent.spec.enabled
+        && !agent.identity_managed
+        && agent.spec.admits_caller(principal.team, principal.user)
+        && granted.allows(&agent.id)
+}
+
+/// The enabled agent `key` (an id or a name) names that `principal` may reach: one of the agents
+/// visible to its scope that [`reachable_by`] admits (visible-scope SSOT of the A2A card, the call
+/// and `x-litellm-agent-id`). Every cause of a refusal is `NotFound`; a registry that cannot
+/// answer is a 503 and never an allow.
+pub async fn reachable_agent<R: AgentRepo>(
+    repo: &R,
+    grants: &dyn AgentGrants,
+    principal: &Principal,
+    key: &str,
+) -> Result<(Agent, Option<AgentId>), AppError> {
+    let scope = AgentScope {
+        org: principal.org,
+        team: Some(principal.team),
+        project: principal.project,
+    };
+    let visible = repo.list_visible(scope).await.map_err(|error| {
+        tracing::error!(event = "a2a_registry_unavailable", %error);
+        unavailable()
+    })?;
+    let by_id = key.parse::<AgentId>().ok();
+    let named = |agent: &&Agent| {
+        let named = match by_id {
+            Some(id) => agent.id == id,
+            None => agent.spec.name == key,
+        };
+        named && agent.spec.admits_caller(principal.team, principal.user)
+    };
+    let found = visible
+        .iter()
+        .filter(named)
+        .min_by_key(|agent| agent.spec.owner_org.is_none());
+    let agent = found.ok_or(AppError::NotFound)?;
+    let facts = grants
+        .facts(principal.key, principal.team)
+        .await
+        .map_err(|error| {
+            tracing::error!(event = "a2a_grants_unavailable", %error);
+            unavailable()
+        })?;
+    if !reachable_by(agent, principal, &granted_agents(&facts)) {
+        return Err(AppError::NotFound);
+    }
+    Ok((agent.clone(), facts.actor))
+}
+
+/// What the inference pipeline asks about the agent a request names with `x-litellm-agent-id`
+/// (A.3.13.1, ruling 138).
+pub trait AgentCallGate: Send + Sync {
+    /// `Ok` when `agent` is the id of a registered agent `principal` may call; otherwise 403.
+    fn may_call<'a>(
+        &'a self,
+        principal: &'a Principal,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+}
+
+/// [`AgentCallGate`] over the agent registry and the key and team grants, through
+/// [`reachable_agent`].
+pub struct AgentReach<R> {
+    pub repo: Arc<R>,
+    pub grants: Arc<dyn AgentGrants>,
+}
+
+impl<R: AgentRepo + 'static> AgentCallGate for AgentReach<R> {
+    fn may_call<'a>(
+        &'a self,
+        principal: &'a Principal,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            // The header names an agent by id; a name or any other value names no agent.
+            let Ok(id) = agent.parse::<AgentId>() else {
+                return Err(AppError::Auth(AuthError::Forbidden));
+            };
+            match reachable_agent(&*self.repo, &*self.grants, principal, &id.to_string()).await {
+                Ok(_) => Ok(()),
+                Err(AppError::NotFound) => Err(AppError::Auth(AuthError::Forbidden)),
+                Err(other) => Err(other),
+            }
+        })
+    }
+}
+
 impl<R: AgentRepo + 'static> AgentCaller<R> {
     pub fn new(p: AgentCallParts<R>) -> AgentCaller<R> {
         AgentCaller { p }
     }
 
-    /// The enabled agent `key` (an id or a name) names that `principal` may reach. Every cause of
-    /// a refusal is `NotFound`; a registry that cannot answer is a 503 and never an allow.
     async fn reachable(
         &self,
         principal: &Principal,
         key: &str,
     ) -> Result<(Agent, Option<AgentId>), AppError> {
-        let scope = AgentScope {
-            org: principal.org,
-            team: Some(principal.team),
-            project: principal.project,
-        };
-        let visible = self.p.repo.list_visible(scope).await.map_err(|error| {
-            tracing::error!(event = "a2a_registry_unavailable", %error);
-            unavailable()
-        })?;
-        let by_id = key.parse::<AgentId>().ok();
-        let named = |agent: &&Agent| {
-            let named = match by_id {
-                Some(id) => agent.id == id,
-                None => agent.spec.name == key,
-            };
-            named && agent.spec.admits_caller(principal.team, principal.user)
-        };
-        let found = visible
-            .iter()
-            .filter(named)
-            .min_by_key(|agent| agent.spec.owner_org.is_none());
-        let agent = found.ok_or(AppError::NotFound)?;
-        if !agent.spec.enabled || agent.identity_managed {
-            return Err(AppError::NotFound);
-        }
-        let facts = self
-            .p
-            .grants
-            .facts(principal.key, principal.team)
-            .await
-            .map_err(|error| {
-                tracing::error!(event = "a2a_grants_unavailable", %error);
-                unavailable()
-            })?;
-        let restriction = |list: Option<Vec<AgentId>>| match list {
-            None => Restriction::Unrestricted,
-            Some(ids) => Restriction::Restricted(ids.into_iter().collect()),
-        };
-        let access = agent_access(
-            restriction(facts.key),
-            restriction(facts.team),
-            false,
-            &NarrowHeaders::default(),
-        );
-        if !access.allows(&agent.id) {
-            return Err(AppError::NotFound);
-        }
-        Ok((agent.clone(), facts.actor))
+        reachable_agent(&*self.p.repo, &*self.p.grants, principal, key).await
     }
 
     pub async fn card(
@@ -590,6 +758,16 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             rpc_request.method,
             Method::MessageSend | Method::MessageStream
         );
+        let rate = if sends {
+            Some(agent_rate(&agent)?)
+        } else {
+            None
+        };
+        if agent.spec.backend_kind == A2A_BACKEND
+            && let Err(message) = screened_params(&agent, &rpc_request)
+        {
+            return Ok(plain(rpc(400, &id, ErrorCode::InvalidParams, &message)));
+        }
         if sends && let Some(refusal) = self.guarded(principal, &agent, &rpc_request).await {
             return Ok(plain(refusal));
         }
@@ -605,9 +783,15 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let upstream = self
             .prepare(principal, &agent, &request, &rpc_request)
             .await?;
-        if sends {
+        if let Some(rate) = rate {
             return self
-                .billed(principal, (&agent, actor), &request, rpc_request, upstream)
+                .billed(
+                    principal,
+                    (&agent, actor, rate),
+                    &request,
+                    rpc_request,
+                    upstream,
+                )
                 .await;
         }
         self.forwarded(principal, &agent, &request, rpc_request, upstream)
@@ -705,8 +889,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .find(|bridge| bridge.kind() == agent.spec.backend_kind)
     }
 
-    /// Why a bridged agent cannot be served: a registration the bridge cannot call with, or a price
-    /// that leaves a metered unit without one. Both are refused before anything is admitted.
+    /// Why a bridged agent cannot be served: a registration the bridge cannot call with, refused
+    /// before anything is admitted. A price gap is refused by [`agent_rate`] for every backend.
     fn bridge_refusal(
         &self,
         agent: &Agent,
@@ -725,18 +909,6 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 id,
                 ErrorCode::Server,
                 "the backend of this agent is not configured",
-            ));
-        }
-        let price = agent.spec.price.unwrap_or_default();
-        if price.is_token_priced()
-            && (price.input_cost_per_token.is_none() || price.output_cost_per_token.is_none())
-        {
-            tracing::error!(event = "agent_bridge_price_missing", agent = %agent.id);
-            return Some(rpc(
-                503,
-                id,
-                ErrorCode::Server,
-                "the price of this agent has no price for a unit it is metered by",
             ));
         }
         None
@@ -1146,13 +1318,23 @@ struct Ledger {
     agent: AgentId,
     /// The agent a key of an agent identity acts as, when the call is made by one.
     actor: Option<AgentId>,
-    price: AgentPrice,
+    rate: AgentRate,
     bound: Option<Money>,
     retries: u32,
     input_tokens: u64,
     /// The endpoint is the platform operator's: what it reports is believed. An organization's
     /// endpoint is its own, and it could report fewer tokens than it moved.
     platform_owned: bool,
+}
+
+/// The rate a sent message is billed at. An agent with no price, a price with no rate, or a token
+/// price with one side missing is refused at admission under every scope (ruling 71), before its
+/// guardrails or its backend are called; a free agent states `cost_per_query` 0.
+fn agent_rate(agent: &Agent) -> Result<AgentRate, AppError> {
+    rate(agent.spec.price.as_ref()).map_err(|gap| {
+        tracing::error!(event = "agent_price_missing", agent = %agent.id, %gap);
+        AppError::Admission(crate::admission::AdmissionFailure::Unboundable(UNPRICED))
+    })
 }
 
 fn breakdown(version: PriceVersion, amount: Money) -> CostBreakdown {
@@ -1278,7 +1460,7 @@ impl Ledger {
             },
             output_tokens: tally.output_tokens,
         };
-        let amount = cost(&self.price, None, &estimate).unwrap_or_else(|error| {
+        let amount = cost(&self.rate, &estimate).unwrap_or_else(|error| {
             tracing::error!(event = "a2a_cost_overflow", %error);
             self.bound.unwrap_or(Money::ZERO)
         });
@@ -1441,7 +1623,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn admit(
         &self,
         principal: &Principal,
-        (agent, actor): (&Agent, Option<AgentId>),
+        (agent, actor, rate): (&Agent, Option<AgentId>, AgentRate),
         request: &AgentRequest,
         rpc_request: &RpcRequest,
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
@@ -1454,8 +1636,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         };
         let input_tokens = estimate_tokens(&input_text(rpc_request));
         let max_output = policy_number(agent, MAX_OUTPUT_KEY);
-        let price = agent.spec.price.unwrap_or_default();
-        let bound = upper_bound(&price, input_tokens, max_output).map_err(|error| {
+        let bound = upper_bound(&rate, input_tokens, max_output).map_err(|error| {
             tracing::error!(event = "a2a_bound_overflow", %error);
             AppError::Internal("the agent price cannot be bounded")
         })?;
@@ -1501,7 +1682,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 version,
                 agent: agent.id,
                 actor,
-                price,
+                rate,
                 bound,
                 retries: self.p.cfg.settle_retries,
                 input_tokens,
@@ -1514,13 +1695,13 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn billed(
         &self,
         principal: &Principal,
-        (agent, actor): (&Agent, Option<AgentId>),
+        (agent, actor, rate): (&Agent, Option<AgentId>, AgentRate),
         request: &AgentRequest,
         rpc_request: RpcRequest,
         upstream: Upstream,
     ) -> Result<AgentResponse, AppError> {
         let (ledger, headers) = self
-            .admit(principal, (agent, actor), request, &rpc_request)
+            .admit(principal, (agent, actor, rate), request, &rpc_request)
             .await?;
         let call = self.call_for(agent, &rpc_request);
         let answered = if rpc_request.method == Method::MessageStream {

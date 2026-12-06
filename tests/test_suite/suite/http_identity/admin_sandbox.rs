@@ -11,6 +11,7 @@ use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
 use litellm_api_http::admin::sandbox;
 use litellm_app::UlidGen;
 use litellm_app::sandbox::SandboxProfileService;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, UserId};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -53,7 +54,11 @@ pub(super) fn routes<Au: AdminAuthority>(
     auth: Au,
     edge: litellm_api_http::session::PublicEdge,
 ) -> axum::Router {
-    let service = SandboxProfileService::new(PgSandboxProfileRepo::new(&base.pools), UlidGen);
+    let service = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&base.pools),
+        UlidGen,
+        DEFAULT_SESSION_TTL,
+    );
     sandbox::router(auth, Arc::new(service), edge)
 }
 
@@ -67,7 +72,8 @@ fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {
         },
         audit_id: "test".to_owned(),
     };
-    let service = SandboxProfileService::new(PgSandboxProfileRepo::new(pools), UlidGen);
+    let service =
+        SandboxProfileService::new(PgSandboxProfileRepo::new(pools), UlidGen, DEFAULT_SESSION_TTL);
     sandbox::router(Fixed(actor), Arc::new(service), edge(&[], false, None))
 }
 
@@ -166,7 +172,7 @@ async fn profiles_are_registered_granted_derived_and_shown() {
         assert_eq!(created["cpu"], "4");
         assert_eq!(created["price_per_second"], "0.001");
         assert_eq!(created["price_per_session"], "0");
-        assert_eq!(created["price_unstated"], false);
+        assert!(created.get("price_unstated").is_none(), "no row is unpriced (ruling 121)");
         assert_eq!(created["allowed_harnesses"], json!(["claude_code", "codex"]));
         assert_eq!(created["version"], 1);
 
@@ -285,6 +291,31 @@ async fn a_profile_put_needs_if_match_and_shows_the_new_settings() {
     .await;
 }
 
+#[tokio::test]
+async fn a_profile_whose_max_session_seconds_is_above_the_session_ttl_is_refused_with_400() {
+    bounded(async {
+        let env = env("sandbox_http_profile_ttl").await;
+        let mut body = profile_body("too-long");
+        body["max_session_seconds"] = json!(DEFAULT_SESSION_TTL.as_secs() + 1);
+
+        let refused = Req::post("/admin/v1/sandbox-profiles")
+            .json(&body)
+            .send(&env.platform)
+            .await;
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(refused).await, "invalid_profile");
+        body["max_session_seconds"] = json!(DEFAULT_SESSION_TTL.as_secs());
+        let at_ttl = Req::post("/admin/v1/sandbox-profiles")
+            .json(&body)
+            .send(&env.platform)
+            .await;
+        assert_eq!(at_ttl.status(), StatusCode::CREATED);
+        env.close().await;
+    })
+    .await;
+}
+
 async fn message_of(reply: axum::response::Response) -> String {
     body_json(reply).await["error"]["message"]
         .as_str()
@@ -327,7 +358,10 @@ async fn a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_z
         let created = body_json(created).await;
         assert_eq!(created["price_per_second"], "0", "an explicit 0 is stored");
         assert_eq!(created["price_per_session"], "0");
-        assert_eq!(created["price_unstated"], false);
+        assert!(
+            created.get("price_unstated").is_none(),
+            "no row is unpriced (ruling 121)"
+        );
         let id = created["id"].as_str().unwrap().to_owned();
 
         let grant = Req::post(&format!("/admin/v1/sandbox-profiles/{id}/grants"))

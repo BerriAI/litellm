@@ -610,6 +610,28 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
     );
 }
 
+/// Ruling 130: the telemetry report retention keeps at least one day; zero is refused at load.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn telemetry_report_retention_of_zero_days_is_refused_naming_the_key() {
+    let fx = Fixture::new("server_telemetry_report_retention");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "retention.telemetry_report_days",
+        toml::Value::Integer(0),
+    );
+    let (code, stderr) = check_config(
+        "server_telemetry_report_retention_zero",
+        &toml::to_string(&config).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("retention.telemetry_report_days"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn smart_router_retention_is_at_least_one_day_and_the_marker_retention_covers_the_event_log()

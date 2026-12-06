@@ -1,12 +1,14 @@
 pub(crate) mod attached;
 mod audio;
 mod bridged;
+mod budget_fallbacks;
 mod cache_control;
 mod completions_fanout;
 mod continuation;
 mod controls;
 mod count_tokens;
 mod embeddings;
+mod extra_gate;
 pub(crate) mod gemini_native;
 mod hedge;
 pub(crate) mod images;

@@ -65,6 +65,20 @@ impl ProviderBudgetRepo for MemRepo {
         Ok(self.0.lock().unwrap().clone())
     }
 
+    async fn list_in(
+        &self,
+        reach: &litellm_ports::platform::AdminReach,
+    ) -> Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError> {
+        let rows = self.0.lock().unwrap().clone();
+        Ok(match reach {
+            litellm_ports::platform::AdminReach::All => rows,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => rows
+                .into_iter()
+                .filter(|row| row.owner_org.is_some_and(|org| orgs.contains(&org)))
+                .collect(),
+        })
+    }
+
     async fn update(
         &self,
         _: &AuditEntry,

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, GrantId, OrgId, SandboxProfileId, SandboxToolId};
@@ -19,14 +20,15 @@ use litellm_domain::sandbox::profile::{
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
 use litellm_ports::platform::{
-    AdmittedSandboxPrice, AgentScope, NewSandboxProfile, NewSandboxTool, SandboxProfileGrant,
-    SandboxProfileRepo, SandboxRepoError, StoredSandboxProfile, StoredSandboxTool,
+    AdminReach, AdmittedSandboxPrice, AgentScope, NewSandboxProfile, NewSandboxTool,
+    SandboxProfileGrant, SandboxProfileRepo, SandboxRepoError, StoredSandboxProfile,
+    StoredSandboxTool,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Map, Value};
 
 use crate::admin::tenancy::audit_entry;
-use crate::platform::{acting_user, actor_orgs, allowed};
+use crate::platform::{acting_user, admin_reach, allowed, reached_orgs};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SandboxError {
@@ -108,6 +110,8 @@ pub struct CreateTool {
 pub struct SandboxProfileService<R, G> {
     repo: R,
     ids: G,
+    /// The deployment's `harness.session_ttl`: no profile may promise a longer session.
+    session_ttl: Duration,
 }
 
 fn org_scope(org: OrgId) -> AgentScope {
@@ -119,8 +123,21 @@ fn org_scope(org: OrgId) -> AgentScope {
 }
 
 impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
-    pub fn new(repo: R, ids: G) -> SandboxProfileService<R, G> {
-        SandboxProfileService { repo, ids }
+    pub fn new(repo: R, ids: G, session_ttl: Duration) -> SandboxProfileService<R, G> {
+        SandboxProfileService {
+            repo,
+            ids,
+            session_ttl,
+        }
+    }
+
+    /// The settings checks every profile write runs: the profile's own rules, then the session
+    /// lifetime the deployment allows (ruling 125).
+    fn checked(&self, profile: &SandboxProfile) -> Result<(), SandboxError> {
+        profile
+            .validate()
+            .and_then(|()| profile.within_session_ttl(self.session_ttl))
+            .map_err(SandboxError::InvalidProfile)
     }
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
@@ -147,13 +164,12 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         if profile.owner_org.is_some() {
             return Ok(false);
         }
-        for org in actor_orgs(actor) {
-            if allowed(actor, read, Some(org))
-                && self
-                    .visible_to_org(org)
-                    .await?
-                    .iter()
-                    .any(|visible| visible.id == profile.id)
+        for org in reached_orgs(actor, AdminResource::SandboxProfiles) {
+            if self
+                .visible_to_org(org)
+                .await?
+                .iter()
+                .any(|visible| visible.id == profile.id)
             {
                 return Ok(true);
             }
@@ -202,10 +218,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         if !valid_name(&request.name) {
             return Err(SandboxError::InvalidName);
         }
-        request
-            .profile
-            .validate()
-            .map_err(SandboxError::InvalidProfile)?;
+        self.checked(&request.profile)?;
         let new = NewSandboxProfile {
             id: SandboxProfileId::new(self.ids.ulid()),
             owner_org: request.owner_org,
@@ -235,6 +248,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
             .find(|visible| visible.id == request.parent)
             .ok_or(SandboxError::NotFound)?;
         let profile = derive(&parent.profile, &request.request).map_err(derive_error)?;
+        self.checked(&profile)?;
         let new = NewSandboxProfile {
             id: SandboxProfileId::new(self.ids.ulid()),
             owner_org: Some(request.owner_org),
@@ -254,15 +268,13 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
     }
 
     pub async fn list(&self, actor: &Actor) -> Result<Vec<StoredSandboxProfile>, SandboxError> {
-        let read = Action::Read(AdminResource::SandboxProfiles);
-        if allowed(actor, read, None) {
-            return Ok(self.repo.list_all().await?);
-        }
+        let orgs = match admin_reach(actor, AdminResource::SandboxProfiles) {
+            Some(AdminReach::All) => return Ok(self.repo.list_all().await?),
+            Some(AdminReach::Orgs(orgs)) => orgs,
+            None => Vec::new(),
+        };
         let mut visible = BTreeMap::new();
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
-                continue;
-            }
+        for org in orgs {
             for profile in self.visible_to_org(org).await? {
                 visible.insert(profile.id, profile);
             }
@@ -282,7 +294,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         profile: SandboxProfile,
     ) -> Result<u64, SandboxError> {
         let current = self.load_for_write(actor, id).await?;
-        profile.validate().map_err(SandboxError::InvalidProfile)?;
+        self.checked(&profile)?;
         let introduces =
             profile.image != current.profile.image || profile.backend != current.profile.backend;
         if introduces && !Self::is_platform_admin(actor) {
@@ -346,10 +358,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         if sees_all {
             return Ok(all);
         }
-        let own: Vec<OrgId> = actor_orgs(actor)
-            .into_iter()
-            .filter(|org| allowed(actor, read, Some(*org)))
-            .collect();
+        let own = reached_orgs(actor, AdminResource::SandboxProfiles);
         Ok(all
             .into_iter()
             .filter(|grant| own.contains(&grant.org))
@@ -441,14 +450,13 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         if tool.owner_org.is_some() {
             return Ok(false);
         }
-        for org in actor_orgs(actor) {
-            if allowed(actor, read, Some(org))
-                && self
-                    .repo
-                    .list_tools_visible(org_scope(org))
-                    .await?
-                    .iter()
-                    .any(|visible| visible.id == tool.id)
+        for org in reached_orgs(actor, AdminResource::SandboxTools) {
+            if self
+                .repo
+                .list_tools_visible(org_scope(org))
+                .await?
+                .iter()
+                .any(|visible| visible.id == tool.id)
             {
                 return Ok(true);
             }
@@ -499,15 +507,13 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
     }
 
     pub async fn list_tools(&self, actor: &Actor) -> Result<Vec<StoredSandboxTool>, SandboxError> {
-        let read = Action::Read(AdminResource::SandboxTools);
-        if allowed(actor, read, None) {
-            return Ok(self.repo.list_tools_all().await?);
-        }
+        let orgs = match admin_reach(actor, AdminResource::SandboxTools) {
+            Some(AdminReach::All) => return Ok(self.repo.list_tools_all().await?),
+            Some(AdminReach::Orgs(orgs)) => orgs,
+            None => Vec::new(),
+        };
         let mut visible = BTreeMap::new();
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
-                continue;
-            }
+        for org in orgs {
             for tool in self.repo.list_tools_visible(org_scope(org)).await? {
                 visible.insert(tool.id, tool);
             }

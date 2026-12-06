@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use litellm_app::UlidGen;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_app::sandbox::{
     CreateTool, DeriveProfile, Grantee, RegisterProfile, SandboxError, SandboxProfileService,
 };
@@ -13,7 +14,8 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, SandboxProfileId, UserId};
 use litellm_domain::sandbox::harness::Harness;
 use litellm_domain::sandbox::profile::{
-    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
+    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, ProfileInvalid, SandboxPrice,
+    SandboxProfile,
 };
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -72,7 +74,11 @@ async fn env(case: &str) -> Env {
     .unwrap();
     let a = TenantFixture::insert_org_team_key(&pool).await.unwrap();
     let b = TenantFixture::insert_org_team_key(&pool).await.unwrap();
-    let svc = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let svc = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&pools),
+        UlidGen,
+        DEFAULT_SESSION_TTL,
+    );
     let platform = actor(
         a.user,
         RoleGrant {
@@ -220,6 +226,60 @@ fn entry_in(content: &Value, id: SandboxProfileId) -> Option<Value> {
 }
 
 #[tokio::test]
+async fn sandbox_profile_max_session_seconds_above_the_session_ttl_is_refused() {
+    bounded(async {
+        let env = env("sandbox_profile_session_ttl").await;
+        let parent = env.global("roomy").await;
+        env.grant_to_a(parent).await;
+        let short = SandboxProfileService::new(
+            PgSandboxProfileRepo::new(&env.pools),
+            UlidGen,
+            Duration::from_secs(7199),
+        );
+        let refused = SandboxError::InvalidProfile(ProfileInvalid::SessionLongerThanTtl {
+            ttl_secs: 7199,
+        });
+        let request = |name: &str, profile: SandboxProfile| RegisterProfile {
+            owner_org: None,
+            name: name.to_owned(),
+            profile,
+        };
+
+        assert_eq!(
+            short
+                .register(&env.platform, request("long", base()))
+                .await
+                .unwrap_err(),
+            refused
+        );
+        let derived = short
+            .derive(
+                &env.admin_a,
+                DeriveProfile {
+                    owner_org: env.org_a(),
+                    parent,
+                    name: "kept".to_owned(),
+                    request: keep(),
+                },
+            )
+            .await;
+        assert_eq!(derived.unwrap_err(), refused);
+        let mut fits = base();
+        fits.max_session_seconds = 7199;
+        let stored = short
+            .register(&env.platform, request("fits", fits))
+            .await
+            .unwrap();
+        let updated = short
+            .update(&env.platform, stored.id, stored.version, base())
+            .await;
+        assert_eq!(updated.unwrap_err(), refused);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn org_admin_cannot_register_an_image() {
     bounded(async {
         let env = env("sandbox_register_rights").await;
@@ -326,6 +386,84 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
             env.svc.get(&env.admin_a, id).await.unwrap_err(),
             SandboxError::NotFound
         );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn another_orgs_profile_is_absent_from_the_list_and_404_on_get() {
+    bounded(async {
+        let env = env("sandbox_profile_other_org").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let listed = |profiles: Vec<litellm_ports::platform::StoredSandboxProfile>| {
+            profiles
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            listed(env.svc.list(&env.admin_a).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        assert!(
+            env.svc.list(&env.admin_b).await.unwrap().is_empty(),
+            "org B lists neither org A's profile nor a global profile not granted to it"
+        );
+        for id in [parent, mine] {
+            assert_eq!(
+                env.svc.get(&env.admin_b, id).await.unwrap_err(),
+                SandboxError::NotFound
+            );
+        }
+        assert_eq!(
+            listed(env.svc.list(&env.platform).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_who_is_also_a_team_admin_elsewhere_lists_the_profiles_it_can_get() {
+    bounded(async {
+        let env = env("sandbox_profile_mixed_scope").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let mixed = Actor {
+            subject: Subject {
+                caller: Caller::Session {
+                    user: UserId::new(env.a.user),
+                },
+                grants: vec![
+                    RoleGrant {
+                        role: Role::OrgAdmin,
+                        scope: RoleScope::Org(env.org_a()),
+                    },
+                    RoleGrant {
+                        role: Role::TeamAdmin,
+                        scope: RoleScope::Team(litellm_domain::ids::TeamId::new(env.b.team)),
+                    },
+                ],
+            },
+            audit_id: "mixed".to_owned(),
+        };
+        let listed: BTreeSet<_> = env
+            .svc
+            .list(&mixed)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect();
+        assert_eq!(listed, BTreeSet::from([parent, mine]), "ruling 139: the union reach");
+        for id in [parent, mine] {
+            assert_eq!(env.svc.get(&mixed, id).await.unwrap().id, id);
+        }
         env.close().await;
     })
     .await;
@@ -568,47 +706,49 @@ async fn an_explicit_zero_price_is_published_at_zero_so_usage_is_metered() {
         let admitted = env.svc.admit_price(id).await.unwrap();
         assert_eq!(admitted.price.per_second, Decimal::ZERO);
         assert_eq!(admitted.price.per_session, Decimal::ZERO);
-        let stored = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(!stored.price_unstated, "an explicit 0 is a stated price");
         env.close().await;
     })
     .await;
 }
 
+/// Ruling 121: a profile row without a price cannot be stored, so no profile is ever read as a 0
+/// it never stated; the database refuses a NULL price on insert and on update.
 #[tokio::test]
-async fn a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced() {
+async fn a_profile_row_without_a_price_is_refused_by_the_database() {
     bounded(async {
-        let env = env("sandbox_price_unstated").await;
-        let id = env.global("legacy").await;
-        sqlx::query!(
+        let env = env("sandbox_price_not_null").await;
+        let id = env.global("priced").await;
+        let cleared = sqlx::query!(
             "UPDATE sandbox_profiles SET price_per_second = NULL, price_per_session = NULL WHERE id = $1",
             to_uuid(id.ulid())
         )
         .execute(&env.pool)
         .await
-        .unwrap();
-        let legacy = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(
-            legacy.price_unstated,
-            "a row written without a price is flagged for repricing"
-        );
+        .unwrap_err();
         assert_eq!(
-            legacy.profile.price,
-            SandboxPrice {
-                per_second: Decimal::ZERO,
-                per_session: Decimal::ZERO,
-            },
-            "it reads as the 0 it was published at"
+            cleared
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a NULL price is a not-null violation: {cleared}"
         );
-        let mut repriced = legacy.profile.clone();
-        repriced.price = base().price;
-        env.svc
-            .update(&env.platform, id, legacy.version, repriced)
-            .await
-            .unwrap();
-        let now = env.svc.get(&env.platform, id).await.unwrap();
-        assert!(!now.price_unstated, "an explicit price clears the flag");
-        assert_eq!(now.profile.price, base().price);
+        let unpriced = sqlx::query!(
+            "INSERT INTO sandbox_profiles (id, name, backend, max_session_seconds, max_turn_seconds)
+             VALUES ($1, 'unpriced', 'docker', 60, 30)",
+            to_uuid(Ulid::new())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unpriced
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a row that states no price is a not-null violation: {unpriced}"
+        );
         assert_eq!(env.svc.admit_price(id).await.unwrap().price, base().price);
         env.close().await;
     })
@@ -818,8 +958,8 @@ async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
         let session = to_uuid(Ulid::new());
         for (status, deletable) in [("running", false), ("terminated", true)] {
             sqlx::query!(
-                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour')
+                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour', 3600)
                  ON CONFLICT (id) DO UPDATE SET status = $5",
                 session,
                 to_uuid(env.a.org),
