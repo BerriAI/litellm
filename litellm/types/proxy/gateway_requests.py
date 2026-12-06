@@ -60,3 +60,4 @@ class GatewayRequestActivityResponse(LiteLLMBaseModel):
     by_date: tuple[GatewayRequestDailyEntry, ...] = ()
     by_route: tuple[GatewayRequestBreakdownEntry, ...] = ()
     by_status_code: tuple[GatewayRequestStatusCodeEntry, ...] = ()
+    has_prior_activity: bool | None = None

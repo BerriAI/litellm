@@ -2288,13 +2288,19 @@ export const keyAliasesCall = async (
   }
 };
 
-export const gatewayDailyActivityCall = async (accessToken: string, startTime: Date, endTime: Date) => {
+export const gatewayDailyActivityCall = async (
+  accessToken: string,
+  startTime: Date | string,
+  endTime: Date | string,
+  includePriorActivity?: boolean,
+) => {
   /**
    * Get gateway request counts (SGR) recorded by the proxy middleware.
    * Deployment-wide and admin-only; carries no per-key or per-user dimension.
    */
   try {
-    const formatDate = (date: Date) => {
+    const formatDate = (date: Date | string) => {
+      if (typeof date === "string") return date;
       const year = date.getFullYear();
       const month = String(date.getMonth() + 1).padStart(2, "0");
       const day = String(date.getDate()).padStart(2, "0");
@@ -2305,6 +2311,7 @@ export const gatewayDailyActivityCall = async (accessToken: string, startTime: D
       query: {
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
+        include_prior_activity: includePriorActivity,
       },
     });
   } catch (error) {
