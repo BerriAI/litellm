@@ -54,14 +54,18 @@ def tokenize_url(api_base: str) -> str:
     return f"{trimmed.removesuffix('/v1')}/tokenize"
 
 
-def is_anthropic_shaped(messages: Sequence[Mapping[str, object]], system: object) -> bool:
+def is_anthropic_shaped(
+    messages: Sequence[Mapping[str, object]],
+    system: object,
+    tools: Sequence[Mapping[str, object]] | None = None,
+) -> bool:
     """Whether ``messages`` use the Anthropic Messages layout rather than OpenAI chat.
 
-    A separate ``system`` value only exists in the Anthropic layout. Otherwise the roles and
-    content block types decide; plain-text turns fit both layouts and count as OpenAI chat,
-    which needs no translation.
+    A separate ``system`` value or an Anthropic tool definition only exists in the Anthropic
+    layout. Otherwise the roles and content block types decide; plain-text turns fit both
+    layouts and count as OpenAI chat, which needs no translation.
     """
-    if system is not None:
+    if system is not None or any(_is_anthropic_tool(tool) for tool in tools or ()):
         return True
     for message in messages:
         if message.get("role") in _OPENAI_ONLY_ROLES or "tool_calls" in message:
@@ -69,6 +73,12 @@ def is_anthropic_shaped(messages: Sequence[Mapping[str, object]], system: object
         if _has_anthropic_blocks(message):
             return True
     return False
+
+
+def _is_anthropic_tool(tool: Mapping[str, object]) -> bool:
+    """OpenAI chat tools are ``{"type": "function", "function": {...}}``; Anthropic ones carry
+    ``input_schema`` (custom tools) or a versioned server-tool ``type``."""
+    return "input_schema" in tool or (tool.get("type") != "function" and "function" not in tool)
 
 
 def _block_type(block: object) -> object:
@@ -107,7 +117,7 @@ def chat_request_for_tokenize(
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.types.llms.openai import AllMessageValues
 
-    if is_anthropic_shaped(messages, system):
+    if is_anthropic_shaped(messages, system, tools):
         anthropic_request: Final = cast(  # cast-ok: raw Anthropic-shaped request dicts from the count endpoint
             AnthropicMessagesRequest,
             {

@@ -257,3 +257,26 @@ async def test_count_tokens_accepts_the_proxy_count_options() -> None:
     assert result is not None and result.total_tokens == 7
     sent: Final = client.post.await_args.kwargs["json"]
     assert "thinking" not in sent
+
+
+def test_is_anthropic_shaped_by_tool_definitions() -> None:
+    anthropic_tool: Final = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+    openai_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    plain: Final = [{"role": "user", "content": "Look up record 7."}]
+    assert is_anthropic_shaped(plain, system=None, tools=[anthropic_tool])
+    assert is_anthropic_shaped(plain, system=None, tools=[{"type": "web_search_20250305", "name": "web_search"}])
+    assert not is_anthropic_shaped(plain, system=None, tools=[openai_tool])
+    assert not is_anthropic_shaped(plain, system=None, tools=None)
+
+
+def test_system_less_anthropic_tools_are_translated_for_tokenize() -> None:
+    body: Final = chat_request_for_tokenize(
+        "qwen",
+        [{"role": "user", "content": "Look up record 7."}],
+        [{"name": "lookup", "description": "Look up a record.", "input_schema": {"type": "object", "properties": {}}}],
+        None,
+    )
+    tools: Final = body["tools"]
+    assert isinstance(tools, list)
+    assert tools[0]["type"] == "function"
+    assert tools[0]["function"]["name"] == "lookup"
