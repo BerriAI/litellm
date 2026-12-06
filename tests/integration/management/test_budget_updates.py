@@ -35,12 +35,30 @@ def test_shortening_budget_duration_moves_reset_at_onto_the_new_schedule(gateway
 
 
 BUDGET_COLUMNS: Final = (
-    "budget_id, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit, model_max_budget, "
-    "budget_duration, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by"
+    "budget_id, name, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit, "
+    "model_max_budget, model_tpm_limit, model_rpm_limit, budget_duration, budget_limits, cap_policy, "
+    "budget_reset_count, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by"
 )
 VOLATILE_INFO_FIELDS: Final = frozenset({"created_at", "updated_at", "budget_reset_at"})
 UNLOADED_RELATIONS: Final[dict[str, JsonValue]] = dict.fromkeys(
     (
+        "apps",
+        "app_groups",
+        "app_group_org_budgets",
+        "app_default_tiers",
+        "app_default_members",
+        "app_org_tiers",
+        "app_org_budgets",
+        "app_member_budgets",
+        "app_org_overrides",
+        "app_org_members",
+        "app_member_overrides",
+        "customer_organization_defaults",
+        "customer_organizations",
+        "customer_teams",
+        "customer_members",
+        "customer_member_overrides",
+        "customer_team_overrides",
         "organization",
         "projects",
         "keys",
@@ -121,6 +139,7 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
         creator: Final = string_value(_budget_row(budget_id)["created_by"])
         expected: Final[dict[str, JsonValue]] = {
             "budget_id": budget_id,
+            "name": None,
             "max_budget": 10.0,
             "soft_budget": 5.0,
             "max_parallel_requests": None,
@@ -128,19 +147,24 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             "rpm_limit": 60,
             "tpd_limit": 100000,
             "model_max_budget": {"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}},
+            "model_tpm_limit": None,
+            "model_rpm_limit": None,
             "budget_duration": "30d",
+            "budget_limits": None,
+            "cap_policy": None,
+            "budget_reset_count": 0,
             "allowed_models": [],
             "temp_budget_increase": None,
             "temp_budget_expiry": None,
             "created_by": creator,
             "updated_by": creator,
         }
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_partial: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "max_budget": 20.0})
         expected["max_budget"] = 20.0
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(
             gateway,
@@ -150,11 +174,11 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             },
         )
         expected["model_max_budget"] = {"openai/gpt-4o-mini": {"max_budget": 2.0, "budget_duration": "1d"}}
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(gateway, {"budget_id": budget_id, "soft_budget": None})
         expected["soft_budget"] = None
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_hourly: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "budget_duration": "1h"})

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.cost_calculator import RealtimeAPITokenUsageProcessor, handle_realtime_stream_cost_calculation
+from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor, handle_realtime_stream_cost_calculation
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
@@ -158,9 +158,7 @@ def _responses_turn(event: Mapping[str, object], session_model: str) -> _Complet
     return _CompletedTurn(
         model=ended.response.model or session_model,
         response=ended.response,
-        usage=ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(  # pyright: ignore[reportPrivateUsage]  # the one shared Responses usage converter
-            ended.response.usage
-        ),
+        usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(ended.response.usage),
     )
 
 

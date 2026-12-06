@@ -25,7 +25,7 @@ import yaml
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, JSONRPCError
 from starlette.requests import Request
 
 import litellm
@@ -41,6 +41,7 @@ from litellm.proxy.proxy_server import (
     initialize,
 )
 from tests._master_key import MASTER_KEY
+from tests.integration._support.budget import readiness_seconds
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import stop_child
 from tests.integration._support.timing import assert_enforced_within
@@ -362,7 +363,7 @@ def test_proxy_startup_failure_closes_acquired_resources(tmp_path: Path) -> None
         env={**os.environ, "LITELLM_MODE": "PRODUCTION", "PYTHON_DOTENV_DISABLED": "1"},
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=readiness_seconds(),
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -490,6 +491,28 @@ asyncio.run(main())
     results = json.loads(completed.stdout)
     assert [(item["type"], item["text"]) for item in results["math_stdio-add"]] == [("text", "7")]
     assert [(item["type"], item["text"]) for item in results["math_streamable_http-add"]] == [("text", "107")]
+
+
+def test_initialize_without_request_id_returns_actionable_error(proxy_server_url: str) -> None:
+    response: Final = httpx.post(
+        proxy_server_url + "/mcp",
+        headers={"Authorization": PROXY_AUTHORIZATION_HEADER, "Accept": "application/json, text/event-stream"},
+        json={
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "legacy-test", "version": "1"},
+            },
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400
+    error: Final = JSONRPCError.model_validate_json(response.content)
+    assert error.id is None
+    assert error.error.code == -32600
+    assert error.error.message == "The initialize request requires an id."
 
 
 @pytest.mark.parametrize("requested", ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])

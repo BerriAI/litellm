@@ -28,6 +28,7 @@ GROUPS: Final = MappingProxyType(
 GITHUB_FILES: Final = frozenset(
     {
         "tests/integration/database/test_roi_observed.py",
+        "tests/integration/database/image/test_collector_image_serves_socket.py",
         "tests/integration/database/image/test_component_image_serves_offline.py",
         "tests/integration/database/image/test_image_admin_mcp.py",
         "tests/integration/database/image/test_image_bedrock_realtime_extra.py",
@@ -125,7 +126,6 @@ def main() -> int:
         "PYTHONPATH": os.pathsep.join((str(root), str(root / "tests"), str(root / "tests/e2e"))),
         "INTEGRATION_RESULTS_DIR": str(output),
         "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-        "LITELLM_LOCAL_CODEX_CATALOG": "True",
         "LITELLM_MODE": "PRODUCTION",
         "PYTHON_DOTENV_DISABLED": "1",
         **worker_settings(options.group, options.workers),
