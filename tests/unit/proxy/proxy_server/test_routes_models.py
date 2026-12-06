@@ -27,8 +27,12 @@ import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.common_utils.codex_catalog_source import CODEX_OPENAI_CATALOG_URL, CodexCatalogSource
-from litellm.proxy.common_utils.codex_model_catalog import bundled_codex_models
+from litellm.proxy.common_utils.codex_catalog_source import (
+    CODEX_OPENAI_CATALOG_URL,
+    CODEX_RELEASE_FILE_URL,
+    CodexCatalogSource,
+)
+from litellm.proxy.common_utils.codex_model_catalog import CODEX_BUNDLED_MODELS_PATH, bundled_codex_models
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
@@ -649,7 +653,8 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
     client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
 ) -> None:
     """Both listing paths ask OpenAI's Codex catalog with the key the caller's OpenAI deployment sends, so a model
-    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one."""
+    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one, while the same
+    model served by another server keeps the generic entry."""
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
@@ -658,7 +663,15 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
             {
                 "model_name": "gpt-6.2-sol",
                 "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-listing-openai"},
-            }
+            },
+            {
+                "model_name": "foreign-sol",
+                "litellm_params": {
+                    "model": "openai/gpt-6.2-sol",
+                    "api_key": "sk-foreign-server",
+                    "api_base": "https://inference.internal.example/v1",
+                },
+            },
         ]
     )
     asked: Final[list[str]] = []
@@ -668,9 +681,15 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
         "display_name": "Sol from OpenAI",
     }
 
+    release_files: Final = {
+        CODEX_RELEASE_FILE_URL.format(version="0.166.0", file="models.json"): CODEX_BUNDLED_MODELS_PATH.read_bytes(),
+        CODEX_RELEASE_FILE_URL.format(version="0.166.0", file="prompt.md"): b"prompt of 0.166.0",
+    }
+
     async def upstream(request: httpx.Request) -> httpx.Response:
         if request.url.host != httpx.URL(CODEX_OPENAI_CATALOG_URL).host:
-            return httpx.Response(404)
+            body = release_files.get(str(request.url))
+            return httpx.Response(404) if body is None else httpx.Response(200, content=body)
         asked.append(request.headers["authorization"])
         return httpx.Response(200, json={"models": [openai_entry]})
 
@@ -687,7 +706,10 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
     with auth_as():
         response: Final = client.get("/v1/models", params={**params, "client_version": "0.166.0"})
 
-    assert [model["display_name"] for model in response.json()["models"]] == ["Sol from OpenAI"]
+    assert {model["slug"]: model["display_name"] for model in response.json()["models"]} == {
+        "gpt-6.2-sol": "Sol from OpenAI",
+        "foreign-sol": "foreign-sol",
+    }
     assert asked == ["Bearer sk-listing-openai"]
 
 

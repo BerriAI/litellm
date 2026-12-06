@@ -2,9 +2,10 @@
 
 The proxy reads the two catalog files at the release's public tag on GitHub, and falls back to the copy bundled
 with LiteLLM when that fetch fails, the release has no tag (dev builds report 0.0.0) or ``LITELLM_OFFLINE_MODE``
-is on. When the caller can list an OpenAI deployment whose key goes to OpenAI itself, the proxy also asks OpenAI's
-Codex catalog endpoint, the one Codex reads, with that key, and lays OpenAI's entries over the release's, so models
-OpenAI adds between Codex releases are described the way Codex knows them.
+is on. For a tagged release, when the caller can list models whose every deployment sends its requests to OpenAI
+itself, the proxy also asks OpenAI's Codex catalog endpoint, the one Codex reads, with such a deployment's key, and
+lays OpenAI's entries over the release's for those models, so models OpenAI adds between Codex releases are
+described the way Codex knows them.
 """
 
 from __future__ import annotations
@@ -13,10 +14,9 @@ import asyncio
 import hashlib
 import re
 import time
-from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
-from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 from urllib.parse import urlparse
@@ -67,8 +67,20 @@ _RELEASE_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?
 
 @dataclass(frozen=True, slots=True)
 class CodexStock:
+    """`models_by_id` holds the catalog a listed id takes instead of `models`."""
+
     models: Mapping[str, CodexStockModel]
     instructions: str
+    models_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class CodexOpenAIRoute:
+    """The listed ids whose every deployment sends its requests to api.openai.com, and the key the first of them
+    sends, which asks OpenAI's Codex catalog for the entries only those ids take."""
+
+    api_key: str
+    model_ids: frozenset[str]
 
 
 _Key = TypeVar("_Key", bound=Hashable)
@@ -235,12 +247,14 @@ class _FetchCache(Generic[_Key, _Value]):
 
 class CodexCatalogSource:
     """Codex's catalog per release: the release's own from GitHub, else the bundled one, with OpenAI's live
-    entries for the caller's OpenAI key laid over it.
+    entries for the caller's OpenAI key laid over it for the models OpenAI serves.
 
     A release's catalog is kept for good, OpenAI's for `openai_refresh` seconds per release and key, and a failed
     fetch of either is remembered for `failure_ttl` seconds, so a blocked egress costs one timeout per worker per
-    version per hour. A worker starts at most `fetches_per_minute` fetches, serving what it already has past that,
-    so a caller cycling made-up versions cannot turn every request into upstream requests."""
+    version per hour. OpenAI is asked only once GitHub has the release, since OpenAI answers any version, so a
+    caller cycling made-up versions never pushes a real release's OpenAI catalog out. A worker starts at most
+    `fetches_per_minute` fetches, serving what it already has past that, so those versions cannot turn every
+    request into upstream requests either."""
 
     def __init__(
         self,
@@ -277,21 +291,23 @@ class CodexCatalogSource:
             max_failures=max_failures,
         )
 
-    async def stock(self, client_version: str, openai_api_key: str | None = None) -> CodexStock:
+    async def stock(self, client_version: str, openai: CodexOpenAIRoute | None = None) -> CodexStock:
         if self._offline() or _RELEASE_VERSION.fullmatch(client_version) is None:
             return bundled_codex_stock()
-        if openai_api_key is None:
-            return await self._release(client_version)
-        release, live = await asyncio.gather(
-            self._release(client_version), self._openai_models(client_version, openai_api_key)
-        )
+        release: Final = await self._releases.get(client_version, lambda: self._fetch_release(client_version))
+        if release is None:
+            return bundled_codex_stock()
+        if openai is None:
+            return release
+        live: Final = await self._openai_models(client_version, openai.api_key)
         if live is None:
             return release
-        return CodexStock(models=MappingProxyType({**release.models, **live}), instructions=release.instructions)
-
-    async def _release(self, version: str) -> CodexStock:
-        fetched: Final = await self._releases.get(version, lambda: self._fetch_release(version))
-        return bundled_codex_stock() if fetched is None else fetched
+        over_release: Final = MappingProxyType({**release.models, **live})
+        return CodexStock(
+            models=release.models,
+            instructions=release.instructions,
+            models_by_id=MappingProxyType(dict.fromkeys(openai.model_ids, over_release)),
+        )
 
     async def _openai_models(self, version: str, api_key: str) -> Mapping[str, CodexStockModel] | None:
         key_id: Final = hashlib.sha256(api_key.encode()).hexdigest()
@@ -383,10 +399,18 @@ def _deployment_openai_key(deployment: DeploymentTypedDict) -> str | None:
     return None if key is None or key.startswith(_FEDRAMP_KEY_PREFIXES) else key
 
 
-def codex_catalog_openai_key(
+def _openai_keys(deployments: Iterable[DeploymentTypedDict]) -> tuple[str, ...]:
+    keys: Final = tuple(map(_deployment_openai_key, deployments))
+    sent: Final = tuple(filter(None, keys))
+    return sent if len(sent) == len(keys) else ()
+
+
+def codex_catalog_openai_route(
     llm_router: Router | None, entries: Sequence[tuple[str, str]], team_id: str | None
-) -> str | None:
-    """The key the first listed OpenAI deployment would send OpenAI, read the way the call path reads it.
+) -> CodexOpenAIRoute | None:
+    """The listed ids whose every deployment sends OpenAI a key, read the way the call path reads it, with the
+    first such deployment's key. One deployment sending elsewhere keeps its id off OpenAI's entries, since a request
+    to the id can route to it.
 
     A deployment whose requests go anywhere but api.openai.com (its or its credential's `api_base` or `base_url`,
     the global ones the OpenAI handler falls back to, a LiteLLM proxy in between) sends none, and neither does a
@@ -394,10 +418,14 @@ def codex_catalog_openai_key(
     if llm_router is None:
         return None
     registry: Final = llm_router.registry()
-    deployments: Final = chain.from_iterable(
-        registry.deployments(lookup_id, source="all", team_id=team_id) for _, lookup_id in entries
+    keys_by_id: Final = tuple(
+        (public_id, _openai_keys(registry.deployments(lookup_id, source="all", team_id=team_id)))
+        for public_id, lookup_id in entries
     )
-    return next(filter(None, map(_deployment_openai_key, deployments)), None)
+    served: Final = tuple((public_id, keys) for public_id, keys in keys_by_id if keys)
+    if not served:
+        return None
+    return CodexOpenAIRoute(api_key=served[0][1][0], model_ids=frozenset(public_id for public_id, _ in served))
 
 
 def _default_client() -> CodexCatalogClient:
