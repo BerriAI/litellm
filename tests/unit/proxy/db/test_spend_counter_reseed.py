@@ -22,7 +22,12 @@ from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
 from litellm.proxy.db.db_lookup_gate import LoopBoundSemaphore, db_lookup_stall_tracker
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
+from litellm.redis.stores.spend_counters import (
+    SpendCounterStore,
+    team_member_counter,
+    user_counter,
+    user_window_counter,
+)
 
 WINDOW_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
@@ -514,6 +519,112 @@ async def test_from_db_returns_none_for_a_missing_project_row():
     prisma: Final = _FakePrismaClient(project_row=None)
 
     assert await SpendCounterReseed.from_db(prisma_client=prisma, counter_key="spend:project:proj-1") is None
+
+
+class _FakeMembershipTable:
+    def __init__(self, rows: tuple[SimpleNamespace, ...]) -> None:
+        self._rows = rows
+
+    async def find_unique(self, where: dict[str, dict[str, dict[str, str]]]) -> SimpleNamespace | None:
+        wanted: Final = where["user_id_team_id"]
+        return next(
+            (row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} == wanted),
+            None,
+        )
+
+    async def find_many(self, where: dict[str, list[dict[str, str]]]) -> list[SimpleNamespace]:
+        return [row for row in self._rows if {"user_id": row.user_id, "team_id": row.team_id} in where["OR"]]
+
+
+def _membership(user_id: str, team_id: str, spend: float) -> SimpleNamespace:
+    return SimpleNamespace(user_id=user_id, team_id=team_id, spend=spend)
+
+
+@pytest.mark.parametrize(
+    ("user_id", "team_id"),
+    [
+        ("alice", "engineering"),
+        ("alice", "org:engineering"),
+        ("idp:alice", "engineering"),
+        ("idp:alice", "org:eu:engineering"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_from_db_reseeds_a_team_member_counter_whichever_id_holds_a_colon(user_id: str, team_id: str) -> None:
+    prisma: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_teammembership=_FakeMembershipTable(
+                (_membership("bob", team_id, 9.0), _membership(user_id, team_id, 3.5))
+            )
+        )
+    )
+
+    assert await SpendCounterReseed.from_db(prisma, team_member_counter(user_id, team_id)) == 3.5
+
+
+_COLLIDING_MEMBERSHIPS: Final = (
+    _membership("alice", "org:eu:engineering", 1.0),
+    _membership("alice:org", "eu:engineering", 2.0),
+    _membership("alice:org:eu", "engineering", 4.0),
+)
+
+
+_SHARED_COUNTER_WITH_A_LAST_COLON_ROW: Final = (_membership("al", "org:x", 0.0), _membership("al:org", "x", 60.0))
+_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW: Final = (_membership("a", "b:c:d", 60.0), _membership("a:b", "c:d", 0.0))
+
+
+@pytest.mark.parametrize(
+    ("user_id", "team_id", "rows"),
+    [
+        ("alice:org", "x", (_membership("alice", "org:x", 100.0),)),
+        ("alice", "org:x", (_membership("alice:org", "x", 100.0),)),
+        ("alice", "org:x:y", (_membership("alice:org", "x:y", 100.0), _membership("alice:org:x", "y", 100.0))),
+    ],
+)
+@pytest.mark.asyncio
+async def test_from_db_never_seeds_a_team_member_counter_for_a_member_with_no_row_from_a_membership_that_joins_to_the_same_key(
+    user_id: str, team_id: str, rows: tuple[SimpleNamespace, ...]
+) -> None:
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(rows)))
+
+    assert await SpendCounterReseed.from_db(prisma, team_member_counter(user_id, team_id)) is None
+
+
+@pytest.mark.parametrize(
+    ("rows", "fail_closed", "expected"),
+    [
+        (_COLLIDING_MEMBERSHIPS, False, 4.0),
+        (_SHARED_COUNTER_WITH_A_LAST_COLON_ROW, False, 60.0),
+        (tuple(reversed(_SHARED_COUNTER_WITH_A_LAST_COLON_ROW)), True, 60.0),
+        (_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW, True, 60.0),
+        (tuple(reversed(_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW)), True, 60.0),
+        (_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW, False, None),
+        (tuple(reversed(_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW)), False, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_from_db_seeds_a_counter_shared_by_colliding_memberships_with_the_same_spend_whoever_asks(
+    monkeypatch: pytest.MonkeyPatch, rows: tuple[SimpleNamespace, ...], fail_closed: bool, expected: float | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "fail_closed_budget_enforcement", fail_closed)
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(rows)))
+
+    seeds: Final = [
+        await SpendCounterReseed.from_db(prisma, team_member_counter(row.user_id, row.team_id)) for row in rows
+    ]
+
+    assert seeds == [expected] * len(rows)
+
+
+@pytest.mark.asyncio
+async def test_from_db_splits_a_team_member_key_that_lost_its_ids_at_the_last_colon() -> None:
+    prisma: Final = SimpleNamespace(
+        db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(_COLLIDING_MEMBERSHIPS))
+    )
+
+    assert await SpendCounterReseed.from_db(prisma, str(team_member_counter("alice", "org:eu:engineering"))) == 4.0
 
 
 @pytest.mark.asyncio
