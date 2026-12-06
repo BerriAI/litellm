@@ -43,7 +43,7 @@ LiteLLM 当前是约 **103 万行 Python**（`litellm/`，其中 `proxy/` 42 万
 ### 2.2 非目标
 
 - 不提供 Python SDK / PyO3 绑定，**不发布任何 Python 包**，这是"零 Python"的直接结果（§2.4）。Python LiteLLM 作为 SDK（`import litellm`）的能力（直接调用全部 provider、统一协议、路由、计费）由**网关**提供，客户端使用任意语言的官方 OpenAI/Anthropic SDK 访问网关；逐个 SDK 函数的替代见附录 A.4.1。**[设计方决定]** 不提供"像 `import litellm` 那样不依赖基础设施、进程内带路由与计费"的 Rust crate：网关的路由与计费依赖 PG 与 Redis，再写一套无 PG 的实现会违反 §2.3 的"同一能力多实现"。
-- **对外契约 [设计方决定]**：唯一的稳定对外契约是网关的 HTTP API（数据面协议与 `/admin/v1` 管理 API，OpenAPI 3.1 由代码生成）。对外发布的 Rust crate 只有 `litellm-client`（管理 API 与数据面的类型化 HTTP 客户端，§8.27.1，CLI 与 Rust 用户使用）；`litellm-domain`、`litellm-protocol`、`litellm-app`、`infra-*` 等是内部 crate，`publish = false`，不承诺 Rust API 稳定。**[设计方决定，经用户授权代决 2026-11-01]** `litellm-client` 按 semver 发布：其主版本与 HTTP API 的主版本绑定，HTTP API 的破坏性变更同步提升 crate 主版本；内部 crate 不承诺稳定。
+- **对外契约 [设计方决定]**：唯一的稳定对外契约是网关的 HTTP API（数据面协议与 `/admin/v1` 管理 API，OpenAPI 3.1 由代码生成）。对外发布的 Rust crate 只有 `litellm-client`（管理 API 与数据面的类型化 HTTP 客户端，§8.27.1，CLI 与 Rust 用户使用）；`litellm-domain`、`litellm-protocol`、`litellm-app`、`infra-*` 等是内部 crate，`publish = false`，不承诺 Rust API 稳定。**[设计方决定，经用户授权代决 2026-11-01]** `litellm-client` 按 semver 发布：其主版本与 HTTP API 的主版本绑定，HTTP API 的破坏性变更同步提升 crate 主版本；内部 crate 不承诺稳定。[协调方按推荐裁定 2026-12-06：ruling 138] 切换门禁 `release-gate --profile cutover` 的 Preconditions 阶段（在 llvm-cov 与 rustup 主机检查之前）要求 `litellm-client` 版本（即 workspace 版本）主版本等于 `/admin/v<N>` 的 N：`0.y.z` 预发布（`release-check` 只提示）与其他主版本都在此拒绝并点名；用例 `xtask::release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`xtask::release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。
 - 不提供与旧 LiteLLM 的数据自动迁移与双写；租户、模型与凭证在新系统中重新建立（§13）。切换前的离线回放只用于验收（§13），不构成运行时依赖。
 - 不复制 `enterprise/` 目录（及 `litellm/proxy/enterprise/` 镜像）中的任何代码（§2.4）。
 

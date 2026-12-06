@@ -14,6 +14,7 @@ use crate::parity::cli::{
 use crate::parity::gate::{ParityFinding, ParityRule, Profile, RunArtifact, passed_in};
 use crate::parity::ledger::{Waiver, load_approvers, load_waivers};
 use crate::parity::results::{Run, SkipRow, TestOutcome, load as load_run};
+use crate::release_check::{ClientMajor, api_path_major, check_client_major};
 use crate::repo::{git_text, source_tip, tip_valid};
 use crate::strict_scan::scan as strict_scan;
 
@@ -308,19 +309,41 @@ impl Cutover {
     }
 }
 
-/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
-/// server are versioned together at GA).
-pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+/// `[workspace.package] version` of the root manifest, which `litellm-client` takes as its own.
+fn workspace_version(cargo_toml: &str) -> Result<String, XtaskError> {
     let manifest: toml::Value = toml::from_str(cargo_toml)
         .map_err(|err| XtaskError::Parity(format!("root manifest: {err}")))?;
-    let version = manifest
+    manifest
         .get("workspace")
         .and_then(|w| w.get("package"))
         .and_then(|p| p.get("version"))
         .and_then(toml::Value::as_str)
+        .map(str::to_owned)
         .ok_or_else(|| {
             XtaskError::Parity("root manifest has no workspace.package.version".to_owned())
-        })?;
+        })
+}
+
+/// Ruling 138 (plan P12 Task 39b, P11 OD-12): a cutover needs a GA client whose major equals the
+/// `/admin/v<N>` major of the exported admin API. A `0.y.z` client, which `release-check` lets
+/// pass with a note, is refused here, and so is a client at another major.
+fn client_follows_admin_api(root: &Path) -> Result<(), XtaskError> {
+    let version = workspace_version(&std::fs::read_to_string(root.join("Cargo.toml"))?)?;
+    let api = api_path_major(&std::fs::read_to_string(
+        root.join(crate::openapi_client::DEFAULT_SPEC),
+    )?)?;
+    match check_client_major(&version, api)? {
+        ClientMajor::Agrees => Ok(()),
+        ClientMajor::PreRelease => Err(XtaskError::Parity(format!(
+            "litellm-client {version} is a 0.y.z pre-release; the cutover needs 1.0.0 or later at API v{api}"
+        ))),
+    }
+}
+
+/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
+/// server are versioned together at GA).
+pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+    let version = workspace_version(cargo_toml)?;
     let major = version
         .split('.')
         .next()
@@ -609,6 +632,10 @@ pub fn preconditions(ctx: &Context) -> StageResult {
             .is_empty();
         if dirty && ctx.profile == Profile::Cutover {
             return Err(XtaskError::Parity("the working tree is dirty".to_owned()));
+        }
+        // Before the host tool checks, so a pre-release or mismatched client is named on any host.
+        if ctx.profile == Profile::Cutover {
+            client_follows_admin_api(&ctx.root)?;
         }
         remove_stale_skipped(&ctx.root)?;
         for (program, args) in [
