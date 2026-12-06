@@ -15931,13 +15931,14 @@
       "announcement": "See your {{year}} Wrapped",
       "homeBadge": "New",
       "banner": {
-        "description": "Revisit your gateway’s year in requests, models, and more.",
+        "description": "Revisit your year in requests, models, and more.",
         "open": "Open Wrapped",
         "dismiss": "Dismiss"
       },
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",
+      "gatewayCardTitle": "Gateway {{year}}",
       "insights": {
         "growth": "Request growth",
         "growthMonths": "{{first}} to {{last}}",
@@ -15946,12 +15947,21 @@
         "cacheBaseline": "of estimated pre-cache spend"
       },
       "title": "Your gateway’s {{year}}, wrapped.",
-      "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
+      "description": "See what everyone routed through this LiteLLM gateway this year. Share or download the recap.",
+      "personalTitle": "Your {{year}}, wrapped.",
+      "personalDescription": "See the usage attributed to your account this year. Share or download your recap.",
+      "scope": {
+        "label": "Recap scope",
+        "gateway": "Gateway",
+        "personal": "Personal"
+      },
       "share": {
         "linkedIn": "Share on LinkedIn",
         "x": "Share on X",
         "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
-        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
+        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend.",
+        "gatewayTokensText": "Our gateway’s {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
+        "gatewaySpendText": "Our gateway’s {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
       },
       "releaseNotes": "Read the release notes",
       "download": "Download PNG",
