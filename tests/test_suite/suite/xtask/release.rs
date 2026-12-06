@@ -8,12 +8,12 @@ use ::xtask::parity::ratchet::load_rc_report;
 use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
-    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage,
-    StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
-    check_drill_records, check_skipped, check_test_args, child_command, cutover,
-    drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
-    load_live_debts, parity_stage, parse_live_debts, path_has_python, plan, preconditions,
-    remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
+    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, REPLAY_SAMPLE_REASON_PREFIX, Report,
+    SKIPPED_FILE, Stage, StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC,
+    check_cleanup_attestation, check_drill_records, check_skipped, check_test_args, child_command,
+    cutover, drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
+    live_skip_findings, load_live_debts, parity_stage, parse_live_debts, path_has_python, plan,
+    preconditions, remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -739,6 +739,96 @@ fn live_debt_ids_must_exist_in_the_test_list() {
     assert_eq!(found[0].rule, ParityRule::R3EvidenceMissing);
 }
 
+/// One run that lists `listed`, all ok, with one skip row `(id, reason)`.
+fn artifact_with_skip(listed: &[&str], id: &str, reason: &str) -> RunArtifact {
+    RunArtifact {
+        run: Run {
+            listed: listed.iter().map(|test| (*test).to_owned()).collect(),
+            outcomes: listed
+                .iter()
+                .map(|test| ((*test).to_owned(), TestOutcome::Ok))
+                .collect(),
+            skipped: vec![SkipRow {
+                test: id.to_owned(),
+                reason: reason.to_owned(),
+            }],
+        },
+        started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        source_tip: "tip".to_owned(),
+        tip_valid: true,
+    }
+}
+
+#[test]
+fn a_skip_row_under_an_id_that_is_not_the_libtest_id_is_a_blocking_finding() {
+    const TEST: &str = "infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot";
+    let debts = [debt(TEST, "")];
+    let runs = [artifact_with_skip(
+        &[TEST],
+        "infra_redis::cluster_keys_with_same_tag_land_in_one_slot",
+        "missing: LITELLM_TEST_REDIS_CLUSTER_URLS",
+    )];
+    for profile in [Profile::Rc, Profile::Cutover] {
+        assert!(live_debts_findings(&debts, &runs, &[], profile).is_empty());
+    }
+    let found = live_skip_findings(&debts, &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0]
+            .detail
+            .contains("`infra_redis::cluster_keys_with_same_tag_land_in_one_slot`"),
+        "{}",
+        found[0].detail
+    );
+}
+
+#[test]
+fn an_opportunistic_or_replay_skip_under_an_unlisted_id_is_a_blocking_finding() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert_eq!(found.len(), 1, "{reason}: {found:?}");
+        assert!(found[0].blocking, "{reason}");
+    }
+}
+
+#[test]
+fn a_live_skip_of_a_listed_test_without_a_debt_is_a_blocking_finding() {
+    let runs = [artifact_with_skip(
+        &["a::one", "a::two"],
+        "a::two",
+        "missing: LITELLM_TEST_KEYCLOAK_URL",
+    )];
+    let found = live_skip_findings(&[debt("a::one", "")], &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0].detail.contains("matches no debt"),
+        "{}",
+        found[0].detail
+    );
+    assert!(live_skip_findings(&[debt("a::two", "")], &runs).is_empty());
+}
+
+#[test]
+fn opportunistic_and_replay_sample_skips_of_listed_tests_need_no_debt() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}: replay/bridges/b6/thinking_to_reasoning"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "a::one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert!(found.is_empty(), "{reason}: {found:?}");
+    }
+}
+
 #[test]
 fn a_waived_debt_needs_a_matching_waiver_record() {
     let runs = [artifact_with("a::one", true, true, true)];
@@ -792,7 +882,10 @@ fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_
         );
         assert_eq!(outcome.stage, Stage::LiveDebts);
         assert_eq!(outcome.ok, ok, "{profile:?}");
-        assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
+        assert_eq!(
+            outcome.detail,
+            format!("{total} debts, {total} unpaid, 0 unaccounted skips")
+        );
     }
 }
 

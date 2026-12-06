@@ -878,7 +878,6 @@ mod host_probe {
 
     #[test]
     fn rss_sampler_reads_vmrss_of_a_real_child_process() {
-        const TEST: &str = "gates::host_probe::rss_sampler_reads_vmrss_of_a_real_child_process";
         let missing: &[&str] = if cfg!(target_os = "linux") {
             &[]
         } else {
@@ -886,7 +885,7 @@ mod host_probe {
         };
         let run = live::evaluate(
             live::mode().unwrap(),
-            TEST,
+            &litellm_test_suite::test_id!(),
             missing,
             live::skip_log().unwrap(),
         )

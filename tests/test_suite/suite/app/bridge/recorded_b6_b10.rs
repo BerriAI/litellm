@@ -1386,7 +1386,7 @@ fn run_b10(dst: Value) -> (Value, LossyReport) {
 #[test]
 fn recorded_b6_thinking_to_reasoning() {
     replay(
-        "bridge::recorded::b6_thinking_to_reasoning",
+        &litellm_test_suite::test_id!(),
         "b6",
         "thinking_to_reasoning",
         run_b6,
@@ -1396,7 +1396,7 @@ fn recorded_b6_thinking_to_reasoning() {
 #[test]
 fn recorded_b6_encrypted_content_reasoning() {
     replay(
-        "bridge::recorded::b6_encrypted_content_reasoning",
+        &litellm_test_suite::test_id!(),
         "b6",
         "encrypted_content_reasoning",
         run_b6,
@@ -1406,7 +1406,7 @@ fn recorded_b6_encrypted_content_reasoning() {
 #[test]
 fn recorded_b7_choices_text() {
     replay(
-        "bridge::recorded::b7_choices_text",
+        &litellm_test_suite::test_id!(),
         "b7a",
         "choices_text",
         run_b7,
@@ -1415,18 +1415,13 @@ fn recorded_b7_choices_text() {
 
 #[test]
 fn recorded_b7_string_array_fans_out_in_order() {
-    replay(
-        "bridge::recorded::b7_string_array_fans_out_in_order",
-        "b7a",
-        "fan_out",
-        run_b7,
-    );
+    replay(&litellm_test_suite::test_id!(), "b7a", "fan_out", run_b7);
 }
 
 #[test]
 fn recorded_b8_thought_signature_not_produced() {
     replay(
-        "bridge::recorded::b8_thought_signature_not_produced",
+        &litellm_test_suite::test_id!(),
         "b8b",
         "thought_signature",
         run_b8,
@@ -1436,7 +1431,7 @@ fn recorded_b8_thought_signature_not_produced() {
 #[test]
 fn recorded_b8_usage_metadata() {
     replay(
-        "bridge::recorded::b8_usage_metadata",
+        &litellm_test_suite::test_id!(),
         "b8b",
         "usage_metadata",
         run_b8,
@@ -1445,18 +1440,13 @@ fn recorded_b8_usage_metadata() {
 
 #[test]
 fn recorded_b9_outputs_from_target() {
-    replay(
-        "bridge::recorded::b9_outputs_from_target",
-        "b9b",
-        "outputs",
-        run_b9,
-    );
+    replay(&litellm_test_suite::test_id!(), "b9b", "outputs", run_b9);
 }
 
 #[test]
 fn recorded_b10_message_stream_events() {
     replay(
-        "bridge::recorded::b10_message_stream_events",
+        &litellm_test_suite::test_id!(),
         "b10b",
         "message_send",
         run_b10,

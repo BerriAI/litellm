@@ -974,6 +974,43 @@ pub fn live_debts_findings(
         .collect()
 }
 
+/// The start of every `skipped.tsv` reason that names a missing recorded sample: a replay cell of the
+/// adr_010 gate (`fixtures/replay/`), which is recorded, not a live debt.
+pub const REPLAY_SAMPLE_REASON_PREFIX: &str = "missing: recorded sample";
+
+/// Skip rows the live debts cannot account for, in every run and in every profile (they block in rc
+/// too: a skip id that is not the libtest id would let the debt count as paid). A row whose id is not
+/// in the run's test list was written under a hand-typed id that differs from the test path; a row of
+/// a live dependency (not the opportunistic reason, not a replay sample) whose id names no debt is a
+/// live case missing from `live_debts.toml`.
+pub fn live_skip_findings(debts: &[LiveDebt], runs: &[RunArtifact]) -> Vec<ParityFinding> {
+    let finding = |detail: String| ParityFinding {
+        rule: ParityRule::R5Orphan,
+        row: None,
+        detail,
+        blocking: true,
+    };
+    runs.iter()
+        .flat_map(|run| run.run.skipped.iter().map(move |skip| (run, skip)))
+        .filter_map(|(run, skip)| {
+            if !run.run.listed.contains(&skip.test) {
+                return Some(finding(format!(
+                    "skip row `{}` names no test of the run's test list: the skip id is not the libtest id",
+                    skip.test
+                )));
+            }
+            let live = skip.reason != OPPORTUNISTIC_REASON
+                && !skip.reason.starts_with(REPLAY_SAMPLE_REASON_PREFIX);
+            (live && !debts.iter().any(|debt| debt.test == skip.test)).then(|| {
+                finding(format!(
+                    "live skip `{}` ({}) matches no debt in {LIVE_DEBTS_PATH}",
+                    skip.test, skip.reason
+                ))
+            })
+        })
+        .collect()
+}
+
 pub fn load_live_debts(root: &Path) -> Result<Vec<LiveDebt>, XtaskError> {
     parse_live_debts(&std::fs::read_to_string(root.join(LIVE_DEBTS_PATH))?)
 }
@@ -985,7 +1022,7 @@ pub fn live_debts_stage(
     started_at: Timestamp,
     head: &str,
 ) -> StageResult {
-    let outcome = (|| -> Result<(usize, Vec<ParityFinding>), XtaskError> {
+    let outcome = (|| -> Result<(usize, Vec<ParityFinding>, Vec<ParityFinding>), XtaskError> {
         let debts = load_live_debts(&ctx.root)?;
         let approvers = load_approvers(&ctx.root.join(APPROVERS_PATH), false)?;
         let waivers = load_waivers(&ctx.root.join(WAIVERS_PATH), &approvers)?;
@@ -995,14 +1032,19 @@ pub fn live_debts_stage(
             .map(|dir| load_run_artifact(&ctx.root, dir, head))
             .collect::<Result<Vec<_>, _>>()?;
         runs.push(current_run_artifact(ctx, run_dir, started_at, head)?);
-        let findings = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
-        Ok((debts.len(), findings))
+        let unpaid = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
+        let skips = live_skip_findings(&debts, &runs);
+        Ok((debts.len(), unpaid, skips))
     })();
     match outcome {
-        Ok((total, findings)) => result(
+        Ok((total, unpaid, skips)) => result(
             Stage::LiveDebts,
-            !findings.iter().any(|finding| finding.blocking),
-            format!("{total} debts, {} unpaid", findings.len()),
+            !unpaid.iter().chain(&skips).any(|finding| finding.blocking),
+            format!(
+                "{total} debts, {} unpaid, {} unaccounted skips",
+                unpaid.len(),
+                skips.len()
+            ),
         ),
         Err(err) => result(Stage::LiveDebts, false, err.to_string()),
     }

@@ -24,7 +24,7 @@ fn gpt2(test: &str) -> Option<HfTokenizer> {
 
 #[test]
 fn hf_count_matches_the_golden_file() {
-    let Some(tokenizer) = gpt2("hf_count_matches_the_golden_file") else {
+    let Some(tokenizer) = gpt2(&litellm_test_suite::test_id!()) else {
         return;
     };
     let text = std::fs::read_to_string(litellm_test_suite::fixture_path(
@@ -49,7 +49,7 @@ fn hf_count_matches_the_golden_file() {
 
 #[test]
 fn hf_counts_hold_byte_level_bpe_properties() {
-    let Some(tokenizer) = gpt2("hf_counts_hold_byte_level_bpe_properties") else {
+    let Some(tokenizer) = gpt2(&litellm_test_suite::test_id!()) else {
         return;
     };
     assert_eq!(tokenizer.count("").unwrap(), 0);
@@ -72,7 +72,7 @@ fn hf_counts_hold_byte_level_bpe_properties() {
 
 #[test]
 fn special_token_spelling_counts_as_ordinary_text() {
-    let Some(tokenizer) = gpt2("special_token_spelling_counts_as_ordinary_text") else {
+    let Some(tokenizer) = gpt2(&litellm_test_suite::test_id!()) else {
         return;
     };
     assert!(tokenizer.count("<|endoftext|>").unwrap() > 1);
@@ -80,7 +80,7 @@ fn special_token_spelling_counts_as_ordinary_text() {
 
 #[test]
 fn hf_load_rejects_a_file_with_the_wrong_sha256() {
-    let Some(dir) = pinned_dir("hf_load_rejects_a_file_with_the_wrong_sha256") else {
+    let Some(dir) = pinned_dir(&litellm_test_suite::test_id!()) else {
         return;
     };
     let pin = &HF_TOKENIZERS[0];
@@ -122,7 +122,7 @@ fn hf_load_missing_file_fails_closed_not_to_o200k() {
 fn builtin_names_is_the_single_source_for_spec_validation_and_startup() {
     let names = builtin_names();
     assert_eq!(names, ["o200k_base", "cl100k_base", "gpt2"]);
-    let Some(dir) = pinned_dir("builtin_names_is_the_single_source") else {
+    let Some(dir) = pinned_dir(&litellm_test_suite::test_id!()) else {
         return;
     };
     let loaded = load_builtin(Some(&dir)).unwrap();
