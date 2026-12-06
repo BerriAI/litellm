@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import time
+import wave
 from collections.abc import Callable, Collection, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
@@ -44,6 +45,7 @@ from litellm.litellm_core_utils.token_counter import (
     _resolve_exact_count,
     calculate_img_tokens,
     estimate_image_tokens,
+    estimate_media_block_tokens,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -4347,3 +4349,132 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+def test_token_counter_with_input_audio_content_block():
+    from litellm.litellm_core_utils.audio_utils.utils import AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+    small_b64: Final = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What does the audio say?"},
+                {"type": "input_audio", "input_audio": {"data": small_b64, "format": "wav"}},
+            ],
+        }
+    ]
+
+    tokens: Final = token_counter_new(model="gpt-4o-audio-preview", messages=messages)
+    assert tokens >= DEFAULT_AUDIO_TOKEN_ESTIMATE, f"Expected at least the per-block floor, got {tokens}"
+
+    big_b64: Final = "A" * (AUDIO_BYTES_PER_TOKEN * 4000)
+    tokens_big: Final = token_counter_new(
+        model="gpt-4o-audio-preview",
+        messages=[
+            {
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": big_b64, "format": "wav"}}],
+            }
+        ],
+    )
+    assert tokens_big >= 2900, f"large audio payload must scale the estimate, got {tokens_big}"
+    assert tokens_big > tokens
+
+    tokens_bare: Final = token_counter_new(
+        model="gpt-4o-audio-preview",
+        messages=[{"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "wav"}}]}],
+    )
+    assert tokens_bare >= DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-audio-preview", "gemini/gemini-3.8-flash"])
+def test_token_counter_counts_input_audio_like_the_tpm_limiter(model: str):
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000 * 30)
+    audio: Final = {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+
+    with_audio: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, audio]}])
+    text_only: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt]}])
+
+    assert with_audio - text_only == estimate_media_block_tokens(audio, (model,), model)
+
+def test_trim_messages_with_input_audio_content_block():
+    small_b64: Final = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+    messages: Final = [
+        {"role": "user", "content": "filler message " * 200},
+        {"role": "user", "content": "filler message " * 200},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What does the audio say?"},
+                {"type": "input_audio", "input_audio": {"data": small_b64, "format": "wav"}},
+            ],
+        },
+    ]
+
+    trimmed: Final = litellm.utils.trim_messages(messages, model="gpt-4o-audio-preview", max_tokens=500)
+
+    assert trimmed is not None
+    assert len(trimmed) < len(messages), (
+        "trim_messages must actually trim an over-budget conversation containing an input_audio block"
+    )
+
+
+def _wav_clip(seconds: int) -> str:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 8000 * seconds)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def _in_tool_result(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [block]}
+
+
+def _in_document(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "document", "source": {"type": "content", "content": [block]}}
+
+
+@pytest.mark.parametrize("nest", [_in_tool_result, _in_document])
+def test_token_counter_counts_nested_input_audio_at_the_model_audio_rate(
+    nest: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _wav_clip(30), "format": "wav"}}
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+
+    nested: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, nest(clip)]}])
+    top_level: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, clip]}])
+
+    assert nested == top_level
+
+
+def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
+    history: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is the voicemail."},
+                {"type": "input_audio", "input_audio": {"data": _wav_clip(60), "format": "wav"}},
+            ],
+        },
+        {"role": "assistant", "content": "The caller wants the delivery moved to Friday."},
+        {"role": "user", "content": "Draft a short reply to them."},
+    ]
+
+    trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
+
+    assert trimmed == history[1:]
