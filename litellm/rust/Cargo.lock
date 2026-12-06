@@ -3647,6 +3647,7 @@ dependencies = [
  "chrono",
  "jiff",
  "litellm-db",
+ "litellm-db-resolve",
  "litellm-db-testing",
  "litellm-error",
  "litellm-gateway-auth-core",

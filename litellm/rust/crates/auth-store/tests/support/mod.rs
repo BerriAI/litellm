@@ -41,8 +41,12 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
             socket_timeout_seconds: None,
         },
     };
+    database_on(&endpoint)
+}
+
+pub fn database_on(endpoint: &Endpoint) -> Database {
     Database::new(
-        Pools::new(&endpoint, None).unwrap(),
+        Pools::new(endpoint, None).unwrap(),
         Arc::new(NoEvents),
         None,
         endpoint.names_statements(),
