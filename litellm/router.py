@@ -218,6 +218,7 @@ from litellm.router_utils.common_utils import (
     format_no_fallback_group_message,
     get_request_team_id,
     is_proxy_admin_request,
+    passthrough_route_model_id,
     provider_for_generic_call,
     request_user_api_key_auth,
     resolve_model_group_alias,
@@ -5983,7 +5984,7 @@ class Router:
             raise e
 
     def _add_deployment_model_to_endpoint_for_llm_passthrough_route(
-        self, kwargs: dict[str, Any], model: str, model_name: str
+        self, kwargs: dict[str, Any], model: str, model_name: str, deployment_provider: str | None
     ) -> dict[str, Any]:
         """
         Add the deployment model to the endpoint for LLM passthrough route.
@@ -5992,23 +5993,13 @@ class Router:
           it should be actually sent as /model/us.anthropic.claude-3-5-sonnet-20240620-v1:0/invoke
         """
         if "endpoint" in kwargs and kwargs["endpoint"]:
-            # For provider-specific endpoints, strip the provider prefix from model_name
-            # e.g., "bedrock/us.anthropic.claude-3-5-sonnet-20240620-v1:0" -> "us.anthropic.claude-3-5-sonnet-20240620-v1:0"
-            from litellm import get_llm_provider
-
-            try:
-                # get_llm_provider returns (model_without_prefix, provider, api_key, api_base)
-                stripped_model_name, _, _, _ = get_llm_provider(
-                    model=model_name,
-                    custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    api_base=kwargs.get("api_base"),
-                )
-                replacement_model_name = stripped_model_name
-            except Exception:
-                # If get_llm_provider fails, fall back to using model_name as-is
-                replacement_model_name = model_name
-
-            kwargs["endpoint"] = replace_path_segment(kwargs["endpoint"], model, replacement_model_name)
+            kwargs["endpoint"] = replace_path_segment(
+                kwargs["endpoint"],
+                model,
+                passthrough_route_model_id(
+                    model_name, deployment_provider, kwargs.get("custom_llm_provider"), kwargs.get("api_base")
+                ),
+            )
         return kwargs
 
     async def _ageneric_api_call_with_fallbacks_helper(self, model: str, original_generic_function: Callable, **kwargs):
@@ -6049,11 +6040,11 @@ class Router:
             model_name: Final = data["model"]
             self.total_calls[model_name] += 1
 
+            custom_llm_provider: Final = provider_for_generic_call(data)
             self._add_deployment_model_to_endpoint_for_llm_passthrough_route(
-                kwargs=kwargs, model=model, model_name=model_name
+                kwargs=kwargs, model=model, model_name=model_name, deployment_provider=custom_llm_provider
             )
 
-            custom_llm_provider: Final = provider_for_generic_call(data)
             deployment_fields: Final[Mapping[str, object]] = (
                 deployment_fields_for_shared_logging(
                     ATTEMPT_FIELDS.validate_python(data), ATTEMPT_FIELDS.validate_python(kwargs)

@@ -1,6 +1,7 @@
 import base64
 import gc
 import json
+import logging
 import struct
 import sys
 import types
@@ -24,6 +25,7 @@ from litellm.llms.bedrock.passthrough.transformation import (
     is_bedrock_streaming_endpoint,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.passthrough.main import AsyncPassthroughStreamingResponse
 from litellm.types.utils import ModelResponse
 
 CONVERSE_MODEL = "anthropic.claude-sonnet-4-5-20250929-v1:0"
@@ -32,7 +34,19 @@ INVOKE_STREAM_ENDPOINT = f"/model/{CONVERSE_MODEL}/invoke-with-response-stream"
 
 
 @pytest.mark.asyncio
-async def test_bedrock_passthrough_router_replaces_alias_in_endpoint() -> None:
+@pytest.mark.parametrize(
+    ("route", "custom_llm_provider"),
+    [
+        ("bedrock/", None),
+        ("bedrock/invoke/", None),
+        ("bedrock/converse/", None),
+        ("invoke/", "bedrock"),
+        ("converse/", "bedrock"),
+    ],
+)
+async def test_bedrock_passthrough_router_replaces_alias_in_endpoint(
+    route: str, custom_llm_provider: str | None
+) -> None:
     deployment_model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
     requests: Final[list[httpx.Request]] = []
 
@@ -45,7 +59,8 @@ async def test_bedrock_passthrough_router_replaces_alias_in_endpoint() -> None:
             {
                 "model_name": "special-bedrock-model",
                 "litellm_params": {
-                    "model": f"bedrock/{deployment_model}",
+                    "model": f"{route}{deployment_model}",
+                    **({"custom_llm_provider": custom_llm_provider} if custom_llm_provider else {}),
                     "aws_access_key_id": "AKIAROUTERKEY",
                     "aws_secret_access_key": "router-secret",
                     "aws_region_name": "us-west-2",
@@ -68,6 +83,92 @@ async def test_bedrock_passthrough_router_replaces_alias_in_endpoint() -> None:
     request_body: Final = json.loads(request.content)
 
     assert request_body == {"prompt": "Hey"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "aws_region_name", "expected_region"),
+    [
+        ("bedrock/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/converse/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/invoke/eu-central-1/", None, "eu-central-1"),
+        ("bedrock/eu-central-1/", "us-west-2", "us-west-2"),
+    ],
+)
+async def test_bedrock_passthrough_router_sends_region_path_models_to_their_region(
+    route: str, aws_region_name: str | None, expected_region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    deployment_model: Final = "anthropic.claude-3-5-sonnet-20240620-v1:0"
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"output": {}}, request=request)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "residency-pinned-model",
+                "litellm_params": {
+                    "model": f"{route}{deployment_model}",
+                    "aws_access_key_id": "AKIAROUTERKEY",
+                    "aws_secret_access_key": "router-secret",
+                    **({"aws_region_name": aws_region_name} if aws_region_name else {}),
+                },
+            }
+        ]
+    )
+    await router.allm_passthrough_route(
+        model="residency-pinned-model",
+        method="POST",
+        endpoint="/model/residency-pinned-model/converse",
+        json={"messages": [{"role": "user", "content": [{"text": "Hey"}]}]},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+    request: Final = requests[0]
+
+    assert request.url.host == f"bedrock-runtime.{expected_region}.amazonaws.com"
+    assert request.url.raw_path == f"/model/{deployment_model}/converse".encode()
+    assert f"/{expected_region}/bedrock/aws4_request" in request.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_passthrough_plain_model_id_keeps_the_model_path_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"generation": "ok", "stop_reason": "stop"}, request=request)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "eu-model",
+                "litellm_params": {
+                    "model": "bedrock/eu-central-1/eu.anthropic.claude-sonnet-5-5",
+                    "model_id": "eu.anthropic.claude-sonnet-5-5",
+                    "aws_access_key_id": "AKIAROUTERKEY",
+                    "aws_secret_access_key": "router-secret",
+                },
+            }
+        ]
+    )
+    response: Final = await router.allm_passthrough_route(
+        model="eu-model",
+        method="POST",
+        endpoint="/model/eu-model/invoke",
+        data={"prompt": "Hey"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    assert response.status_code == 200
+    assert (requests[0].url.host, requests[0].url.raw_path) == (
+        "bedrock-runtime.eu-central-1.amazonaws.com",
+        b"/model/eu.anthropic.claude-sonnet-5-5/invoke",
+    )
 
 
 @pytest.mark.parametrize(
@@ -597,9 +698,13 @@ def _invoke_chunk(payload: dict) -> bytes:
     return _event_frame("chunk", {"bytes": base64.b64encode(json.dumps(payload).encode()).decode()})
 
 
-def _stream_logging_obj(endpoint: str, dynamic_async_success_callbacks: list[CustomLogger] | None = None) -> Logging:
+def _stream_logging_obj(
+    endpoint: str,
+    dynamic_async_success_callbacks: list[CustomLogger] | None = None,
+    model: str = CONVERSE_MODEL,
+) -> Logging:
     logging_obj = Logging(
-        model=f"bedrock/{CONVERSE_MODEL}",
+        model=f"bedrock/{model}",
         messages=[],
         stream=True,
         call_type="pass_through_endpoint",
@@ -1094,3 +1199,139 @@ async def test_passthrough_leaves_actions_without_a_guardrail_field_as_sent() ->
 
     assert json.loads(request.content) == count_tokens_body
     assert _invoke_guardrail_headers(request) == {}
+
+
+def _logged_converse_reply_cost(deployment_model: str) -> float:
+    endpoint: Final = f"/model/{CONVERSE_MODEL}/converse"
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "pong"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 25, "outputTokens": 12, "totalTokens": 37},
+        },
+    )
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=deployment_model,
+        custom_llm_provider="bedrock",
+        httpx_response=reply,
+        request_data={},
+        logging_obj=_stream_logging_obj(endpoint),
+        endpoint=endpoint,
+    )
+    return litellm.completion_cost(model=f"bedrock/{CONVERSE_MODEL}", completion_response=logged)
+
+
+@pytest.mark.parametrize("route", ["invoke/", "converse/"])
+def test_converse_reply_on_a_route_pinned_deployment_is_priced_like_an_unpinned_one(route: str) -> None:
+    pinned_cost: Final = _logged_converse_reply_cost(f"{route}{CONVERSE_MODEL}")
+
+    assert pinned_cost > 0
+    assert pinned_cost == pytest.approx(_logged_converse_reply_cost(CONVERSE_MODEL))
+
+
+APP_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova2kq1zz9x"
+)
+BASE_MODEL_PARAMS: Final[dict[str, object]] = {"metadata": {"model_info": {"base_model": f"bedrock/{CONVERSE_MODEL}"}}}
+
+
+def _logged_invoke_reply_cost(deployment_model: str, litellm_params: dict[str, object]) -> float:
+    endpoint: Final = f"/model/{deployment_model}/invoke"
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "text", "text": "pong"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 25, "output_tokens": 12},
+        },
+    )
+    logging_obj: Final = _stream_logging_obj(endpoint)
+    logging_obj.update_environment_variables(litellm_params=litellm_params, optional_params={})
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=deployment_model,
+        custom_llm_provider="bedrock",
+        httpx_response=reply,
+        request_data={},
+        logging_obj=logging_obj,
+        endpoint=endpoint,
+    )
+    return litellm.completion_cost(model=f"bedrock/{CONVERSE_MODEL}", completion_response=logged)
+
+
+@pytest.mark.parametrize("profile_arn", [APP_PROFILE_ARN, APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER])
+@pytest.mark.parametrize("route", ["", "invoke/"])
+def test_invoke_reply_on_an_app_profile_deployment_is_priced_by_its_base_model(route: str, profile_arn: str) -> None:
+    profile_cost: Final = _logged_invoke_reply_cost(f"{route}{profile_arn}", BASE_MODEL_PARAMS)
+
+    assert profile_cost > 0
+    assert profile_cost == pytest.approx(_logged_invoke_reply_cost(f"invoke/{CONVERSE_MODEL}", {}))
+
+
+async def _relayed_invoke_stream_cost(deployment_model: str, litellm_params: dict[str, object]) -> object:
+    callback: Final = _CaptureAsyncSuccessCallback()
+    endpoint: Final = f"/model/{deployment_model}/invoke-with-response-stream"
+    logging_obj: Final = _stream_logging_obj(endpoint, [callback], model=deployment_model)
+    logging_obj.update_environment_variables(litellm_params=litellm_params, optional_params={})
+    stream: Final = _invoke_text_stream(["po", "ng"])
+
+    async def provider_reply() -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            content=stream,
+            request=httpx.Request("POST", f"https://bedrock-runtime.us-east-1.amazonaws.com{endpoint}"),
+        )
+
+    relay: Final = AsyncPassthroughStreamingResponse(
+        response=provider_reply(), litellm_logging_obj=logging_obj, provider_config=BedrockPassthroughConfig()
+    )
+
+    assert b"".join([chunk async for chunk in relay]) == stream
+    assert await relay.wait_for_spend_flush() is True
+    assert callback.kwargs is not None
+    return callback.kwargs["response_cost"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_arn", [APP_PROFILE_ARN, APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER])
+async def test_invoke_stream_on_an_app_profile_deployment_is_priced_by_its_base_model(profile_arn: str) -> None:
+    profile_cost: Final = await _relayed_invoke_stream_cost(profile_arn, BASE_MODEL_PARAMS)
+
+    assert isinstance(profile_cost, float)
+    assert profile_cost > 0
+    assert profile_cost == pytest.approx(await _relayed_invoke_stream_cost(CONVERSE_MODEL, {}))
+
+
+@pytest.mark.asyncio
+async def test_invoke_stream_on_an_app_profile_without_base_model_relays_and_names_the_setting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    endpoint: Final = f"/model/{APP_PROFILE_ARN}/invoke-with-response-stream"
+    stream: Final = _invoke_text_stream(["po", "ng"])
+
+    async def provider_reply() -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            content=stream,
+            request=httpx.Request("POST", f"https://bedrock-runtime.us-east-1.amazonaws.com{endpoint}"),
+        )
+
+    relay: Final = AsyncPassthroughStreamingResponse(
+        response=provider_reply(),
+        litellm_logging_obj=_stream_logging_obj(endpoint, model=APP_PROFILE_ARN),
+        provider_config=BedrockPassthroughConfig(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert b"".join([chunk async for chunk in relay]) == stream
+        await relay.wait_for_spend_flush()
+
+    assert APP_PROFILE_ARN in caplog.text
+    assert "model_info.base_model" in caplog.text

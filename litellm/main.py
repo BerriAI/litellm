@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     calculate_request_duration,
     get_audio_file_for_health_check,
 )
+from litellm.litellm_core_utils.aws_partition import get_aws_region_from_host
 from litellm.litellm_core_utils.bridged_audio_output import (
     AudioOnlyModel,
     AudioRequested,
@@ -115,7 +116,7 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -4366,6 +4367,14 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    configured_endpoint: Final = ctx.optional_params.get("aws_bedrock_runtime_endpoint")
+    served_region: Final = get_aws_region_from_host(
+        api_base
+        or (configured_endpoint if isinstance(configured_endpoint, str) else None)
+        or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
+    )
+    if served_region is not None:
+        set_hidden_param(model_response, "region_name", served_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
