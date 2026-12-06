@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use http::StatusCode;
@@ -22,7 +23,7 @@ use litellm_ports::tenancy::Actor;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::{Req, body_json, ctx, edge};
+use super::{Req, body_bytes, body_json, ctx, edge, header};
 
 type Replies = Vec<Result<AssistReply, AssistFailure>>;
 
@@ -38,10 +39,12 @@ impl AdminAuthority for Fixed {
     }
 }
 
-/// The model: answers the scripted replies in order and counts the calls it received.
+/// The model: answers the scripted replies in order, each after `delay`, and counts the calls it
+/// received.
 struct Model {
     replies: Mutex<VecDeque<Result<AssistReply, AssistFailure>>>,
     calls: Arc<AtomicUsize>,
+    delay: Duration,
 }
 
 impl AssistModel for Model {
@@ -57,7 +60,13 @@ impl AssistModel for Model {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
             .unwrap_or(Err(AssistFailure::Failed));
-        Box::pin(std::future::ready(next))
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            next
+        })
     }
 }
 
@@ -145,6 +154,17 @@ fn text(text: &str) -> Result<AssistReply, AssistFailure> {
 }
 
 fn router(role: Role, replies: Replies) -> (axum::Router, Arc<AtomicUsize>) {
+    timed_router(role, replies, Duration::ZERO, Duration::from_secs(15))
+}
+
+/// The routes with a model that answers each call after `delay` and a stream keepalive of
+/// `keepalive`.
+fn timed_router(
+    role: Role,
+    replies: Replies,
+    delay: Duration,
+    keepalive: Duration,
+) -> (axum::Router, Arc<AtomicUsize>) {
     let user = UserId::new(Ulid::new());
     let actor = Actor {
         subject: Subject {
@@ -160,15 +180,11 @@ fn router(role: Role, replies: Replies) -> (axum::Router, Arc<AtomicUsize>) {
     let model = Model {
         replies: Mutex::new(replies.into()),
         calls: calls.clone(),
+        delay,
     };
     let service = Arc::new(PolicyTemplates::new(model, Tester));
     (
-        policy_templates::router(
-            Fixed(actor),
-            service,
-            edge(&[], false, None),
-            std::time::Duration::from_secs(15),
-        ),
+        policy_templates::router(Fixed(actor), service, edge(&[], false, None), keepalive),
         calls,
     )
 }
@@ -311,6 +327,233 @@ async fn enrich_refuses_a_member_an_unknown_template_bad_input_and_reaches_no_mo
         StatusCode::BAD_REQUEST
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+const ENRICH_STREAM: &str = "/admin/v1/policy-templates/enrich/stream";
+
+/// The frames of an SSE body in order: `(event, data)` for every event, `(":", null)` for every
+/// comment frame (the keepalive).
+fn sse_frames(body: &[u8]) -> Vec<(String, Value)> {
+    let text = std::str::from_utf8(body).expect("an SSE body is UTF-8");
+    text.split("\n\n")
+        .filter(|frame| !frame.is_empty())
+        .map(|frame| {
+            if frame.starts_with(':') {
+                return (":".to_owned(), Value::Null);
+            }
+            let mut name = None;
+            let mut data = None;
+            for line in frame.lines() {
+                if let Some(value) = line.strip_prefix("event: ") {
+                    name = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("data: ") {
+                    data = Some(serde_json::from_str::<Value>(value).expect("data is JSON"));
+                } else {
+                    panic!("an unexpected SSE line {line:?} in {text}");
+                }
+            }
+            (
+                name.unwrap_or_else(|| panic!("a frame without an event name: {frame:?}")),
+                data.unwrap_or_else(|| panic!("a frame without data: {frame:?}")),
+            )
+        })
+        .collect()
+}
+
+fn event_names(frames: &[(String, Value)]) -> Vec<&str> {
+    frames.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn enrich_stream_sends_status_competitor_and_done_events_and_done_equals_the_one_shot_reply()
+{
+    let script = || vec![text("Rival A\nrival a\nRival B"), text("")];
+    let (router, calls) = admin(script());
+    let reply = Req::post(ENRICH_STREAM)
+        .json(&enrich_body("Acme"))
+        .send(&router)
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        header(&reply, "content-type").as_deref(),
+        Some("text/event-stream")
+    );
+    assert_eq!(header(&reply, "cache-control").as_deref(), Some("no-cache"));
+    assert_eq!(header(&reply, "x-accel-buffering").as_deref(), Some("no"));
+    let frames = sse_frames(&body_bytes(reply).await);
+    assert_eq!(
+        event_names(&frames),
+        ["status", "competitor", "competitor", "status", "done"],
+        "{frames:?}"
+    );
+    assert_eq!(frames[0].1, json!({"status": "discovering_competitors"}));
+    assert_eq!(frames[1].1, json!({"name": "Rival A"}));
+    assert_eq!(
+        frames[2].1,
+        json!({"name": "Rival B"}),
+        "a name differing only in case is announced once"
+    );
+    assert_eq!(frames[3].1, json!({"status": "generating_variations"}));
+    let done = &frames[4].1;
+    assert_eq!(done["competitors"], json!(["Rival A", "Rival B"]));
+    assert_eq!(done["warnings"], json!([]));
+    assert!(done["guardrailDefinitions"].is_array());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "one discovery and one variations call"
+    );
+
+    // The same script through the one-shot route: the `done` event carries its reply.
+    let (one_shot, _) = admin(script());
+    let reply = Req::post("/admin/v1/policy-templates/enrich")
+        .json(&enrich_body("Acme"))
+        .send(&one_shot)
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(*done, body_json(reply).await);
+}
+
+#[tokio::test]
+async fn enrich_stream_with_a_given_list_announces_it_and_asks_only_for_the_variations() {
+    let mut given = enrich_body("Acme");
+    given["competitors"] = json!(["Own List", "Second One"]);
+    let (router, calls) = admin(vec![text("")]);
+    let reply = Req::post(ENRICH_STREAM).json(&given).send(&router).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let frames = sse_frames(&body_bytes(reply).await);
+    let competitors: Vec<&Value> = frames
+        .iter()
+        .filter(|(name, _)| name == "competitor")
+        .map(|(_, data)| &data["name"])
+        .collect();
+    assert_eq!(competitors, [&json!("Own List"), &json!("Second One")]);
+    assert_eq!(
+        frames.last().unwrap().1["competitors"],
+        json!(["Own List", "Second One"])
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the spellings are asked"
+    );
+}
+
+#[tokio::test]
+async fn enrich_stream_reports_a_denied_or_failed_model_call_in_the_done_warnings_and_never_as_an_error_event()
+ {
+    for failure in [AssistFailure::BudgetDenied, AssistFailure::Failed] {
+        let (router, _) = admin(vec![Err(failure)]);
+        let reply = Req::post(ENRICH_STREAM)
+            .json(&enrich_body("Acme"))
+            .send(&router)
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let frames = sse_frames(&body_bytes(reply).await);
+        assert!(
+            !event_names(&frames).contains(&"error"),
+            "{failure:?}: {frames:?}"
+        );
+        assert!(
+            !event_names(&frames).contains(&"competitor"),
+            "{failure:?}: nothing was discovered"
+        );
+        let (last, done) = frames.last().unwrap();
+        assert_eq!(last, "done", "{failure:?}");
+        assert_eq!(done["competitors"], json!([]), "{failure:?}");
+        assert_eq!(
+            done["warnings"].as_array().unwrap().len(),
+            1,
+            "{failure:?}: the failure is named, not an empty success"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enrich_stream_sends_keepalive_comments_while_the_model_is_waited_for() {
+    let (router, _) = timed_router(
+        Role::OrgAdmin,
+        vec![text("Rival A"), text("")],
+        Duration::from_millis(300),
+        Duration::from_millis(40),
+    );
+    let reply = Req::post(ENRICH_STREAM)
+        .json(&enrich_body("Acme"))
+        .send(&router)
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let frames = sse_frames(&body_bytes(reply).await);
+    let names = event_names(&frames);
+    let first_status = names.iter().position(|name| *name == "status").unwrap();
+    let competitor = names.iter().position(|name| *name == "competitor").unwrap();
+    assert!(
+        names[first_status..competitor].contains(&":"),
+        "a keepalive comment while the discovery is waited for: {names:?}"
+    );
+    assert_eq!(names.last(), Some(&"done"), "{names:?}");
+}
+
+/// Design §8.23.2 (enrich: unknown template 404, no `llm_enrichment` 400, over 100 names or no
+/// brand 400, permission `policy:test`) and the reference (`_validate_enrichment_request` runs
+/// before the `StreamingResponse` opens): the stream variant refuses with the status of the
+/// one-shot route, before any event is sent, and reaches no model.
+#[tokio::test]
+async fn enrich_stream_refuses_a_member_an_unknown_template_and_bad_input_with_a_status_before_the_stream_opens()
+ {
+    let refused_before_the_stream = |reply: &axum::response::Response, case: &str| {
+        assert_ne!(
+            header(reply, "content-type").as_deref(),
+            Some("text/event-stream"),
+            "{case}: a refusal is not a stream"
+        );
+    };
+    let (member, member_calls) = member();
+    let denied = Req::post(ENRICH_STREAM)
+        .json(&enrich_body("Acme"))
+        .send(&member)
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "member");
+    refused_before_the_stream(&denied, "member");
+    assert_eq!(code_of(denied).await, "forbidden");
+    assert_eq!(member_calls.load(Ordering::SeqCst), 0);
+
+    let (router, calls) = admin(vec![text("never asked")]);
+    let plain = builtin()
+        .iter()
+        .find(|template| template.llm_enrichment.is_none())
+        .unwrap();
+    let mut too_many = enrich_body("Acme");
+    too_many["competitors"] = json!((0..101).map(|n| format!("Rival {n}")).collect::<Vec<_>>());
+    let mut extra = enrich_body("Acme");
+    extra["unexpected"] = json!(true);
+    for (case, body, status) in [
+        (
+            "unknown template",
+            json!({"template_id": "no-such-template", "parameters": {}}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "no enrichment",
+            json!({"template_id": plain.id, "parameters": {}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "no brand",
+            json!({"template_id": enrichable().id, "parameters": {}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("over 100 names", too_many, StatusCode::BAD_REQUEST),
+        ("unknown field", extra, StatusCode::BAD_REQUEST),
+    ] {
+        let reply = Req::post(ENRICH_STREAM).json(&body).send(&router).await;
+        assert_eq!(reply.status(), status, "{case}");
+        refused_before_the_stream(&reply, case);
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no refused request asks a model"
+    );
 }
 
 #[tokio::test]
