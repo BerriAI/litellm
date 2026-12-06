@@ -1550,6 +1550,41 @@ async fn interactions_get_and_delete_are_not_billed() {
     .await;
 }
 
+/// Ruling 130: an interaction waiting for input is in flight like a running one (one list,
+/// `AsyncJobState::in_flight`), so its delete is refused before the provider is asked, and the
+/// provider copy is never deleted while the gateway keeps the job.
+#[tokio::test]
+async fn deleting_an_interaction_awaiting_input_is_refused_before_the_provider_is_asked() {
+    bounded(async {
+        let r = runs_world("int_awaiting_delete", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let made = r
+            .interactions
+            .create(&owner, rid(), background(json!({})))
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE async_jobs SET state = 'awaiting_input' WHERE job_id = $1",
+            made.id.as_str()
+        )
+        .execute(&r.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(r.row(&made.id).await.state, AsyncJobState::AwaitingInput);
+
+        let busy = r.interactions.delete(&owner, &made.id).await.unwrap_err();
+
+        assert!(matches!(busy, AppError::ResourceNotReady), "{busy:?}");
+        assert!(
+            locked(&r.stub.deletes).is_empty(),
+            "nothing is deleted at the provider"
+        );
+        assert_eq!(r.row(&made.id).await.state, AsyncJobState::AwaitingInput);
+        r.w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn interactions_entry_points_enforce_ownership_with_one_answer() {
     bounded(async {

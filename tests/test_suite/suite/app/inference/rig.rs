@@ -1357,6 +1357,18 @@ impl Rig {
         ));
         let smart = Arc::new(SwitchSmart::default());
         let shadow = Arc::new(SwitchShadow::default());
+        let agents = Arc::new(litellm_app::agents::AgentReach {
+            repo: Arc::new(litellm_infra_postgres::agents::PgAgentRepo::new(
+                &stack.pools,
+                litellm_app::agents::SystemTeamSealer::new(
+                    Arc::clone(&semantic_sealer),
+                    handle.clone(),
+                ),
+            )),
+            grants: Arc::new(litellm_infra_postgres::agents::PgAgentGrants::new(
+                &stack.pools,
+            )),
+        });
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -1424,6 +1436,7 @@ impl Rig {
             smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
             shadow: Arc::clone(&shadow)
                 as Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+            agents,
         };
         let svc = Arc::new(svc);
         Rig {

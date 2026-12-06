@@ -1329,3 +1329,19 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §8.11.1 `oauth-clients`（`oauth_clients:read/write`，P；M） | F2：契约写回设计；`self_service_allows` 让调用方读写自己的授权；`app::oauth::grants::OAuthClientAdmin`、端口 `GrantAdminRepo::revoke_audited`、`PgGrants` 实现（审计与吊销同一事务）；路由 `GET /admin/v1/oauth-clients`、`DELETE /admin/v1/oauth-clients/{grant_id}`（`TABLE_ROUTES`）；矩阵行；用例 `app::oauth::refresh::oauth_grants_are_listed_and_revoked_by_their_user_and_a_platform_admin_only`、`domain::authz_identity::every_user_lists_and_revokes_its_own_oauth_grants_and_only_a_platform_admin_anothers`；`http_identity::admin_me` 无角色用户的权限名清单增加 `oauth_clients:read/write` | Task 7 补丁（ruling 137 F2） |
 
 **双向审查结论**：核对范围为 ruling 137 的 F1 至 F5、设计 §8.10.23、§8.11.1、§8.11.5 的 RBAC 与作用域列、`crates/domain/src/authz.rs` 的 `org_manages`、`org_admin_allows`、`team_admin_allows`、`self_service_allows`，以及 `app::mcp::{settings, embedded_catalog, tool_registry}`、`app::oauth::grants` 构造 Target 的位置。正向：五项各有任务与拒绝用例。反向：本 lane 的提交只改上表列出的规则、用例、路由、端口与测试，外加设计回写与本节，全部追溯到上表。不匹配项：无。偏差记录：F5 的覆盖写入者从 `keys:write` 改为 `tools:write`，`project_admin` 与 key 持有者不再能写工具覆盖（设计无 M、project 作用域，按边界收窄）；F4 中 `platform_viewer` 原本已可读，未改。结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §13 第 4 项 离线回放验收：批次 O2 记录缺失、`pending` 或不完整时切换门禁拒绝（adr_010 §6） | `xtask::replay_gate::manifest::Manifest::reconciliation_gap`（唯一判定）、`ReplayRule::BatchUnreconciled`（`manifest_findings`）；测试 `xtask::replay_gate::gate::a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover`、`xtask::replay_gate::gate::a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence`；`every_recorded_batch_is_reconciled_with_the_providers_own_export` 复用判定并另查 `o2/` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §13 第 4 项的 ruling 130 注与 adr_010 §6 批次判定。正向一行覆盖缺失、pending、不完整三种拒绝；反向改动文件（`xtask/src/replay_gate/{manifest,mod}.rs`、`suite/xtask/replay_gate.rs`）都追溯到本行。不匹配清单：无。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §2（对外契约）`litellm-client` 主版本与 `/admin/v<N>` 绑定：切换门禁 Preconditions 在 llvm-cov 与 rustup 主机检查之前拒绝 `0.y.z` 预发布与主版本不等的客户端 | Task 39b 补丁：`xtask::release::client_follows_admin_api`（复用 `release_check::check_client_major`、`api_path_major`），`preconditions` 在 cutover profile 下先调用；测试 `xtask::release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`xtask::release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §2 对外契约段的 ruling 138 注与 P11 OD-12。正向一行覆盖预发布、主版本不等与检查次序；反向改动文件（`xtask/src/release.rs`）追溯到本行。不匹配清单：无。

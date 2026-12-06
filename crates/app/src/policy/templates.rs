@@ -22,7 +22,7 @@ use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, OrgId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_domain::platform::policy::templates::{
-    DEFAULT_ASSIST_MODEL, ENRICH_TEMPERATURE, MAX_COMPETITOR_NAMES, NO_MATCH_EXPLANATION,
+    DEFAULT_ASSIST_MODEL, ENRICH_TEMPERATURE, Enrichment, MAX_COMPETITOR_NAMES, NO_MATCH_EXPLANATION,
     SUGGEST_TEMPERATURE, SUGGEST_TOOL_NAME, Suggestion, TESTABLE_GUARDRAIL, Template, TestAction,
     builtin, clean_name, discovery_prompt, enrich_definitions, find, guardrail_type,
     overall_action, parse_names, parse_variations, read_suggestion, refinement_prompt,
@@ -332,6 +332,18 @@ fn may_assist(actor: &Actor) -> bool {
             .any(|org| allowed(Some(org)))
 }
 
+/// The brand an enrichment is for: its template's parameter, a non-blank string.
+fn brand_of<'a>(
+    enrichment: &Enrichment,
+    parameters: &'a Map<String, Value>,
+) -> Result<&'a str, TemplateError> {
+    parameters
+        .get(&enrichment.parameter)
+        .and_then(Value::as_str)
+        .filter(|brand| !brand.trim().is_empty())
+        .ok_or(TemplateError::Invalid("the brand parameter is required"))
+}
+
 fn failure_error(failure: AssistFailure) -> TemplateError {
     match failure {
         AssistFailure::BudgetDenied => TemplateError::BudgetDenied,
@@ -476,12 +488,15 @@ impl<M: AssistModel, T: DefinitionTester> PolicyTemplates<M, T> {
         announce(Some(&events), last);
     }
 
-    async fn enrich_reporting(
+    /// The checks of an enrichment request, in the reference's order (`_validate_enrichment_request`):
+    /// the caller may assist, the template exists and supports enrichment, at most
+    /// `MAX_COMPETITOR_NAMES` names are listed and the brand parameter is given. The streamed route
+    /// runs them before it opens the stream, so a refusal is a status, not an `error` event.
+    pub fn check_enrich(
         &self,
         actor: &Actor,
-        request: EnrichRequest,
-        events: Option<&UnboundedSender<EnrichEvent>>,
-    ) -> Result<Enriched, TemplateError> {
+        request: &EnrichRequest,
+    ) -> Result<Template, TemplateError> {
         let template = self.get(actor, &request.template_id)?;
         let enrichment = template
             .llm_enrichment
@@ -494,12 +509,22 @@ impl<M: AssistModel, T: DefinitionTester> PolicyTemplates<M, T> {
         {
             return Err(TemplateError::Invalid("too many competitors are listed"));
         }
-        let brand = request
-            .parameters
-            .get(&enrichment.parameter)
-            .and_then(Value::as_str)
-            .filter(|brand| !brand.trim().is_empty())
-            .ok_or(TemplateError::Invalid("the brand parameter is required"))?;
+        brand_of(enrichment, &request.parameters)?;
+        Ok(template)
+    }
+
+    async fn enrich_reporting(
+        &self,
+        actor: &Actor,
+        request: EnrichRequest,
+        events: Option<&UnboundedSender<EnrichEvent>>,
+    ) -> Result<Enriched, TemplateError> {
+        let template = self.check_enrich(actor, &request)?;
+        let enrichment = template
+            .llm_enrichment
+            .as_ref()
+            .ok_or(TemplateError::NoEnrichment)?;
+        let brand = brand_of(enrichment, &request.parameters)?;
         let model = request.model.as_deref().unwrap_or(DEFAULT_ASSIST_MODEL);
         let mut warnings = Vec::new();
         let given: Vec<String> = request
@@ -660,6 +685,9 @@ pub trait PolicyTemplateFlows: Send + Sync + 'static {
 
     fn get(&self, actor: &Actor, id: &str) -> Result<Template, TemplateError>;
 
+    /// The checks of an enrichment request, run before any model is asked.
+    fn check_enrich(&self, actor: &Actor, request: &EnrichRequest) -> Result<(), TemplateError>;
+
     fn enrich(
         &self,
         actor: &Actor,
@@ -698,6 +726,10 @@ where
 
     fn get(&self, actor: &Actor, id: &str) -> Result<Template, TemplateError> {
         PolicyTemplates::get(self, actor, id)
+    }
+
+    fn check_enrich(&self, actor: &Actor, request: &EnrichRequest) -> Result<(), TemplateError> {
+        PolicyTemplates::check_enrich(self, actor, request).map(|_| ())
     }
 
     async fn enrich(

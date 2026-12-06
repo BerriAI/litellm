@@ -1350,3 +1350,25 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 ### 双向审查结论（ruling 126 补行）
 
 **核对范围**：设计 §8.3"预算 fallback 链"各小项（配置、触发、可证明未计费、逐个尝试、命中后、不触发、差异、测试）、§8.23.18 的 `budget` 回写与附录 A.3.3 行，对上表 11 行。**正向**：每个小项至少一行；"差异"（key 级改为组级、旧数据不导入）是设计说明，没有代码任务。**反向**：表中每个实现都回指 §8.3、§8.23.18 或 A.3.3，没有超范围项。**不匹配清单**：不触发的三个分支（smart、`disable_fallbacks`、单次 attempt）没有专门用例，已在表中写明并列为变异候选，未改设计。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `model` 逗号分隔（批量多模型）拒绝：模型组解析之前 400 `invalid_request`，错误信息点名 `model`，不发上游 | Task 8 补丁：`app::inference::pipeline` `freeze` 在 `resolve_requested_model` 之前调用 `names_several_models`；测试 `app::inference::request_control_rows::a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves` | 已实现，待编译验证 |
+| §A.3.13.1 名字解析不命中含逗号的名字，通配符 `*` 永不捕获逗号（所有解析路径：推理、count_tokens、models 读取、agents） | `domain::admission::models::{names_several_models, resolve_model_group}`；测试 `domain::models::a_comma_separated_model_resolves_to_no_group_even_under_a_matching_wildcard` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1"`model` 逗号分隔"行的 ruling 130 注。**正向**：拒绝时点与解析不命中各一行。**反向**：改动文件（`domain/admission/models.rs`、`app/inference/pipeline.rs`、上述两个测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `stream_timeout`、`x-litellm-stream-timeout`：收窄值写入 `ttft` 与 `idle` 并到达上游调用 | Task 21 补丁：`app::inference::controls::call_policy`；测试 `app::inference::controls::a_stream_timeout_shorter_than_a_silent_upstream_ends_the_stream_with_an_error_and_no_done` | 已实现，待编译验证 |
+| §A.3.13.1 `timeout`、`request_timeout`、`x-litellm-timeout`：经 `total_non_stream` 到达上游（核对，无改动） | 既有 `call_policy` → `CallPolicy.timeouts` → 适配器 `attempt_deadline`；测试 `app::inference::controls::a_request_timeout_shorter_than_a_slow_upstream_ends_the_call_as_a_timeout_and_never_cools_the_deployment` | 已核对 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1 `stream_timeout` 行的 ruling 138 注与 `timeout` 行。**正向**：stream_timeout 生效与 timeout 核对各一行。**反向**：改动文件（`app/inference/controls.rs`）追溯到上表。**不匹配清单**：无。

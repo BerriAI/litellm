@@ -359,14 +359,23 @@ pub fn router<A: ApiAuthentication + 'static>(
         )
         .route("/utils/model_info", get(utils_model_info::<A>))
         .route(
-            "/utils/supported_openai_params",
+            "/v1/utils/supported_params",
             get(utils_supported_params::<A>),
         )
-        .route("/utils/token_counter", post(utils_token_counter::<A>))
+        .route("/v1/utils/token_counter", post(utils_token_counter::<A>))
         .route(
-            "/utils/transform_request",
-            post(utils_transform_request::<A>),
+            UtilCall::Transform.path(),
+            utils_route::<A>(UtilCall::Transform),
         )
+        .route(
+            UtilCall::Tokenize.path(),
+            utils_route::<A>(UtilCall::Tokenize),
+        )
+        .route(
+            UtilCall::Detokenize.path(),
+            utils_route::<A>(UtilCall::Detokenize),
+        )
+        .route(UtilCall::Cost.path(), utils_route::<A>(UtilCall::Cost))
         .route(MODELS_PATH, list_models_route::<A>(MODELS_PATH))
         .route("/v1/models/{*id}", get_model_route::<A>(MODEL_PATH))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
@@ -1398,13 +1407,13 @@ async fn gemini<A: ApiAuthentication + 'static>(
     }
 }
 
-/// `POST /utils/token_counter`.
+/// `POST /v1/utils/token_counter`.
 async fn utils_token_counter<A: ApiAuthentication + 'static>(
     State(http): State<Arc<Http<A>>>,
     req: Request,
 ) -> Response {
     let route = Route {
-        pattern: "/utils/token_counter",
+        pattern: "/v1/utils/token_counter",
         protocol: ErrorProtocol::OpenAi,
         form: StreamForm::Sse,
     };
@@ -1429,13 +1438,13 @@ fn answered_json<T: serde::Serialize>(
     response
 }
 
-/// `GET /utils/supported_openai_params?model=`.
+/// `GET /v1/utils/supported_params?model=`.
 async fn utils_supported_params<A: ApiAuthentication + 'static>(
     State(http): State<Arc<Http<A>>>,
     req: Request,
 ) -> Response {
     let route = Route {
-        pattern: "/utils/supported_openai_params",
+        pattern: "/v1/utils/supported_params",
         protocol: ErrorProtocol::OpenAi,
         form: StreamForm::Sse,
     };
@@ -1472,13 +1481,40 @@ async fn utils_supported_params<A: ApiAuthentication + 'static>(
     .await
 }
 
-/// `POST /utils/transform_request`.
-async fn utils_transform_request<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
+/// The `/v1/utils/*` tool endpoints that take a JSON body (design A.4.1): counted in the request
+/// rate like `count_tokens`, never billed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtilCall {
+    Transform,
+    Tokenize,
+    Detokenize,
+    Cost,
+}
+
+impl UtilCall {
+    const fn path(self) -> &'static str {
+        match self {
+            UtilCall::Transform => "/v1/utils/transform_request",
+            UtilCall::Tokenize => "/v1/utils/tokenize",
+            UtilCall::Detokenize => "/v1/utils/detokenize",
+            UtilCall::Cost => "/v1/utils/cost",
+        }
+    }
+}
+
+fn utils_route<A: ApiAuthentication + 'static>(call: UtilCall) -> MethodRouter<Arc<Http<A>>> {
+    post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+        utils_call::<A>(http, req, call)
+    })
+}
+
+async fn utils_call<A: ApiAuthentication + 'static>(
+    http: Arc<Http<A>>,
     req: Request,
+    call: UtilCall,
 ) -> Response {
     let route = Route {
-        pattern: "/utils/transform_request",
+        pattern: call.path(),
         protocol: ErrorProtocol::OpenAi,
         form: StreamForm::Sse,
     };
@@ -1495,14 +1531,27 @@ async fn utils_transform_request<A: ApiAuthentication + 'static>(
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
         };
-        let result = Utils::new(Arc::clone(&http.svc))
-            .transform_request(&inbound)
-            .await;
+        let utils = Utils::new(Arc::clone(&http.svc));
+        let result = match call {
+            UtilCall::Transform => utils
+                .transform_request(&inbound)
+                .await
+                .map(|answered| answered_json(&answered)),
+            UtilCall::Tokenize => utils
+                .tokenize(&inbound)
+                .await
+                .map(|answered| answered_json(&answered)),
+            UtilCall::Detokenize => utils
+                .detokenize(&inbound)
+                .await
+                .map(|answered| answered_json(&answered)),
+            UtilCall::Cost => utils
+                .cost(&inbound)
+                .await
+                .map(|answered| answered_json(&answered)),
+        };
         drop(client_gone.disarm());
-        match result {
-            Ok(answered) => answered_json(&answered),
-            Err(error) => fail(&error, route.protocol),
-        }
+        result.unwrap_or_else(|error| fail(&error, route.protocol))
     })
     .await
 }

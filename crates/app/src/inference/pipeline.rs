@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::{DEFAULT_SOURCES, RequestIdentities, pick_end_user};
-use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedModel};
+use litellm_domain::admission::models::{
+    ModelGroupKind, Resolution, ResolvedModel, names_several_models,
+};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{
@@ -690,6 +692,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // this with the version the guardrails left, and a policy that keeps only masked bodies keeps
         // nothing of this one.
         log_body(|log, body| log.set_early_request(body), &req);
+        // A.3.13.1 "`model` 逗号分隔": a list of models is refused before any group resolution,
+        // never fanned out and never sent upstream as one name.
+        if names_several_models(E::model(&req)) {
+            return Err(invalid(
+                "`model` must name one model; a comma-separated list of models is refused",
+            ));
+        }
+        // A.3.13.1 `x-litellm-agent-id` (ruling 138): the agent must be one the caller's key and
+        // team may call, or the request is 403 before any upstream call.
+        if let Some(agent) = controls.headers.agent_id.as_deref() {
+            svc.agents.may_call(&principal, agent).await?;
+        }
         let resolution = resolve_requested_model(&snapshot, &principal, E::model(&req));
         if origin.4.is_none() {
             let asked = match &resolution {

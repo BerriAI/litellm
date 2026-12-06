@@ -190,11 +190,15 @@ async fn enrich_stream<Au: AdminAuthority, S: PolicyTemplateFlows>(
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
     let body: EnrichBody = json_body(&parts.headers, body).await?;
+    let request: EnrichRequest = body.into();
+    // Ruling 130 and the reference (`_validate_enrichment_request` before `StreamingResponse`):
+    // a refusal is answered with the one-shot route's status before the stream opens.
+    st.service.check_enrich(&caller.actor, &request)?;
     let (events, received) = tokio::sync::mpsc::unbounded_channel();
     let service = Arc::clone(&st.service);
     let actor = caller.actor;
     tokio::spawn(async move {
-        service.enrich_streamed(&actor, body.into(), events).await;
+        service.enrich_streamed(&actor, request, events).await;
     });
     let mut response = Response::new(Body::from_stream(event_stream(received, keepalive)));
     let headers = response.headers_mut();

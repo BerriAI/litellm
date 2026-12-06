@@ -2152,3 +2152,16 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 ### 双向审查结论（ruling 120 补行）
 
 **核对范围**：本节五行与设计 §8.20.5 ruling 120 条。**正向**：契约、云接口计量、Prompt Shield、夹具、价格优先各一行。**反向**：提交 24c5601b8b9 的改动（ports、app guardrails、三个驱动 crate、manifest、测试替身与夹具、`cost/bound.rs` helper）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.5 `disable_global_guardrails`、`opted_out_global_guardrails`：许可下的退出每次使用按被移除的 guardrail 各写一行审计 | `GuardrailResolver::new` 注入 `AuditSink`（生产 `PgAuditSink`，`server::p8_wiring`）；`GuardrailResolver::audited_opt_out`（action `guardrail.opt_out`）；测试 `app::guardrails::resolver::licensed_opt_out_removes_the_default_on_guardrail_keeps_the_enforced_one_and_audits_each_use` | 已实现，待编译验证 |
+| §A.3.13.5 enforced（fail_closed / 合规类）与策略附件不可退出；不建逐挂载 `opt_out_allowed` | 不变：`MountSource::removable_by_opt_out`；无 DDL | 已回写 |
+| §A.3.13.5 审计写不进时不执行退出（失败关闭） | `audited_opt_out` 返回默认选项并记 ERROR `guardrail_opt_out_unaudited` | 已实现，待编译验证 |
+| 测试装配 | `GuardrailWorld::resolver_with`、`suite/app/guardrails/{apply,binder,logging_only}.rs` 传入 `PgAuditSink` | 已改 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节四行与设计 §A.3.13.5 退出行的 ruling 138 注。**正向**：审计、不可退出范围、失败路径与装配各一行。**反向**：改动文件（`app/guardrails/resolver.rs`、`server/p8_wiring.rs`、上述测试装配）都追溯到上表。**不匹配清单**：无。

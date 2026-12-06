@@ -1280,13 +1280,7 @@ impl AsyncJobService {
     }
 
     async fn observe<E: JobEndpoint>(&self, endpoint: &E, row: &AsyncJobRow) -> Option<E::Status> {
-        if !matches!(
-            row.state,
-            AsyncJobState::Running
-                | AsyncJobState::AwaitingInput
-                | AsyncJobState::Cancelling
-                | AsyncJobState::Finalizing
-        ) {
+        if !row.state.in_flight() {
             return None;
         }
         let open = match self.access.open(row).await {
@@ -1362,13 +1356,7 @@ impl AsyncJobService {
         principal: &Principal,
     ) -> Result<(), AppError> {
         let row = self.visible(raw, kind, principal).await?;
-        if matches!(
-            row.state,
-            AsyncJobState::Running
-                | AsyncJobState::AwaitingInput
-                | AsyncJobState::Cancelling
-                | AsyncJobState::Finalizing
-        ) {
+        if row.state.in_flight() {
             return Err(AppError::ResourceNotReady);
         }
         self.resources.delete(raw, principal).await

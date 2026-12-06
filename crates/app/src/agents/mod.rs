@@ -12,9 +12,9 @@ pub mod service;
 pub mod session;
 
 pub use call::{
-    AGENT_FORWARD_SHAPE, AGENT_MODEL_PREFIX, AGENT_SHAPE, AgentBody, AgentCallConfig,
+    AGENT_FORWARD_SHAPE, AGENT_MODEL_PREFIX, AGENT_SHAPE, AgentBody, AgentCallConfig, AgentCallGate,
     AgentCallParts, AgentCaller, AgentCalls, AgentChatBody, AgentChatRequest, AgentChatResponse,
-    AgentModelCalls, AgentRequest, AgentResponse, CallerCall,
+    AgentModelCalls, AgentReach, AgentRequest, AgentResponse, CallerCall,
 };
 pub use flows::AgentFlows;
 pub use guardrails::{AgentGuardrails, GuardrailAnswer, SnapshotAgentGuardrails};

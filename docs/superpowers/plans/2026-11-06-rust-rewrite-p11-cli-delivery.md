@@ -1161,3 +1161,18 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.4.1 数据面工具端点只提供 `/v1/utils/*` 一种形式；旧 `/utils/token_counter`、`/utils/supported_openai_params`、`/utils/transform_request` 不再挂载，`/utils/model_info` 保留 | `api_http::inference::router`（`UtilCall`、`utils_route`）、`api_http::data_plane_openapi`、`server::p4_wiring::builtin_routes`；控制台 `TransformRequest.tsx` 与 `pages.json` 改新路径；测试 `api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes`、`api_http::capability_switch::*` 改新路径 | 已实现，待编译验证 |
+| §A.4.1 `encode`/`decode` → `POST /v1/utils/tokenize`、`/v1/utils/detokenize`：只用 deployment 声明的公开 tokenizer，未声明 400，未知 id 400 | `ports::tokenizer::Tokenizer::{encode, decode}`（tiktoken、HF 实现；仅计数的 tokenizer 拒绝）；`app::inference::utils::Utils::{tokenize, detokenize}` | 已实现，待编译验证 |
+| §A.4.1 `completion_cost` → `POST /v1/utils/cost`：可见 deployment 的目录价与 active `price_version`，无价计量列入 `price_missing` | `Utils::cost`（`usage_of`：chat、Responses、Messages 三种 usage） | 已实现，待编译验证 |
+| §8.2（第 1712 行）工具端点只计 rpm、不建 billing operation | 三个新端点经 `counted_in_rate` | 已实现，待编译验证 |
+| 真实网关验收 | 测试 `client::sdk_replacement::every_a41_replacement_endpoint_answers_through_the_client_from_a_real_gateway` | 待编译验证 |
+| 生成产物 | `console/openapi/data_plane.json` 与相关客户端类型由生成命令重建 | 待重建 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节六行与设计附录 A.4.1 引言与 token_counter、encode/decode、completion_cost、supported_params、transform_request 各行，以及附录 A.2 g10 三行的 ruling 138 注。**正向**：路由形态、tokenize/detokenize、cost、计费规则、验收与生成产物各一行。**反向**：改动文件（`ports/tokenizer.rs`、`infra-tokenizer/{tiktoken,hf}.rs`、`app/inference/utils.rs`、`api-http/{inference,data_plane_openapi}.rs`、`server/p4_wiring.rs`、控制台两处、上述测试）都追溯到上表。**不匹配清单**：`app::admin::public_catalog` 的 `count_tokens` 端点标签仍写参考实现的 `/utils/token_counter`（目录展示用词，不是挂载声明），不在本计划内改动，报告中列出待裁定。

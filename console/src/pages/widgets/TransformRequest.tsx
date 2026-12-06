@@ -38,7 +38,7 @@ export function TransformRequest() {
       const config = await getUiConfig();
       const answered = await dataPlaneRequest<unknown>(
         'POST',
-        `${config.data.data_plane_base_url}/utils/transform_request`,
+        `${config.data.data_plane_base_url}/v1/utils/transform_request`,
         key.data.secret,
         { body },
       );

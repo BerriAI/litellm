@@ -425,6 +425,14 @@ CREATE TABLE autorouter_baseline_observations (
   revision bigint NOT NULL, data text NOT NULL, publication text, conflicted boolean NOT NULL DEFAULT false
 );
 CREATE INDEX autorouter_baseline_observations_order ON autorouter_baseline_observations (scope, started_at, request_id);
+-- 产品遥测报告（§8.23.12，ruling 130）：报告 JSON（schema_version=1）按窗口保存，keyset 按 (window_end, id) 读取；
+-- 保留期由 platform_retention 按 created_at 清理（[retention] telemetry_report_days）
+CREATE TABLE telemetry_reports (
+  id uuid PRIMARY KEY, window_start timestamptz NOT NULL, window_end timestamptz NOT NULL CHECK (window_end >= window_start),
+  report jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX telemetry_reports_window ON telemetry_reports (window_end, id);
+CREATE INDEX telemetry_reports_created ON telemetry_reports (created_at);
 CREATE TABLE shadow_eval_jobs (
   id uuid PRIMARY KEY, group_id uuid NOT NULL, owner_org uuid REFERENCES organizations (id),
   target_type text NOT NULL CHECK (target_type IN ('key','team','user')), target_id uuid NOT NULL,

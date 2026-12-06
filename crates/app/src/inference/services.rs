@@ -477,6 +477,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub smart: Arc<dyn crate::router::smart::hook::SmartRouting>,
     /// Stages the replay body of a call of a shadowed target (§8.24.7).
     pub shadow: Arc<dyn crate::router::smart::shadow_stage::ShadowStaging>,
+    /// Checks the agent `x-litellm-agent-id` names against the caller's agent grants (A.3.13.1).
+    pub agents: Arc<dyn crate::agents::AgentCallGate>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

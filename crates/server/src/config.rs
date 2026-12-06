@@ -490,6 +490,10 @@ impl BootstrapConfig {
                 "retention.smart_rollup_event_days",
                 self.retention.smart_rollup_event_days,
             ),
+            (
+                "retention.telemetry_report_days",
+                self.retention.telemetry_report_days,
+            ),
         ] {
             if days == 0 {
                 return Err(invalid(key, "must be at least 1"));
@@ -3945,6 +3949,8 @@ pub(crate) struct PlatformRetentionSection {
     /// Days the folded-event markers of the smart router rollups are kept; at least the event log
     /// retention, or a replayed event would be folded twice.
     pub(crate) smart_rollup_event_days: u32,
+    /// Days the product telemetry reports are kept (design §8.23.12, ruling 130).
+    pub(crate) telemetry_report_days: u32,
 }
 
 impl Default for PlatformRetentionSection {
@@ -3955,6 +3961,7 @@ impl Default for PlatformRetentionSection {
             body_retention_cap_days: 30,
             autorouter_baseline_days: 30,
             smart_rollup_event_days: 30,
+            telemetry_report_days: 30,
         }
     }
 }

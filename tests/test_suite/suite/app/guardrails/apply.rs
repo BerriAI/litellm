@@ -251,6 +251,7 @@ async fn fixture(case: &str, setup: Setup, modes: &[&str], priced: bool) -> Fixt
         Arc::new(NoPolicySource),
         Arc::new(AnyDriver),
         Arc::new(OsRandom),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
     ));
     let applier = GuardrailApplier::new(ApplyParts {
         resolver,

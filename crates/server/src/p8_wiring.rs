@@ -509,6 +509,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         ),
         Arc::new(ManifestDrivers),
         draw,
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(parts.pools)),
     ));
     let guardrail_logging = Arc::new(GuardrailLogging::new(Arc::new(PgGuardrailResults::new(
         parts.pools,
