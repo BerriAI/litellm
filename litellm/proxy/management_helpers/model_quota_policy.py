@@ -264,6 +264,10 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
     return tuple(rival for rival in patterns if PatternUtils.calculate_pattern_specificity(rival) >= specificity)
 
 
+def _route_as_spelled(pattern_router: PatternMatchRouter, model: str) -> Sequence[Mapping[str, object]]:
+    return pattern_router.route(model) or ()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # route is annotated with bare dicts
+
+
 @dataclass(frozen=True, slots=True)
 class TeamRouteWrite:
     """What a team model write does to its route: the deployment it replaces or removes, and the ``model_info``
@@ -285,7 +289,7 @@ def _team_route_after(
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     if kept or written or team_router is None:
         return tuple(deployment for deployment in (*kept, *written) if not _is_paused(deployment))
-    return team_router.route(model) or ()
+    return _route_as_spelled(team_router, model)
 
 
 def _proxy_wide_pattern_serves_instead(
@@ -295,7 +299,7 @@ def _proxy_wide_pattern_serves_instead(
         _team_route_after(llm_router, team_id, pattern, model, write),
         tuple(
             deployment
-            for deployment in llm_router.registry().patterns().route(model) or ()
+            for deployment in _route_as_spelled(llm_router.registry().patterns(), model)
             if team_may_use_deployment(_deployment_owner(deployment), team_id)
         ),
     )
@@ -316,7 +320,7 @@ def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model
     tried_before: Final = _patterns_tried_before(tuple(team_router.patterns), regex)
     return not any(
         isinstance(rival := _public_name(deployment), str) and _ROUTER_PATTERNS.pattern_to_regex(rival) in tried_before
-        for deployment in team_router.route(model) or ()
+        for deployment in _route_as_spelled(team_router, model)
     )
 
 
