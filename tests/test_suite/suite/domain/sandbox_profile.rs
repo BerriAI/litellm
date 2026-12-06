@@ -348,6 +348,20 @@ fn egress_policy_round_trips_and_refuses_unknown_shapes() {
 }
 
 #[test]
+fn a_profile_session_longer_than_the_session_ttl_is_refused_and_one_at_the_ttl_is_not() {
+    let profile = parent();
+    let at = std::time::Duration::from_secs(u64::from(profile.max_session_seconds));
+    assert_eq!(profile.within_session_ttl(at), Ok(()));
+    let shorter = at - std::time::Duration::from_secs(1);
+    assert_eq!(
+        profile.within_session_ttl(shorter),
+        Err(ProfileInvalid::SessionLongerThanTtl {
+            ttl_secs: shorter.as_secs()
+        })
+    );
+}
+
+#[test]
 fn profile_limits_and_prices_are_validated() {
     let mut profile = parent();
     profile.max_turn_seconds = profile.max_session_seconds + 1;

@@ -451,7 +451,11 @@ pub(super) async fn env(case: &str, cfg: SessionConfig) -> Env {
         },
         audit_id: "test".to_owned(),
     };
-    let profiles = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let profiles = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&pools),
+        UlidGen,
+        litellm_app::sandbox::session::DEFAULT_SESSION_TTL,
+    );
     let profile = profiles
         .register(
             &platform,
@@ -1110,6 +1114,35 @@ async fn revoking_the_parent_revokes_the_session_key_even_when_settlement_fails(
         );
         let settled = env.svc.get(&env.caller, session.id).await.unwrap();
         assert!(settled.billing.is_none());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_profile_above_the_session_ttl_starts_no_session_and_reserves_nothing() {
+    bounded(async {
+        let cfg = SessionConfig {
+            max_ttl: Duration::from_secs(1800),
+            ..session_config()
+        };
+        let env = env("harness_profile_above_ttl", cfg).await;
+
+        let refused = env
+            .svc
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused,
+            SessionError::Invalid(
+                "max_session_seconds cannot exceed the harness session_ttl of 1800 seconds"
+                    .to_owned()
+            )
+        );
+        assert!(env.runner.created.lock().unwrap().is_empty());
+        assert!(env.billing.reserved.lock().unwrap().is_empty());
         env.close().await;
     })
     .await;

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use litellm_app::UlidGen;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_app::sandbox::{
     CreateTool, DeriveProfile, Grantee, RegisterProfile, SandboxError, SandboxProfileService,
 };
@@ -13,7 +14,8 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, SandboxProfileId, UserId};
 use litellm_domain::sandbox::harness::Harness;
 use litellm_domain::sandbox::profile::{
-    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
+    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, ProfileInvalid, SandboxPrice,
+    SandboxProfile,
 };
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -72,7 +74,11 @@ async fn env(case: &str) -> Env {
     .unwrap();
     let a = TenantFixture::insert_org_team_key(&pool).await.unwrap();
     let b = TenantFixture::insert_org_team_key(&pool).await.unwrap();
-    let svc = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let svc = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&pools),
+        UlidGen,
+        DEFAULT_SESSION_TTL,
+    );
     let platform = actor(
         a.user,
         RoleGrant {
@@ -217,6 +223,60 @@ fn entry_in(content: &Value, id: SandboxProfileId) -> Option<Value> {
     content["model_price_overrides"]
         .get(format!("sandbox_profile/{id}"))
         .cloned()
+}
+
+#[tokio::test]
+async fn sandbox_profile_max_session_seconds_above_the_session_ttl_is_refused() {
+    bounded(async {
+        let env = env("sandbox_profile_session_ttl").await;
+        let parent = env.global("roomy").await;
+        env.grant_to_a(parent).await;
+        let short = SandboxProfileService::new(
+            PgSandboxProfileRepo::new(&env.pools),
+            UlidGen,
+            Duration::from_secs(7199),
+        );
+        let refused = SandboxError::InvalidProfile(ProfileInvalid::SessionLongerThanTtl {
+            ttl_secs: 7199,
+        });
+        let request = |name: &str, profile: SandboxProfile| RegisterProfile {
+            owner_org: None,
+            name: name.to_owned(),
+            profile,
+        };
+
+        assert_eq!(
+            short
+                .register(&env.platform, request("long", base()))
+                .await
+                .unwrap_err(),
+            refused
+        );
+        let derived = short
+            .derive(
+                &env.admin_a,
+                DeriveProfile {
+                    owner_org: env.org_a(),
+                    parent,
+                    name: "kept".to_owned(),
+                    request: keep(),
+                },
+            )
+            .await;
+        assert_eq!(derived.unwrap_err(), refused);
+        let mut fits = base();
+        fits.max_session_seconds = 7199;
+        let stored = short
+            .register(&env.platform, request("fits", fits))
+            .await
+            .unwrap();
+        let updated = short
+            .update(&env.platform, stored.id, stored.version, base())
+            .await;
+        assert_eq!(updated.unwrap_err(), refused);
+        env.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]

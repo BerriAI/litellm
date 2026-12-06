@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
+use std::time::Duration;
 
 use ipnet::Ipv4Net;
 use rust_decimal::Decimal;
@@ -47,6 +48,8 @@ pub enum ProfileInvalid {
     ZeroLimit(&'static str),
     #[error("max_turn_seconds cannot exceed max_session_seconds")]
     TurnLongerThanSession,
+    #[error("max_session_seconds cannot exceed the harness session_ttl of {ttl_secs} seconds")]
+    SessionLongerThanTtl { ttl_secs: u64 },
     #[error("a price cannot be negative")]
     NegativePrice,
     #[error("an allowed harness is not known")]
@@ -381,6 +384,17 @@ impl SandboxProfile {
         }
         self.price.validate()?;
         self.egress.validate()?;
+        Ok(())
+    }
+
+    /// A session lives no longer than the deployment's `harness.session_ttl`, so a profile that
+    /// promises a longer one is refused rather than silently shortened (ruling 125).
+    pub fn within_session_ttl(&self, session_ttl: Duration) -> Result<(), ProfileInvalid> {
+        if u64::from(self.max_session_seconds) > session_ttl.as_secs() {
+            return Err(ProfileInvalid::SessionLongerThanTtl {
+                ttl_secs: session_ttl.as_secs(),
+            });
+        }
         Ok(())
     }
 

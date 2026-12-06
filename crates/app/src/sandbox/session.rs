@@ -127,6 +127,10 @@ impl From<NoModelInCommon> for SessionError {
     }
 }
 
+/// The session lifetime when `harness.session_ttl` is unset; profile writes are checked against
+/// the same value.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     pub heartbeat_timeout: Duration,
@@ -140,7 +144,7 @@ impl SessionConfig {
     pub fn new(callback_base_url: Url) -> SessionConfig {
         SessionConfig {
             heartbeat_timeout: Duration::from_secs(30),
-            max_ttl: Duration::from_secs(24 * 3600),
+            max_ttl: DEFAULT_SESSION_TTL,
             settle_page: 1000,
             callback_base_url,
             default_resources: WireResources {
@@ -344,9 +348,16 @@ where
             .or(models.first())
             .cloned()
             .ok_or_else(|| SessionError::Invalid("a session names the model it runs".to_owned()))?;
+        if let Err(reason) = profile.profile.within_session_ttl(self.cfg.max_ttl) {
+            tracing::error!(
+                event = "harness_profile_above_session_ttl",
+                profile = %request.profile,
+                %reason
+            );
+            return Err(SessionError::Invalid(reason.to_string()));
+        }
         let now = self.clock.now();
-        let lifetime = Duration::from_secs(u64::from(profile.profile.max_session_seconds))
-            .min(self.cfg.max_ttl);
+        let lifetime = Duration::from_secs(u64::from(profile.profile.max_session_seconds));
         let expires_at = now
             .checked_add(jiff::SignedDuration::try_from(lifetime).map_err(|_| unavailable())?)
             .map_err(|_| unavailable())?;
