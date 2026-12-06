@@ -25,6 +25,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BUNDLED_MODELS_PATH,
+    CODEX_BUNDLED_RELEASE,
     CodexStockCatalog,
     CodexStockModel,
     bundled_codex_models,
@@ -48,6 +49,7 @@ _RELEASE_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?
 class CodexStock:
     models: Mapping[str, CodexStockModel]
     instructions: str
+    release: str
 
 
 _Value = TypeVar("_Value")
@@ -59,7 +61,9 @@ class CodexReleaseClient(Protocol):
 
 @cache
 def bundled_codex_stock() -> CodexStock:
-    return CodexStock(models=bundled_codex_models(), instructions=codex_base_instructions())
+    return CodexStock(
+        models=bundled_codex_models(), instructions=codex_base_instructions(), release=CODEX_BUNDLED_RELEASE
+    )
 
 
 async def _release_file(client: CodexReleaseClient, version: str, file: str, timeout: float) -> str:
@@ -77,7 +81,9 @@ async def _release_stock(client: CodexReleaseClient, version: str, timeout: floa
     )
     catalog: Final = CodexStockCatalog.model_validate_json(models_json)
     return CodexStock(
-        models=MappingProxyType({model.slug: model for model in catalog.models}), instructions=instructions
+        models=MappingProxyType({model.slug: model for model in catalog.models}),
+        instructions=instructions,
+        release=version,
     )
 
 

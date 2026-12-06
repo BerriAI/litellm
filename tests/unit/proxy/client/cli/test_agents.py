@@ -37,6 +37,7 @@ from litellm.proxy.client.cli.commands.auth import save_token
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError
 from litellm.proxy.client.cli.commands.config import save_config
 from litellm.proxy.client.cli.main import cli as lite
+from litellm.proxy.common_utils.codex_model_catalog import CODEX_CATALOG_RELEASE_HEADER
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -56,9 +57,10 @@ def _default_of(func, param):
 
 
 class _FakeResponse:
-    def __init__(self, status_code, body=None):
+    def __init__(self, status_code, body=None, headers=None):
         self.status_code = status_code
         self.content = json.dumps(body).encode() if body is not None else b""
+        self.headers = headers or {}
 
     def json(self):
         return json.loads(self.content)
@@ -1044,15 +1046,25 @@ class TestCodexModelSync:
         )
 
     @staticmethod
-    def _served_windows(*entries: tuple[str, int]) -> _FakeResponse:
+    def _served_windows(
+        *entries: tuple[str, int], release: str | None = "0.165.0", max_context_window: int | None = 1000000
+    ) -> _FakeResponse:
         return _FakeResponse(
             200,
             {
                 "models": [
-                    {"slug": slug, "display_name": slug, "priority": 0, "visibility": "list", "context_window": window}
+                    {
+                        "slug": slug,
+                        "display_name": slug,
+                        "priority": 0,
+                        "visibility": "list",
+                        "context_window": window,
+                        "max_context_window": max_context_window,
+                    }
                     for slug, window in entries
                 ]
             },
+            {CODEX_CATALOG_RELEASE_HEADER: release} if release is not None else {},
         )
 
     @staticmethod
@@ -1232,19 +1244,30 @@ class TestCodexModelSync:
 
         assert self._entries(tmp_path)[listed]["context_window"] == expected
 
-    def test_a_name_no_deployment_sets_max_input_tokens_for_keeps_the_installed_codex_window(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("release", "max_context_window"),
+        [(None, 872000), ("0.166.0", 872000), ("0.165.0", None)],
+        ids=["proxy_names_no_release", "proxy_built_it_from_another_release", "proxy_served_its_fallback_entry"],
+    )
+    def test_a_window_the_installed_codex_release_did_not_decide_leaves_the_installed_codex_window(
+        self, tmp_path, release, max_context_window
+    ):
+        slugs = ("gpt-5.5", "gpt-5.6-terra")
         self._sync(
-            self._listing(self._row("gpt-5.5"), self._row("gpt-5.6-terra")),
+            self._listing(*(self._row(slug, max_input_tokens=922000) for slug in slugs)),
             tmp_path,
             model_info=self._deployments(
-                self._deployment("gpt-5.5", "openai/gpt-5.5"),
-                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", max_input_tokens=922000),
+                *(self._deployment(slug, f"openai/{slug}", max_input_tokens=922000) for slug in slugs)
             ),
-            served=self._served_windows(("gpt-5.5", 400000), ("gpt-5.6-terra", 872000)),
+            served=self._served_windows(
+                ("gpt-5.5", 500000), ("gpt-5.6-terra", 922000), release=release, max_context_window=max_context_window
+            ),
         )
 
         entries = self._entries(tmp_path)
-        assert (entries["gpt-5.5"]["context_window"], entries["gpt-5.6-terra"]["context_window"]) == (272000, 872000)
+        assert [entries[slug]["context_window"] for slug in slugs] == [
+            _STOCK_MODELS[slug]["context_window"] for slug in slugs
+        ]
 
     def test_the_served_catalog_is_asked_for_with_the_installed_codex_version_and_the_key(self, tmp_path):
         captured, _ = self._sync(

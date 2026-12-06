@@ -588,7 +588,12 @@ from litellm.proxy.common_utils.callback_lifecycle import (
 )
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
-from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
+from litellm.proxy.common_utils.codex_model_catalog import (
+    CODEX_CATALOG_RELEASE_HEADER,
+    CodexCatalogRow,
+    codex_catalog_rows,
+    codex_model_list_body,
+)
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored
@@ -13062,6 +13067,7 @@ async def model_list(
                     instructions=admin_codex_stock.instructions,
                 ),
                 media_type="application/json",
+                headers={CODEX_CATALOG_RELEASE_HEADER: admin_codex_stock.release},
             )
 
         if wants_anthropic_format:
@@ -13112,6 +13118,7 @@ async def model_list(
                 instructions=codex_stock.instructions,
             ),
             media_type="application/json",
+            headers={CODEX_CATALOG_RELEASE_HEADER: codex_stock.release},
         )
 
     if wants_anthropic_format:

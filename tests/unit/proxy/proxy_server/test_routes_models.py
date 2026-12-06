@@ -27,6 +27,12 @@ import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.codex_catalog_source import CodexCatalogSource
+from litellm.proxy.common_utils.codex_model_catalog import (
+    CODEX_BUNDLED_MODELS_PATH,
+    CODEX_BUNDLED_RELEASE,
+    CODEX_CATALOG_RELEASE_HEADER,
+)
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
@@ -552,6 +558,35 @@ def test_codex_format_when_client_version_present(client, auth_as, patched_model
         ],
         "object": "list",
     }
+
+
+def _codex_source(offline: bool) -> CodexCatalogSource:
+    files: Final = {"models.json": CODEX_BUNDLED_MODELS_PATH.read_bytes(), "prompt.md": b"prompt of 0.170.0"}
+
+    def github(request: httpx.Request) -> httpx.Response:
+        name: Final = request.url.path.rsplit("/", 1)[-1]
+        if "/rust-v0.170.0/" not in request.url.path or name not in files:
+            return httpx.Response(404)
+        return httpx.Response(200, content=files[name])
+
+    github_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(github))
+    return CodexCatalogSource(lambda: github_client, offline=lambda: offline)
+
+
+@pytest.mark.parametrize(("params", "role"), [({}, None), ({"scope": "expand"}, LitellmUserRoles.PROXY_ADMIN)])
+@pytest.mark.parametrize(("offline", "expected"), [(False, "0.170.0"), (True, CODEX_BUNDLED_RELEASE)])
+def test_codex_catalog_names_the_codex_release_it_was_built_from(
+    client, auth_as, patched_models, monkeypatch, params, role, offline, expected
+):
+    """`lite codex` takes the catalog's context windows only from the installed Codex's own release, so both
+    listing paths say which release the catalog came from: the asked one once fetched, the bundled one offline."""
+    monkeypatch.setattr(proxy_server, "codex_catalog_source", _codex_source(offline))
+
+    with auth_as(role):
+        response = client.get("/v1/models", params={**params, "client_version": "0.170.0"})
+
+    assert response.status_code == 200
+    assert response.headers[CODEX_CATALOG_RELEASE_HEADER] == expected
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])

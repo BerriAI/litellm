@@ -21,6 +21,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BASE_INSTRUCTIONS_PATH,
+    CODEX_CATALOG_RELEASE_HEADER,
     CodexCatalogRow,
     CodexStockCatalog,
     CodexStockModel,
@@ -679,6 +680,21 @@ def _upstreams_by_public_name(deployments: Sequence[_Deployment]) -> Mapping[str
     )
 
 
+def _fetch_ok(url: str, api_key: str, *, get: Callable[..., requests.Response]) -> requests.Response | None:
+    try:
+        resp: Final = get(url, headers=MappingProxyType({"Authorization": f"Bearer {api_key}"}), timeout=10)
+    except requests.RequestException:
+        return None
+    return resp if resp.status_code == 200 else None
+
+
+def _validated(resp: requests.Response, shape: type[_Fetched]) -> _Fetched | None:
+    try:
+        return shape.model_validate_json(resp.content)
+    except ValidationError:
+        return None
+
+
 def _fetch_validated(
     url: str,
     api_key: str,
@@ -686,16 +702,8 @@ def _fetch_validated(
     *,
     get: Callable[..., requests.Response],
 ) -> _Fetched | None:
-    try:
-        resp: Final = get(url, headers=MappingProxyType({"Authorization": f"Bearer {api_key}"}), timeout=10)
-    except requests.RequestException:
-        return None
-    if resp.status_code != 200:
-        return None
-    try:
-        return shape.model_validate_json(resp.content)
-    except ValidationError:
-        return None
+    resp: Final = _fetch_ok(url, api_key, get=get)
+    return _validated(resp, shape) if resp is not None else None
 
 
 def _is_team_row(deployment: _Deployment) -> bool:
@@ -717,12 +725,12 @@ def _served_tier(tier: CodexServiceTier) -> JsonValue:
 
 
 def _served_info(
-    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], windowed: frozenset[str]
+    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], *, same_release: bool
 ) -> ConfiguredModelInfo:
     return ConfiguredModelInfo(
         service_tiers=([_served_tier(tier) for tier in model.service_tiers],) if model.slug in tiered else (),
         display_name=model.display_name if model.slug in named else None,
-        context_window=model.context_window if model.slug in windowed else None,
+        context_window=model.context_window if same_release and model.max_context_window is not None else None,
     )
 
 
@@ -749,11 +757,16 @@ def _fetch_configured(
     if client_version is None:
         return _keep_codex_values(named | tiered, "`codex --version` printed no version", warn)
     url: Final = f"{base_url.rstrip('/')}/v1/models?{urlencode({'client_version': client_version})}"
-    served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
-    if served is None:
+    response: Final = _fetch_ok(url, api_key, get=get)
+    served: Final = _validated(response, CodexStockCatalog) if response is not None else None
+    if response is None or served is None:
         return _keep_codex_values(named | tiered, f"{url} served no Codex catalog", warn)
+    same_release: Final = response.headers.get(CODEX_CATALOG_RELEASE_HEADER) == client_version
     return MappingProxyType(
-        {m.slug: _served_info(m, named | undeployed, tiered | undeployed, windowed | undeployed) for m in served.models}
+        {
+            m.slug: _served_info(m, named | undeployed, tiered | undeployed, same_release=same_release)
+            for m in served.models
+        }
     )
 
 
@@ -1059,15 +1072,20 @@ def codex_model_sync_args(
     model it does not know offers only reasoning efforts it can parse. A name
     whose deployments on /v1/model/info set `display_name`, `service_tiers` or
     `max_input_tokens` (its shared deployments when it has any, since a team's copy
-    only serves that team's keys) takes that field, the window for the last, from the
+    only serves that team's keys) takes the display name or service tiers from the
     catalog the proxy serves this key at `/v1/models?client_version=...`, so the proxy's
-    own team, alias, tier and input limit rules decide it, and a tier the proxy could
-    only name generically takes the installed Codex's name for it. /v1/model/info
-    fills `max_input_tokens` from the cost map where the operator set none, so only
-    that catalog tells an operator's limit apart from the cost map's. A listed name
-    with no deployment (a key's or team's alias) takes all three from that catalog
-    too, since only the proxy can resolve its target, even one the key cannot see
-    on /v1/model/info. It then
+    own team, alias and tier rules decide them, and a tier the proxy could only name
+    generically takes the installed Codex's name for it. A listed name with no
+    deployment (a key's or team's alias) takes both from that catalog too, since only
+    the proxy can resolve its target, even one the key cannot see on /v1/model/info.
+    A name takes that catalog's window when the proxy says it built the catalog from
+    the installed Codex's own release and its entry is that release's own, which
+    names a `max_context_window` where the fallback entry names none, since only then
+    is the window Codex's own wherever the operator set no `max_input_tokens`.
+    /v1/model/info fills that field from the cost map, so it cannot tell, and a proxy
+    serving its bundled catalog (offline, cut off from GitHub, or too old to say) or
+    a fallback entry would hand an unlimited model that catalog's window or the cost
+    map's. It then
     reads the file back once before it is handed over. The key never lands in
     the file. A failed fetch, read, listing, write or read-back is reported
     rather than raised: Codex still launches with its built-in catalog and takes
