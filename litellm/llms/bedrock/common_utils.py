@@ -13,7 +13,7 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, get_args
 
 from typing_extensions import (
     ReadOnly,
@@ -43,6 +43,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_owned
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.llms.openai import REASONING_EFFORT
 
 if TYPE_CHECKING:
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -1324,6 +1325,18 @@ def bedrock_reasoning_effort_disabled(model: str, effort: str) -> bool:
     return is_explicitly_disabled_factory(
         model=model, custom_llm_provider="bedrock_converse", key=f"supports_{effort}_reasoning_effort"
     )
+
+
+BEDROCK_REASONING_EFFORT_LEVELS: Final = get_args(REASONING_EFFORT)
+
+
+def bedrock_unknown_reasoning_effort_message(model: str, effort: str) -> str | None:
+    if not bedrock_converse_takes_reasoning_effort_block(model) or effort in BEDROCK_REASONING_EFFORT_LEVELS:
+        return None
+    levels_taken: Final = (
+        level for level in BEDROCK_REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
+    )
+    return f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}."
 
 
 def bedrock_supports_openai_responses(model: str | None, model_cost: Mapping[str, object]) -> bool:

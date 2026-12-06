@@ -9,7 +9,7 @@ import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain, takewhile
-from typing import TYPE_CHECKING, Final, Literal, cast, get_args, overload
+from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -85,7 +85,6 @@ from litellm.llms.bedrock.request_metadata import (
 from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
-    REASONING_EFFORT,
     AllMessageValues,
     ChatCompletionAnnotation,
     ChatCompletionAssistantMessage,
@@ -136,6 +135,7 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_stop_sequences,
+    bedrock_unknown_reasoning_effort_message,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
@@ -169,7 +169,6 @@ UNSUPPORTED_BEDROCK_CONVERSE_BETA_PATTERNS: Final = [
 ]
 
 
-_REASONING_EFFORT_LEVELS: Final = get_args(REASONING_EFFORT)
 _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -1632,14 +1631,9 @@ class AmazonConverseConfig(BaseConfig):
     def _reasoning_effort_block(
         self, model: str, effort: str, drop_params: bool
     ) -> BedrockConverseGptReasoningEffortBlock | None:
-        if bedrock_converse_takes_reasoning_effort_block(model) and effort not in _REASONING_EFFORT_LEVELS:
-            levels_taken: Final = (
-                level for level in _REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
-            )
-            raise litellm.utils.UnsupportedParamsError(
-                message=f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}.",
-                status_code=400,
-            )
+        unknown_effort: Final = bedrock_unknown_reasoning_effort_message(model, effort)
+        if unknown_effort:
+            raise litellm.utils.UnsupportedParamsError(message=unknown_effort, status_code=400)
         if not bedrock_reasoning_effort_disabled(model=model, effort=effort):
             return {"effort": effort}
         if not (litellm.drop_params or drop_params):
