@@ -1,0 +1,30 @@
+[package]
+name = "litellm-gateway-realtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["json"] }
+futures-util.workspace = true
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+litellm-call-scope.workspace = true
+litellm-env.workspace = true
+litellm-error.workspace = true
+litellm-gateway-auth.workspace = true
+litellm-http.workspace = true
+litellm-secret-value.workspace = true
+serde_json.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["json"] }
+rstest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

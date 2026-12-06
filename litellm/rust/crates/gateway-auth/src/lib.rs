@@ -7,6 +7,6 @@ pub use authentication::{
 };
 pub use error::Error;
 pub use http::{
-    Authenticated, Bearer, BearerOrXApiKey, CredentialExtractor, Preauthenticated,
-    RequireMasterKey, authenticate,
+    Authenticated, AuthorizationHeaderScheme, AuthorizationSchemes, Bearer, BearerOrXApiKey,
+    CredentialExtractor, Preauthenticated, RequireMasterKey, authenticate,
 };

@@ -4298,6 +4298,7 @@ dependencies = [
  "litellm-gateway-auth-core",
  "litellm-gateway-forward",
  "litellm-gateway-inference",
+ "litellm-gateway-realtime",
  "litellm-host",
  "litellm-http",
  "litellm-inference",
@@ -4478,6 +4479,30 @@ dependencies = [
  "uuid",
  "veil",
  "wiremock",
+]
+
+[[package]]
+name = "litellm-gateway-realtime"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "litellm-call-scope",
+ "litellm-env",
+ "litellm-error",
+ "litellm-gateway-auth",
+ "litellm-http",
+ "litellm-secret-value",
+ "rstest",
+ "serde_json",
+ "strum",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
 ]
 
 [[package]]

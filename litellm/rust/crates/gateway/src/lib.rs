@@ -286,7 +286,26 @@ pub fn router(state: AppState, config: &Config) -> Router {
     );
     let metrics = (callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0)
         .then(|| prometheus::router(state.metrics.clone(), state.auth(config), config));
-    let app = middleware::inference(inference).merge(health::router(state));
+    let sessions = state.realtime();
+    let realtime = <litellm_gateway_realtime::Provider as strum::VariantArray>::VARIANTS
+        .iter()
+        .fold(Router::new(), |router, provider| {
+            router.merge(
+                litellm_gateway_realtime::router_for(sessions.clone(), *provider).route_layer(
+                    axum::middleware::from_fn_with_state(
+                        state.realtime_auth(config, *provider),
+                        litellm_gateway_auth::authenticate::<host::RustRows>,
+                    ),
+                ),
+            )
+        });
+    let realtime = middleware::add_allowlist_layer(
+        realtime,
+        middleware::request_allowlist::Settings::from_general(&config.general_settings),
+    );
+    let app = middleware::inference(inference)
+        .merge(realtime)
+        .merge(health::router(state));
     match metrics {
         Some(metrics) => app.merge(metrics),
         None => app,
