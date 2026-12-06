@@ -185,12 +185,11 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         try:
             litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = metadata.get("session_id")
+            session_id: Final = self._get_session_id(litellm_params)
             if session_id is None:
                 return
 
-            agent_id: Final = metadata.get("agent_id")
+            agent_id: Final = self._get_agent_id(litellm_params)
             if agent_id is None:
                 return
 
@@ -254,6 +253,19 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         session_id = litellm_metadata.get("session_id")
         if session_id is not None:
             return str(session_id)
+
+        return None
+
+    def _get_agent_id(self, data: dict) -> str | None:
+        litellm_metadata: Final = data.get("litellm_metadata") or {}
+        agent_id = litellm_metadata.get("agent_id")
+        if agent_id is not None:
+            return str(agent_id)
+
+        metadata: Final = data.get("metadata") or {}
+        agent_id = metadata.get("agent_id")
+        if agent_id is not None:
+            return str(agent_id)
 
         return None
 
