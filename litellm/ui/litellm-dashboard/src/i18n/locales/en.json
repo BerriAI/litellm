@@ -1,4 +1,23 @@
 {
+  "mcpRateLimits": {
+    "label": "MCP server RPM limits",
+    "keyHint": "Per-server requests per minute for this key. Team and server limits still apply.",
+    "teamHint": "Per-server requests per minute shared across all keys in this team. Server limits still apply.",
+    "server": "MCP server for limit {{number}}",
+    "serverColumn": "MCP server",
+    "selectServer": "Select MCP server",
+    "rpm": "RPM for MCP limit {{number}}",
+    "rpmPlaceholder": "RPM",
+    "add": "Add MCP server limit",
+    "remove": "Remove MCP limit {{number}}",
+    "invalid": "Select a different MCP server for each row and enter a non-negative whole-number RPM, or remove the row.",
+    "loading": "Loading MCP servers…",
+    "noServers": "No MCP servers available",
+    "loadFailed": "Couldn't load MCP servers. Saved limits are unchanged.",
+    "retry": "Retry",
+    "search": "Search MCP server limits",
+    "summary": "{{server}}, {{rpm}} RPM"
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "Tracing",
@@ -13183,6 +13202,27 @@
     }
   },
   "mcpServers": {
+    "toolCallRateLimits": {
+      "label": "Tool call rate limits",
+      "description": "Optional limits in addition to the server-wide limits above.",
+      "userLabel": "Per user",
+      "userDescription": "Across all tools, for each authenticated user.",
+      "teamLabel": "Per team",
+      "teamDescription": "Across all tools, shared by each authenticated team.",
+      "toolLabel": "Per tool",
+      "toolDescription": "Shared by everyone calling the same tool.",
+      "addTool": "Add tool",
+      "noTools": "No tool-specific limits. Server, user, and team limits still apply.",
+      "toolName": "Tool {{number}} name",
+      "toolRpm": "Tool {{number}} calls per minute",
+      "toolPlaceholder": "Upstream tool name",
+      "removeTool": "Remove tool {{number}} limit",
+      "unlimited": "No limit",
+      "required": "Required",
+      "unit": "calls/min",
+      "hint": "Leave user or team limits blank for no additional limit. Set 0 to block calls.",
+      "invalid": "Use whole numbers from 0 to 2,147,483,647. Each tool needs a unique name and a limit."
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "An MCP server with this name/alias already exists."
     },

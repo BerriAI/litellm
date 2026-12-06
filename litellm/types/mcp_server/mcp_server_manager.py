@@ -149,6 +149,23 @@ def _is_empty(value: object) -> bool:
     return not value
 
 
+_ToolCallRPM: TypeAlias = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
+
+
+class MCPToolCallRateLimits(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    per_tool_rpm: Mapping[str, _ToolCallRPM] | None = Field(
+        default=None, description="Requests per minute by upstream tool name, shared across callers."
+    )
+    per_user_rpm: _ToolCallRPM | None = Field(
+        default=None, description="Requests per minute across this server's tools for each authenticated user."
+    )
+    per_team_rpm: _ToolCallRPM | None = Field(
+        default=None, description="Requests per minute across this server's tools for each authenticated team."
+    )
+
+
 class MCPServer(LiteLLMBaseModel):
     auth_profile_id: str | None = Field(default=None, exclude=True)
     server_id: str
@@ -317,6 +334,7 @@ class MCPServer(LiteLLMBaseModel):
     # None or a value <= 0 means unlimited.
     max_concurrent_requests: int | None = None
     rpm: int | None = None
+    tool_call_rate_limits: MCPToolCallRateLimits | None = None
     # Resolved short-ID tool prefix when LITELLM_USE_SHORT_MCP_TOOL_PREFIX is
     # enabled.  Set by ``MCPServerManager.assign_unique_short_prefix`` at
     # registration time so that natural-hash collisions between two

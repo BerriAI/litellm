@@ -985,6 +985,50 @@ describe("TeamInfoView - team settings", () => {
     );
   });
 
+  it.each(["0", null])("saves edited or cleared MCP RPM limits %j without changing other metadata", async (rpm) => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        metadata: { mcp_rpm_limit: { "docs-api": 20 }, cost_center: "ops" },
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    if (rpm === null) {
+      await user.click(screen.getByRole("button", { name: "Remove MCP limit 1" }));
+    } else {
+      fireEvent.change(screen.getByRole("spinbutton", { name: "RPM for MCP limit 1" }), { target: { value: rpm } });
+    }
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalled());
+    const payload = vi.mocked(networking.teamUpdateCall).mock.calls[0][1];
+    expect(payload).toMatchObject({
+      mcp_rpm_limit: rpm === null ? {} : { "docs-api": 0 },
+      metadata: { cost_center: "ops" },
+    });
+    expect(payload.metadata).not.toHaveProperty("mcp_rpm_limit");
+  });
+
+  it("preserves MCP RPM limits when saving another team setting", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ metadata: { mcp_rpm_limit: { "docs-api": 20 }, cost_center: "ops" } }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.click(screen.getByRole("switch", { name: "Store prompts in spend logs" }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalled());
+    const payload = vi.mocked(networking.teamUpdateCall).mock.calls[0][1];
+    expect(payload).toMatchObject({
+      mcp_rpm_limit: { "docs-api": 20 },
+      metadata: { cost_center: "ops", store_prompts_in_spend_logs: false },
+    });
+    expect(payload.metadata).not.toHaveProperty("mcp_rpm_limit");
+  });
+
   afterEach(() => {
     vi.clearAllMocks();
   });

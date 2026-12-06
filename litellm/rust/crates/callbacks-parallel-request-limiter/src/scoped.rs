@@ -395,6 +395,7 @@ mod tests {
                 ("t".to_owned(), json!({"s": 4})),
                 ("u".to_owned(), json!({"s": 5})),
             ],
+            tool_call: None,
         })))
         .unwrap();
         let rpm = |key: &str, value: &str, limit: i64| {

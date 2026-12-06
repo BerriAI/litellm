@@ -55,6 +55,8 @@ import BudgetDurationDropdown, {
 import { Organization, getDefaultTeamSettings, getGuardrailsList, getPoliciesList, teamDeleteCall } from "./networking";
 import NumericalInput from "./shared/numerical_input";
 import { ModelMaxBudget, ModelMaxBudgetField } from "./key_team_helpers/ModelMaxBudgetEditor";
+import { McpRateLimitEditor } from "./key_team_helpers/McpRateLimitEditor";
+import { mcpRateLimitRowsSchema, mcpRowsToLimits } from "./key_team_helpers/mcpRateLimits";
 import { modelMaxBudgetUpdate } from "./key_team_helpers/modelMaxBudgetPayload";
 import VectorStoreSelector from "./vector_store_management/VectorStoreSelector";
 import SearchToolSelector from "./search_tools/SearchToolSelector";
@@ -89,6 +91,7 @@ const buildTeamCreateFieldsSchema = (t: TFunction) =>
     budget_duration: z.string().nullish(),
     tpm_limit: numericInputSchema,
     rpm_limit: numericInputSchema,
+    mcp_rate_limits: mcpRateLimitRowsSchema,
     tpd_limit: numericInputSchema,
     metadata: metadataPairsSchema.optional(),
     team_id: z.string().optional(),
@@ -127,6 +130,7 @@ const EMPTY_TEAM_CREATE_VALUES: TeamCreateFormValues = {
   budget_duration: undefined,
   tpm_limit: undefined,
   rpm_limit: undefined,
+  mcp_rate_limits: [],
   tpd_limit: undefined,
   metadata: [],
   team_id: undefined,
@@ -572,10 +576,12 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
           }
         }
 
-        const { require_trace_id: requireTraceId, ...teamCreateValues } = formValues;
+        const { require_trace_id: requireTraceId, mcp_rate_limits: mcpRateLimits, ...teamCreateValues } = formValues;
+        const mcpRpmLimit = mcpRowsToLimits(mcpRateLimits);
         const teamMemberModelBudgets = modelMaxBudgetUpdate(teamMemberModelMaxBudget, {});
         await teamCreateCall(accessToken, {
           ...teamCreateValues,
+          ...(Object.keys(mcpRpmLimit).length > 0 ? { mcp_rpm_limit: mcpRpmLimit } : {}),
           ...(requireTraceId === undefined ? {} : { require_trace_id: requireTraceId }),
           ...(teamMemberModelBudgets !== undefined ? { team_member_model_max_budget: teamMemberModelBudgets } : {}),
           models: normalizeTeamModelSelection(formValues.models),
@@ -882,6 +888,14 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                     {({ ref, value, ...field }) => (
                       <NumericalInput {...field} ref={ref} value={value ?? ""} step={1} width={400} />
                     )}
+                  </FormField>
+                  <FormField
+                    control={form.control}
+                    name="mcp_rate_limits"
+                    label={t("mcpRateLimits.label")}
+                    description={t("mcpRateLimits.teamHint")}
+                  >
+                    {({ ref: _ref, ...field }) => <McpRateLimitEditor {...field} />}
                   </FormField>
                   <FormField
                     control={form.control}

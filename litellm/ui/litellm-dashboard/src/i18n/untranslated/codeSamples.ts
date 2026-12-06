@@ -21,6 +21,7 @@ export const codeSamples = {
     evaluationResponseFormat: "response_format: json_schema",
   },
   mcpServers: {
+    toolCallRateLimitsJson: '{"per_tool_rpm":{"search":10},"per_user_rpm":20,"per_team_rpm":100}',
     exampleServerName: "Zapier Gmail",
     idJagSigningAlgorithm: "RS256",
     oauthExtraParamsJson: '{\n  "organization": "my-org",\n  "team.id": "123"\n}',

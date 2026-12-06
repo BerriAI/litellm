@@ -46,7 +46,7 @@ from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPResourceURIMatch, MCPServer
+from litellm.types.mcp_server.mcp_server_manager import MCPResourceURIMatch, MCPServer, MCPToolCallRateLimits
 from tests._support.clock_loops import AutojumpClockLoop
 
 
@@ -1166,6 +1166,45 @@ def _mcp_rate_limited_proxy_logging() -> ProxyLogging:
         internal_usage_cache=InternalUsageCache(DualCache())
     )
     return proxy_logging
+
+
+@pytest.mark.asyncio
+async def test_gateway_tool_call_reports_the_limit_for_the_resolved_upstream_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+    server: Final = MCPServer(
+        server_id="rate-test",
+        name="limited",
+        alias="limited",
+        transport=MCPTransport.http,
+        spec_path="/catalog.yaml",
+        allow_all_keys=True,
+        tool_call_rate_limits=MCPToolCallRateLimits(per_tool_rpm={"echo": 0}),
+    )
+    manager: Final = operations.global_mcp_server_manager
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", _mcp_rate_limited_proxy_logging())
+    monkeypatch.setitem(manager.registry, server.server_id, server)
+    global_mcp_tool_registry.register_tool(
+        name="limited-echo",
+        description="Echo",
+        input_schema={"type": "object"},
+        handler=_served_catalog_tool,
+        server_id=server.server_id,
+    )
+    caller: Final = UserAPIKeyAuth(api_key="demo-key", user_id="caller")
+    try:
+        result: Final = await GatewayOperations().execute(
+            CallToolRequest(params=CallToolRequestParams(name="limited-echo", arguments={})),
+            prepare_context(caller, mcp_servers=[server.server_id]),
+        )
+    finally:
+        global_mcp_tool_registry.unregister_tools_with_prefix("limited-")
+
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert "Rate limit exceeded for mcp_tool" in result.content[0].text
 
 
 @pytest.mark.asyncio

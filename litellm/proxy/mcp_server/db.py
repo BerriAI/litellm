@@ -537,6 +537,10 @@ def _prepare_mcp_server_data(
         data_dict["tool_name_to_display_name"] = safe_dumps(data_dict["tool_name_to_display_name"] or {})
     if "tool_name_to_description" in data_dict:
         data_dict["tool_name_to_description"] = safe_dumps(data_dict["tool_name_to_description"] or {})
+    if "tool_call_rate_limits" in data_dict:
+        data_dict["tool_call_rate_limits"] = safe_dumps(
+            _DECODED_JSON.validate_python(data_dict["tool_call_rate_limits"])
+        )
     # mcp_access_groups is already List[str], no serialization needed
 
     # On create, force is_byok so a False value is always written to the DB. On

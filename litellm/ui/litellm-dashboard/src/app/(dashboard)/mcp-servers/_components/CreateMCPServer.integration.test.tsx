@@ -1086,6 +1086,12 @@ describe("CreateMCPServer", () => {
       fireEvent.change(limitInput, { target: { value: "5" } });
       const rpmInput = screen.getByPlaceholderText("e.g. 60");
       fireEvent.change(rpmInput, { target: { value: "7" } });
+      const toolCallLimits = { per_tool_rpm: { search: 0 }, per_user_rpm: 4, per_team_rpm: 6 };
+      fireEvent.change(screen.getByLabelText("Per user"), { target: { value: "4" } });
+      fireEvent.change(screen.getByLabelText("Per team"), { target: { value: "6" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add tool" }));
+      fireEvent.change(screen.getByLabelText("Tool 1 name"), { target: { value: "search" } });
+      fireEvent.change(screen.getByLabelText("Tool 1 calls per minute"), { target: { value: "0" } });
 
       vi.mocked(networking.createMCPServer).mockResolvedValue({
         server_id: "new-server-1",
@@ -1112,6 +1118,7 @@ describe("CreateMCPServer", () => {
       const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
       expect(payload.max_concurrent_requests).toBe(5);
       expect(payload.rpm).toBe(7);
+      expect(payload.tool_call_rate_limits).toEqual(toolCallLimits);
     });
 
     it("routes OAuth Token Exchange (OBO) config to the backend payload", async () => {

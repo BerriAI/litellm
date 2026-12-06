@@ -39053,6 +39053,7 @@ export interface components {
             token_exchange_profile?: string | null;
             /** Token Url */
             token_url?: string | null;
+            tool_call_rate_limits?: components["schemas"]["MCPToolCallRateLimits"] | null;
             /** Tool Name To Description */
             tool_name_to_description?: {
                 [key: string]: string;
@@ -42313,6 +42314,26 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** MCPToolCallRateLimits */
+        MCPToolCallRateLimits: {
+            /**
+             * Per Team Rpm
+             * @description Requests per minute across this server's tools for each authenticated team.
+             */
+            per_team_rpm?: number | null;
+            /**
+             * Per Tool Rpm
+             * @description Requests per minute by upstream tool name, shared across callers.
+             */
+            per_tool_rpm?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Per User Rpm
+             * @description Requests per minute across this server's tools for each authenticated user.
+             */
+            per_user_rpm?: number | null;
+        };
         /**
          * MCPToolSearchSettings
          * @description `litellm_settings.mcp_tool_search`: how the native `mcp_tool_search` virtual tool ranks the caller's tools.
@@ -43607,6 +43628,7 @@ export interface components {
             token_exchange_profile?: string | null;
             /** Token Url */
             token_url?: string | null;
+            tool_call_rate_limits?: components["schemas"]["MCPToolCallRateLimits"] | null;
             /** Tool Name To Description */
             tool_name_to_description?: {
                 [key: string]: string;
@@ -54973,6 +54995,7 @@ export interface components {
             token_exchange_profile?: string | null;
             /** Token Url */
             token_url?: string | null;
+            tool_call_rate_limits?: components["schemas"]["MCPToolCallRateLimits"] | null;
             /** Tool Name To Description */
             tool_name_to_description?: {
                 [key: string]: string;

@@ -909,6 +909,16 @@ pub struct McpScope {
     pub key_rpm_limit: Value,
     pub team_rpm_limit: Value,
     pub source_team_rpm_limits: Vec<(String, Value)>,
+    pub tool_call: Option<McpToolCallLimits>,
+}
+
+/// The configured RPM ceilings for the resolved upstream tool call.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct McpToolCallLimits {
+    pub tool: String,
+    pub per_tool_rpm: Option<u32>,
+    pub per_user_rpm: Option<u32>,
+    pub per_team_rpm: Option<u32>,
 }
 
 /// One scope a batch is charged per day instead of per minute.
@@ -1177,7 +1187,44 @@ impl Request<'_> {
                 self.window_size,
             ));
         }
+        if let Some(tool_call) = &scope.tool_call {
+            found.extend(
+                self.mcp_tool_call_limits(&scope.server_id, tool_call)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         Ok(found)
+    }
+
+    fn mcp_tool_call_limits(
+        &self,
+        server_id: &Value,
+        limits: &McpToolCallLimits,
+    ) -> [Option<Value>; 3] {
+        [
+            ("mcp_tool", Some(limits.tool.as_str()), limits.per_tool_rpm),
+            (
+                "mcp_user",
+                self.attribute("user_id").as_str(),
+                limits.per_user_rpm,
+            ),
+            (
+                "mcp_team",
+                self.attribute("team_id").as_str(),
+                limits.per_team_rpm,
+            ),
+        ]
+        .map(|(dimension, identity, limit)| {
+            let identity = identity.filter(|identity| !identity.is_empty())?;
+            Some(descriptor(
+                dimension,
+                Value::String(json!([server_id, identity]).to_string()),
+                Value::from(limit?),
+                Value::Null,
+                self.window_size,
+            ))
+        })
     }
 
     /// The descriptors one entry point outside the V2 pre-call checks, built by the same rules.

@@ -76,6 +76,8 @@ import {
   perModelLimitOptions,
 } from "../key_team_helpers/ModelRateLimitEditor";
 import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
+import { McpRateLimitEditor } from "../key_team_helpers/McpRateLimitEditor";
+import type { McpRateLimitRow } from "../key_team_helpers/mcpRateLimits";
 import {
   excludeProxyWideSentinel,
   getModelDisplayName,
@@ -1433,6 +1435,21 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             availableModels={perModelLimitOptions(modelsToPick)}
                           />
                         </Field>
+                        <MountedFormField
+                          name="mcp_rate_limits"
+                          label={t("mcpRateLimits.label")}
+                          help={t("mcpRateLimits.keyHint")}
+                        >
+                          {(control) => (
+                            <McpRateLimitEditor
+                              id={control.id}
+                              value={control.value as McpRateLimitRow[] | undefined}
+                              onChange={control.onChange}
+                              onBlur={control.onBlur}
+                              teamId={selectedCreateKeyTeam?.team_id}
+                            />
+                          )}
+                        </MountedFormField>
                         <Field className="mt-4">
                           <FieldLabel>
                             <span>

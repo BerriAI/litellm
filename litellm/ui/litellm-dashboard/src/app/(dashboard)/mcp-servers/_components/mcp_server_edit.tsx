@@ -65,6 +65,7 @@ import {
   type MountedFormValues,
 } from "@/components/common_components/MountedFormField";
 import { McpFormField as MountedFormField, McpFormProvider } from "./McpFormField";
+import { ToolCallRateLimitsField } from "./ToolCallRateLimitsField";
 import { mapMcpEditDefaults } from "./mapper";
 import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
@@ -957,6 +958,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     />
                   )}
                 </MountedFormField>
+
+                <ToolCallRateLimitsField />
 
                 {/* Authentication - for HTTP, SSE, and OpenAPI */}
                 {!isStdioTransport && (

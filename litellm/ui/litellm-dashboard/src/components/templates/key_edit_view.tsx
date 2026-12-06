@@ -90,6 +90,8 @@ import { useZodForm } from "@/lib/forms/useZodForm";
 import { SemanticCacheJsonControls } from "@/components/shared/SemanticCacheControls";
 import VectorStoreSelector from "../vector_store_management/VectorStoreSelector";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { McpRateLimitEditor } from "../key_team_helpers/McpRateLimitEditor";
+import { mcpLimitsToRows, mcpRowsToLimits, sameMcpLimits } from "../key_team_helpers/mcpRateLimits";
 
 interface KeyEditViewProps {
   keyData: KeyResponse;
@@ -314,6 +316,12 @@ function KeyEditSession({
       if (modelLimitsEdited) {
         Object.assign(values, modelLimits);
       }
+      const mcpLimits = mcpRowsToLimits(form.getValues("mcp_rate_limits"));
+      const mcpLimitsEdited = !sameMcpLimits(
+        mcpLimits,
+        mcpRowsToLimits(mcpLimitsToRows(keyData.metadata?.mcp_rpm_limit)),
+      );
+      if (mcpLimitsEdited) values.mcp_rpm_limit = mcpLimits;
 
       const hadExistingFallbacks = keyData.budget_fallbacks != null && Object.keys(keyData.budget_fallbacks).length > 0;
       if (Object.keys(budgetFallbacks).length > 0) {
@@ -343,9 +351,10 @@ function KeyEditSession({
           ...(detachProject && canDetachProject ? { project_id: null } : {}),
         }),
         [
-          ...Object.keys(form.formState.dirtyFields),
+          ...Object.keys(form.formState.dirtyFields).filter((name) => name !== "mcp_rate_limits"),
           ...(budgetLimitsUnchanged ? [] : ["budget_limits"]),
           ...(modelLimitsEdited ? ["model_tpm_limit", "model_rpm_limit"] : []),
+          ...(mcpLimitsEdited ? ["mcp_rpm_limit"] : []),
         ],
       );
     } finally {
@@ -621,6 +630,19 @@ function KeyEditSession({
               availableModels={perModelLimitOptions(availableModels)}
             />
           </Field>
+
+          {!editingMemberKeyAsTeamAdmin && (
+            <FormField
+              control={form.control}
+              name="mcp_rate_limits"
+              label={t("mcpRateLimits.label")}
+              description={t("mcpRateLimits.keyHint")}
+            >
+              {({ ref: _ref, ...field }) => (
+                <McpRateLimitEditor {...field} teamId={mcpScope.teamId} userId={mcpScope.userId} />
+              )}
+            </FormField>
+          )}
 
           <FormField
             control={form.control}

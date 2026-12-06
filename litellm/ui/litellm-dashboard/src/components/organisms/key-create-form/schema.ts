@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import { z } from "zod";
 import type { OpenAPIFieldValidation } from "../../common_components/check_openapi_schema";
 import type { MountRegistry } from "../../common_components/MountedFormField";
+import { mcpRateLimitRowsSchema } from "../../key_team_helpers/mcpRateLimits";
 
 type TeamCeilings = Partial<Record<"max_budget" | "tpm_limit" | "rpm_limit" | "tpd_limit", number | null>>;
 
@@ -32,6 +33,9 @@ export const createKeySchema = (
 ) =>
   z.record(z.string(), z.unknown()).superRefine((values, ctx) => {
     const mounted = new Set(registry.mountedNames());
+    if (mounted.has("mcp_rate_limits") && !mcpRateLimitRowsSchema.safeParse(values.mcp_rate_limits ?? []).success) {
+      ctx.addIssue({ code: "custom", path: ["mcp_rate_limits"], message: t("mcpRateLimits.invalid") });
+    }
     const requireField = (name: string, required: boolean, message: string) => {
       if (required && mounted.has(name) && isBlank(values[name])) {
         ctx.addIssue({ code: "custom", path: [name], message });
