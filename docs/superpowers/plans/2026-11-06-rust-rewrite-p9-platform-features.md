@@ -784,6 +784,19 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [x] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [x] **Step 5: 提交** `feat(rag): retrieval augmented query with attached search and rerank`。
 
+### Task 34b: chat 请求的 vector store pre-call 检索（§8.23.8 "chat 请求的 vector store pre-call 检索"，§8.18.8，用户裁定 2026-12-06 ruling 89，lane vector-precall）
+
+**Files:**
+- Create: `crates/app/src/inference/rag/precall.rs`；Modify: `crates/app/src/inference/rag/query.rs`（共用 helper 可见性与 `fence`/`fenced_all`）、`crates/app/src/inference/rag/mod.rs`、`crates/server/src/startup.rs`（`VectorStorePreCall` 包在 `RagAttached` 外层，唯一挂接点，不改 `pipeline.rs`）
+- Test: `tests/test_suite/suite/app/resources/vector_stores/precall.rs`（`rag_retrieval.rs` 的 `answer`、`upstream_messages`、`call_of` 改为 `pub(super)` 复用）
+
+**Interfaces:**
+- Consumes: Task 34 的 `RagQueryLimits`、`StoresFactory`、`chunk_texts`、`with_context`、`last_user_text`、`refused_run`、围栏；P4 的 `AttachedRuntime`/`AttachedPlan`/`AttachedCarry`；`VectorStoreResources::{search_group, search_pricing, search_unmetered}`。
+- Produces: `VectorStorePreCall<A>`（`AttachedRuntime`）、`parse_ask`、`consumed`、`PreCallAsk`、`StoreAsk`。无 DDL、无新 `query!`、无新配置键（上限复用 `[rag] query_*`）。
+- [x] **Step 1: 写测试**：`vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream`、`retrieved_text_cannot_close_the_fence_or_change_the_system_message`、`a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search`、`an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets`、`the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion`、`two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named`、`a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream`、`retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it`、`malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched`。
+- [x] **Step 2: 实现**（未编译，等编译槽）。 [ ] **Step 3: 过滤测试** `cargo test --profile release-fast --test test_suite app::resources::vector_stores::precall`，并回归 `app::resources::vector_stores::rag_retrieval`。
+- [x] **Step 4: 提交** `feat(rag): vector store pre-call search for chat requests`。
+
 ---
 
 ## Part G：压缩与缓存后端
@@ -1289,6 +1302,16 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.26.5（裁定 67，agent，裁定 63 之后） | `GET /admin/v1/analytics/keys?agent_id=` 的 agent key 拆分（`KeyOwner::Agent`、`agent_key_totals`） | 不在本计划内：P10 计划 §8.26.5 行承接，由 lane agent-definitions 交付（8d61335ae8，合入 admin-routes-leftovers 5efda18fb8 之后） |
 | §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
 | §8.23.8 PDF worker 参数（2026-12-05 审计 C5 回写） | 固定的 `--max-pages`、`--max-chars`、`--sandbox` 为准，worker 拒绝重复的取值参数，网关 `args` 不再重复限额 | 16（final lane authz-and-worker-fixes） |
+| §8.23.8 vector store pre-call（裁定 89）：触发 | 顶层 `vector_store_ids` 或 chat 请求中命名 store 的 `file_search` 工具；无 `messages` 的请求的工具不动 | 34b（`parse_ask`、`store_tools`；用例 `malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched`） |
+| §8.23.8 vector store pre-call（裁定 89）：解析与错误路径 | 非空 id 列表、工具键白名单、`max_num_results` 1 至 `query_max_top_k`、与 `retrieval_config` 互斥、store 数上限、最后一条为 user 文本，违者 400 | 34b（同上用例） |
+| §8.23.8 vector store pre-call（裁定 89）：可见范围 SSOT | 范围外与不存在的 id 同一 404，全部查到后才计 rpm | 34b（`drafts`；用例 `a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search`） |
+| §8.23.8 vector store pre-call（裁定 89）：计费 | 每 store 一个 `RagVectorSearch` 附属 operation，同一准入事务预占与结算；无价格在任何预算作用域下拒绝（裁定 71） | 34b（用例 `the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion`、`two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named`、`an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets`） |
+| §8.23.8 vector store pre-call（裁定 89）：注入与围栏 | 每 store 一条 `user` 围栏消息，按列出顺序插在最后一条消息前，围栏标签转义，`refreeze` 重跑 pre_call 链 | 34b（用例 `vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream`、`retrieved_text_cannot_close_the_fence_or_change_the_system_message`） |
+| §8.23.8 vector store pre-call（裁定 89）：上限 | 整个请求的块数与字节数超 `[rag]` 上限 400，不丢块不切块，已执行的检索照常结算 | 34b（用例 `retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it`） |
+| §8.23.8 vector store pre-call（裁定 89）：不放宽上游 | `vector_store_ids` 与命名 store 的 `file_search` 工具被消费，不发往上游 | 34b（`consumed`；用例 `a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream`） |
+| §8.23.8 vector store pre-call（裁定 89）：与参考的偏差 | 检索失败拒绝（非 annotate）、未知 id 404、最后一条须为 user 文本 | 34b（记录于设计；失败路径复用 `refused_run`） |
+| §8.23.8 vector store pre-call（裁定 89）：响应回写 `search_results` | 参考写入 `provider_specific_fields` | 不在计划内：DESIGN-GAP，待用户裁定 |
+| A.3.1 vector_store_pre_call_hook 行（裁定 89） | 状态由"未开始"改为"实现中"，待编译验收 | 34b |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
 | §8.23.11 | Response polling | 不在 P9（P4 Task 9） |
@@ -1418,6 +1441,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | 27 至 31（含 30b） | §8.23.7、A.3.3.1 D-S1 |
 | 32 | §8.23.9 |
 | 33、34 | §8.23.8 |
+| 34b | §8.23.8 "chat 请求的 vector store pre-call 检索"（用户裁定 2026-12-06 ruling 89）、§8.18.8、A.3.1 vector_store_pre_call_hook 行 |
 | 35 | §8.23.10 (1) |
 | 36、37 | §8.5、A.3.4 |
 | 38 至 43 | §8.24.1 至 §8.24.6 |
@@ -1438,6 +1462,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 - 正向：设计 §8.23、§8.24 及上表其余行均有任务或 lane 承接；§8.23.7.1（用户裁定 2026-12-05，存储的 agent 定义）按小节逐条登记到 lane agent-definitions 的提交；全局与其他阶段的小节逐节列为"不在计划内"并写明归属。
 - 反向：lane agent-definitions 的每个提交都能追溯到 §8.23.7.1 的条目（数据模型、授权、可见范围 SSOT、写入、计费、调用解析、错误路径、审计、呈现），没有超范围的改动；实现期裁定（收窄放在领域函数而非 `list_visible` SQL、A2A 走文本契约、整段流、省略 owner_org 时取 team 所在组织）已回写设计 §8.23.7.1。2026-12-05 跟进项（`require_approval = "always"` 核实与 A2A 501、定义调用的 spend 归因、管理面路由层用例、控制台替换用例、agent analytics 拆分）各有对应行与用例，设计回写带 `[用户裁定 2026-12-05：…]` 标记。
 - 不匹配项：无未处理项。原有任务的结论见下节"核对范围与结论"。
+- 裁定 89（2026-12-06，lane vector-precall）：正向，设计 §8.23.8 新增的 pre-call 条目（触发、解析与错误路径、可见范围、计费、注入、上限、不放宽上游、偏差）逐行对应 Task 34b，响应回写 `search_results` 记"不在计划内"（DESIGN-GAP）；反向，Task 34b 的每个改动文件都追溯到该条目或 A.3.1 行，`query.rs` 的改动只是共用 helper 的可见性与抽出 `fence`，无超范围改动。
 
 ## 核对范围与结论
 
