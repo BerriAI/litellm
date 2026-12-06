@@ -113,7 +113,9 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 http = "1.4"
 ipnet = { version = "2.11", features = ["serde"] }
 moka = { version = "0.12", features = ["sync"] }
-hickory-resolver = { version = "0.25", default-features = false, features = ["system-config", "tokio"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+# The `resolv.conf` parser of K8s discovery: hickory 0.26 no longer exposes its own on Apple targets.
+resolv-conf = "0.7.6"
 blake2 = "0.10"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
 aws-config = { version = "1.9.0", features = ["behavior-version-latest"] }
