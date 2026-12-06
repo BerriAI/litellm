@@ -3,9 +3,13 @@ Replace messages with compact stubs and extract human-readable keys.
 """
 
 import re
+from collections.abc import Iterable
+from itertools import accumulate
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
+
+_TRUNCATION_MARKER: Final = "\n...[truncated for context window]...\n"
 
 # Patterns for extracting file paths from content
 _FILE_PATH_PATTERNS: Final = [
@@ -73,14 +77,18 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     return {**message, "content": stub_content}
 
 
+def _count_lines_within(lines: Iterable[str], char_budget: int) -> int:
+    return sum(1 for used in accumulate(len(line) + 1 for line in lines) if used <= char_budget)
+
+
 def truncate_message(message: dict, max_tokens: int) -> dict:
     """
-    Truncate a message's content to approximately max_tokens by keeping
-    the first 70% and last 30% of lines with a separator in between.
+    Truncate a message's content to at most max_tokens * 3 characters by keeping
+    a 70% head and a 30% tail with a separator in between.
 
-    Uses line-based splitting to preserve code structure (function
-    boundaries, indentation) rather than word-based splitting which
-    mangles code.
+    Whole lines are kept to preserve code structure. When a line is too long
+    for either side, as with minified JSON or one-line logs, it cuts by
+    characters instead so the result still fits.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
@@ -89,24 +97,22 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     if isinstance(content, list):
         content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
 
-    # Rough conversion: 1 token ≈ 3 characters
     target_chars: Final = max(100, max_tokens * 3)
 
     if len(content) <= target_chars:
         return {**message, "content": content}
 
+    kept_chars: Final = target_chars - len(_TRUNCATION_MARKER)
+    head_chars: Final = kept_chars * 7 // 10
+    tail_chars: Final = kept_chars - head_chars
+
     lines: Final = content.split("\n")
+    head_lines: Final = _count_lines_within(lines, head_chars)
+    tail_lines: Final = _count_lines_within(reversed(lines), tail_chars)
 
-    # Estimate target line count from character budget
-    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
-    target_lines: Final = max(2, target_chars // avg_line_len)
-
-    if len(lines) <= target_lines:
-        return {**message, "content": content}
-
-    first_count: Final = (target_lines * 7) // 10
-    last_count: Final = target_lines - first_count
     truncated: Final = (
-        "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])
+        "\n".join(lines[:head_lines]) + _TRUNCATION_MARKER + "\n".join(lines[-tail_lines:])
+        if head_lines and tail_lines
+        else content[:head_chars] + _TRUNCATION_MARKER + content[len(content) - tail_chars :]
     )
     return {**message, "content": truncated}
