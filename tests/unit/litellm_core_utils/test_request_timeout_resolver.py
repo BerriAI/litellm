@@ -63,7 +63,7 @@ def test_non_default_runtime_value_treated_as_explicit(restore_request_timeout):
 def test_stream_timeout_uses_the_requested_service_tier() -> None:
     params: Final = {
         "timeout_by_service_tier": {"priority": 30.0},
-        "stream_timeout_by_service_tier": {"priority": 10.0, "default": 40.0},
+        "stream_timeout_by_service_tier": {"default": 40.0, "priority": 10.0},
     }
 
     assert get_service_tier_timeout("priority", params, "stream_timeout_by_service_tier") == 10.0
