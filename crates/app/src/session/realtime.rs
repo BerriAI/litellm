@@ -553,9 +553,10 @@ const ITEM_ID_EVENT: Shape = Shape::Keys(&[("type", TEXT), ("event_id", TEXT), (
 const SESSION_EVENT: Shape =
     Shape::Keys(&[("type", TEXT), ("event_id", TEXT), ("session", SESSION)]);
 
-/// The client events of the OpenAI Realtime wire, GA and beta (user ruling 2026-12-06, ruling
-/// 123). Any other event type is refused.
-const REALTIME_EVENTS: [(&str, Shape); 12] = [
+/// The client events of the OpenAI Realtime wire, GA and beta, and `input_audio_buffer.end`, the
+/// end of the audio stream the transcription-only adapters (Soniox, Meta Muse) take as in the
+/// Python reference (user ruling 2026-12-06, ruling 123). Any other event type is refused.
+const REALTIME_EVENTS: [(&str, Shape); 13] = [
     ("session.update", SESSION_EVENT),
     ("transcription_session.update", SESSION_EVENT),
     (
@@ -564,6 +565,7 @@ const REALTIME_EVENTS: [(&str, Shape); 12] = [
     ),
     ("input_audio_buffer.commit", BARE_EVENT),
     ("input_audio_buffer.clear", BARE_EVENT),
+    ("input_audio_buffer.end", BARE_EVENT),
     ("output_audio_buffer.clear", BARE_EVENT),
     (
         "conversation.item.create",

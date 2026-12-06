@@ -804,6 +804,7 @@ fn realtime_client_events_go_upstream_only_inside_the_allowlist() {
         json!({"type": "input_audio_buffer.append", "event_id": "e2", "audio": "AAAA"}),
         json!({"type": "input_audio_buffer.commit"}),
         json!({"type": "input_audio_buffer.clear"}),
+        json!({"type": "input_audio_buffer.end"}),
         json!({"type": "output_audio_buffer.clear"}),
         user_text("hi"),
         json!({"type": "conversation.item.create", "previous_item_id": "root", "item": {
