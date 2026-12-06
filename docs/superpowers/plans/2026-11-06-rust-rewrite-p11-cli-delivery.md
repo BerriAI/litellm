@@ -561,6 +561,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - [x] **Step 1: 写失败测试**：`cli::statusline::cache_holds_only_the_gateway_answer_and_no_key`（S3）、`cli::statusline::at_most_one_gateway_request_per_session_per_ttl`（`ServerProcess` 请求计数）、`cli::statusline::gateway_down_prints_degraded_text_and_exits_0`、`cli::statusline::cold_start_prints_within_300ms_with_a_warm_cache`、`cli::statusline::malformed_stdin_does_not_panic`、`cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`（`--codex-hook`，输入取 Codex Stop hook 的 JSON 形状，出处与核对日期写在用例旁）、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down`、`cli::statusline::session_summary_is_limited_to_the_key_owner`（用另一个用户的 key 取同一 session 得 404 或 403）。
 - [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::statusline`、Commit `feat(cli): add the statusline command`。
 
+**[实现期回写 2026-12-06，lane test-debt]** Step 1 的 `cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary` 补写：输入取 Python 参考的 Codex Stop hook 形状 `{"hook_event_name":"Stop","session_id":...,"transcript_path":...}`（出处 `a713ed6bab:tests/unit/proxy/client/cli/test_statusline_script.py` 的 `TestCodexMode` 与 `statusline_script.py` 模块说明，核对日期 2026-12-06，写在用例旁），断言退出码 0、输出含摘要、只请求一次 `/v1/sessions/s1/summary` 且用 Codex 集成的 key。`codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down` 改用同一输入并保存 Codex 集成的 key（原先保存的是 Claude 的 key，网关故障分支实际没有走到）。**DESIGN-GAP（待用户裁定）**：Python 参考的 Codex 模式输出 `{"systemMessage":"\n<摘要>"}` JSON，失败时什么都不输出（Codex 会拒绝非 JSON 的 hook 输出）；Rust 现状输出纯文本摘要，失败时输出 `litellm: unavailable`。设计 §8.27.1 未规定 Codex 模式的输出形态。新用例只断言输出含摘要文本，两种形态都成立。**[协调方按推荐裁定 2026-12-06：ruling 103]** 取 (a) 与参考一致：`crates/cli/src/cmd/statusline.rs` 的 Codex 模式成功时只输出 `{"systemMessage":"\n<摘要>"}`，失败时什么都不输出；两个 Codex 用例改为断言精确 JSON 与空输出；设计 §8.27.1 "Codex Stop hook" 段已回写。
+
 ---
 
 ### Task 24: `debug claude` 与 `debug install-claude-command`
@@ -682,6 +684,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Produces: `client::terraform::acceptance_against_a_real_gateway`：`require_tools(["go","terraform"])`，由 `ServerProcess` 启动网关（真实 PG 与 Redis）、通过 P10 的 bootstrap 创建一把 ServiceAccount key（`admin:write`），环境变量 `LITELLM_TF_ACC_BASE_URL`、`LITELLM_TF_ACC_API_KEY`、`TF_ACC=1` 传给 `go test ./internal/acceptance/...`；测试在 `dist/test_suite/<用例名>/` 工作。testcontainers 变体 `client::terraform::acceptance_against_a_containerized_gateway` 要求 Docker，写成 live 用例（skip，登记 P11-G4）。
 - [ ] **Step 1: 写失败测试**：上述两个 Rust 用例（缺工具时 skip），Go 侧的 `TestAccKeyLifecycle`（apply、plan 无漂移、修改后 apply、destroy 后库中无该 key）、`TestAccKeyPlaintextOnlyInStateAtCreate`。
 - [ ] **Step 2 至 5**：红灯、实现、过滤测试 `client::terraform`、Commit `test(terraform): run provider acceptance tests from the test suite`，正文写明偏离 testcontainers 字面的原因（OD-7），并在 Task 43 回写设计。
+
+**[实现期回写 2026-12-06，lane test-debt；协调方按推荐裁定 2026-12-06：ruling 103]** testcontainers 变体 `client::terraform::acceptance_against_a_containerized_gateway` 删除：它是无启动逻辑的 `panic!` 桩（无工具时 skip 记 ok，有工具时必然失败），补全需要在 compose 栈上另开 `auth.break_glass` 的测试配置并重复 `ServerProcess` 用例的同一套 Go 验收。本任务的 Rust 用例只剩 `acceptance_against_a_real_gateway`（OD-7 的默认路径）；镜像由 `deploy::compose::real_compose_up_serves_ready` 等验收。P11-G4 欠账随之撤销（登记表与 `docs/parity/live_debts.toml` 由 lane live-debt-gate 删除该 id）。设计 §8.27.3、附录 A.4 Terraform provider 行、`adr_044` OD-7、`docs/parity/ledger.toml` 证据 a4-07 已同步。
 
 ---
 
@@ -856,6 +860,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Produces: `git-cliff` 按 conventional commits 生成 Release 说明（OD-10，需用户确认引入），`xtask release-check` 在发布前断言 workspace 版本、chart 的 `appVersion`、VS Code 扩展版本、provider 版本、client 主版本与 API 路径主版本一致（OD-12）。ADR 编号由控制方预分配：P8 已钉 `adr_040` 至 `adr_042`，P11 从 `adr_043` 起（Task 5 用 043，本任务用 044，开放决策 OD-16 的发布方案若被设计方裁定则用 045）。
 - [ ] **Step 1: 写失败测试**：`xtask::release_check::versions_across_artifacts_agree`（构造一份不一致的版本组合，断言失败）、`deploy::release::cliff_config_exists_and_workflow_pins_git_cliff_by_version_and_checksum`、`deploy::release::adr_records_every_open_decision_outcome`（ADR 含 OD-1 至 OD-17 的最终状态小节）。
 - [ ] **Step 2 至 5**：标准步骤，Commit `chore(release): check version agreement and generate release notes`，第二个提交 `docs(adr): record the delivery and release decisions`。
+
+**[实现期回写 2026-12-06，lane test-debt]** `deploy::release::adr_records_every_open_decision_outcome` 已写（`tests/test_suite/suite/deploy/release.rs`，新文件）：`adr_044` 的 Decision 与"未裁定"两节必须逐个出现 OD-1 至 OD-17（整号匹配，`OD-1` 不算在 `OD-10` 里）。原 ADR 缺 OD-16 的结果（只在 Context 提到 `adr_045`），已在 Decision 补一条（方案 C，整体推迟）。**provider 版本仍为 `None`（`xtask/src/release_check.rs` 的 `collect_versions`）**：本任务只写"provider 版本"须一致，没有指定来源；树内没有 provider 版本的权威来源，`clients/terraform-provider-litellm/main.go` 是 `var version = "dev"`，真实版本由 goreleaser 在发布时从 tag 注入（`.goreleaser.yaml` 的 `-X main.version={{ .Version }}`）。按指令不猜数字。**[协调方按推荐裁定 2026-12-06：ruling 103]** 取 (b)：保持 `None`，不另设第二个版本来源；`xtask release-check versions` 增加可选 `--tag <发布 tag>`，`check_release_tag` 断言 tag 为 `v<workspace 版本>`（goreleaser 的 `.Version` 即去掉 `v` 的 tag，provider 版本由此等于 workspace 版本），用例 `xtask::release_check::versions::the_release_tag_must_be_v_followed_by_the_workspace_version`。`deploy::release::cliff_config_exists_and_workflow_pins_git_cliff_by_version_and_checksum` 仍未写：发布工作流随 CI 推迟（OD-1，E-OD1-1）。
 
 ---
 

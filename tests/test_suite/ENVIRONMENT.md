@@ -36,8 +36,8 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_KEYCLOAK_ADMIN_PASSWORD` | P6 live: password of that administrator. Never printed or logged. |
 | `LITELLM_TEST_MCP_PUBLIC_URL` | P7 live (Task 10): URL of a public streamable HTTP MCP server that needs no authentication. Used by `infra_mcp::upstream::live_public_server_roundtrip` through `UrlPolicy::public_only`. |
 | `LITELLM_TEST_IDP_EXCHANGE_URL`, `LITELLM_TEST_IDP_CLIENT_ID`, `LITELLM_TEST_IDP_CLIENT_SECRET`, `LITELLM_TEST_IDP_SUBJECT_TOKEN` | P7 live (Task 14): RFC 8693 token exchange endpoint of an Okta or Entra tenant, the client credentials of the gateway's registration there and a subject token to exchange. All four are needed by `infra_mcp::oauth::live_okta_or_entra_token_exchange`. Optional: `LITELLM_TEST_IDP_AUDIENCE`, and `LITELLM_TEST_IDP_PROFILE=entra_obo` to run the on-behalf-of profile instead of RFC 8693. Never printed or logged. |
-| `LITELLM_TEST_DOCKER` | P7 live (Task 35, register G18): `1` when a Docker daemon is reachable and the container back-end cases may run. No case reads it yet (the Docker back-end is not implemented, ADR 048). |
-| `LITELLM_TEST_K8S_KUBECONFIG` | P7 live (Task 35, register G19): path of a kubeconfig for a disposable namespace. No case reads it yet (the Kubernetes back-end is not implemented, ADR 048). |
+| `LITELLM_TEST_DOCKER` | P7 live (Task 35, register G18): `1` when a Docker daemon is reachable and the container back-end cases may run. Read by the two `sandbox_runner::backends::docker_*` live cases. The Docker back-end is waived for this launch and refused at start (ruling 95, 2026-12-06), so with the variable set those cases fail on the waiver until follow-up D8 builds the back-end. |
+| `LITELLM_TEST_K8S_KUBECONFIG` | P7 live (Task 35, register G19): path of a kubeconfig for a disposable namespace. Read by the two `sandbox_runner::backends::kubernetes_*` live cases. The Kubernetes back-end is waived for this launch and refused at start (ruling 95, 2026-12-06), so with the variable set those cases fail on the waiver until follow-up D8 builds the back-end. |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
@@ -181,8 +181,9 @@ Rules for these cases:
 - The `sandbox` schema privilege case needs a test account with `CREATEROLE`; without it the case
   skips and is recorded in `skipped.tsv`.
 - `sandbox_runner` resource limits (rlimit through the `exec-limited` helper) are enforced on Linux
-  only. On macOS the case must record a skip with the reason; it is never counted as passed (the
-  case named `resource_limits_are_enforced_on_linux` in the plan does not exist yet).
+  only. On any other host `sandbox_runner::backends::resource_limits_are_enforced_on_linux`
+  records a skip (`missing: a Linux host`) in `local` mode and fails in `release`; it is never
+  counted as passed. It needs the built `sandbox-runner` binary.
 
 ## Ollama (plan Task 32, E-LIVE-1)
 

@@ -991,6 +991,8 @@ live 项的变量名在 `tests/test_suite/ENVIRONMENT.md` 登记名称与含义�
 - [x] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite sandbox_runner:: domain::sandbox::`，期望 PASS（live 用例 skip）。
 - [x] **Step 5: 提交** `feat(sandbox): docker and kubernetes backends and egress policy`。
 
+**[用户裁定 2026-12-06：ruling 95] 本任务的 docker 与 kubernetes 后端豁免（waived）**：理由是本次发布没有可连的 Docker 与集群，发布只带 `local` 后端与托管的 e2b、opensandbox；两个后端不实现，runner 选它们时启动失败（`crates/sandbox-runner/src/server.rs` 的 `backend_for`，fail closed）。本轮补写（lane test-debt，`tests/test_suite/suite/sandbox_runner/backends.rs`）：启动拒绝用例 `sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start`；Step 1 计划名的 4 个 live 用例 `sandbox_runner::backends::{docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges, docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked}`（G18，`LITELLM_TEST_DOCKER`）与 `sandbox_runner::backends::{kubernetes_pod_security_context_and_network_policy_are_applied, kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed}`（G19，`LITELLM_TEST_K8S_KUBECONFIG`），无环境时 `local` 记 skip、`release` 失败，有环境时因豁免失败而不通过；Task 34 的 `sandbox_runner::backends::resource_limits_are_enforced_on_linux`（OD-3，Linux 上读回 `exec-limited` 替换后进程的 `/proc/self/limits` 并验证 1 MiB 地址空间不能运行程序；非 Linux 主机记 skip，不当作通过）。`backend_trait_conformance_suite_runs_against_local_and_each_available_backend` 随后端一并豁免。跟进任务：2026-12-06 审计 D8（构建两个后端，补写上述 live 用例的容器断言，删除启动拒绝用例）。用例 id 是 libtest id 的手写形式，`test_id!()` 宏在 `feature/live-debt-gate` 合入后替换。
+
 ---
 
 ### Task 36: `infra-sandbox-client` 与网关侧 stdio 接线：`transport_available`、规格与实例管理 API（§8.10.13 未部署 runner 与故障处理、§8.10.15 stdio、§8.11.5 `sandbox-instances`），依赖 P6 Task 29 落地
@@ -1536,6 +1538,10 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | §8.10.9 E-JWT-4 两阶段 `kid` 轮换（用户裁定 2026-12-04） | Task 1（`mcp_signing_keys` DDL）、7b、18c（收尾增补 2026-12-05；用例 `app::mcp::server_credentials::a_jwt_signer_with_next_and_retired_keys_signs_with_its_current_key_only`） |
 | §8.10.9 E-JWT-3 按 server 的 JWKS 路由 `GET /.well-known/mcp-servers/{server_id}/jwks.json`（组织私有 jwt_signer 公钥，统一 404） | 用户裁定 2026-12-05 第 51 条；lane mcp-org-jwks（E-JWT-3 行；§8.10.12 端点表新增行） |
 | §8.10.15 草稿流程的回调页（`redirect_uri` = `<外部基址>/ui/mcp/oauth/callback`，只来自配置，控制台未提供时拒绝；交换同值；`/callback` 校验不变） | 用户裁定 2026-12-05 第 59 条（MCP OAuth 回调页接入实况流程）；lane mcp-org-jwks；§8.11 `mcp-server-drafts` 行同步 |
+| §8.10.13 ruling 95 段：docker 与 kubernetes 后端豁免、启动拒绝（fail closed） | Task 35（豁免，用户裁定 2026-12-06 第 95 条）；lane test-debt；用例 `sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start`；跟进 D8 |
+| §8.10.13 ruling 95 段：G18、G19 live 用例（skip） | Task 35 Step 1 的 4 个 live 用例名；lane test-debt；欠账 id 交 lane live-debt-gate 登记 |
+| §8.10.13 ruling 95 段：local 后端 Linux rlimit | Task 34（OD-3、E-T34-3 的欠账）；lane test-debt；用例 `sandbox_runner::backends::resource_limits_are_enforced_on_linux` |
+| 附录 A.3.9 新行 `sandbox docker 与 kubernetes 后端`（不适用，ruling 95；从 "harness 与 sandbox" 行拆出，A.3.9 项数 26 改 27）与豁免 `A3.9:sandbox docker 与 kubernetes 后端` | Task 35（豁免）；协调方按推荐裁定 2026-12-06 第 103 条；lane test-debt |
 
 反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
 

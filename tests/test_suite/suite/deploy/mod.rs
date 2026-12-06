@@ -12,6 +12,7 @@ mod docker;
 mod helm;
 mod helm_render;
 mod homebrew;
+mod release;
 mod terraform_modules;
 
 pub(crate) const NETWORK_VAR: &str = "LITELLM_TEST_NETWORK";
