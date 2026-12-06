@@ -208,6 +208,7 @@ _BEDROCK_SERVICE_TIER_ALIASES: Final = types.MappingProxyType({"standard": "defa
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
 _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
+_OUTPUT_CONFIG_EFFORT_OUTRANKED: Final = "_output_config_effort_outranked"
 
 
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
@@ -488,6 +489,14 @@ def _effort_from_thinking_budget(thinking: object) -> str | None:
     if isinstance(budget, (int, float)) and not isinstance(budget, bool):
         return reasoning_effort_from_thinking_budget(budget)
     return None
+
+
+def _effort_outranks_output_config(request_params: object) -> bool:
+    params: Final = as_str_mapping(request_params) or {}
+    if isinstance(params.get("reasoning_effort"), str):
+        return True
+    thinking: Final = params.get("thinking")
+    return thinking is not None and _effort_from_thinking_budget(thinking) is not None
 
 
 class AmazonConverseConfig(BaseConfig):
@@ -1623,6 +1632,9 @@ class AmazonConverseConfig(BaseConfig):
                         optional_params=optional_params, tools=[grounding_tool]
                     )
 
+        if takes_effort_block_row and _effort_outranks_output_config(_JSON_VALUE.validate_python(request_params)):
+            optional_params[_OUTPUT_CONFIG_EFFORT_OUTRANKED] = True  # rebind-ok: out-param store like siblings
+
         # Only update thinking tokens for non-GPT-OSS models and non-Nova-Lite-2 models
         # Nova 2 handles token budgeting differently through reasoningConfig
         if "gpt-oss" not in model and not self._is_nova_2_model(model):
@@ -2200,7 +2212,7 @@ class AmazonConverseConfig(BaseConfig):
 
     def _prepare_request_params(
         self,
-        optional_params: dict,
+        optional_params: dict[str, object],  # mutable-ok: the internal markers are popped off the caller's params
         model: str,
         drop_params: bool = False,
         model_info: Mapping[str, object] | None = None,
@@ -2209,6 +2221,7 @@ class AmazonConverseConfig(BaseConfig):
         # Consume the internal ``_output_config_normalized`` marker set by
         # ``_handle_reasoning_effort_parameter``.
         anthropic_output_config_already_normalized = optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, False) is True
+        output_config_effort_outranked: Final = optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, False) is True
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
         cleaned_params: Final = _params_without_exceptions(optional_params)
@@ -2283,9 +2296,13 @@ class AmazonConverseConfig(BaseConfig):
         # This filters: Exception objects, callable objects (functions), Logging objects, etc.
         additional_request_params = filter_exceptions_from_params(additional_request_params)
 
-        if "reasoning" not in additional_request_params and (
-            output_config_block := self._output_config_effort_block(
-                model, _JSON_VALUE.validate_python(anthropic_output_config), drop_params
+        if (
+            "reasoning" not in additional_request_params
+            and not output_config_effort_outranked
+            and (
+                output_config_block := self._output_config_effort_block(
+                    model, _JSON_VALUE.validate_python(anthropic_output_config), drop_params
+                )
             )
         ):
             additional_request_params["reasoning"] = output_config_block
@@ -2720,6 +2737,7 @@ class AmazonConverseConfig(BaseConfig):
             _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
         )
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
+        optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, None)
         return request_params
 
     @staticmethod
