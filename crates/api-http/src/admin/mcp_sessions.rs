@@ -54,6 +54,7 @@ impl From<SessionAdminError> for AdminError {
             ),
             SessionAdminError::LimitOutOfRange => AdminError::bad_request(&error.to_string()),
             SessionAdminError::Unavailable => AdminError::unavailable(),
+            SessionAdminError::OrgRequired => AdminError::bad_request(&error.to_string()),
         }
     }
 }
@@ -125,7 +126,7 @@ async fn list<Au: AdminAuthority, S: SessionAdminFlows>(
     caller: AdminCaller,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    let org = required_org(&query)?;
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
     let pairs = form_pairs(query.as_deref().unwrap_or("").as_bytes());
     let cursor = only(&pairs, "cursor");
     let limit = match only(&pairs, "limit") {

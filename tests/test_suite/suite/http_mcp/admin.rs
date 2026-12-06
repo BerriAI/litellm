@@ -362,6 +362,25 @@ mod sessions {
     }
 
     #[tokio::test]
+    async fn an_org_admin_lists_its_sessions_without_org_id_and_never_another_orgs() {
+        let w = world("http_mcp_sessions_default_org").await;
+        let a = w.open(w.org_a).await;
+        let b = w.open(w.org_b).await;
+        let org_admin = format!("org:{}", w.org_a);
+        let (status, body) = w.call("GET", "", &org_admin).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "only the one organization it reads: {body}");
+        assert!(a.as_str().starts_with(items[0]["session_id_prefix"].as_str().unwrap()));
+        assert!(!b.as_str().starts_with(items[0]["session_id_prefix"].as_str().unwrap()));
+        // A platform reader reaches every organization, so it still names one.
+        let (status, _) = w.call("GET", "", "platform").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = w.call("GET", "", "member").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn a_sessions_list_limit_of_zero_or_above_two_hundred_is_a_bad_request_not_clamped() {
         let w = world("http_mcp_sessions_limit").await;
         w.open(w.org_a).await;
