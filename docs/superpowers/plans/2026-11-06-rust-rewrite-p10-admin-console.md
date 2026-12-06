@@ -1372,7 +1372,7 @@
 | `chat/credentials` | `list_connections`、`start_device_flow`、`poll_states`、`disconnect` | 自己 | 无 | P5 |
 | `connect` | `pick_server`、`per_server_oauth_or_byok`、`client_config` | 自己 | 无 | P7 |
 | `model_hub`、`model_hub_table` | `public_catalog_cards`、`table_view`、`works_without_login_when_enabled` | 无 | 无 | P9 |
-| `moyai` | `flag_gated_connect_code`（OD-14，默认只显示未启用） | 无 | 无 | A.4 |
+| `moyai` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_connect_code`） | 无 | 无 | A.4 |
 | `change-password` | `change_password` | 已登录 | 无 | P6 |
 
 - [ ] **Step 1: 写失败测试**（含公共约定的三态与功能键用例，另有）：`pages_top::onboarding_uses_the_p6_routes_not_a_second_set`（OD-10）、`pages_top::chat_never_uses_the_session_cookie_for_inference`、`pages_top::playground_key_is_never_written_to_browser_storage`。
@@ -1514,7 +1514,7 @@
 | `workflows` | `runs_list_detail_events_messages` | 无 | P9 |
 | `search-tools` | `crud`、`providers_list`、`connection_test` | 无 | P9 |
 | `model-hub-table` | `visibility_toggles_for_groups_agents_servers`、`useful_links_and_intro`、`claude_code_plugin_toggle` | 无 | P9 |
-| `telemetry` | `flag_gated_switch_and_report_preview`（OD-14） | 无 | A.4 |
+| `telemetry` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_switch_and_report_preview`） | 无 | A.4 |
 | `ui-theme` | `theme_color_logo_favicon` | `ui_customization` | 无 |
 | `playground` | `chat_compare_agent_builder_compliance_systemone`、`endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime`、`attach_mcp_vector_guardrail_policy` | 无 | P4、P8、P9 |
 
