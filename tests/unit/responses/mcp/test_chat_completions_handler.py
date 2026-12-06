@@ -1,5 +1,7 @@
+import asyncio
 import json
 import sys
+import threading
 import types
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -14,9 +16,11 @@ from mcp.types import Tool as MCPTool
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.utils import Choices, ModelResponse, ModelResponseStream
 from litellm.utils import CustomStreamWrapper
 
 from litellm.responses.mcp import chat_completions_handler
@@ -1714,6 +1718,48 @@ async def test_a_required_choice_asks_the_follow_up_in_auto_mode_for_the_same_to
     assert follow_up == {**first, "allowed_tools": {**first["allowed_tools"], "mode": "auto"}}
 
 
+
+class _LoggedCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: list[object] = []
+        self.logged: Final = threading.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if kwargs.get("call_type") != "acompletion":
+            return
+        self.costs.append(kwargs.get("response_cost"))
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_read_to_the_end_reports_the_logged_cost_on_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = _LoggedCostRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    _served_by_a_recording_mcp_server(
+        monkeypatch, AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=True,
+    )
+    await _read_all(stream)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert await asyncio.to_thread(recorder.logged.wait, 10.0)
+    assert len(recorder.costs) == 1
+    assert stream._hidden_params["response_cost"] == pytest.approx(recorder.costs[0])
+
 def _anthropic_call_to_echo(name: str = "echo") -> Response:
     return Response(
         200,
@@ -1986,3 +2032,110 @@ async def test_an_mcp_choice_forcing_a_gateway_server_answers_400_instead_of_rea
     assert "cannot force `demo`, which runs on the LiteLLM MCP gateway" in exc.value.message
     assert not respx_mock.calls
     call_tool.assert_not_awaited()
+
+
+def _chat_round_one_ending(finish_reason: str, *arguments: str) -> Mapping[str, object]:
+    calls: Final = tuple(
+        MappingProxyType(
+            {
+                "id": f"call_echo_{index}",
+                "type": "function",
+                "function": MappingProxyType({"name": "echo", "arguments": each}),
+            }
+        )
+        for index, each in enumerate(arguments)
+    )
+    return MappingProxyType(
+        {
+            **_CHAT_ROUND_ONE,
+            "choices": (
+                MappingProxyType(
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": MappingProxyType({"role": "assistant", "content": None, "tool_calls": calls}),
+                    }
+                ),
+            ),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    ((_ECHO_ARGUMENTS[:-4],), (_ECHO_ARGUMENTS, _ECHO_ARGUMENTS[:-4])),
+    ids=("cut call", "finished call then cut call"),
+)
+@pytest.mark.parametrize("finish_reason", ("length", "content_filter", "tool_calls"))
+@pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
+async def test_auto_execute_returns_a_tool_call_cut_off_mid_arguments_without_running_it(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    finish_reason: str,
+    arguments: tuple[str, ...],
+):
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    cut_round: Final = _chat_round_one_ending(finish_reason, *arguments)
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(cut_round) if stream else _ok(cut_round),))
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[
+            {
+                "type": "mcp",
+                "server_label": "demo",
+                "server_url": "litellm_proxy/mcp/demo",
+                "require_approval": "never",
+            }
+        ],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+    )
+    answer: Final = (
+        litellm.stream_chunk_builder(list(await _read_all(response)))
+        if isinstance(response, CustomStreamWrapper)
+        else response
+    )
+
+    assert isinstance(answer, ModelResponse)
+    choice: Final = answer.choices[0]
+    assert isinstance(choice, Choices)
+    assert choice.finish_reason == finish_reason
+    assert [call.function.arguments for call in choice.message.tool_calls or ()] == list(arguments)
+    assert len(respx_mock.calls) == 1
+    call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_reason", "arguments"),
+    (("length", _ECHO_ARGUMENTS), ("content_filter", _ECHO_ARGUMENTS), ("tool_calls", "")),
+    ids=("length", "content_filter", "tool_calls without arguments"),
+)
+@pytest.mark.parametrize("stream", (True, False), ids=("stream", "unary"))
+async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, finish_reason: str, arguments: str
+):
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    rounds: Final = (_chat_round_one_ending(finish_reason, arguments), _CHAT_ROUND_TWO)
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) if stream else _ok(body) for body in rounds))
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+    )
+    if stream:
+        await _read_all(response)
+
+    call_tool.assert_awaited_once()
+    assert len(respx_mock.calls) == 2

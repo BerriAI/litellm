@@ -373,6 +373,7 @@ LLM_CONFIG_NAMES: Final = (
     "SnowflakeEmbeddingConfig",
     "AmazonNovaChatConfig",
     "SonioxAudioTranscriptionConfig",
+    "ZoomAIAudioTranscriptionConfig",
     "GDCGeminiConfig",
 )
 
@@ -1364,6 +1365,10 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
     "SonioxAudioTranscriptionConfig": (
         ".llms.soniox.audio_transcription.transformation",
         "SonioxAudioTranscriptionConfig",
+    ),
+    "ZoomAIAudioTranscriptionConfig": (
+        ".llms.zoom_ai.audio_transcription.transformation",
+        "ZoomAIAudioTranscriptionConfig",
     ),
 }
 

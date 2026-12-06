@@ -50,6 +50,8 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
 from litellm.utils import (
+    catalog_has_registration_row,
+    declares_foreign_provider,
     exception_type,
     filter_out_litellm_params,
     get_litellm_params,
@@ -134,6 +136,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
@@ -1285,15 +1288,15 @@ def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
 def _build_custom_pricing_entry(
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None = None,
-) -> dict:
+    model_info: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Build a complete model cost entry from kwargs and model_info.
 
     Collects all CustomPricingLiteLLMParams fields present in kwargs and
     merges metadata from model_info (mode, supports_prompt_caching, max_tokens)
     so that register_model() receives the full pricing configuration.
     """
-    entry: Final[dict] = {"litellm_provider": custom_llm_provider}
+    entry: Final[dict[str, object]] = {"litellm_provider": custom_llm_provider}
 
     for field_name in CustomPricingLiteLLMParams.model_fields:
         value = kwargs.get(field_name)
@@ -1302,8 +1305,8 @@ def _build_custom_pricing_entry(
 
     if model_info and isinstance(model_info, dict):
         for key in ("mode", "supports_prompt_caching", "max_tokens"):
-            if key in model_info and model_info[key] is not None:
-                entry.setdefault(key, model_info[key])
+            if key not in entry and model_info.get(key) is not None:
+                entry[key] = model_info[key]
 
     return entry
 
@@ -1326,7 +1329,7 @@ def register_custom_pricing_for_request(
     model: str,
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None,
+    model_info: Mapping[str, object] | None,
 ) -> None:
     """Register per-request custom pricing in litellm.model_cost.
 
@@ -1337,6 +1340,8 @@ def register_custom_pricing_for_request(
     pricing overrides (e.g. a zero-cost wildcard) from clobbering built-in
     pricing used by sibling deployments of the same backend model. Direct SDK
     calls keep the legacy behavior of registering the shared key with pricing.
+    A deployment naming another provider leaves the shared key alone when the
+    catalog has its model, and its id entry keeps the provider it names.
     """
     entry: Final = _build_custom_pricing_entry(
         custom_llm_provider=custom_llm_provider,
@@ -1347,6 +1352,18 @@ def register_custom_pricing_for_request(
     deployment_id: Final = _get_router_deployment_id(kwargs)
     if deployment_id is None:
         litellm.register_model({shared_key: entry}, persist_across_reloads=False)
+        return
+    if (
+        model_info is not None
+        and declares_foreign_provider(model_info, model, custom_llm_provider)
+        and catalog_has_registration_row(shared_key, custom_llm_provider)
+    ):
+        litellm.register_model(
+            {deployment_id: {**entry, "litellm_provider": model_info["litellm_provider"]}},
+            persist_across_reloads=False,
+            warning_display_name=shared_key,
+            custom_llm_provider=custom_llm_provider,
+        )
         return
     litellm.register_model(
         {
@@ -4451,7 +4468,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 api_key=api_key,
             )
 
-        response = call_with_native_output_fallback(
+        converse_call: Final = partial(
+            call_with_native_output_fallback,
             converse_attempt,
             (
                 partial(_converse_native_output_fallback, ctx, converse_params, dict(litellm_params))
@@ -4460,24 +4478,33 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
             ),
             converse_model,
         )
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_model, litellm_params.get("base_model"), converse_call
+        )
     elif bedrock_route == "converse_like":
-        model = model.replace("converse_like/", "")
-        response = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="bedrock",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
+        converse_like_model: Final = model.replace("converse_like/", "")
+
+        def converse_like_attempt() -> NativeOutputAttemptResult:
+            return base_llm_http_handler.completion(
+                model=converse_like_model,
+                stream=stream,
+                messages=messages,
+                acompletion=acompletion,
+                api_base=api_base,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                custom_llm_provider="bedrock",
+                timeout=timeout,
+                headers=headers,
+                encoding=_get_encoding(),
+                api_key=api_key,
+                logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
+                client=client,
+            )
+
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
         headers_before_first_attempt: Final = dict(headers)
@@ -6159,6 +6186,8 @@ def completion(
                     *OPENAI_WIF_KWARGS_KEYS,
                     *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "litellm_credential_name",
+                    "github_copilot_host",
                     "github_copilot_user_session",
                     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
                     "fireworks_forward_user_id",
