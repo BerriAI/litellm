@@ -1296,3 +1296,44 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 ### 双向审查结论（ruling 105 补行）
 
 **核对范围**：设计 §8.13 ruling 105 条的三点；本计划 Task 37b、42g。**正向**：三点各一行。**反向**：两个任务都回指该条。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表（closure-docs lane 增补，2026-12-06）
+
+来源：复审 2026-12-06c（`reaudit-2026-12-06c-closure.md`）T1、T2、T3、T7、T9、T10、T12 与协调方裁定 115-117、127-129。上文各表不变；下表只列本 lane 改动状态格、标记或台账的设计条目。翻转规则：只有用例在仓库记录的最近全量运行（`e4bbc59ed1`，12919 passed）的树中、且读过用例体确认覆盖本行时才改"已验收"并同提交写 evidence（ruling 128）。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.2 E-T21-5 ruling 100 标记、B7 字符串数组 prompt 流式合并的 UD-36 标记（T2、T3） | 改为 `[协调方按推荐裁定 …]`（ruling 129） | 42e |
+| 附录 A.3.1 `vector_store_pre_call_hook`、A.3.4 redis batch、A.3.6 `responses_api_deployment`、A.3.3.1 D-T5（T1） | 无记录的运行：状态格回到"实现中"（ruling 128） | 42e |
+| 附录 A.3.3.1 D-T5 状态格（T10） | 改指 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named` | 42e |
+| 附录 A.1 a2a、soniox（T12） | 改正陈旧文字，状态不变 | 42a |
+| 附录 A.2 g14 `POST /v1/mcp/server/{id}/oauth-user-credential`（T7） | 映射改为 `POST /authorize/connect`，fixture `g14-mcp.toml` 同步，状态不变 | 42c |
+| 附录 A.2 g07、g10、g14、g25 的 4 个陈旧行（T9） | 改"已验收"并绑定 `stale-*` evidence | 42b、42c |
+| 附录 A.3.1、A.3.2、A.3.3、A.3.6、A.3.8、A.3.9、A.3.12、A.3.13.1、A.3.13.3、A.3.13.5、A.3.13.7 的 44 个陈旧行（T9） | 同上 | 42e |
+| 附录 A.4 的 4 个陈旧行（T9） | 同上 | 42f |
+| 附录 A.2 g01、g03、g04 agents、A.3.6 `continuation_prefill`、A.4.1 completion 行（T5，ruling 127） | 状态格写明 lane closure-tests 的 live 欠账 id，状态不变 | 42b、42e、42f |
+| 附录 A.2 g04、g05、g21、g33、g46，A.3.7、A.3.10、A.3.13.1 的 14 个 C-test 行 | 状态格写明 lane closure-tests 的专用用例，无记录的运行，状态不变 | 42b、42c、42d1、42d2、42e |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 42a | 附录 A.1 a2a、soniox |
+| 42b | 附录 A.2 g01、g03、g04、g05、g07、g10 的上述行 |
+| 42c | 附录 A.2 g14、g21、g25 的上述行 |
+| 42d1 | 附录 A.2 g33 的上述行 |
+| 42d2 | 附录 A.2 g46 的上述行 |
+| 42e | §8.2 与 B7 标记，附录 A.3.x 的上述行 |
+| 42f | 附录 A.4、A.4.1 的上述行 |
+
+### 双向审查结论（closure-docs lane）
+
+**核对范围**：复审 T1、T2、T3、T7、T9（95 个 S 行逐行读用例体）、T10、T12 与 ruling 127 的 T5 行、C-test 行；`xtask/src/parity/{gate,rows,ledger}.rs` 的 R2、R3、R5、R9、R10。
+
+**正向（设计 → 计划）**：上表每个设计条目都落在 Part F 的回填任务上。**反向（计划 → 设计）**：本 lane 只改状态格、标记、fixture `g14-mcp.toml` 与 `docs/parity/ledger.toml`，每个 `stale-*` evidence 块都追溯到上表一行。
+
+**不匹配清单与处理**：
+- [不匹配] 95 个 S 行中 43 行的用例不覆盖本行要求（ENT 行无授权门控用例、只测拒绝不测效果、只有 live 登记无用例 id、用例晚于记录的运行）：处理：保持"实现中"，逐行理由见 progress.md 本 lane 一节，缺的用例列给 lane closure-tests。
+- [不匹配] A.2 g14 `POST .../oauth-user-credential` 映射到只有 DELETE 的管理路由 ↔ 用户 token 由授权流程存入：处理：映射改为 `POST /authorize/connect`；路由级用例缺失，保持"实现中"。
+
+结论：双向无未处理项。
