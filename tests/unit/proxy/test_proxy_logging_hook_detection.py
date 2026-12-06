@@ -285,6 +285,7 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
     from fastapi import HTTPException
 
     from litellm.caching.caching import DualCache
+
     guardrail = _content_filter_guardrail("BLOCK")
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
@@ -300,6 +301,7 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
             yield chunk
 
     delivered = []
+
     async def _drain():
         async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
             response=fake_stream(),
@@ -914,12 +916,8 @@ async def test_post_call_stream_guardrail_keeps_own_iterator_on_chat_completions
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
 
     async def fake_stream():
-        yield ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content="the zebra runs"))]
-        )
-        yield ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")]
-        )
+        yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="the zebra runs"))])
+        yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")])
 
     delivered_text = ""
     async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
@@ -1304,6 +1302,7 @@ async def test_post_call_stream_guardrail_reroutes_inherited_apply_guardrail(mon
             yield chunk
 
     delivered = []
+
     async def _drain():
         async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
             response=fake_stream(),
@@ -1344,9 +1343,7 @@ async def test_post_call_stream_masking_guardrail_keeps_own_iterator_on_anthropi
             async for item in response:
                 yield item
 
-    guardrail = _content_filter_guardrail(
-        "BLOCK", guardrail_cls=_MasksViaOwnRawStreamHook, mask_response_content=True
-    )
+    guardrail = _content_filter_guardrail("BLOCK", guardrail_cls=_MasksViaOwnRawStreamHook, mask_response_content=True)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
@@ -1968,3 +1965,60 @@ async def test_post_call_success_hook_awaits_only_loggers_whose_class_overrides_
 
     assert calls == []
     assert result == {"rewritten_by": "_InheritsSuccessHook"}
+
+
+class _CardNumberGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        if any("4111 1111 1111 1111" in text for text in inputs.get("texts", [])):
+            raise ValueError("card number")
+        return inputs
+
+
+def _chat_stream_chunks(texts):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    return [
+        ModelResponseStream(
+            id="chatcmpl-1",
+            model="leak-card",
+            choices=[StreamingChoices(index=0, delta=Delta(content=text, role="assistant"))],
+        )
+        for text in texts
+    ]
+
+
+class _UnbufferedCardNumberGuardrail(_CardNumberGuardrail):
+    streaming_buffer_until_moderated = False
+
+
+async def _delivered_before_block(monkeypatch, guardrail_cls=_CardNumberGuardrail):
+    guardrail = guardrail_cls(guardrail_name="card-guard", event_hook="post_call", default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
+    texts = ["Sure. ", "The ", "test ", "card ", "on ", "file ", "is ", "4111 1111 1111 1111 ", "and ", "active."]
+
+    async def fake_stream():
+        for chunk in _chat_stream_chunks(texts):
+            yield chunk
+
+    delivered = []
+    with pytest.raises(Exception):
+        async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=fake_stream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/v1/chat/completions"),
+            request_data={"model": "leak-card", "litellm_logging_obj": _streaming_logging_obj(), "metadata": {}},
+        ):
+            delivered.append(chunk)
+    return delivered
+
+
+@pytest.mark.asyncio
+async def test_custom_apply_guardrail_blocks_a_streamed_answer_before_any_chunk_reaches_the_client(monkeypatch):
+    assert await _delivered_before_block(monkeypatch) == []
+
+
+@pytest.mark.asyncio
+async def test_custom_apply_guardrail_can_still_opt_out_of_buffering_the_stream(monkeypatch):
+    delivered = await _delivered_before_block(monkeypatch, _UnbufferedCardNumberGuardrail)
+
+    assert delivered != []
