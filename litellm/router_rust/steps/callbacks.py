@@ -296,6 +296,17 @@ class OptionalChecks:
             return
         self._own(self._affinity_check(False, False, False))
 
+    def set_model_group_affinity_config(self, groups: Mapping[str, tuple[str, ...]]) -> None:
+        config: Final = {group: list(flags) for group, flags in groups.items()}
+        warn_on_unknown_model_group_affinity_flags(config)
+        self.model_group_affinity_config = config
+        for callback in self.optional_callbacks or ():
+            if isinstance(callback, (DeploymentAffinityCheck, EncryptedContentAffinityCheck)):
+                callback.model_group_affinity_config = config
+        if config:
+            self.ensure_deployment_affinity_callback()
+            self._add_encrypted_content_affinity(enable_global_affinity=False)
+
     def _add_affinity(self, checks: Sequence[object]) -> None:
         user_key: Final = "deployment_affinity" in checks
         responses_api: Final = "responses_api_deployment_check" in checks

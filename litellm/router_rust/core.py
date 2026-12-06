@@ -2163,6 +2163,7 @@ class RustCore(
             "fallbacks": r.read("fallbacks"),
             "context_window_fallbacks": r.read("context_window_fallbacks"),
             "model_group_alias": dict(r.model_group_alias),
+            "model_group_affinity_config": detached(self._checks.model_group_affinity_config),
             "enable_mid_stream_fallback_continuation": r.enable_mid_stream_fallback_continuation,
             "enable_tag_filtering": r.read("enable_tag_filtering"),
             "tag_routing_prefix": r.read("tag_routing_prefix"),
@@ -2250,6 +2251,8 @@ class RustCore(
         self._assign_host_settings(changes.assign)
         if update.optional_pre_call_checks is not MISSING:
             self._checks.set(update.optional_pre_call_checks)
+        if update.model_group_affinity_config is not None:
+            self._checks.set_model_group_affinity_config(update.model_group_affinity_config)
         if update.continuation is not MISSING:
             self._set_continuation(continuation_flag(update.continuation))
         self._apply_settings(changes.assign, update)
