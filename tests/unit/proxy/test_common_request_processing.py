@@ -6681,6 +6681,78 @@ class TestDisconnectGatherCleanup:
         assert "disconnected" in exc_info.value.detail.lower()
 
     @pytest.mark.asyncio
+    async def test_cancel_on_disconnect_non_streaming_runs_shielded_failure_logging(self, monkeypatch):
+        """Non-streaming cancel_on_disconnect runs shielded failure/spend logging without double-logging."""
+        import asyncio
+
+        import litellm.proxy.common_request_processing as cpr
+        import litellm.utils as litellm_utils
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+        @litellm_utils.client
+        async def slow_bedrock_call(**_kwargs):
+            await asyncio.sleep(9999)
+
+        mock_logging_obj = MagicMock()
+        mock_logging_obj.litellm_call_id = "test-call-id"
+        mock_logging_obj.defer_async_logging = False
+        mock_logging_obj.litellm_params = {}
+        mock_logging_obj.model_call_details = {}
+        mock_logging_obj.failure_handler = MagicMock()
+
+        async def shielded_async_failure(*_args, **_kwargs):
+            await asyncio.sleep(0)
+
+        mock_logging_obj.async_failure_handler = AsyncMock(side_effect=shielded_async_failure)
+
+        unbind_calls = []
+        monkeypatch.setattr(
+            litellm_utils,
+            "unbind_budget_reservation_from_callbacks",
+            lambda params: unbind_calls.append(params),
+        )
+
+        async def fake_route_request(**_kwargs):
+            return slow_bedrock_call(
+                model="bedrock/anthropic.claude-v2",
+                litellm_logging_obj=mock_logging_obj,
+            )
+
+        mock_proxy_logging = MagicMock(spec=ProxyLogging)
+        mock_proxy_logging.during_call_hook = AsyncMock(return_value=None)
+        mock_proxy_logging._callback_capabilities_cache = {}
+
+        monkeypatch.setattr(cpr, "route_request", fake_route_request)
+
+        processing_obj = ProxyBaseLLMRequestProcessing(data={"model": "bedrock/anthropic.claude-v2"})
+        monkeypatch.setattr(
+            processing_obj,
+            "common_processing_pre_call_logic",
+            AsyncMock(return_value=({"model": "bedrock/anthropic.claude-v2"}, mock_logging_obj)),
+        )
+        monkeypatch.setattr(processing_obj, "_has_post_call_guardrails", MagicMock(return_value=False))
+
+        with pytest.raises(HTTPException) as exc_info:
+            await processing_obj.base_process_llm_request(
+                request=self._disconnect_request(),
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                proxy_logging_obj=mock_proxy_logging,
+                general_settings={"cancel_on_disconnect": True},
+                proxy_config=MagicMock(spec=ProxyConfig),
+                route_type="acompletion",
+                version=None,
+            )
+
+        assert exc_info.value.status_code == 499
+        assert len(unbind_calls) == 1
+        assert mock_logging_obj.failure_handler.call_count == 1
+        assert isinstance(mock_logging_obj.failure_handler.call_args.args[0], asyncio.CancelledError)
+        assert mock_logging_obj.failure_handler.call_args.kwargs.get("for_async_request") is True
+        assert mock_logging_obj.async_failure_handler.await_count == 1
+        assert isinstance(mock_logging_obj.async_failure_handler.await_args.args[0], asyncio.CancelledError)
+
+    @pytest.mark.asyncio
     async def test_base_process_llm_request_reraises_cancelled_error_without_client_disconnect(self, monkeypatch):
         import asyncio
 
