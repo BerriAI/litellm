@@ -4814,6 +4814,7 @@ class LlmProviders(str, Enum):
     REDUCTO = "reducto"
     AWS_TEXTRACT = "aws_textract"
     RUNWAYML = "runwayml"
+    FRAMERA = "framera"
     AWS_POLLY = "aws_polly"
     TRANSCRIBE = "transcribe"
     HUGGINGFACE = "huggingface"

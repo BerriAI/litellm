@@ -3736,6 +3736,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "FRAMERA",
+    "provider_display_name": "Framera",
+    "litellm_provider": "framera",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "framera/odyssey-1-ultra"
+  },
+  {
     "provider": "SAGEMAKER",
     "provider_display_name": "Sagemaker",
     "litellm_provider": "sagemaker",
