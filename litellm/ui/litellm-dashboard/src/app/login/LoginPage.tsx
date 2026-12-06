@@ -9,6 +9,7 @@ import {
   getRuntimeBackendBaseUrl,
   switchToWorkerUrl,
 } from "@/components/networking";
+import LanguageField from "@/components/SidebarAccountMenu/LanguageField";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -376,6 +377,7 @@ function LoginPageContent() {
                   )}
                 </FieldGroup>
               </form>
+              <LanguageField compact />
             </div>
             {uiConfig?.sso_configured && <SsoEnabledNotice />}
           </TooltipProvider>
