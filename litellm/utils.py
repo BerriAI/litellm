@@ -102,6 +102,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
     callable_of,
+    get_metadata_variable_name_from_kwargs,
     has_attributes,
     iter_items,
     json_contains,
@@ -1235,10 +1236,6 @@ def _deployment_base_model(base_model: object, model_info: object) -> object:
     return base_model or (_fields(model_info) or {}).get("base_model")
 
 
-def _proxy_model_group(metadata: object, litellm_metadata: object) -> object:
-    return (_fields(metadata) or {}).get("model_group") or (_fields(litellm_metadata) or {}).get("model_group")
-
-
 def messages_without_foreign_thought_signatures(
     call_type: str,
     model: object,
@@ -1269,6 +1266,22 @@ def messages_without_foreign_thought_signatures(
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
+
+
+def _signature_free_call_messages(call_type: str, model: object, call_kwargs: object) -> Sequence[object] | None:
+    if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES:
+        return None
+    call_settings: Final = _fields(call_kwargs) or {}
+    return messages_without_foreign_thought_signatures(
+        call_type,
+        model,
+        call_settings.get("messages"),
+        call_settings.get("custom_llm_provider"),
+        base_model=_deployment_base_model(call_settings.get("base_model"), call_settings.get("model_info")),
+        model_group=(_fields(call_settings.get(get_metadata_variable_name_from_kwargs(call_settings))) or {}).get(
+            "model_group"
+        ),
+    )
 
 
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
@@ -2600,14 +2613,8 @@ def client(original_function):
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
-            call_settings: Final = _fields(_OPAQUE_VALUE.validate_python(kwargs)) or {}
-            signature_free_messages: Final = messages_without_foreign_thought_signatures(
-                call_type,
-                _OPAQUE_VALUE.validate_python(model),
-                call_settings.get("messages"),
-                call_settings.get("custom_llm_provider"),
-                base_model=_deployment_base_model(call_settings.get("base_model"), call_settings.get("model_info")),
-                model_group=_proxy_model_group(call_settings.get("metadata"), call_settings.get("litellm_metadata")),
+            signature_free_messages: Final = _signature_free_call_messages(
+                call_type, _OPAQUE_VALUE.validate_python(model), _OPAQUE_VALUE.validate_python(kwargs)
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2886,14 +2893,8 @@ def client(original_function):
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
-            call_settings: Final = _fields(_OPAQUE_VALUE.validate_python(kwargs)) or {}
-            signature_free_messages: Final = messages_without_foreign_thought_signatures(
-                call_type,
-                _OPAQUE_VALUE.validate_python(model),
-                call_settings.get("messages"),
-                call_settings.get("custom_llm_provider"),
-                base_model=_deployment_base_model(call_settings.get("base_model"), call_settings.get("model_info")),
-                model_group=_proxy_model_group(call_settings.get("metadata"), call_settings.get("litellm_metadata")),
+            signature_free_messages: Final = _signature_free_call_messages(
+                call_type, _OPAQUE_VALUE.validate_python(model), _OPAQUE_VALUE.validate_python(kwargs)
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
