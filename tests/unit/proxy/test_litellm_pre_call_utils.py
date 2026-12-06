@@ -5789,6 +5789,66 @@ def test_match_and_track_policies_keeps_condition_missing_child_alongside_uncond
     assert data["metadata"]["applied_policies"] == ["baseline", "child"]
 
 
+def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_input_scan(monkeypatch):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.types.proxy.policy_engine import (
+        GuardrailPipeline,
+        PipelineStep,
+        Policy,
+        PolicyGuardrails,
+        PolicyMatchContext,
+    )
+
+    def pipeline_policy(guardrail: str, mode: str) -> Policy:
+        return Policy(
+            guardrails=PolicyGuardrails(add=[guardrail]),
+            pipeline=GuardrailPipeline(mode=mode, steps=[PipelineStep(guardrail=guardrail, on_pass="next")]),
+        )
+
+    policies = {
+        "default-input": pipeline_policy("input-scan", "pre_call"),
+        "default-output": pipeline_policy("output-scan", "post_call"),
+        "custom-input": pipeline_policy("custom-input-scan", "pre_call"),
+    }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name=name, event_hook=hook)
+            for name, hook in (
+                ("input-scan", "pre_call"),
+                ("output-scan", "post_call"),
+                ("custom-input-scan", "pre_call"),
+            )
+        ],
+    )
+    attachment_registry = AttachmentRegistry()
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-input", "scope": "*", "default": True},
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "custom-input", "tags": ["custom"]},
+        ]
+    )
+    data = {"metadata": {}}
+
+    applied_policy_names, _ = _match_and_track_policies(
+        data=data,
+        context=PolicyMatchContext(model="gpt-5.5", tags=["custom"]),
+        request_body_policies=[],
+        policies_override=policies,
+        attachment_registry_override=attachment_registry,
+    )
+
+    assert applied_policy_names == ["default-output", "custom-input"]
+    assert data["metadata"]["applied_policies"] == ["default-output", "custom-input"]
+    assert data["metadata"]["policy_sources"] == {
+        "default-output": "default:scope:*",
+        "custom-input": "tag:custom",
+    }
+
+
 @pytest.mark.asyncio
 async def test_add_guardrails_from_policy_engine_keeps_a_policy_added_guardrail_its_pipeline_also_steps():
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry

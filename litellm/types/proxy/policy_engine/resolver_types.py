@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field
 
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.policy_engine.policy_types import DEFAULT_ATTACHMENT_DESCRIPTION
 
 
 class PolicyMatchContext(LiteLLMBaseModel):
@@ -315,7 +316,7 @@ class PolicyAttachmentCreateRequest(LiteLLMBaseModel):
     )
     default: bool = Field(
         default=False,
-        description="Apply this attachment only when no non-default attachment matches the request.",
+        description=DEFAULT_ATTACHMENT_DESCRIPTION,
     )
 
 
@@ -335,7 +336,7 @@ class PolicyAttachmentDBResponse(LiteLLMBaseModel):
     )
     default: bool = Field(
         default=False,
-        description="Apply this attachment only when no non-default attachment matches the request.",
+        description=DEFAULT_ATTACHMENT_DESCRIPTION,
     )
     created_at: datetime | None = Field(default=None, description="When the attachment was created.")
     updated_at: datetime | None = Field(default=None, description="When the attachment was last updated.")

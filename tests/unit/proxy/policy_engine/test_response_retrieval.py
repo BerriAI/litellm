@@ -3,6 +3,8 @@ from collections.abc import Iterator, Mapping
 
 import pytest
 
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
@@ -142,6 +144,48 @@ def test_tag_attached_policy_governs_a_retrieval_whose_metadata_carries_the_tag(
 
     assert _attached_pipelines(data) == (("tag-governance", "tag-word-filter"),)
     assert data["litellm_metadata"]["policy_sources"] == {"tag-governance": "tag:governed"}
+
+
+@pytest.fixture
+def default_output_with_team_input_override(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name="default-output-filter", event_hook="post_call"),
+            CustomGuardrail(guardrail_name="team-input-filter", event_hook="pre_call"),
+        ],
+    )
+    policy_registry = get_policy_registry()
+    attachment_registry = get_attachment_registry()
+    policy_registry.load_policies(
+        {
+            "default-output": _pipeline_policy("default-output-filter"),
+            "team-input": _pipeline_policy("team-input-filter", mode="pre_call"),
+        }
+    )
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "team-input", "teams": ["override-team"]},
+        ]
+    )
+    yield
+    policy_registry.clear()
+    attachment_registry.clear()
+
+
+def test_default_post_call_pipeline_still_governs_retrieval_when_a_pre_call_override_matches(
+    default_output_with_team_input_override: None,
+) -> None:
+    data = _retrieval_data(UNGOVERNED_MODEL_ID)
+
+    attach_post_call_pipelines_to_retrieval(
+        data=data, user_api_key_dict=UserAPIKeyAuth(team_alias="override-team"), llm_router=_router()
+    )
+
+    assert _attached_pipelines(data) == (("default-output", "default-output-filter"),)
+    assert data["litellm_metadata"]["policy_sources"] == {"default-output": "default:scope:*"}
 
 
 def test_retrieval_of_an_ungoverned_model_attaches_nothing(policy_engine: None) -> None:
