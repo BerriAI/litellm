@@ -5921,14 +5921,16 @@ def _responses_bridge_optional_params(
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
+    chat_choice: Final = as_str_mapping(tool_choice) or {}
     keeps_named_bedrock_choice: Final = (
         custom_llm_provider == "bedrock"
         and isinstance(mapped_tool.get("name"), str)
-        and isinstance(tool_choice, Mapping)
-        and tool_choice.get("type") == "function"
+        and chat_choice.get("type") == "function"
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        {**mapped_params, "tool_choice": tool_choice} if keeps_named_bedrock_choice else mapped_params,
+        {**mapped_params, "tool_choice": {"type": "function", "function": chat_choice.get("function")}}
+        if keeps_named_bedrock_choice
+        else mapped_params,
         streams_upstream=streams_upstream,
         routing_kwargs=routing_kwargs,
         model=model,

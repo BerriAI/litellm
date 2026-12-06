@@ -747,9 +747,12 @@ class TestStoredResponseLifecycle:
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
 
 
-@pytest.mark.parametrize("drop", [None, "tool_choice", "tool_choice.tool.name"])
+@pytest.mark.parametrize(
+    ("drop", "extra_choice_fields"),
+    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
+)
 def test_chat_named_tool_choice_selects_a_declared_responses_function(
-    respx_mock: respx.MockRouter, drop: str | None
+    respx_mock: respx.MockRouter, drop: str | None, extra_choice_fields: dict[str, str]
 ) -> None:
     route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
         json={
@@ -768,7 +771,7 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         api_key="synthetic-bedrock-token",
         messages=[{"role": "user", "content": "Look up blue."}],
         tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}],
-        tool_choice={"type": "function", "function": {"name": name}},
+        tool_choice={"type": "function", "function": {"name": name}, **extra_choice_fields},
         additional_drop_params=[drop] if drop else [],
     )
     request: Final = json.loads(route.calls.last.request.content)
