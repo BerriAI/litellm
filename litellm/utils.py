@@ -4501,7 +4501,9 @@ def _rate_table_with_flat_prices(
             # Once the ladder prices input, every prompt band must keep the registered input rate.
             input_rates: Final = (
                 {"input_cost_per_token": input_price}
-                if preserve_scheduled_precedence and input_price is not None and RustPrices.token_tiers_price_input(tiers)
+                if preserve_scheduled_precedence
+                and input_price is not None
+                and RustPrices.token_tiers_price_input(tiers)
                 else {}
             )
             return [
