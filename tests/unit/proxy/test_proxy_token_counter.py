@@ -4596,6 +4596,76 @@ async def test_a_thinking_switch_the_deployment_allows_through_is_counted_as_the
     assert await route_count(plain, switches, ()) == thinking_on
 
 
+_KEEPS_PARAMS: Final = {"drop_params": False}
+_DROPS_PARAMS: Final = {"drop_params": True}
+_DECLARES_NONE: Final = {"reasoning_effort_levels": ["none", "low", "high"]}
+_DECLARES_LOW_AND_HIGH: Final = {"reasoning_effort_levels": ["low", "high"]}
+_DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT: Final = {
+    **_DECLARES_LOW_AND_HIGH,
+    "token_count_thinking_on_by_default": False,
+}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "deployment_params", "model_info", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, _THINKING_DISABLED, False),
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, False),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, True),
+        (
+            _chat_route_thinking_count,
+            {**_DROPS_PARAMS, "allowed_openai_params": ["reasoning_effort"]},
+            _DECLARES_LOW_AND_HIGH,
+            {"reasoning_effort": "none"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT, {}, False),
+        (
+            _chat_route_thinking_count,
+            _DROPS_PARAMS,
+            _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT,
+            {"reasoning_effort": "minimal"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, {"mode": "responses"}, {"reasoning_effort": "none"}, False),
+    ],
+)
+async def test_a_reasoning_effort_the_deployment_declares_is_counted_as_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    deployment_params: Mapping[str, JsonValue],
+    model_info: Mapping[str, JsonValue],
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            *_thinking_router().model_list,
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **deployment_params,
+                },
+                "model_info": dict(model_info),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("nebius-1017", {}, ())
+    thinking_off: Final = await route_count("nebius-1017", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count("nebius-1017-declared", switches, ()) == (thinking_on if thinking else thinking_off)
+
+
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("model", "reads_enabled"), [("empiriolabs", True), ("sail", False)])

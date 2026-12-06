@@ -8,9 +8,15 @@ from typing_extensions import ReadOnly, TypeAliasType, TypedDict
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    RequestedReasoningEffort,
+    reasoning_effort_needs_allowing,
+    resolve_chat_reasoning,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
+from litellm.responses.bridge_check import responses_api_bridge_check, serves_only_responses
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicThinkingParam
 from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import LlmProviders
@@ -71,6 +77,9 @@ class CountedDeployment:
     custom_llm_provider: str | None
     params: Mapping[str, object]
     model_info: Mapping[str, object] | None
+    base_model: str | None
+    model_group: str | None
+    drop_params: bool
     additional_drop_params: tuple[str, ...]
     allowed_openai_params: tuple[str, ...]
     thinks_by_default: bool
@@ -101,21 +110,53 @@ def _chat_thinking(value: object) -> AnthropicThinkingParam | None:
         return None
 
 
-def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeployment) -> Mapping[str, object]:
-    if deployment.custom_llm_provider is None:
+def _requested_effort(value: object) -> RequestedReasoningEffort:
+    return value if isinstance(value, str) else as_str_mapping(value)
+
+
+def _sent_chat_params(
+    switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
+) -> Mapping[str, object]:
+    provider: Final = deployment.custom_llm_provider
+    if provider is None:
         return switches
     special_params: Final = _OPTIONAL_PARAM_SWITCH_VALUES.validate_python(
         {name: switches[name] for name in _OPTIONAL_PARAM_SWITCHES if name in switches}
     )
+    bridge_model_info, model = responses_api_bridge_check(
+        model=deployment.model, custom_llm_provider=provider, deployment_model_info=deployment.model_info
+    )
+    bridges_to_responses: Final = bridge_model_info.get("mode") == "responses" and (
+        may_bridge_to_responses or serves_only_responses(model, provider)
+    )
+    reasoning: Final = resolve_chat_reasoning(
+        _requested_effort(switches.get("reasoning_effort")),
+        _chat_thinking(switches.get("thinking")),
+        None,
+        model=model,
+        custom_llm_provider=provider,
+        deployment_model_info=deployment.model_info,
+        model_group=deployment.model_group,
+        drop_params=deployment.drop_params,
+    )
+    allowed: Final = (
+        (*deployment.allowed_openai_params, "reasoning_effort")
+        if bridges_to_responses
+        or reasoning_effort_needs_allowing(
+            reasoning.effort, model=model, custom_llm_provider=provider, base_model=deployment.base_model
+        )
+        else deployment.allowed_openai_params
+    )
     try:
         sent: Final = get_optional_params(
-            model=deployment.model,
-            custom_llm_provider=deployment.custom_llm_provider,
-            reasoning_effort=switches.get("reasoning_effort"),
-            thinking=_chat_thinking(switches.get("thinking")),
+            model=model,
+            custom_llm_provider=provider,
+            reasoning_effort=reasoning.effort.value,
+            thinking=_chat_thinking(reasoning.thinking),
             drop_params=True,
             additional_drop_params=list(deployment.additional_drop_params) or None,
-            allowed_openai_params=list(deployment.allowed_openai_params) or None,
+            allowed_openai_params=list(allowed) or None,
+            base_model=deployment.base_model,
             model_info=deployment.model_info,
             _litellm_reasoning_drop_logger=_DiscardedWarnings(),
             **special_params,
@@ -123,8 +164,8 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
     except (BadRequestError, TypeError):
         return MappingProxyType({})
     return (
-        FireworksAIConfig().map_extra_body_params(optional_params=sent, model=deployment.model)
-        if deployment.custom_llm_provider == LlmProviders.FIREWORKS_AI.value
+        FireworksAIConfig().map_extra_body_params(optional_params=sent, model=model)
+        if provider == LlmProviders.FIREWORKS_AI.value
         else _SENT_PARAMS.validate_python(sent)
     )
 
@@ -201,20 +242,31 @@ def _native_responses_thinking(request: Mapping[str, object], deployment: Counte
     )
 
 
-def _host_thinking(switches: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
-    return requested_thinking(_read_by_host(_sent_chat_params(switches, deployment), deployment.host_switches))
+def _host_thinking(
+    switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
+) -> bool | None:
+    return requested_thinking(
+        _read_by_host(
+            _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses),
+            deployment.host_switches,
+        )
+    )
 
 
 def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) -> bool | None:
     match request:
         case ChatCount(params=params):
-            return _host_thinking(thinking_switches(deployment.params, params), deployment)
+            return _host_thinking(
+                thinking_switches(deployment.params, params), deployment, may_bridge_to_responses=True
+            )
         case MessagesCount():
-            return _host_thinking(_messages_switches(request, deployment), deployment)
+            return _host_thinking(_messages_switches(request, deployment), deployment, may_bridge_to_responses=True)
         case ResponsesCount(request=responses_request, native=True):
             return _native_responses_thinking(responses_request, deployment)
         case ResponsesCount(request=responses_request):
-            return _host_thinking(_responses_switches(responses_request, deployment), deployment)
+            return _host_thinking(
+                _responses_switches(responses_request, deployment), deployment, may_bridge_to_responses=False
+            )
 
 
 def thinks(request: CountedRequest, deployment: CountedDeployment) -> bool:
