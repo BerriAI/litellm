@@ -37,10 +37,35 @@ jobs:
           echo "bc98e15319ed0d515e3f9235287ba53cdc5535d576d24fd573978ecfe9ab92dc  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/osv-scanner"
 
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.11.7"
+          rust-toolchain: "false"
+
+      - name: Resolve the packages the image installs into the LiteAdmin venv
+        run: |
+          dockerfile=litellm/deploy/docker/Dockerfile
+          url="$(grep -oE 'https://github\.com/BerriAI/litellm-admin-agent/archive/[0-9a-f]{40}\.tar\.gz' "$dockerfile")"
+          checksum="$(grep -B1 -F "$url" "$dockerfile" | grep -oE 'sha256:[0-9a-f]{64}' | cut -d: -f2)"
+          commit="$(basename "$url" .tar.gz)"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/liteadmin.tar.gz" "$url"
+          echo "$checksum  $RUNNER_TEMP/liteadmin.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/liteadmin.tar.gz" -O "litellm-admin-agent-$commit/requirements.txt" > "$RUNNER_TEMP/liteadmin-lock.txt"
+          uv pip compile "$RUNNER_TEMP/liteadmin-lock.txt" \
+            --no-config \
+            --override litellm/deploy/docker/liteadmin-overrides.txt \
+            --python-version 3.13 \
+            --python-platform x86_64-unknown-linux-gnu \
+            --no-header \
+            --no-annotate \
+            -o "$RUNNER_TEMP/liteadmin-requirements.txt"
+
       - name: Scan lockfiles
         run: |
           "$RUNNER_TEMP/osv-scanner" scan source \
             --config .github/osv-scanner.toml \
             -L uv.lock \
+            -L "requirements.txt:$RUNNER_TEMP/liteadmin-requirements.txt" \
             -L litellm/ui/litellm-dashboard/package-lock.json \
             -L litellm/vscode-extension/package-lock.json
