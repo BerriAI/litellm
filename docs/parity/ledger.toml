@@ -2037,7 +2037,7 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::bigmodel_classifies_its_business_codes_and_zai_does_not",
-  "infra_providers::p5_c1::bigmodel_sends_thinking_as_the_client_wrote_it_whatever_the_catalog_says",
+  "infra_providers::p5_c1::bigmodel_rewrites_disabled_thinking_only_for_a_thinking_always_on_model",
   "infra_providers::p5_c1::zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
@@ -3081,7 +3081,7 @@ rows = [
   "A1:sambanova",
 ]
 tests = [
-  "infra_providers::p5_c1::sambanova_offers_tools_by_what_the_catalog_says_and_by_its_profile_for_an_unlisted_model",
+  "infra_providers::p5_c1::sambanova_sends_tools_unless_the_catalog_states_the_model_cannot_call_functions",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
   "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
@@ -3142,7 +3142,7 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_its_page_shows",
-  "infra_providers::p5_c1::snowflake_serves_chat_and_messages_and_needs_the_deployment_to_name_its_account",
+  "infra_providers::p5_c1::snowflake_serves_chat_messages_and_embeddings_and_needs_the_deployment_to_name_its_account",
   "infra_providers::p5_c1::snowflake_messages_post_the_anthropic_form_with_the_bearer_key_and_the_anthropic_version",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
@@ -3349,7 +3349,7 @@ rows = [
   "A1:wandb",
 ]
 tests = [
-  "infra_providers::p5_c1::wandb_offers_reasoning_effort_to_a_reasoning_model_only",
+  "infra_providers::p5_c1::wandb_sends_reasoning_effort_unless_the_catalog_states_the_model_does_not_reason",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
   "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
@@ -6586,10 +6586,13 @@ rows = [
   "A2-g42:GET /get/latest_release_info",
 ]
 tests = [
-  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_reaches_only_a_configured_https_url",
+  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_refuses_a_url_field",
+  "http_identity::admin_release_check::latest_release_is_unauthorized_without_a_credential_and_null_while_the_check_is_off",
+  "http_identity::admin_release_check::latest_release_counts_the_whole_minor_line_once_the_check_is_on",
 ]
 kind = "local"
 fresh = "hours72"
+note = "ruling 53: the row maps to GET /admin/v1/system/latest-release; the settings test is the renamed one (the URL left the setting and comes from bootstrap configuration, design 8.23.17)"
 
 [[evidence]]
 id = "g42-05"
