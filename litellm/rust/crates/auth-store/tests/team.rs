@@ -41,7 +41,7 @@ const CREATED_ENTRY: &str = concat!(
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z","#,
-    r#" "last_refreshed_at": null}"#,
+    r#" "last_refreshed_at": null, "budget_scopes": []}"#,
 );
 const FULL_ROW: &str = concat!(
     r#"{"team_id":"full","team_alias":"Full","organization_id":"org","admins":["admin"],"#,
@@ -87,7 +87,7 @@ const NULLS_ENTRY: &str = concat!(
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z","#,
-    r#" "last_refreshed_at": null}"#,
+    r#" "last_refreshed_at": null, "budget_scopes": []}"#,
 );
 const TEXT_ROW: &str = concat!(
     r#"{"team_id":"text","team_alias":null,"organization_id":null,"admins":[],"members":[],"#,
@@ -116,7 +116,7 @@ const TEXT_ENTRY: &str = concat!(
     r#" "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z","#,
-    r#" "last_refreshed_at": null}"#,
+    r#" "last_refreshed_at": null, "budget_scopes": []}"#,
 );
 /// The row `_get_team_db_check` stores under `team_id_upsert` for a team id with
 /// `default_team_params` set, and the entry Python caches for it. The repository's tests pin the
@@ -142,7 +142,7 @@ const DEFAULTS_ENTRY: &str = concat!(
     r#"00:00:00Z", "model_id": null, "model_spend": {}, "model_max_budget": {}, "policies": [],"#,
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null, "object_permission":"#,
     r#" null, "object_permission_id": null, "updated_at": "2026-11-27T08:00:00Z", "created_at":"#,
-    r#" "2026-11-27T08:00:00Z", "last_refreshed_at": null}"#,
+    r#" "2026-11-27T08:00:00Z", "last_refreshed_at": null, "budget_scopes": []}"#,
 );
 const FULL_ENTRY: &str = concat!(
     r#"{"team_alias": "Full", "team_id": "full", "organization_id": "org","#,
@@ -170,7 +170,7 @@ const FULL_ENTRY: &str = concat!(
     r#" "mcp_tool_search_enabled": null, "skills": [], "apps": null},"#,
     r#" "object_permission_id": "permission","#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z","#,
-    r#" "last_refreshed_at": null}"#,
+    r#" "last_refreshed_at": null, "budget_scopes": []}"#,
 );
 
 struct Teams {

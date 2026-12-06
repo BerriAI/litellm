@@ -8,7 +8,7 @@ OpenAPI: https://docs.seltz.ai/api-reference/openapi.json?utm_source=litellm&utm
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final
 
@@ -141,7 +141,7 @@ class SeltzSearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict[str, object],  # mutable-ok: BaseSearchConfig interface
+        headers: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
@@ -160,8 +160,8 @@ class SeltzSearchConfig(BaseSearchConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict[str, object],  # mutable-ok: BaseSearchConfig interface
-        data: dict[str, object] | list[dict[str, object]] | None = None,  # mutable-ok: base signature
+        optional_params: Mapping[str, object],
+        data: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> str:
         resolved_base: Final = api_base or get_secret_str("SELTZ_API_BASE") or self.SELTZ_API_BASE
@@ -170,7 +170,7 @@ class SeltzSearchConfig(BaseSearchConfig):
     def transform_search_request(
         self,
         query: str | list[str],  # mutable-ok: BaseSearchConfig interface
-        optional_params: dict[str, object],  # mutable-ok: base signature
+        optional_params: Mapping[str, object],
         **kwargs: object,  # kwargs-ok: BaseSearchConfig interface
     ) -> dict[str, object]:  # mutable-ok: the http handler sends this as the JSON body
         """

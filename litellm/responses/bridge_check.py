@@ -152,6 +152,13 @@ def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
 
 
+_AZURE_CHAT_PROVIDERS: Final = frozenset({LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value})
+
+
+def _checks_chat_reasoning_object(custom_llm_provider: str, api_base: str | None) -> bool:
+    return custom_llm_provider in _AZURE_CHAT_PROVIDERS or _reaches_openai(custom_llm_provider, api_base)
+
+
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
     if "reasoning_effort" not in (get_supported_openai_params(model=model, custom_llm_provider="openai") or ()):
         return True
@@ -335,7 +342,7 @@ def settle_chat_reasoning_effort(
     if (
         reasoning_object is None
         or "reasoning_effort" not in chat_params
-        or not _reaches_openai(custom_llm_provider, api_base)
+        or not _checks_chat_reasoning_object(custom_llm_provider, api_base)
     ):
         return chat_params
 
@@ -600,14 +607,32 @@ def _uses_gemini_converter(model: str, provider: LlmProviders, litellm_params: M
     )
 
 
-def target_rejects_model_turn_end(
+def target_uses_gemini_converter(
     model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
 ) -> bool:
     try:
-        bare_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
         return _uses_gemini_converter(bare_model, LlmProviders(provider), litellm_params)
     except (litellm.BadRequestError, ValueError):
         return False
+
+
+def target_reads_gemini_slices(
+    model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
+) -> bool:
+    try:
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+        return provider == LlmProviders.LITELLM_PROXY.value or _uses_gemini_converter(
+            bare_model, LlmProviders(provider), litellm_params
+        )
+    except (litellm.BadRequestError, ValueError):
+        return False
+
+
+def target_rejects_model_turn_end(
+    model: str, custom_llm_provider: str | None, litellm_params: Mapping[str, object]
+) -> bool:
+    return target_uses_gemini_converter(model, custom_llm_provider, litellm_params)
 
 
 def needs_empty_user_turn_back(
