@@ -62,7 +62,7 @@ def create_sync_endpoint_function(endpoint_config: EndpointConfig) -> Callable[.
     Uses the generic container handler instead of individual handler methods.
     """
     endpoint_name: Final = endpoint_config["name"]
-    response_type: Final = RESPONSE_TYPES.get(endpoint_config["response_type"])
+    response_type: Final = RESPONSE_TYPES.get(endpoint_config.get("response_type", ""))
     path_params: Final = endpoint_config.get("path_params", [])
 
     @client

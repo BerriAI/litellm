@@ -12719,7 +12719,7 @@ class TestStreamingClientDisconnectBilling:
             ),
             pytest.param(
                 (((2, "partial answer", "length"),),),
-                {0: "length"},
+                {2: "length"},
                 id="single-choice-nonzero-index",
             ),
             pytest.param(
