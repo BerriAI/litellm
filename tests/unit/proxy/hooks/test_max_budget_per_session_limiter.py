@@ -590,3 +590,96 @@ async def test_an_open_circuit_breaker_reads_session_spend_locally_without_a_war
     assert spend == 0.0
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
     assert any("circuit breaker is open" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_session_budget_charges_and_blocks_when_native_metadata_and_litellm_metadata_coexist():
+    local_cache: Final = DualCache()
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="anthropic_messages",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hi"}],
+        litellm_call_id="session-litellm-metadata-call",
+        metadata={"user_id": "caller-123"},
+        litellm_metadata={"session_id": "session-native-meta", "agent_id": "agent-budget-123"},
+    )
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="test-agent-key", agent_id="agent-budget-123")
+    mock_agent: Final = _make_mock_agent(max_budget_per_session=1.0)
+
+    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+        mock_registry.get_agent_by_id.return_value = mock_agent
+        await handler.async_log_success_event(
+            {
+                "call_type": "anthropic_messages",
+                "response_cost": 1.25,
+                "litellm_params": logging_obj.litellm_params,
+            },
+            None,
+            None,
+            None,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                cache=local_cache,
+                data={
+                    "metadata": {"user_id": "caller-123"},
+                    "litellm_metadata": {"session_id": "session-native-meta"},
+                },
+                call_type="anthropic_messages",
+            )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_litellm_metadata_and_actor_agent_id_take_precedence_over_caller_metadata():
+    local_cache: Final = DualCache()
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="test-agent-key", agent_id="agent-budget-123")
+    mock_agent: Final = _make_mock_agent(max_budget_per_session=1.0)
+
+    def _lookup_agent(*, agent_id: str) -> AgentResponse | None:
+        return mock_agent if agent_id == "agent-budget-123" else None
+
+    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+        mock_registry.get_agent_by_id.side_effect = _lookup_agent
+        await handler.async_log_success_event(
+            {
+                "call_type": "aresponses",
+                "response_cost": 1.25,
+                "litellm_params": {
+                    "metadata": {"session_id": "caller-session", "agent_id": "unrelated-agent"},
+                    "litellm_metadata": {
+                        "session_id": "proxy-session",
+                        "actor_agent_id": "agent-budget-123",
+                        "agent_id": "invoked-target-agent",
+                    },
+                },
+            },
+            None,
+            None,
+            None,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                cache=local_cache,
+                data={
+                    "metadata": {"session_id": "caller-session"},
+                    "litellm_metadata": {"session_id": "proxy-session"},
+                },
+                call_type="aresponses",
+            )
+        unrelated_result: Final = await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data={"metadata": {"session_id": "caller-session"}},
+            call_type="acompletion",
+        )
+
+    assert exc_info.value.status_code == 429
+    assert unrelated_result is None
