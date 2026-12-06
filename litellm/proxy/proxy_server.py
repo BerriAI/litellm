@@ -246,6 +246,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    messages_without_foreign_thought_signatures,
     native_structured_output_support,
     with_named_credential,
 )
@@ -15693,6 +15694,7 @@ async def _with_resolved_credentials(deployment: Mapping[str, object] | None) ->
 
 
 _DEPLOYMENT_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 _COUNT_OPTION_DEFAULTS: Final = TypeAdapter(Mapping[str, JsonValue])
 _REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params")
 
@@ -15733,11 +15735,21 @@ def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     deployment: Mapping[str, object] | None,
+    request_model: str,
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
     if messages_format != "anthropic":
-        return list(messages)
+        litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
+            (deployment or {}).get("litellm_params") or {}
+        )
+        unsigned: Final = messages_without_foreign_thought_signatures(
+            CallTypes.acompletion.value,
+            litellm_params.get("model") or request_model,
+            messages,
+            litellm_params.get("custom_llm_provider"),
+        )
+        return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     drops: Final = deployment_drops_params(deployment)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
     if user_text_error is not None:
@@ -16902,7 +16914,9 @@ async def _count_request_tokens(
     prompt_as_message: Final = prompt_as_turn or (
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
-    request_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    request_messages: Final = await asyncify(_counted_request_messages)(
+        messages, messages_format, count_deployment, request.model
+    )
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (

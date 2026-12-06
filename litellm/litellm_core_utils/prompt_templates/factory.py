@@ -2038,8 +2038,8 @@ def convert_to_gemini_tool_call_result(
 _TOOL_USE_ID_FALLBACK: Final = "tool_use_id"
 _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
 _BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
-_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = 64
-_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = 8
+_TOOL_CALL_ID_MAX_LEN: Final = 64
+_TOOL_CALL_ID_HASH_LEN: Final = 8
 
 
 def _replace_invalid_tool_use_id_chars(tool_use_id: str, invalid_chars: re.Pattern[str]) -> str:
@@ -2064,10 +2064,22 @@ def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     differ in a replaced char or past the cut still map to distinct values.
     """
     sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _BEDROCK_TOOL_USE_ID_INVALID_CHARS)
-    if sanitized == tool_use_id and len(sanitized) <= _BEDROCK_TOOL_USE_ID_MAX_LEN:
+    if sanitized == tool_use_id and len(sanitized) <= _TOOL_CALL_ID_MAX_LEN:
         return sanitized
-    digest: Final = hashlib.sha256(tool_use_id.encode()).hexdigest()[:_BEDROCK_TOOL_USE_ID_HASH_LEN]
-    return f"{sanitized[: _BEDROCK_TOOL_USE_ID_MAX_LEN - _BEDROCK_TOOL_USE_ID_HASH_LEN - 1]}_{digest}"
+    return _hash_suffixed_tool_call_id(sanitized, tool_use_id)
+
+
+def _hash_suffixed_tool_call_id(kept: str, original: str) -> str:
+    digest: Final = hashlib.sha256(original.encode()).hexdigest()[:_TOOL_CALL_ID_HASH_LEN]
+    return f"{kept[: _TOOL_CALL_ID_MAX_LEN - _TOOL_CALL_ID_HASH_LEN - 1]}_{digest}"
+
+
+def cap_tool_call_id_length(tool_call_id: str) -> str:
+    """Caps only the part before a Gemini thought signature, which a LiteLLM upstream serving Gemini needs whole."""
+    call_id, separator, thought_signature = tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if len(call_id) <= _TOOL_CALL_ID_MAX_LEN:
+        return tool_call_id
+    return f"{_hash_suffixed_tool_call_id(call_id, call_id)}{separator}{thought_signature}"
 
 
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
@@ -3074,6 +3086,15 @@ def _sanitize_empty_text_content(
     return _with_content(message, rewritten, "Replaced empty text block(s)")
 
 
+def missing_tool_result_message(tool_call_id: str, tool_name: str | None) -> ChatCompletionToolMessage:
+    name: Final = tool_name or "unknown_tool"
+    return ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id=tool_call_id,
+        content=f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{name}'.]",
+    )
+
+
 def _add_missing_tool_results(
     current_message: AllMessageValues,
     messages: Sequence[AllMessageValues],
@@ -3097,7 +3118,7 @@ def _add_missing_tool_results(
         return ([current_message], 0)
 
     # Collect all tool_call_ids from this assistant message
-    expected_tool_call_ids: Final = set()
+    expected_tool_call_ids: Final = set[str]()
     for tool_call in cast(list, tool_calls):
         tool_call_id = None
         if isinstance(tool_call, dict):
@@ -3108,7 +3129,7 @@ def _add_missing_tool_results(
             expected_tool_call_ids.add(tool_call_id)
 
     # Collect actual tool result messages that follow this assistant message
-    found_tool_call_ids: Final = set()
+    found_tool_call_ids: Final = set[str]()
     actual_tool_results: Final[list[AllMessageValues]] = []
     j = current_index + 1
 
@@ -3164,12 +3185,9 @@ def _add_missing_tool_results(
                             tool_name = getattr(function, "name", "unknown_tool")
                     break
 
-            dummy_tool_result: ChatCompletionToolMessage = {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{tool_name}'.]",
-            }
-            result_messages.append(dummy_tool_result)
+            result_messages.append(
+                missing_tool_result_message(tool_call_id, tool_name if isinstance(tool_name, str) else None)
+            )
 
         # Return the messages and the number of original messages to skip
         return (result_messages, len(actual_tool_results))

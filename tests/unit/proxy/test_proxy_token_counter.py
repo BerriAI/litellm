@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
 )
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.litellm_core_utils.tokenizer import HuggingFace
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.responses_adapters.transformation import LiteLLMAnthropicToResponsesAPIAdapter
@@ -3481,6 +3482,198 @@ async def test_utils_token_counter_counts_a_contents_only_body_like_the_google_c
 
     assert from_utils.count_source == "local_estimate"
     assert from_utils.total_tokens == from_google.total_tokens > 0
+
+
+def _weather_tool_loop(call_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": call_id, "name": "get_weather", "args": {"city": "Paris"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": call_id, "name": "get_weather", "response": {"forecast": "Sun"}}}],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_key": "sk-count",
+                        "api_base": "https://count.test/v1",
+                    },
+                }
+            ]
+        ),
+    )
+    sent_call_ids: Final[list[object]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        sent_call_ids.extend(item.get("call_id") for item in json.loads(request.content)["input"] if "call_id" in item)
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9}, request=request)
+
+    signed_id: Final = f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}"
+    with patch.object(
+        openai_count_tokens_http,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        result: Final = await count_request_tokens(
+            request=_google_count_tokens_request("gpt", {"contents": _weather_tool_loop(signed_id)}),
+            call_endpoint=True,
+        )
+
+    assert (result.error, result.total_tokens) == (False, 9)
+    assert sent_call_ids == ["call_get_weather", "call_get_weather"]
+
+
+def _haiku_count_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "haiku",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-ant-count"},
+            }
+        ]
+    )
+
+
+async def _anthropic_count_bodies(request: TokenCountRequest) -> list[object]:
+    sent_bodies: Final[list[object]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(sent: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(sent.content))
+        return httpx.Response(200, json={"input_tokens": 12}, request=sent)
+
+    with patch.object(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        result: Final = await count_request_tokens(request=request, call_endpoint=True)
+    assert (result.error, result.total_tokens) == (False, 12)
+    return sent_bodies
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_anthropic_a_pending_call_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _haiku_count_router())
+
+    def pending_call(call_id: str) -> TokenCountRequest:
+        return _google_count_tokens_request("haiku", {"contents": _weather_tool_loop(call_id)[:2]})
+
+    signed_bodies: Final = await _anthropic_count_bodies(
+        pending_call(f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}")
+    )
+
+    assert signed_bodies == await _anthropic_count_bodies(pending_call("call_get_weather"))
+
+
+@pytest.mark.asyncio
+async def test_token_counter_sends_anthropic_a_tool_result_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _haiku_count_router())
+
+    def answered_call(tool_call_id: str) -> TokenCountRequest:
+        return TokenCountRequest(
+            model="haiku",
+            messages=[
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_get_weather",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": tool_call_id, "content": '{"forecast": "Sun"}'},
+            ],
+        )
+
+    signed_bodies: Final = await _anthropic_count_bodies(
+        answered_call(f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}")
+    )
+
+    assert signed_bodies == await _anthropic_count_bodies(answered_call("call_get_weather"))
+
+
+class _VaultRecordingReadThreads:
+    def __init__(self, loop_thread: int) -> None:
+        self._loop_thread = loop_thread
+        self.reads: list[tuple[str, bool]] = []  # mutable-ok: records what the fake secret manager is asked
+
+    def sync_read_secret(self, secret_name: str) -> None:
+        self.reads.append((secret_name, threading.get_ident() == self._loop_thread))
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_reads_secrets_for_the_signature_strip_only_off_the_loop_and_only_when_signed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_key": "sk-count",
+                        "api_base": "https://count.test/v1",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9}, request=request)
+
+    async def secrets_read_counting(call_id: str) -> tuple[tuple[str, bool], ...]:
+        vault: Final = _VaultRecordingReadThreads(threading.get_ident())
+        monkeypatch.setattr(litellm, "secret_manager_client", vault)
+        with patch.object(
+            openai_count_tokens_http,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+        ):
+            result: Final = await count_request_tokens(
+                request=_google_count_tokens_request("gpt", {"contents": _weather_tool_loop(call_id)}),
+                call_endpoint=True,
+            )
+        assert (result.error, result.total_tokens) == (False, 9)
+        return tuple(vault.reads)
+
+    await secrets_read_counting("call_warm_caches")
+    unsigned_reads: Final = await secrets_read_counting("call_get_weather")
+    signed_reads: Final = await secrets_read_counting(
+        f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}"
+    )
+
+    assert all(on_loop for _, on_loop in unsigned_reads)
+    assert [read for read in signed_reads if read[1]] == list(unsigned_reads)
 
 
 _WEATHER_CONTENTS: Final = ({"role": "user", "parts": [{"text": "What is the weather in Paris?"}]},)
