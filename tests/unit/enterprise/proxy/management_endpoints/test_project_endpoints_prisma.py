@@ -1192,7 +1192,9 @@ def _shared_budget_mocks(
 async def test_update_project_copies_a_budget_row_that_something_else_uses(
     monkeypatch: pytest.MonkeyPatch, other_holders: bool, named_outside_relations: bool
 ) -> None:
-    mock_prisma = _shared_budget_mocks(monkeypatch, other_holders=other_holders, named_outside_relations=named_outside_relations)
+    mock_prisma = _shared_budget_mocks(
+        monkeypatch, other_holders=other_holders, named_outside_relations=named_outside_relations
+    )
 
     await _run_project_update("project-shared-budget", max_budget=9)
 
@@ -2963,3 +2965,57 @@ async def test_update_project_rejects_a_budget_id_that_does_not_exist(monkeypatc
 
     assert error.value.code == "400"
     mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("other_rows", "route"),
+    [
+        pytest.param(
+            (("openai/gpt-*", "shared", None, "openai", None, False),),
+            ModelRoute(providers=frozenset({"openai"})),
+            id="a-proxy-wide-route-under-the-provider",
+        ),
+        pytest.param(
+            (
+                ("openai/gpt-*", "shared", None, "openai", None, False),
+                ("openai/*", "t5", "media-team", "azure", None, False),
+            ),
+            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="gpt-4o-mini")})),
+            id="a-team-route-under-the-provider",
+        ),
+        pytest.param(
+            (
+                ("openai/gpt-*", "shared", None, "openai", 1, False),
+                ("openai/*", "t5", "media-team", "azure", None, False),
+            ),
+            ModelRoute(providers=frozenset({"openai"})),
+            id="a-proxy-wide-route-under-the-provider-ordered-ahead-of-the-team-route",
+        ),
+        pytest.param(
+            (
+                ("openai/gpt-*", "shared", None, "openai", 1, False),
+                ("gpt-*", "t5", "media-team", "azure", None, False),
+            ),
+            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="4o-mini")})),
+            id="a-broader-team-route-as-spelled-keeps-the-provider-spelling-untried",
+        ),
+    ],
+)
+def test_team_route_after_pausing_the_last_team_wildcard_member_is_the_route_the_paused_router_serves(
+    other_rows: tuple[_PausableRow, ...], route: ModelRoute
+):
+    from litellm.proxy.management_helpers.model_quota_policy import (
+        TeamRouteWrite,
+        router_model_routes,
+        team_route_after_write,
+    )
+
+    def router(paused: bool) -> "litellm.Router":
+        return _pausable_router((("gpt-4o-*", "t9", "media-team", "runwayml", None, paused), *other_rows))
+
+    write: Final = TeamRouteWrite(replaced_id="t9", model_info={"blocked": True})
+
+    after: Final = team_route_after_write(router(False), "media-team", "gpt-4o-*", "t9", None, "gpt-4o-mini", write)
+
+    assert after == route
+    assert router_model_routes(router(True), "media-team")("gpt-4o-mini") == route
