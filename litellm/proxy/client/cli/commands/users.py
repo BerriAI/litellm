@@ -8,9 +8,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, 
 from ... import UsersManagementClient
 from ._cli_context import cli_context_values
 from .auth import joined_names
+from .auto_sign_in import SignInOnUnauthorizedGroup
 
 
-@click.group()
+@click.group(cls=SignInOnUnauthorizedGroup)
 def users():
     """Manage users on your LiteLLM proxy server"""
 
