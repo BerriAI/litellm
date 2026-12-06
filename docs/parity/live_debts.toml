@@ -14,7 +14,8 @@
 # P5, P7 and P8 live cases that skip without their environment (register section "Live debts added
 # 2026-12-05", groups G20 to G26). Total 86, plus the 3 P4 Task 28 SDK cases at the end (register section 25): 89. Plus 119 added 2026-12-06
 # from the full live-skip scan (block at the end, register section "Live debts added 2026-12-06"): 208; reconciled 2026-12-06 with the parallel
-# lanes (+8, -1): 215. Live acceptance that has no written test id is not a debt
+# lanes (+8, -1): 215; plus 12 written for ruling 127 (block at the end, register section "Live debts added
+# 2026-12-06 for ruling 127"): 227. Live acceptance that has no written test id is not a debt
 # here: the 208 P5 provider-ledger live exceptions are replay cells of the replay gate (adr_010, plan P5
 # Task 45), and the unwritten P9 agent bridges, harness and
 # Entra managed identity cases are listed in that register section until a case is written. The P7 Docker and
@@ -1542,4 +1543,94 @@ test = "infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_t
 group = "G2"
 owner = "aidenpan"
 reason = "needs a real AWS RDS PostgreSQL instance with IAM auth enabled and a role allowed rds-db:connect"
+waived_by = ""
+
+# Ruling 127 (coordinator-applied 2026-12-06, closure audit T5): every live acceptance without a debt id
+# gets a written case. The A.2 Chat and Anthropic rows (Part B) through the gateway over a real Ollama, the
+# Gemini managed agents rows (register section 110), A.3.6 continuation_prefill (the recorded continuation
+# cases of P3 Task 42), the O2 reconciliation of P3 Task 33 Step 3 and the formal P2 G3 hot-account record.
+# The A.4.1 completion row defers to the A.2 rows and names these ids and the existing P4 live debts.
+
+[[debt]]
+test = "e2e::ollama::completions_on_every_path_settle_the_real_providers_counts_live"
+group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model (LITELLM_TEST_OLLAMA_URL, LITELLM_TEST_OLLAMA_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::chat_on_the_alias_paths_settles_the_real_providers_counts_live"
+group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model (LITELLM_TEST_OLLAMA_URL, LITELLM_TEST_OLLAMA_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::embeddings_on_every_path_settle_the_real_providers_counts_live"
+group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model and an embedding model (LITELLM_TEST_OLLAMA_URL, _MODEL, _EMBED_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::messages_route_answers_in_the_anthropic_shape_and_settles_the_real_providers_counts_live"
+group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model (LITELLM_TEST_OLLAMA_URL, LITELLM_TEST_OLLAMA_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::ollama::count_tokens_over_a_real_deployment_is_estimated_and_never_billed_live"
+group = "G15"
+owner = "aidenpan"
+reason = "needs a reachable Ollama with a priced chat model (LITELLM_TEST_OLLAMA_URL, LITELLM_TEST_OLLAMA_MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "infra_providers::google::gemini_agents::live_agent_is_created_under_the_gateway_id_read_back_and_a_second_delete_is_already_gone"
+group = "G16"
+owner = "aidenpan"
+reason = "needs a Gemini API key with managed agents enabled (LITELLM_TEST_GEMINI_API_KEY)"
+waived_by = ""
+
+[[debt]]
+test = "infra_providers::google::gemini_agents::live_agent_versions_are_named_under_the_agent_and_page_with_a_safe_token"
+group = "G16"
+owner = "aidenpan"
+reason = "needs a Gemini API key with managed agents enabled (LITELLM_TEST_GEMINI_API_KEY)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::recorded::streaming::mid_stream_continuation_chat_is_seamless"
+group = "G16"
+owner = "aidenpan"
+reason = "needs the recorded anthropic/chat/stream cell with a continuation exchange (P3 Task 42 recording batch, Anthropic credentials)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::recorded::streaming::mid_stream_continuation_messages_is_seamless"
+group = "G16"
+owner = "aidenpan"
+reason = "needs the recorded anthropic/msg/stream cell with a continuation exchange (P3 Task 42 recording batch, Anthropic credentials)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::recorded::streaming::mid_stream_continuation_disabled_ends_with_error"
+group = "G16"
+owner = "aidenpan"
+reason = "needs the recorded openai/chat/stream cell (P3 Task 42 recording batch, OpenAI credentials)"
+waived_by = ""
+
+[[debt]]
+test = "xtask::replay_gate::every_recorded_batch_is_reconciled_with_the_providers_own_export"
+group = "G17"
+owner = "aidenpan"
+reason = "needs a recorded batch and the provider's own usage export read 72 hours after its window (adr_010 O2)"
+waived_by = ""
+
+[[debt]]
+test = "bench::hot_account_measurement_is_recorded_on_a_conforming_environment"
+group = "G14"
+owner = "aidenpan"
+reason = "needs the adr_007 section 2 benchmark environment and the committed docs/bench/2026-p2-g3-hot-account.md"
 waived_by = ""

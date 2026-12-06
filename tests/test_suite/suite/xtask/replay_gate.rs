@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ::xtask::replay_gate::manifest::{ReconciliationStatus, load};
 use ::xtask::replay_gate::o2::{O2Outcome, cost_within, estimated_usage_within, usage_within};
@@ -104,6 +104,74 @@ fn discount_factor_scales_the_gateway_sum() {
         cost_within(1.0, 125.0, 100.0, 10, 0.01, 0.0),
         O2Outcome::Outside
     );
+}
+
+/// What keeps one committed batch manifest from passing adr_010 section 6: its `[reconciliation]`
+/// record must be filled in (`reconciled` with the export figures of section 5, or
+/// `not_reconcilable` with the reason and the reviewer's price evidence) and the raw O2 export must
+/// sit in the batch's `o2/` directory. `None` when the batch is reconciled.
+fn unreconciled(manifest: &Path) -> Option<String> {
+    let loaded = match load(manifest) {
+        Ok(loaded) => loaded,
+        Err(err) => return Some(err.to_string()),
+    };
+    let subject = format!("{}/{}", loaded.provider, loaded.batch_id);
+    let o2_files = manifest
+        .parent()
+        .and_then(|batch| std::fs::read_dir(batch.join("o2")).ok())
+        .map_or(0, |entries| entries.filter_map(Result::ok).count());
+    let Some(record) = loaded.reconciliation else {
+        return Some(format!("{subject}: no [reconciliation] record"));
+    };
+    let complete = match record.status {
+        ReconciliationStatus::Pending => false,
+        ReconciliationStatus::Reconciled => {
+            o2_files > 0
+                && record.provider_usage_total.is_some()
+                && record.usage_granularity.is_some()
+                && record.usage_rows.is_some()
+                && (record.billed_cost.is_none()
+                    || (record.cost_quantum.is_some() && record.cost_rows.is_some()))
+        }
+        ReconciliationStatus::NotReconcilable => {
+            record
+                .not_reconcilable_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty())
+                && !record.price_evidence.is_empty()
+        }
+    };
+    (!complete).then(|| format!("{subject}: reconciliation {:?} is incomplete", record.status))
+}
+
+/// The O2 reconciliation of every recorded batch (plan P3 Task 33 Step 3, adr_010 sections 5 and
+/// 6, register group G17): it needs the provider's own export, read no earlier than 72 hours after
+/// the window. Without a recorded batch, or while a batch waits for its export, the case is
+/// skipped (`local`) or fails (`release`).
+#[test]
+fn every_recorded_batch_is_reconciled_with_the_providers_own_export() {
+    let test = litellm_test_suite::test_id!();
+    let fixtures = litellm_test_suite::workspace_root().join("tests/test_suite/fixtures/replay");
+    let manifests: Vec<PathBuf> = std::fs::read_dir(&fixtures)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|provider| std::fs::read_dir(provider.path().join("batches")).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|batch| batch.path().join("manifest.toml"))
+        .filter(|manifest| manifest.is_file())
+        .collect();
+    let mut missing: Vec<String> = manifests
+        .iter()
+        .filter_map(|manifest| unreconciled(manifest.as_path()))
+        .collect();
+    if manifests.is_empty() {
+        missing.push("a recorded batch under tests/test_suite/fixtures/replay".to_owned());
+    }
+    let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+    let mode = litellm_test_suite::live::mode().unwrap();
+    let log = litellm_test_suite::live::skip_log().unwrap();
+    litellm_test_suite::live::evaluate(mode, &test, &names, log).unwrap();
 }
 
 mod gate {

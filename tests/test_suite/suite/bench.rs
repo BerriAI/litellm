@@ -185,6 +185,37 @@ async fn hot_account_driver_smoke() {
     drop(db);
 }
 
+/// The committed record of the formal P2 G3 hot-account measurement (plan P2 Task 9 Step 6,
+/// adr_007 §2 environment, register group G14).
+const HOT_ACCOUNT_RECORD: &str = "docs/bench/2026-p2-g3-hot-account.md";
+
+/// The live acceptance of the formal measurement: the record is committed and its run record
+/// states the adr_007 environment (`environment` `conforming`, the only label that is a verdict).
+/// Without the record the case is skipped (`local`) or fails (`release`); a record of a
+/// non-conforming run fails in every mode.
+#[test]
+fn hot_account_measurement_is_recorded_on_a_conforming_environment() {
+    let test = litellm_test_suite::test_id!();
+    let path = litellm_test_suite::workspace_root().join(HOT_ACCOUNT_RECORD);
+    let Ok(record) = std::fs::read_to_string(&path) else {
+        let missing = format!("{HOT_ACCOUNT_RECORD} (the adr_007 §2 run of bench_hot_account)");
+        let mode = litellm_test_suite::live::mode().unwrap();
+        let log = litellm_test_suite::live::skip_log().unwrap();
+        assert!(!litellm_test_suite::live::evaluate(mode, &test, &[&missing], log).unwrap());
+        return;
+    };
+    let environment = record
+        .lines()
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .find(|cells| cells.get(1) == Some(&"`environment`"))
+        .and_then(|cells| cells.get(2).map(|cell| cell.trim_matches('`').to_owned()));
+    assert_eq!(
+        environment.as_deref(),
+        Some("conforming"),
+        "{HOT_ACCOUNT_RECORD}: the run record names a conforming environment"
+    );
+}
+
 /// An attestation missing a §2 field is rejected before any database work: a run is never
 /// labelled from an incomplete statement of the environment.
 #[tokio::test]
