@@ -1041,7 +1041,7 @@ def test_a_ref_tool_result_without_a_matching_call_fails_before_reaching_gemini(
         response: Final = gateway.request(
             "POST", "/v1/chat/completions", {"model": model, "messages": orphan, **_extra("chat")}
         )
-        assert response.status_code == 500, response.text
+        assert response.status_code == 400, response.text
         assert "Missing corresponding tool call for tool response message" in response.text, response.text
         assert wire.drain() == ()
         _assert_answered(_send_chat(gateway, model, (_SCHEMA_TEXT,)), response_id)
