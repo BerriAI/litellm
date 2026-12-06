@@ -226,15 +226,29 @@ async fn connectivity_tests_ignore_a_url_in_the_body_and_status_has_fixed_fields
             "reachable"
         ]
     );
-    let plain = rig.browser_with("plain@example.test", None, false).await;
     let egress = body_json(
-        plain
+        admin
             .get("/admin/v1/system/egress-ips")
             .send(&rig.app)
             .await,
     )
     .await;
     assert_eq!(egress["items"], json!(["203.0.113.7"]));
+}
+
+#[tokio::test]
+async fn egress_ips_are_refused_to_a_caller_without_system_read() {
+    let rig = AdminRig::new("ops_egress").await;
+    ready(&rig).await;
+    for (email, org_admin) in [("plain@example.test", false), ("oa3@example.test", true)] {
+        let caller = rig.browser_with(email, None, org_admin).await;
+        let denied = caller
+            .get("/admin/v1/system/egress-ips")
+            .send(&rig.app)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{email}");
+        assert_eq!(code(&body_json(denied).await), "forbidden");
+    }
 }
 
 #[tokio::test]

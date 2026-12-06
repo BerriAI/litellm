@@ -582,6 +582,14 @@ rows = [
   ["team_admin", "own_team", "ingest_external_logs", "-", "deny"],
   ["member", "own_object", "ingest_external_logs", "-", "deny"],
   ["viewer", "own_team", "ingest_external_logs", "-", "deny"],
+  # system reads, egress-ips included (I76, coordinator ruling 2026-12-06): system:read, platform roles only
+  ["platform_admin", "platform", "System", "read", "allow"],
+  ["platform_viewer", "platform", "System", "read", "allow"],
+  ["billing_admin", "platform", "System", "read", "deny"],
+  ["org_admin", "own_org", "System", "read", "deny"],
+  ["team_admin", "own_team", "System", "read", "deny"],
+  ["member", "own_object", "System", "read", "deny"],
+  ["viewer", "own_team", "System", "read", "deny"],
 ]
 
 # Public data-plane routes: no principal, so no role/scope cell above applies (user ruling

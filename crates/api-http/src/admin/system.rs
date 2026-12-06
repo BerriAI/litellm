@@ -186,7 +186,7 @@ async fn egress_ips<Au: AdminAuthority, S: SystemFlows>(
     caller: AdminCaller,
 ) -> Result<Response, AdminError> {
     Ok(ok(&shape(&EgressIpsReply {
-        items: shape(&st.service.egress_ips(&caller.actor)),
+        items: shape(&st.service.egress_ips(&caller.actor)?),
     })))
 }
 

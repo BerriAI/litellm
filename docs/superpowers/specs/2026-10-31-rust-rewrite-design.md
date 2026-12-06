@@ -3009,7 +3009,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `system/instances` | list（来自 `instance_heartbeats`：版本、role、快照 revision、kek_ids） | `system:read` | P | — |
 | `system/dependencies` | GET（PG、Redis、OTel、secret 后端的连通性）、`test` | `system:read` | P | — |
 | `system/secret-backends` | GET（只读状态）、`test` | `system:read` | P | —（核心，§8.17.2 secret 后端） |
-| `system/egress-ips` | GET（网关出站 IP，供用户配置上游白名单） | 已登录 | — | — |
+| `system/egress-ips` | GET（网关出站 IP，供用户配置上游白名单） | `system:read`（**[协调方按推荐裁定 2026-12-06：I76]** 原"已登录"作废：任意管理 API 调用方都能读到网关出站 IP，改为与 `system/kek` 同一读校验，只有平台角色可读；矩阵行与成员/org_admin 403 测试 `http_identity::admin_ops::egress_ips_are_refused_to_a_caller_without_system_read`） | — | — |
 | `job-runs` | 原有 | `system:read` | P | — |
 | `catalog-versions` | 见 §8.11.4 | | | |
 | 授权（§8.17.15） | `license`、`license/entitlements`、`license/gated-configs`、`licenses`、`license-revocations`、`deployment-identity` | 见 §8.17.15 | P（`entitlements` 对所有带 admin scope 的主体可见） | — |

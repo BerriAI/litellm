@@ -300,7 +300,7 @@ pub trait SystemFlows: Send + Sync + 'static {
         test: bool,
     ) -> impl Future<Output = Result<Vec<DependencyStatus>, AdminFailure>> + Send;
 
-    fn egress_ips(&self, actor: &Actor) -> Vec<String>;
+    fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure>;
 
     fn kek(&self, actor: &Actor) -> impl Future<Output = Result<KekView, AdminFailure>> + Send;
 
@@ -542,8 +542,9 @@ where
         Ok(self.probe.secret_backends(test).await)
     }
 
-    pub fn egress_ips(&self) -> Vec<String> {
-        self.probe.egress_ips()
+    pub fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure> {
+        self.read(actor)?;
+        Ok(self.probe.egress_ips())
     }
 
     pub async fn kek(&self, actor: &Actor) -> Result<KekView, AdminFailure> {
@@ -647,8 +648,8 @@ where
         SystemService::secret_backends(self, actor, test).await
     }
 
-    fn egress_ips(&self, _actor: &Actor) -> Vec<String> {
-        SystemService::egress_ips(self)
+    fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure> {
+        SystemService::egress_ips(self, actor)
     }
 
     async fn kek(&self, actor: &Actor) -> Result<KekView, AdminFailure> {
