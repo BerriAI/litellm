@@ -1,5 +1,5 @@
 //! B7: text completion → chat / messages / responses (§7.5.3). Also the source-neutral dialog
-//! that B7–B10 read their requests into, and its three target emitters, each built from the
+//! that B7–B9 read their requests into, and its three target emitters, each built from the
 //! B1/B2 target pieces.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -144,7 +144,7 @@ pub(super) enum Reasoning {
     Off,
 }
 
-/// A request as B7–B10 read it, before it takes a target's shape.
+/// A request as B7–B9 read it, before it takes a target's shape.
 #[derive(Default)]
 pub(super) struct Dialog {
     pub(super) model: String,
@@ -1228,7 +1228,7 @@ pub(super) struct ReplyChoice {
 
 /// An upstream response in the form every source protocol is rendered from. Reasoning
 /// signatures and encrypted contents are reported and not carried (§7.5.3: they only replay to
-/// the provider that issued them, and no source of B6 to B10 can hold them).
+/// the provider that issued them, and no source of B6 to B9 can hold them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reply {
     pub(super) id: String,
@@ -2759,7 +2759,7 @@ impl Reader for ResponsesReader {
     }
 }
 
-/// A source that has one output, as B6, B9 and B10 answer: a second choice cannot be carried.
+/// A source that has one output, as B6 and B9 answer: a second choice cannot be carried.
 pub(super) fn only_choice(
     choices: Vec<ReplyChoice>,
     rec: &mut Recorder,

@@ -738,6 +738,7 @@ pub struct GrantBody {
         super::search_tools::SearchDenyByDefaultReply,
         super::search_tools::SearchProbeReply,
         super::search_tools::SearchToolProvidersReply,
+        super::search_tools::CallableSearchToolView,
         super::search_tools::SearchToolView,
         super::spend::SpendEventsReply,
         super::spend::SpendEventView,
@@ -2765,6 +2766,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "create_tool",
         Request::Schema("SearchToolCreateBody"),
         Reply::Created("SearchToolView"),
+        NO_HEADERS,
+    ),
+    (
+        "GET",
+        "/admin/v1/search-tools/callable",
+        "search-tools",
+        "callable",
+        Request::None,
+        Reply::Page("CallableSearchToolView"),
         NO_HEADERS,
     ),
     (

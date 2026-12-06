@@ -12,14 +12,13 @@ fn set(protocols: &[Protocol]) -> ProtocolSet {
 }
 
 /// §7.5.1 R4, one row per source protocol: the preference order left to right.
-const R4: [&[Protocol]; 7] = [
+const R4: [&[Protocol]; 6] = [
     &[Chat, Responses, Messages],
     &[Messages, Responses, Chat],
     &[Responses, Messages, Chat],
     &[TextCompletion, Chat, Responses, Messages],
     &[GenerateContent, Chat, Messages, Responses],
     &[Interactions, Responses, Messages, Chat],
-    &[A2a, Chat, Messages, Responses],
 ];
 
 /// With the protocols from rank `i` on available, rank `i` wins; rank 0 is the source (R1).
@@ -81,10 +80,17 @@ fn r4_records_the_bridge_used() {
         select_target(Interactions, set(&[Chat])),
         Some((Chat, Some(Bridge::B9a)))
     );
-    assert_eq!(
-        select_target(A2a, set(&[Messages, Responses])),
-        Some((Messages, Some(Bridge::B10b)))
-    );
+}
+
+/// Ruling 72: A2A is not a bridge source. A2A requests reach only `AgentCaller` (§8.23.7.1), so
+/// no core deployment is ever selected for them.
+#[test]
+fn a2a_source_never_bridges_to_a_core_protocol() {
+    for target in [Chat, Messages, Responses] {
+        assert_eq!(Bridge::between(A2a, target), None, "a2a -> {target:?}");
+    }
+    assert_eq!(select_target(A2a, set(&[Chat, Messages, Responses])), None);
+    assert_eq!(select_target(A2a, set(&[A2a])), Some((A2a, None)));
 }
 
 #[test]
@@ -105,9 +111,6 @@ fn bridge_labels_name_the_matrix_cell() {
         (Interactions, Chat, "b9a"),
         (Interactions, Messages, "b9b"),
         (Interactions, Responses, "b9c"),
-        (A2a, Chat, "b10a"),
-        (A2a, Messages, "b10b"),
-        (A2a, Responses, "b10c"),
     ];
     for (source, target, label) in cells {
         assert_eq!(

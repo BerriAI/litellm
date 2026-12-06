@@ -5,10 +5,13 @@
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{OrgId, TeamId};
+use litellm_domain::oauth::scope::OAuthScope;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_ports::tenancy::{NewMembership, NewUser};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::admin_gateway_tokens::cli_token;
 use super::admin_identity::{AdminRig, code};
 use super::body_json;
 
@@ -247,4 +250,61 @@ async fn a_record_past_the_size_limit_is_refused_alone() {
         body_json(resp).await,
         json!({"processed": 1, "failed": 1, "failures": [{"index": 0, "error": "payload_too_large"}]})
     );
+}
+
+/// Ruling 53: replaying external logs is a write. A platform administrator's gateway token that
+/// carries `admin:read` alone is refused before anything is written; the same administrator with
+/// `admin:write` is accepted, so the refusal comes from the scope and not from the role.
+#[tokio::test]
+async fn a_platform_admin_token_with_admin_read_only_is_refused_and_writes_nothing() {
+    let rig = AdminRig::new("external_logs_read_scope").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let user = base
+        .tenancy
+        .create_user(
+            &base.root,
+            NewUser {
+                email: "pa-token@example.test".to_owned(),
+                platform_role: Some(Role::PlatformAdmin),
+            },
+        )
+        .await
+        .unwrap();
+    base.tenancy
+        .add_membership(
+            &base.root,
+            NewMembership {
+                user,
+                org: base.org,
+                team: Some(base.team),
+                project: None,
+                role: Role::Member,
+            },
+        )
+        .await
+        .unwrap();
+    let body = json!({"records": [{"status": "success", "standard_logging_payload": payload(Some(base.org.to_string()), None)}]});
+    let send = |secret: String| {
+        super::Req::post(URI)
+            .header("authorization", &format!("Bearer {secret}"))
+            .json(&body)
+    };
+    let read_only = cli_token(&rig, user, &[OAuthScope::AdminRead]).await;
+    let refused = send(read_only.secret.expose().to_owned()).send(&rig.app).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(code(&body_json(refused).await), "forbidden");
+    let events = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'external_log'"#
+    )
+    .fetch_one(&base.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 0);
+    assert!(audit_details(&rig).await.is_empty());
+
+    let both = cli_token(&rig, user, &[OAuthScope::AdminRead, OAuthScope::AdminWrite]).await;
+    let accepted = send(both.secret.expose().to_owned()).send(&rig.app).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(audit_details(&rig).await.len(), 1);
 }

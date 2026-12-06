@@ -10,9 +10,9 @@ use axum::response::Response;
 use axum::routing::{delete, get};
 use http::StatusCode;
 use litellm_app::inference::search::{
-    AllowanceError, CreateSearchTool, Grantee, PolicyHolder, ProbeError, ProbeReport,
-    SearchAllowanceFlows, SearchToolError, SearchToolFlows, SearchToolProbes, SearchToolSettings,
-    StoredSearchTool,
+    AllowanceError, CallableSearchTool, CreateSearchTool, Grantee, PolicyHolder, ProbeError,
+    ProbeReport, SearchAllowanceFlows, SearchToolError, SearchToolFlows, SearchToolProbes,
+    SearchToolSettings, StoredSearchTool,
 };
 use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
 use serde::Deserialize;
@@ -34,6 +34,7 @@ where
             "/admin/v1/search-tools",
             get(list::<Au, S>).post(create_tool::<Au, S>),
         )
+        .route("/admin/v1/search-tools/callable", get(callable::<Au, S>))
         .route("/admin/v1/search-tools/providers", get(providers::<Au, S>))
         .route(
             "/admin/v1/search-tools/{id}",
@@ -156,6 +157,27 @@ async fn list<Au: AdminAuthority, S: SearchToolFlows>(
 ) -> Result<Response, AdminError> {
     let tools = st.service.list(&caller.actor).await?;
     Ok(page.reply(tools, |tool| tool.id.to_string(), tool_json))
+}
+
+fn callable_json(tool: &CallableSearchTool) -> Value {
+    shape(&CallableSearchToolView {
+        id: tool.id.to_string(),
+        owner_org_id: tool.owner_org.map(|org| org.to_string()),
+        name: tool.name.clone(),
+        provider: tool.provider.clone(),
+        info: Value::Object(tool.info.clone()),
+    })
+}
+
+/// `GET /admin/v1/search-tools/callable` ([用户裁定 2026-12-06：ruling 86]): the tools the caller
+/// can see, members included, with the fields needed to call one and nothing else.
+async fn callable<Au: AdminAuthority, S: SearchToolFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError> {
+    let tools = st.service.list_callable(&caller.actor).await?;
+    Ok(page.reply(tools, |tool| tool.id.to_string(), callable_json))
 }
 
 async fn providers<Au: AdminAuthority, S: SearchToolFlows>(
@@ -549,6 +571,17 @@ pub struct SearchToolView {
     pub created_at: String,
     pub updated_at: String,
     pub version: u64,
+}
+
+/// A search tool as a caller names it: no credential, no settings, no fallbacks.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CallableSearchToolView {
+    pub id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub provider: String,
+    #[schema(value_type = Object)]
+    pub info: Value,
 }
 
 /// The providers a search tool can name.

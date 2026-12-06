@@ -284,7 +284,7 @@ mod gate {
         assert_eq!(get("context_window_errors"), 2);
         assert_eq!(get("tier_coverage"), 3);
         assert_eq!(get("gateway_errors"), 8);
-        assert_eq!(get("bridges"), 88 + 2 * 2 * 18);
+        assert_eq!(get("bridges"), 88 + 2 * 2 * 15);
         assert_eq!(get("routing"), 12);
         assert_eq!(
             terms.iter().map(|(_, count)| count).sum::<u64>(),
@@ -387,9 +387,9 @@ mod gate {
             .filter(|line| line.starts_with('|'))
             .collect();
         let bridges = floor.terms.iter().find(|(n, _)| *n == "bridges").unwrap().1;
-        // ADR 010: one sample per lossy row (the table lines but the 10 headers and separators), and 2
-        // successes per (bridge, stream mode) over the 18 bridges and 2 modes.
-        assert_eq!(bridges, region.len() as u64 - 20 + 2 * 2 * 18);
+        // ADR 010: one sample per lossy row (the table lines but the 9 headers and separators), and 2
+        // successes per (bridge, stream mode) over the 15 bridges and 2 modes.
+        assert_eq!(bridges, region.len() as u64 - 18 + 2 * 2 * 15);
         assert_eq!(
             floor
                 .terms

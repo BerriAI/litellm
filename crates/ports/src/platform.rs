@@ -1672,6 +1672,14 @@ pub trait SearchToolRepo: Send + Sync {
         scope: AgentScope,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
 
+    /// The tools the live teams `teams` can see: each team organization's own tools and the
+    /// global ones granted to that organization or to the team itself. A team that is unknown or
+    /// deleted sees nothing.
+    fn list_visible_to_teams(
+        &self,
+        teams: &[TeamId],
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
     fn update(
         &self,
         audit: &AuditEntry,

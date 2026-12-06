@@ -203,9 +203,9 @@ pub(crate) const BRIDGES_DIR: &str = "bridges";
 
 /// The family whose client path a sample is sent to: the family directory itself, or for a
 /// bridge sample the family of the bridge's source protocol and mode. The model group of a
-/// generateContent or a2a sample is the `model` of its `request.json`: it goes in the request
-/// path (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`) or names the
-/// agent (`/a2a/{agent}`) and is not sent in the body.
+/// generateContent sample is the `model` of its `request.json`: it goes in the request path
+/// (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`) and is not sent in
+/// the body.
 pub(crate) fn client_family(provider: &str, directory: &str, mode: &str) -> String {
     if provider != BRIDGES_DIR {
         return directory.to_owned();
@@ -219,8 +219,6 @@ pub(crate) fn client_family(provider: &str, directory: &str, mode: &str) -> Stri
         "b9a" | "b9b" | "b9c" => "interactions",
         "b8a" | "b8b" | "b8c" if streaming => "generate_content_stream",
         "b8a" | "b8b" | "b8c" => "generate_content",
-        "b10a" | "b10b" | "b10c" if streaming => "a2a_stream",
-        "b10a" | "b10b" | "b10c" => "a2a",
         other => other,
     }
     .to_owned()
@@ -233,15 +231,12 @@ fn client_path(family: &str, request: &Value) -> Option<String> {
         "generate_content_stream" => {
             format!("/v1beta/models/{}:streamGenerateContent?alt=sse", model?)
         }
-        "a2a" | "a2a_stream" => format!("/a2a/{}", model?),
         _ => return client_fixed(family).map(str::to_owned),
     })
 }
 
 /// The body a client of `family` sends for the recorded `request`: the request itself, without the
-/// model for generateContent, and for a2a a JSON-RPC `message/send` or `message/stream` call whose
-/// params are the request without the agent (a request that already is a JSON-RPC call is sent
-/// as it is).
+/// model for generateContent.
 fn client_body(family: &str, request: &Value) -> String {
     let without_model = || {
         let mut rest = request.clone();
@@ -252,14 +247,6 @@ fn client_body(family: &str, request: &Value) -> String {
     };
     match family {
         "generate_content" | "generate_content_stream" => without_model().to_string(),
-        "a2a" | "a2a_stream" if request.get("jsonrpc").is_some() => request.to_string(),
-        "a2a" | "a2a_stream" => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": if family == "a2a_stream" { "message/stream" } else { "message/send" },
-            "params": without_model(),
-        })
-        .to_string(),
         _ => request.to_string(),
     }
 }
@@ -947,7 +934,7 @@ fn a_group_names_its_fallback_groups_and_nothing_else() {
 }
 
 #[test]
-fn generate_content_and_a2a_clients_take_the_model_from_the_recorded_request() {
+fn generate_content_clients_take_the_model_from_the_recorded_request() {
     let request =
         serde_json::json!({"model": "planner", "contents": [{"parts": [{"text": "hi"}]}]});
     assert_eq!(
@@ -958,8 +945,6 @@ fn generate_content_and_a2a_clients_take_the_model_from_the_recorded_request() {
         client_family("bridges", "b8c", "stream"),
         "generate_content_stream"
     );
-    assert_eq!(client_family("bridges", "b10b", "stream"), "a2a_stream");
-    assert_eq!(client_family("bridges", "b10a", "non_stream"), "a2a");
     assert_eq!(client_family("openai", "chat", "stream"), "chat");
     assert_eq!(
         client_path("generate_content", &request).unwrap(),
@@ -969,14 +954,7 @@ fn generate_content_and_a2a_clients_take_the_model_from_the_recorded_request() {
         client_path("generate_content_stream", &request).unwrap(),
         "/v1beta/models/planner:streamGenerateContent?alt=sse"
     );
-    assert_eq!(client_path("a2a", &request).unwrap(), "/a2a/planner");
     assert!(client_path("generate_content", &serde_json::json!({})).is_none());
     let body: Value = serde_json::from_str(&client_body("generate_content", &request)).unwrap();
     assert!(body.get("model").is_none() && body.get("contents").is_some());
-    let rpc: Value = serde_json::from_str(&client_body("a2a_stream", &request)).unwrap();
-    assert_eq!(rpc["method"], "message/stream");
-    assert_eq!(rpc["jsonrpc"], "2.0");
-    assert!(rpc["params"].get("model").is_none());
-    let rpc: Value = serde_json::from_str(&client_body("a2a", &request)).unwrap();
-    assert_eq!(rpc["method"], "message/send");
 }

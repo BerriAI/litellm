@@ -664,12 +664,16 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
         }
         Role::TeamAdmin => team_admin_allows(action),
         Role::ProjectAdmin => project_admin_allows(action),
-        // A prompt belongs to an organization, not to a user: a member's read of one is bounded by
-        // the target's team (the caller builds it from the team's own organization), never by an
-        // owner. Every other member action stays on the member's own objects.
+        // A prompt and a search tool belong to an organization, not to a user: a member's read of
+        // one is bounded by the target's team (the caller builds it from the team's own
+        // organization), never by an owner. Every other member action stays on the member's own
+        // objects.
         Role::Member => {
             (matches!((me, target.owner_user), (Some(a), Some(b)) if a == b)
-                || matches!(action, Action::Read(AdminResource::Prompts)))
+                || matches!(
+                    action,
+                    Action::Read(AdminResource::Prompts | AdminResource::SearchTools)
+                ))
                 && member_allows(action)
         }
         Role::Viewer => viewer_allows(action),
@@ -943,6 +947,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 // Its own team's stored agent definitions and those of its users (§8.23.7.1): only
                 // a target with a team reaches it, so registered agents stay with the organization.
                 | AdminResource::Agents
+                // The search tools its team can see, callable fields only (§8.23.26,
+                // [用户裁定 2026-12-06：ruling 86]); writing them stays with the organization.
+                | AdminResource::SearchTools
         ),
         Action::Write(r) => matches!(
             r,
@@ -1038,6 +1045,9 @@ fn member_allows(action: &Action) -> bool {
                 | AdminResource::Workflows
                 // The member's own stored agent definitions (§8.23.7.1).
                 | AdminResource::Agents
+                // The search tools its team can see, callable fields only (§8.23.26,
+                // [用户裁定 2026-12-06：ruling 86]).
+                | AdminResource::SearchTools
         ),
         Action::Write(r) => matches!(
             r,

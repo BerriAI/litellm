@@ -28,8 +28,8 @@ fn preferences(source: Protocol) -> &'static [Protocol] {
         Protocol::TextCompletion => &[Chat, Responses, Messages],
         Protocol::GenerateContent => &[Chat, Messages, Responses],
         Protocol::Interactions => &[Responses, Messages, Chat],
-        Protocol::A2a => &[Chat, Messages, Responses],
-        Protocol::Embeddings
+        Protocol::A2a
+        | Protocol::Embeddings
         | Protocol::ImageGeneration
         | Protocol::ImageEdit
         | Protocol::ImageVariation

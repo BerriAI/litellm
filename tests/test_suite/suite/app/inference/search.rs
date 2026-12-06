@@ -880,3 +880,124 @@ async fn an_update_that_closes_a_cycle_through_other_tools_is_refused() {
     })
     .await;
 }
+
+fn team_actor(user: Ulid, role: Role, team: Ulid) -> Actor {
+    actor(
+        user,
+        RoleGrant {
+            role,
+            scope: RoleScope::Team(TeamId::new(team)),
+        },
+    )
+}
+
+/// Ruling 86: a team member lists the tools its team can see (its organization's own, and the
+/// global ones granted to its organization or its team), never those of another team or
+/// organization, and only with the fields needed to call one. Writes stay refused, a viewer reads
+/// nothing.
+#[tokio::test]
+async fn a_member_lists_only_its_teams_tools_with_callable_fields_and_writes_nothing() {
+    bounded(async {
+        let env = env("search_member_list").await;
+        let own = env.private_a("web").await;
+        let to_org = env.global("org-wide").await;
+        let to_team = env.global("team-only").await;
+        let to_other_team = env.global("other-team").await;
+        let to_other_org = env.global("other-org").await;
+        let ungranted = env.global("ungranted").await;
+        let elsewhere = env
+            .svc
+            .create(&env.admin_b, request(Some(env.org_b()), "b-web", "brave"))
+            .await
+            .unwrap();
+        let sibling = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 't')",
+            to_uuid(sibling),
+            to_uuid(env.a.org)
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        for (tool, grantee) in [
+            (&to_org, Grantee::Org(env.org_a())),
+            (&to_team, Grantee::Team(TeamId::new(env.a.team))),
+            (&to_other_team, Grantee::Team(TeamId::new(sibling))),
+            (&to_other_org, Grantee::Org(env.org_b())),
+        ] {
+            env.svc.grant(&env.platform, tool.id, grantee).await.unwrap();
+        }
+        let names = |tools: &[litellm_app::inference::search::CallableSearchTool]| {
+            let mut names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+            names.sort();
+            names
+        };
+        let member = team_actor(env.a.user, Role::Member, env.a.team);
+        let listed = env.svc.list_callable(&member).await.unwrap();
+        assert_eq!(names(&listed), ["org-wide", "team-only", "web"]);
+        let mine = listed.iter().find(|tool| tool.id == own.id).unwrap();
+        assert_eq!(
+            (mine.owner_org, mine.provider.as_str()),
+            (Some(env.org_a()), "perplexity")
+        );
+        let team_admin = team_actor(env.a.user, Role::TeamAdmin, env.a.team);
+        assert_eq!(
+            names(&env.svc.list_callable(&team_admin).await.unwrap()),
+            ["org-wide", "team-only", "web"]
+        );
+        let sibling_member = team_actor(env.a.user, Role::Member, sibling);
+        assert_eq!(
+            names(&env.svc.list_callable(&sibling_member).await.unwrap()),
+            ["org-wide", "other-team", "web"],
+            "another team of the same organization never sees team-only"
+        );
+        let member_b = team_actor(env.b.user, Role::Member, env.b.team);
+        assert_eq!(
+            names(&env.svc.list_callable(&member_b).await.unwrap()),
+            ["b-web", "other-org"]
+        );
+        assert_eq!(
+            names(&env.svc.list_callable(&env.admin_a).await.unwrap()),
+            ["org-wide", "web"],
+            "an org admin sees its organization's scope"
+        );
+        assert_eq!(env.svc.list_callable(&env.platform).await.unwrap().len(), 7);
+        let viewer = team_actor(env.a.user, Role::Viewer, env.a.team);
+        assert_eq!(
+            env.svc.list_callable(&viewer).await.unwrap_err(),
+            SearchToolError::Forbidden
+        );
+        for caller in [&member, &team_admin] {
+            assert_eq!(
+                env.svc
+                    .create(caller, request(Some(env.org_a()), "mine", "brave"))
+                    .await
+                    .unwrap_err(),
+                SearchToolError::Forbidden
+            );
+            assert!(env.svc.delete(caller, own.id).await.is_err());
+            assert!(
+                env.svc
+                    .update(
+                        caller,
+                        own.id,
+                        own.version,
+                        SearchToolSettings {
+                            provider: "brave".to_owned(),
+                            credential: None,
+                            params: Map::new(),
+                            info: Map::new(),
+                            fallbacks: Vec::new(),
+                        },
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        for hidden in [ungranted.id, elsewhere.id] {
+            assert!(listed.iter().all(|tool| tool.id != hidden));
+        }
+        env.close().await;
+    })
+    .await;
+}

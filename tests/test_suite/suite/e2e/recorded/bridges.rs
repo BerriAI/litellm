@@ -1,12 +1,12 @@
-//! The 18 bridges on recordings (plan Task 40, adr_010 section 2): two successes per bridge and
+//! The 15 bridges on recordings (plan Task 40, adr_010 section 2): two successes per bridge and
 //! stream mode, each sent as a request of the bridge's source protocol and answered through its
 //! target protocol. Skips without the recorded cells (E-LIVE-1).
 
 use super::{cells_recorded, matches_expectation, per_sample};
 
-const BRIDGES: [&str; 18] = [
+const BRIDGES: [&str; 15] = [
     "b1", "b2", "b3", "b4", "b5", "b6", "b7a", "b7b", "b7c", "b8a", "b8b", "b8c", "b9a", "b9b",
-    "b9c", "b10a", "b10b", "b10c",
+    "b9c",
 ];
 
 const MODES: [&str; 2] = ["non_stream", "stream"];
