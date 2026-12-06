@@ -283,6 +283,7 @@ from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
 from litellm.types.proxy.management_endpoints.team_endpoints import (
+    AvailableTeam,
     BulkTeamMemberAddRequest,
     BulkTeamMemberAddResponse,
     BulkUpdateTeamMemberPermissionsRequest,
@@ -6162,12 +6163,11 @@ async def get_team_metadata_schema():
     return TeamMetadataSchemaResponse(fields=TEAM_METADATA_SCHEMA_REGISTRY.get())
 
 
-@router.get("/team/available")
+@router.get("/team/available", response_model=list[AvailableTeam])
 async def list_available_teams(
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    response_model=list[LiteLLM_TeamTable],
-):
+) -> Sequence[AvailableTeam]:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -6200,9 +6200,10 @@ async def list_available_teams(
 
     available_teams_db: Final = await _team_db(prisma_client).find_many(where={"team_id": {"in": available_teams}})
 
-    available_teams_correct_type = [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in available_teams_db]
-
-    return available_teams_correct_type
+    return [
+        AvailableTeam.from_team_table(LiteLLM_TeamTable.model_validate(team.model_dump()))
+        for team in available_teams_db
+    ]
 
 
 async def _get_org_admin_org_ids(

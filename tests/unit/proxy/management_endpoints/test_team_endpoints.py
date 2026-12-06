@@ -15000,11 +15000,84 @@ async def test_list_available_teams_filters_joined_and_validates_rows(monkeypatc
         )
 
     assert len(result) == 1
-    assert isinstance(result[0], LiteLLM_TeamTable)
     assert result[0].team_id == "team-open"
     assert result[0].team_alias == "open team"
     find_many_kwargs = mock_prisma_client.db.litellm_teamtable.find_many.call_args.kwargs
     assert find_many_kwargs["where"] == {"team_id": {"in": ["team-open"]}}
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        pytest.param(
+            {"team_id": "team-a", "team_alias": "Team A"},
+            {"team_id": "team-a", "team_alias": "Team A", "models": [], "max_budget": None, "members_with_roles": []},
+            id="no-members-no-models",
+        ),
+        pytest.param(
+            {"team_id": "team-a", "team_alias": None, "models": ["all-proxy-models"], "members_with_roles": {}},
+            {
+                "team_id": "team-a",
+                "team_alias": None,
+                "models": ["all-proxy-models"],
+                "max_budget": None,
+                "members_with_roles": [],
+            },
+            id="all-proxy-models-and-empty-members-dict",
+        ),
+        pytest.param(
+            {
+                "team_id": "team-a",
+                "team_alias": "Team A",
+                "models": ["model-a", "model-b"],
+                "members_with_roles": [
+                    {"user_id": "user-a", "user_email": "a@example.com", "role": "admin"},
+                    {"user_email": "b@example.com", "role": "user"},
+                ],
+                "admins": ["user-a"],
+                "members": ["user-a"],
+                "spend": 12.5,
+                "max_budget": 100.0,
+                "metadata": {"note": "CHECKED_VALUE"},
+                "router_settings": {"num_retries": 2},
+                "tpm_limit": 1000,
+                "blocked": False,
+            },
+            {
+                "team_id": "team-a",
+                "team_alias": "Team A",
+                "models": ["model-a", "model-b"],
+                "max_budget": 100.0,
+                "members_with_roles": [{"role": "admin"}, {"role": "user"}],
+            },
+            id="stored-fields-are-not-returned",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_list_available_teams_returns_panel_fields_only(
+    monkeypatch: pytest.MonkeyPatch, row: Mapping[str, object], expected: Mapping[str, object]
+) -> None:
+    from fastapi.encoders import jsonable_encoder
+
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"available_teams": ["team-a"]})
+
+    user_row: Final = MagicMock()
+    user_row.model_dump = lambda: {"user_id": "u-1", "teams": []}
+    team_row: Final = MagicMock()
+    team_row.model_dump = lambda: row
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=user_row)
+    mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team_row])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client):
+        result: Final = await list_available_teams(
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_id="u-1"),
+        )
+
+    assert jsonable_encoder(result) == [expected]
 
 
 @pytest.mark.asyncio
