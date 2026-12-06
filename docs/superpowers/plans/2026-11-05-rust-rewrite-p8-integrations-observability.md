@@ -2128,3 +2128,13 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | 附录 A.3.13.5 prompt 行（[用户裁定 2026-12-06：ruling 93]） | 单元格改写为已实现的顶层旧名，不提供 `litellm.prompt` 别名 | 仅设计回写，无代码改动（已有 `app::inference::prompt::*` 用例） |
 
 **双向审查结论**：正向，上表每个设计条目都有对应改动或用例；反向，本 lane 在本阶段范围内的每个提交（`fix(guardrails): prompt shield free tier ...`、`feat(guardrails): litellm.include_guardrail_response ...`）都能追溯到上表条目，无超范围改动。不匹配项：被阻断请求的错误体携带列表未做（裁定允许不做），记为可选后续。
+
+## 设计 ↔ 计划对照表补行（ruling 111，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| 附录 A.2 运行时注册路由（不计入总数）逐条清单：独立 metrics 端口 `GET /health`（`{status, multiproc_dir}`）改为不适用（[协调方按推荐裁定 2026-12-06：ruling 111]）。理由：`multiproc_dir` 属 Python `prometheus_client` 多进程模式；该端口已由 Task 32（OD-7）挂 `/health/live` 与 `/health/ready`（`crates/api-http/src/metrics.rs:36` 合并 `ops::router`） | Task 32（OD-7）不变，无代码改动；仅设计回写 | 不适用（文档） |
+
+### 双向审查结论（ruling 111 补行）
+
+**核对范围**：设计附录 A.2 "运行时注册路由（不计入总数）"逐条清单中的 metrics 端口 `GET /health` 行；本计划 OD-7 与 Task 32。**正向**：该行有一行对应。**反向**：无新增任务、无代码改动。该清单不计入总数，parity gate 不读取（`xtask/src/parity/rows.rs:284` 跳过"不计入总数"的小节），因此不需要 waiver 记录或第二个标记；不写 `[用户决定]`，因为这是协调方裁定。**不匹配清单**：无。
