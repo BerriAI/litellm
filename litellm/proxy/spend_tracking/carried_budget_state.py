@@ -27,6 +27,7 @@ def carry_team_and_user_budget_state(
         valid_token.team_budget_snapshot = TeamBudgetSnapshot(  # rebind-ok: the request credential is pinned in place
             budget_reset_at=team_object.budget_reset_at,
             max_budget=team_object.max_budget,
+            budget_duration=team_object.budget_duration,
         )
         valid_token.team_model_max_budget = team_object.model_max_budget  # rebind-ok: caller keeps this object
     if user_object is not None:
@@ -34,6 +35,7 @@ def carry_team_and_user_budget_state(
             budget_reset_at=user_object.budget_reset_at,
             max_budget=user_object.max_budget,
             user_alias=user_object.user_alias,
+            budget_duration=user_object.budget_duration,
         )
 
 
@@ -87,11 +89,17 @@ def carried_budget_metadata(valid_token: UserAPIKeyAuth) -> Mapping[str, object]
         valid_token.user_budget_snapshot,
         valid_token.org_budget_snapshot,
     )
+    key_schedule: Final = (
+        {"user_api_key_budget_duration": valid_token.budget_duration} if valid_token.budget_duration else {}
+    )
     return MappingProxyType(
         {
-            key: value
-            for snapshot in snapshots
-            if snapshot is not None
-            for key, value in snapshot.metadata_entries().items()
+            **{
+                key: value
+                for snapshot in snapshots
+                if snapshot is not None
+                for key, value in snapshot.metadata_entries().items()
+            },
+            **key_schedule,
         }
     )

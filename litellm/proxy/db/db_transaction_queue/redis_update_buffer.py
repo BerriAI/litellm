@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import (
     BaseDailySpendTransaction,
+    BudgetPeriodCharge,
     DailyAgentSpendTransaction,
     DailyCustomerMemberSpendTransaction,
     DailyEndUserSpendTransaction,
@@ -48,6 +49,15 @@ from litellm.proxy._types import (
     Litellm_EntityType,
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
+)
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_ENTITY_BY_TYPE,
+    charges_by_entity,
+    charges_in,
+    requeue_parts,
+    spend_update_item,
+    summed_charges,
+    with_charges,
 )
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
@@ -172,6 +182,21 @@ def _merged_entity_transactions(
 
 
 _TOOL_DISCOVERY_ITEMS: Final = TypeAdapter(list[ToolDiscoveryQueueItem])
+
+
+def _requeued_items(
+    entity_type: Litellm_EntityType,
+    entity_id: str,
+    cost: float,
+    charges: Mapping[tuple[str, str], tuple[BudgetPeriodCharge, ...]],
+) -> tuple[SpendUpdateQueueItem, ...]:
+    period_entity: Final = PERIOD_ENTITY_BY_TYPE.get(entity_type)
+    parts: Final = (
+        ((cost, None),)
+        if period_entity is None
+        else requeue_parts(charges.get((period_entity.field, entity_id), ()), cost)
+    )
+    return tuple(spend_update_item(entity_type, entity_id, part_cost, period) for part_cost, period in parts)
 
 
 class RedisUpdateBuffer:
@@ -550,17 +575,13 @@ class RedisUpdateBuffer:
                     db_spend_update_transactions.get("app_customer_member_list_transactions"),
                 ),
             ]
+            charges: Final = charges_by_entity(charges_in(db_spend_update_transactions))
             for entity_type, entities in entity_entries:
                 if not entities:
                     continue
                 for entity_id, cost in entities.items():
-                    await spend_update_queue.add_update(
-                        SpendUpdateQueueItem(
-                            entity_type=entity_type,
-                            entity_id=entity_id,
-                            response_cost=cost,
-                        )
-                    )
+                    for item in _requeued_items(entity_type, entity_id, cost, charges):
+                        await spend_update_queue.add_update(item)
 
         daily_pairs: Final[list[tuple[Mapping[str, BaseDailySpendTransaction] | None, DailySpendUpdateQueue]]] = [
             (daily_spend_update_transactions, daily_spend_update_queue),
@@ -1119,7 +1140,7 @@ class RedisUpdateBuffer:
         """
         Combines the list of transactions into a single DBSpendUpdateTransactions object
         """
-        return DBSpendUpdateTransactions(
+        merged: Final = DBSpendUpdateTransactions(
             user_list_transactions=_merged_entity_transactions(list_of_transactions, "user_list_transactions"),
             end_user_list_transactions=_merged_entity_transactions(list_of_transactions, "end_user_list_transactions"),
             key_list_transactions=_merged_entity_transactions(list_of_transactions, "key_list_transactions"),
@@ -1146,25 +1167,29 @@ class RedisUpdateBuffer:
             customer_member_list_transactions=_merged_entity_transactions(
                 list_of_transactions, "customer_member_list_transactions"
             ),
-            **(
-                {
-                    "app_list_transactions": _merged_entity_transactions(list_of_transactions, "app_list_transactions"),
-                    "app_group_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_group_list_transactions"
-                    ),
-                    "app_group_customer_org_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_group_customer_org_list_transactions"
-                    ),
-                    "app_customer_org_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_customer_org_list_transactions"
-                    ),
-                    "app_customer_member_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_customer_member_list_transactions"
-                    ),
-                }
-                if any("app_list_transactions" in row for row in list_of_transactions)
-                else {}
-            ),
+        )
+        combined: Final[DBSpendUpdateTransactions] = (
+            {
+                **merged,
+                "app_list_transactions": _merged_entity_transactions(list_of_transactions, "app_list_transactions"),
+                "app_group_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_group_list_transactions"
+                ),
+                "app_group_customer_org_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_group_customer_org_list_transactions"
+                ),
+                "app_customer_org_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_customer_org_list_transactions"
+                ),
+                "app_customer_member_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_customer_member_list_transactions"
+                ),
+            }
+            if any("app_list_transactions" in row for row in list_of_transactions)
+            else merged
+        )
+        return with_charges(
+            combined, summed_charges(chain.from_iterable(charges_in(row) for row in list_of_transactions))
         )
 
     async def _emit_new_item_added_to_redis_buffer_event(

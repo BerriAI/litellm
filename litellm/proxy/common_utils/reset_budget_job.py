@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.duration_parser import (
 from litellm.models.budget import active_rollover_credit
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
+    BudgetPeriodField,
     LiteLLM_BudgetTableFull,
     Litellm_EntityType,
     LiteLLM_TeamTable,
@@ -49,12 +50,14 @@ from litellm.proxy._types import (
     LiteLLM_VerificationToken,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
+from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
     compute_budget_reset_at,
     get_budget_reset_settings,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.budget_period_charges import budget_reset_record
 from litellm.proxy.db.budget_window_spend_writer import (
     roll_window_spend_row,
     roll_window_spend_rows,
@@ -782,11 +785,19 @@ class ResetBudgetJob:
         prisma_client: PrismaClient,
         reset_settings: BudgetResetSettings | None = None,
         pod_lock_manager: PodLockManager | None = None,
+        reset_record_secret: Callable[[], str | None] = get_salt_key,
     ):
         self.proxy_logging_obj: ProxyLogging = proxy_logging_obj
         self.prisma_client: PrismaClient = prisma_client
         self.reset_settings: BudgetResetSettings = reset_settings or get_budget_reset_settings()
         self.pod_lock_manager: PodLockManager | None = pod_lock_manager
+        self.reset_record_secret: Final = reset_record_secret
+
+    def _reset_record(self, field: BudgetPeriodField, entity_id: str, closed: datetime | None) -> str | None:
+        """A rollover reset carries spend over, so it records nothing and clears any earlier record."""
+        if _rollover_enabled():
+            return None
+        return budget_reset_record(field, entity_id, closed, self.reset_record_secret())
 
     @property
     def _new_batch(self) -> Callable[[], PrismaBatch]:
@@ -1632,6 +1643,7 @@ class ResetBudgetJob:
                 if k.row.token is None:
                     continue
                 uow.keys.queue_spend_reset(
+                    reset_record=self._reset_record("key_list_transactions", k.row.token, k.expected_reset_at),
                     token=k.row.token,
                     budget_reset_at=k.row.budget_reset_at,
                     spend_decrement=k.spend_decrement,
@@ -1671,6 +1683,7 @@ class ResetBudgetJob:
                     )
                     continue
                 uow.users.queue_spend_reset(
+                    reset_record=self._reset_record("user_list_transactions", u.row.user_id, u.expected_reset_at),
                     user_id=u.row.user_id,
                     budget_reset_at=u.row.budget_reset_at,
                     spend_decrement=u.spend_decrement,
@@ -1699,6 +1712,7 @@ class ResetBudgetJob:
         ):
             for t in updated_teams:
                 uow.teams.queue_spend_reset(
+                    reset_record=self._reset_record("team_list_transactions", t.row.team_id, t.expected_reset_at),
                     team_id=t.row.team_id,
                     budget_reset_at=t.row.budget_reset_at,
                     spend_decrement=t.spend_decrement,

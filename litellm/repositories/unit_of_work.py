@@ -42,15 +42,48 @@ _SPEND_RESET_WHERE: Final = (
     " OR ABS(max_budget - $6::text::double precision) <= $7::text::double precision)"
     " AND budget_duration IS NOT DISTINCT FROM $8::text"
 )
+# The reset record (see litellm/proxy/db/budget_period_charges.py) is written only on a JSON-object metadata, and a
+# NULL record removes it, so every reset leaves either its own record or none.
+_RESET_RECORD_SET: Final = (
+    ", metadata = CASE WHEN jsonb_typeof(metadata) <> 'object' THEN metadata"
+    " WHEN $9::text IS NULL THEN metadata - 'litellm_budget_reset'"
+    " ELSE jsonb_set(metadata, '{litellm_budget_reset}', $9::text::jsonb) END"
+)
+_RESET_RECORD_CLEAR: Final = (
+    ", metadata = CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - 'litellm_budget_reset' ELSE metadata END"
+)
+_ZERO_SPEND_RESET_SET: Final = (
+    " SET budget_reset_at = $2::timestamp, updated_at = (NOW() AT TIME ZONE 'UTC')"
+    ", metadata = CASE WHEN jsonb_typeof(metadata) <> 'object' THEN metadata"
+    " WHEN $7::text IS NULL THEN metadata - 'litellm_budget_reset'"
+    " ELSE jsonb_set(metadata, '{litellm_budget_reset}', $7::text::jsonb) END"
+)
+_ZERO_SPEND_RESET_WHERE: Final = (
+    " AND budget_reset_at IS NOT DISTINCT FROM $3::timestamp"
+    " AND (max_budget IS NOT DISTINCT FROM $4::text::double precision"
+    " OR ABS(max_budget - $4::text::double precision) <= $5::text::double precision)"
+    " AND budget_duration IS NOT DISTINCT FROM $6::text"
+)
 _KEY_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_VerificationToken"' + _SPEND_RESET_SET + " WHERE token = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_VerificationToken"'
+    + _SPEND_RESET_SET
+    + _RESET_RECORD_SET
+    + " WHERE token = $1"
+    + _SPEND_RESET_WHERE
+)
+_KEY_ZERO_SPEND_RESET_SQL: Final = (
+    'UPDATE "LiteLLM_VerificationToken"' + _ZERO_SPEND_RESET_SET + " WHERE token = $1" + _ZERO_SPEND_RESET_WHERE
 )
 _USER_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable"' + _SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_UserTable"' + _SPEND_RESET_SET + _RESET_RECORD_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
+)
+_USER_ZERO_SPEND_RESET_SQL: Final = (
+    'UPDATE "LiteLLM_UserTable"' + _ZERO_SPEND_RESET_SET + " WHERE user_id = $1" + _ZERO_SPEND_RESET_WHERE
 )
 _USER_CREDIT_RESET_SQL: Final = (
     'UPDATE "LiteLLM_UserTable"'
     + _SPEND_RESET_SET
+    + _RESET_RECORD_CLEAR
     + ", rollover_credit = CASE WHEN budget_duration IS NOT NULL AND max_budget > 0"
     " AND rollover_max_budget > max_budget AND rollover_max_budget < 'Infinity'::double precision THEN"
     " LEAST(rollover_max_budget - max_budget, GREATEST(0, max_budget"
@@ -80,7 +113,10 @@ FROM budget
 WHERE member.budget_id = budget.budget_id
 """
 _TEAM_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_TeamTable"' + _SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_TeamTable"' + _SPEND_RESET_SET + _RESET_RECORD_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
+)
+_TEAM_ZERO_SPEND_RESET_SQL: Final = (
+    'UPDATE "LiteLLM_TeamTable"' + _ZERO_SPEND_RESET_SET + " WHERE team_id = $1" + _ZERO_SPEND_RESET_WHERE
 )
 
 
@@ -100,6 +136,7 @@ def _budget_config_guard(max_budget: float | None, budget_duration: str | None) 
 def _queue_guarded_spend_reset(
     batch: PrismaBatch,
     query: str,
+    zero_spend_query: str,
     identity: str,
     budget_reset_at: datetime | None,
     spend_decrement: float,
@@ -107,9 +144,22 @@ def _queue_guarded_spend_reset(
     spend_after_reset: float,
     expected_max_budget: float | None,
     expected_budget_duration: str | None,
+    reset_record: str | None,
 ) -> bool:
-    if budget_reset_at is None or spend_decrement == 0 or not isfinite(spend_decrement):
+    """Queues the reset as one guarded statement that also writes or clears the reset record. False leaves an
+    unset next boundary or a non-finite decrement to the caller's Prisma write, which records nothing."""
+    if budget_reset_at is None or not isfinite(spend_decrement):
         return False
+    if spend_decrement == 0:
+        batch.execute_raw(
+            zero_spend_query,
+            identity,
+            _reset_timestamp(budget_reset_at),
+            _reset_timestamp(expected_reset_at),
+            *_budget_config_guard(expected_max_budget, expected_budget_duration),
+            reset_record,
+        )
+        return True
     # Prisma rounds Float reads, so exact subtraction can still leave a few ULPs.
     tolerance: Final = 4 * ulp(spend_decrement) if spend_after_reset == 0.0 else 0.0
     batch.execute_raw(
@@ -120,6 +170,7 @@ def _queue_guarded_spend_reset(
         _reset_timestamp(expected_reset_at),
         str(tolerance),
         *_budget_config_guard(expected_max_budget, expected_budget_duration),
+        reset_record,
     )
     return True
 
@@ -139,10 +190,12 @@ class KeySpendResetWrites:
         *,
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
+        reset_record: str | None = None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
             _KEY_SPEND_RESET_SQL,
+            _KEY_ZERO_SPEND_RESET_SQL,
             token,
             budget_reset_at,
             spend_decrement,
@@ -150,6 +203,7 @@ class KeySpendResetWrites:
             spend_after_reset,
             expected_max_budget,
             expected_budget_duration,
+            reset_record,
         ):
             return
         self.table.update_many(
@@ -195,10 +249,12 @@ class UserSpendResetWrites:
         *,
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
+        reset_record: str | None = None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
             _USER_SPEND_RESET_SQL,
+            _USER_ZERO_SPEND_RESET_SQL,
             user_id,
             budget_reset_at,
             spend_decrement,
@@ -206,6 +262,7 @@ class UserSpendResetWrites:
             spend_after_reset,
             expected_max_budget,
             expected_budget_duration,
+            reset_record,
         ):
             return
         self.table.update_many(
@@ -233,10 +290,12 @@ class TeamSpendResetWrites:
         *,
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
+        reset_record: str | None = None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
             _TEAM_SPEND_RESET_SQL,
+            _TEAM_ZERO_SPEND_RESET_SQL,
             team_id,
             budget_reset_at,
             spend_decrement,
@@ -244,6 +303,7 @@ class TeamSpendResetWrites:
             spend_after_reset,
             expected_max_budget,
             expected_budget_duration,
+            reset_record,
         ):
             return
         self.table.update_many(

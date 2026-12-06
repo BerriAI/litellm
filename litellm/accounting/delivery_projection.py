@@ -1,19 +1,29 @@
 from collections.abc import Iterable
 from itertools import chain, groupby
+from math import fsum
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 from litellm.accounting.projection import Contribution, project
+from litellm.proxy._types import BudgetPeriodCharge
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_DURATION_VALUE,
+    PERIOD_END_VALUE,
+    PERIOD_ENTITY_BY_TABLE,
+    budget_period,
+    with_charges,
+)
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
+    values: Final = dict(contribution.values)
+    if contribution.table == "LiteLLM_BudgetWindowSpend":
+        return contribution.table, contribution.key, values.get("window_start") or ""
     return (
         contribution.table,
         contribution.key,
-        (dict(contribution.values).get("window_start") or "")
-        if contribution.table == "LiteLLM_BudgetWindowSpend"
-        else "",
+        f"{values.get(PERIOD_END_VALUE) or ''} {values.get(PERIOD_DURATION_VALUE) or ''}",
     )
 
 
@@ -72,9 +82,9 @@ def entity_transactions(
         "customer_member_list_transactions": dict(_entity_totals(contributions, "LiteLLM_CustomerMemberTable")),
     }
     if not any(item.table == "LiteLLM_AppTable" for item in contributions):
-        return base
+        return with_charges(base, _period_charges(contributions))
     return {
-        **base,
+        **with_charges(base, _period_charges(contributions)),
         "app_list_transactions": dict(_entity_totals(contributions, "LiteLLM_AppTable")),
         "app_group_list_transactions": dict(_entity_totals(contributions, "LiteLLM_AppGroupTable")),
         "app_group_customer_org_list_transactions": dict(
@@ -86,9 +96,32 @@ def entity_transactions(
 
 
 def _entity_totals(contributions: tuple[Contribution, ...], table: str) -> tuple[tuple[str, float], ...]:
-    return tuple(
+    spends: Final = sorted(
         (_entity_key(item), float(dict(item.increments)["spend"])) for item in contributions if item.table == table
     )
+    return tuple(
+        (entity_id, fsum(spend for _, spend in group)) for entity_id, group in groupby(spends, key=lambda pair: pair[0])
+    )
+
+
+def _period_charge(item: Contribution) -> BudgetPeriodCharge | None:
+    entity: Final = PERIOD_ENTITY_BY_TABLE.get(item.table)
+    values: Final = dict(item.values)
+    period: Final = budget_period(values.get(PERIOD_END_VALUE), values.get(PERIOD_DURATION_VALUE))
+    spend: Final = float(dict(item.increments).get("spend", 0))
+    if entity is None or period is None or not spend > 0:
+        return None
+    return BudgetPeriodCharge(
+        field=entity.field,
+        entity_id=_entity_key(item),
+        budget_period_end=period.end,
+        budget_duration=period.duration,
+        spend=spend,
+    )
+
+
+def _period_charges(contributions: tuple[Contribution, ...]) -> tuple[BudgetPeriodCharge, ...]:
+    return tuple(charge for item in contributions if (charge := _period_charge(item)) is not None)
 
 
 def _entity_key(item: Contribution) -> str:
