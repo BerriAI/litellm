@@ -109,11 +109,15 @@ class ScheduleCheckedCache(Generic[P, R, CacheInfo]):
         cached: Callable[Concatenate[int, P], R],
         cache_clear: Callable[[], None],
         cache_info: Callable[[], CacheInfo],
+        cache_parameters: Callable[[], Mapping[str, object]],
+        uncached: Callable[P, R],
         refresh: Callable[[], int],
     ) -> None:
         self._cached: Final = cached
         self.cache_clear: Final = cache_clear
         self.cache_info: Final = cache_info
+        self.cache_parameters: Final = cache_parameters
+        self.__wrapped__: Final = uncached
         self._refresh: Final = refresh
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged

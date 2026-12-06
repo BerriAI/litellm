@@ -6637,6 +6637,21 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
+def _uncached_model_info_helper(
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None = None,
+    *,
+    preserve_unset_costs: bool = False,
+) -> ModelInfoBase:
+    return get_model_info_helper(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
+        preserve_unset_costs=preserve_unset_costs,
+    )
+
+
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _get_model_info_helper_at_schedule_version(
     schedule_version: int,
@@ -6646,23 +6661,15 @@ def _get_model_info_helper_at_schedule_version(
     *,
     preserve_unset_costs: bool = False,
 ) -> ModelInfoBase:
-    """
-    _get_model_info_helper wrapped with lru_cache
-
-    Speed Optimization to hit high RPS
-    """
-    return get_model_info_helper(
-        model=model,
-        custom_llm_provider=custom_llm_provider,
-        api_base=api_base,
-        preserve_unset_costs=preserve_unset_costs,
-    )
+    return _uncached_model_info_helper(model, custom_llm_provider, api_base, preserve_unset_costs=preserve_unset_costs)
 
 
 cached_get_model_info_helper: Final = ScheduleCheckedCache(
     _get_model_info_helper_at_schedule_version,
     _get_model_info_helper_at_schedule_version.cache_clear,
     _get_model_info_helper_at_schedule_version.cache_info,
+    _get_model_info_helper_at_schedule_version.cache_parameters,
+    _uncached_model_info_helper,
     refresh_scheduled_pricing,
 )
 _cached_get_model_info_helper: Final = cached_get_model_info_helper

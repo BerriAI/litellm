@@ -85,7 +85,9 @@ def scheduled_backend(monkeypatch: pytest.MonkeyPatch) -> str:
     return _SCHEDULE_MODEL
 
 
-def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(scheduled_backend: str, schedule_epoch: Mock) -> None:
+def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(
+    scheduled_backend: str, schedule_epoch: Mock
+) -> None:
     before: Final = litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai")
     assert litellm.get_model_info(scheduled_backend, "openai")["cache_read_input_token_cost"] == 0.5
 
@@ -93,8 +95,10 @@ def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(scheduled_b
     assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == before
 
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    info: Final = litellm.get_model_info(scheduled_backend, "openai")
+    assert info["input_cost_per_token"] == 4.0
+    assert info.get("cache_read_input_token_cost") is None
     after: Final = litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai")
-    assert litellm.get_model_info(scheduled_backend, "openai").get("cache_read_input_token_cost") is None
 
     assert (before, after) == ((1.0, 3.0), (4.0, 3.0))
 
@@ -106,6 +110,28 @@ def test_customer_registered_prices_keep_precedence_when_catalog_prices_move(
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == (7.0, 3.0)
     assert "cache_read_input_token_cost" not in litellm.model_cost[scheduled_backend]
+
+
+def test_schedule_checked_pricing_caches_keep_lru_attributes(scheduled_backend: str, schedule_epoch: Mock) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": f"openai/{scheduled_backend}"},
+                "model_info": {"id": "schedule-deployment"},
+            }
+        ]
+    )
+    sdk_cache: Final = litellm.utils.cached_get_model_info_helper
+    deployment_cache: Final = router.cached_deployment_model_info
+    assert sdk_cache.cache_parameters()["maxsize"] == sdk_cache.cache_info().maxsize
+    assert deployment_cache.cache_parameters()["maxsize"] == deployment_cache.cache_info().maxsize
+
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    info: Final = sdk_cache.__wrapped__(scheduled_backend, "openai")
+    deployment: Final = deployment_cache.__wrapped__("schedule-deployment", f"openai/{scheduled_backend}")
+    assert info["input_cost_per_token"] == 4.0
+    assert deployment == router.get_deployment_model_info("schedule-deployment", f"openai/{scheduled_backend}")
 
 
 @pytest.mark.usefixtures("schedule_epoch")
@@ -134,7 +160,9 @@ def test_media_calculators_read_due_prices_without_first_pricing_chat(
         {model: {field: 1.0, "scheduled_pricing": [{"effective_at": "2028-01-01T01:00:00Z", field: 4.0}]}},
     )
     calculate: Final = (
-        default_image_cost_calculator if media == "image" else partial(default_video_cost_calculator, duration_seconds=1)
+        default_image_cost_calculator
+        if media == "image"
+        else partial(default_video_cost_calculator, duration_seconds=1)
     )
 
     assert calculate(model) == 1.0

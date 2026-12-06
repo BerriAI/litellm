@@ -1575,6 +1575,8 @@ class Router:
             deployment_info,
             deployment_info.cache_clear,
             deployment_info.cache_info,
+            deployment_info.cache_parameters,
+            uncached_deployment_info,
             self.refresh_scheduled_price_caches,
         )
         self._ptu_share_teams = lru_cache(maxsize=1)(self._collect_ptu_share_teams)
