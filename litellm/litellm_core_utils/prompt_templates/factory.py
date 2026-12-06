@@ -5059,6 +5059,7 @@ class BedrockConverseMessagesProcessor:
         assistant_continue_message: str | ChatCompletionAssistantMessage | None = None,
         deployment_model: str | None = None,
         base_model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
         sends_guarded_assistant_parts: bool = True,
         drop_params: bool = False,
     ) -> list[BedrockMessageBlock]:
@@ -5069,7 +5070,7 @@ class BedrockConverseMessagesProcessor:
 
         contents: list[BedrockMessageBlock] = []
         msg_i = 0
-        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
+        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
@@ -5548,6 +5549,7 @@ def _bedrock_converse_messages_pt(
     assistant_continue_message: str | ChatCompletionAssistantMessage | None = None,
     deployment_model: str | None = None,
     base_model: str | None = None,
+    model_info: Mapping[str, object] | None = None,
     sends_guarded_assistant_parts: bool = True,
     drop_params: bool = False,
 ) -> list[BedrockMessageBlock]:
@@ -5565,7 +5567,7 @@ def _bedrock_converse_messages_pt(
 
     contents: list[BedrockMessageBlock] = []
     msg_i = 0
-    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
+    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
