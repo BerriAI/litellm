@@ -50,6 +50,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
@@ -324,15 +325,27 @@ def _jsonrpc_error(
     )
 
 
+async def _decode_jsonrpc_body(
+    request: Request,
+) -> dict[str, object] | JSONResponse:  # mutable-ok: invoke_agent_a2a moves litellm params out of the body in place
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(await request.json())
+    except (ValueError, RuntimeError):  # RuntimeError: auth already consumed the stream as a form body
+        return _jsonrpc_error(None, -32700, "Parse error")
+    if not is_str_keyed_dict(decoded):
+        return _jsonrpc_error(None, -32600, "Invalid Request: the body must be a JSON object")
+    return decoded
+
+
 class _JsonRpcRequestId(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str | int | None = None
 
 
-async def _jsonrpc_request_id(request: Request) -> str | int | None:
+def _jsonrpc_request_id(request: Request) -> str | int | None:
     try:
-        return _JsonRpcRequestId.model_validate_json(await request.body()).id
+        return _JsonRpcRequestId.model_validate(safe_get_request_parsed_body(request) or {}).id
     except ValidationError:
         return None
 
@@ -344,10 +357,14 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
 
     error: Final = refusal if isinstance(refusal, ProxyException) else status_typed_proxy_exception(refusal)
     _close_dangling_otel_server_span(request, int(error.code), exc=refusal)
+    if error.param == "request_body":
+        decoded_body: Final = await _decode_jsonrpc_body(request)
+        if isinstance(decoded_body, JSONResponse):
+            return decoded_body
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
-            "id": await _jsonrpc_request_id(request),
+            "id": _jsonrpc_request_id(request),
             "error": {
                 "code": -32000,
                 "message": error.message,
@@ -826,14 +843,14 @@ async def get_agent_card(
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
 )
-@router.post(
+@jsonrpc_router.post(
     "/a2a/{agent_id}/message/stream",
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
     openapi_extra={"requestBody": _A2A_MESSAGE_STREAM_REQUEST_BODY},
     responses={200: {"model": _A2AJsonRpcResponse}},
 )
-@router.post(
+@jsonrpc_router.post(
     "/v1/a2a/{agent_id}/message/stream",
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
@@ -867,7 +884,19 @@ async def invoke_agent_a2a(
     body: dict[str, Any] = {}
     request_data: dict[str, object] = body
     try:
-        body = await request.json()
+        decoded_body: Final = await _decode_jsonrpc_body(request)
+        if isinstance(decoded_body, JSONResponse):
+            await _log_agent_rejection(
+                proxy_logging_obj=proxy_logging_obj,
+                user_api_key_dict=user_api_key_dict,
+                request_id=None,
+                method=None,
+                rejection=HTTPException(status_code=400, detail="The request body is not a JSON-RPC object"),
+                target_agent_id=agent_id,
+                model=f"a2a_agent/{agent_id}",
+            )
+            return decoded_body
+        body = decoded_body
         request_data = body
 
         verbose_proxy_logger.debug("A2A request for agent '%s': %s", agent_id, body)
