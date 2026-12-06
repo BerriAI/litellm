@@ -173,6 +173,15 @@ def test_gpt_chat_latest_keeps_tool_choice_on_providers_without_a_row_that_flags
     assert params["tool_choice"] == "required"
 
 
+@pytest.mark.parametrize("model", ["gpt-5.9-preview", "gpt-6.7", "my-gpt-5-finetune"])
+def test_gpt5_unlisted_names_keep_tool_choice(gpt5_config: OpenAIGPT5Config, model: str):
+    assert "tool_choice" in gpt5_config.get_supported_openai_params(model=model)
+
+
+def test_gpt5_model_with_tool_choice_explicitly_disabled_drops_it(gpt5_config: OpenAIGPT5Config):
+    assert "tool_choice" not in gpt5_config.get_supported_openai_params(model="gpt-5-chat")
+
+
 @pytest.mark.parametrize(
     ("custom_llm_provider", "model"),
     [

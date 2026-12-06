@@ -374,12 +374,12 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
                 "extra_headers",
             ]
 
-        from litellm.utils import supports_tool_choice
-
         base_gpt_series_params: Final = super().get_supported_openai_params(model=model)
         gpt_5_only_params: Final = ["reasoning_effort", "verbosity"]
         base_gpt_series_params.extend(gpt_5_only_params)
-        if not is_chat_latest_name(model) and not supports_tool_choice(model=model):
+        if not is_chat_latest_name(model) and is_explicitly_disabled_factory(
+            model=model, custom_llm_provider="openai", key="supports_tool_choice"
+        ):
             base_gpt_series_params.remove("tool_choice")
 
         non_supported_params: Final = [
