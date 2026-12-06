@@ -22,9 +22,9 @@ from pydantic import TypeAdapter
 from starlette.routing import Match
 
 import litellm
+from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth

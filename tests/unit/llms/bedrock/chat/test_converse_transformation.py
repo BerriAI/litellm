@@ -15,10 +15,11 @@ import pytest
 import respx
 
 import litellm
-from litellm._logging import verbose_logger
 from litellm import ModelResponse, Router, completion
+from litellm._logging import verbose_logger
 from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -30,7 +31,6 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS,
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import (
@@ -189,7 +189,7 @@ def test_bedrock_converse_1h_cache_write_billed_at_1h_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/converse/global.anthropic.claude-opus-4-8"
-    prompt_cost, completion_cost = litellm.cost_calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     expected_prompt_cost = (
         16 * model_info["input_cost_per_token"] + 11632 * model_info["cache_creation_input_token_cost_above_1hr"]
@@ -272,7 +272,7 @@ def test_bedrock_invoke_nova_cache_read_billed_at_discounted_rate(monkeypatch):
     )
     openai_usage = AmazonConverseConfig().transform_usage(usage)
     model = "bedrock/invoke/us.amazon.nova-pro-v1:0"
-    prompt_cost, completion_cost = litellm.cost_calculator.cost_per_token(model=model, usage_object=openai_usage)
+    prompt_cost, completion_cost = litellm.cost_per_token(model=model, usage_object=openai_usage)
     model_info = litellm.get_model_info(model=model)
     assert 0 < model_info["cache_read_input_token_cost"] < model_info["input_cost_per_token"]
     assert prompt_cost == pytest.approx(
@@ -1101,7 +1101,11 @@ def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking
 
     assert fields["thinking"]["type"] == "enabled"
     assert any(
-        _PROFILE_ARN in record.getMessage() and "`base_model`" in record.getMessage() for record in caplog.records
+        _PROFILE_ARN in record.getMessage()
+        and "`model_info.base_model`" in record.getMessage()
+        and "system inference profile or foundation model" in record.getMessage()
+        and "`base_model` argument" in record.getMessage()
+        for record in caplog.records
     )
 
 
@@ -9611,7 +9615,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_when_no_tools():
     (#24158, #27138)."""
     messages = _orphaned_tool_history_messages()
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     serialized = json.dumps(result)
     assert "tool_calls" not in serialized
@@ -9650,7 +9656,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_tool_result_only_history():
         {"role": "tool", "tool_call_id": "call_xyz", "content": "lookup result"},
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert not any(m.get("role") in ("tool", "function") for m in result)
     serialized = json.dumps(result)
@@ -9687,7 +9695,9 @@ def test_neutralize_orphaned_tool_blocks_non_text_result_marked_not_empty():
         },
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     rewritten = next(m for m in result if m.get("role") == "user" and m is not messages[0])
     text = rewritten["content"]
@@ -9713,7 +9723,9 @@ def test_neutralize_orphaned_tool_blocks_noop_when_no_tool_history():
     """Plain conversation with no tool blocks is returned unchanged."""
     messages = [{"role": "user", "content": "hi"}]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert result is messages
 
@@ -13870,7 +13882,9 @@ def test_converse_claude_request_over_the_cache_control_cap_drops_the_oldest_hin
     ],
 )
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final[dict[str, object]] = {}
     AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params, drop_params)
     assert params.get("thinking") == expected
@@ -13950,10 +13964,7 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *(
-            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
-            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
-        ),
+        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -14165,9 +14176,7 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param(
-            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
-        ),
+        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(

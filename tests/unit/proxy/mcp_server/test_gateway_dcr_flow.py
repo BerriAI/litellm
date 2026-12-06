@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ConsentTeam,
     LookupServerReachability,
     MintedProxyCredential,
+    ProxyCredentialMintFailure,
     SubjectIdentity,
     SubjectTokenRefusal,
     _claim_refusal,
@@ -79,6 +80,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     mint_session_token,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 MASTER_KEY = "sk-gateway-dcr-flow-tests"
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -1788,19 +1790,31 @@ CONSENT_TEAMS = (ConsentTeam(team_id="team-a", team_alias="Team A"), ConsentTeam
 
 
 class _Minter:
-    def __init__(self, result=None):
-        self.calls = []
-        self.allowed_routes = []
-        self.server_held = []
-        self.result = result
+    def __init__(self, result: "MintedProxyCredential | ProxyCredentialMintFailure | None" = None) -> None:
+        self.calls: Final[list[tuple[str, str | None]]] = []
+        self.allowed_routes: Final[list[Sequence[str] | None]] = []
+        self.server_held: Final[list[tuple[int | None, str | None]]] = []
+        self.agents: Final[list[AgentStamp | None]] = []
+        self.result: Final = result
 
-    async def __call__(self, user_id, team_id, allowed_routes=None, expires_in=None, dpop_jkt=None):
+    async def __call__(
+        self,
+        user_id: str,
+        team_id: str | None,
+        allowed_routes: Sequence[str] | None = None,
+        expires_in: int | None = None,
+        dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
+    ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
+        self.agents.append(agent)
         if self.result is not None:
             return self.result
-        return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id)
+        return MintedProxyCredential(
+            key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id, user_role="proxy_admin"
+        )
 
 
 class _ConsentTeams:
@@ -2060,6 +2074,7 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert redeemed.status_code == 200
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
+    assert payload["user_role"] == "proxy_admin"
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
@@ -2228,7 +2243,7 @@ async def test_native_code_redeems_for_the_proxy_credential_and_a_rotating_refre
     rotated = json.loads(refreshed.body)
     assert minter.calls[-1] == ("u1", "team-b")
     assert rotated["access_token"] == "sk-cli-u1"
-    assert rotated["team_id"] == "team-b"
+    assert (rotated["team_id"], rotated["user_role"]) == ("team-b", "proxy_admin")
     assert rotated["refresh_token"] != payload["refresh_token"]
     assert _opened_refresh(rotated["refresh_token"], client_id).team_id == "team-b"
 
@@ -3439,7 +3454,7 @@ async def test_gateway_scope_still_narrows_when_the_resource_does_not_resolve() 
     assert sealed_flow["resource_server_id"] == "alpha-id"
 
 
-ID_JAG = "eyJhbGciOiJSUzI1NiIsInR5cCI6Im9hdXRoLWlkLWphZytqd3QifQ.eyJzdWIiOiJ1MSJ9.idp-signature"
+ID_JAG: Final = "fake-jwt"
 REQUESTING_APP = "0oa-requesting-app"
 ASSERTED = AssertionIdentity(
     user_id="u1",
@@ -4047,3 +4062,46 @@ async def test_the_register_endpoint_logs_a_rejected_registration(caplog: pytest
     assert _oauth_error_log_lines(caplog) == [
         f"MCP OAuth error response: 400 invalid_redirect_uri: {rejected['error_description']}"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_stamped_assertion_mints_for_its_agent_and_names_it_in_the_response() -> None:
+    stamp: Final = AgentStamp(agent_id="invoice-bot", binding_revision="r1")
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(
+        minter, _Redeemer(ASSERTED.model_copy(update={"agent": stamp})), cache=DualCache()
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["agent_id"] == "invoice-bot"
+    assert minter.agents == [stamp]
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_assertion_response_is_unchanged() -> None:
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(minter, _Redeemer(), cache=DualCache())
+
+    assert set(json.loads(response.body)) == {
+        "access_token",
+        "token_type",
+        "expires_in",
+        "user_id",
+        "team_id",
+        "user_role",
+        "scope",
+    }
+    assert minter.agents == [None]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> None:
+    cache: Final = DualCache()
+    refused: Final = await _redeem_assertion_native(
+        _Minter(),
+        _Redeemer(SubjectTokenRefusal(error="invalid_grant", description="the assertion could not be redeemed")),
+        cache=cache,
+    )
+    served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
+
+    assert (refused.status_code, served.status_code) == (400, 200)

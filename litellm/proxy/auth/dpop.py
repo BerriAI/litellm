@@ -28,6 +28,13 @@ def access_token_hash(access_token: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(access_token.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
+def _names_endpoint(htu: object, url: str) -> bool:
+    """Whether a proof's ``htu`` names this server's ``url``. A server behind a proxy that ends TLS sees its
+    own URL as http on the same host and path, so the https form of that URL is this endpoint too. A proof
+    made for http never satisfies a server that sees https."""
+    return htu == url or (url.startswith("http://") and htu == "https://" + url.removeprefix("http://"))
+
+
 def open_dpop_proof(
     proof: str | None, *, method: str, url: str, now: float, access_token: str | None = None
 ) -> DpopProof | None:
@@ -58,7 +65,7 @@ def open_dpop_proof(
         return None
     if not isinstance(jti, str) or not jti:
         return None
-    if claims["htm"] != method or claims["htu"] != url:
+    if claims["htm"] != method or not _names_endpoint(claims["htu"], url):
         return None
     if access_token is not None and claims.get("ath") != access_token_hash(access_token):
         return None

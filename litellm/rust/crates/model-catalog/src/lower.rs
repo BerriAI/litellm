@@ -1343,6 +1343,10 @@ mod tests {
         json!({"litellm_provider": "openai", "mode": "image_generation"}),
         Billing { wall_clock: WallClock::Never, ..Billing::default() }
     )]
+    #[case::three_d_generation_is_never_wall_clock(
+        json!({"litellm_provider": "tripo", "mode": "3d_generation", "output_cost_per_second": 0.1}),
+        Billing { wall_clock: WallClock::Never, ..Billing::default() }
+    )]
     #[case::gemini_per_query_search(
         json!({"litellm_provider": "gemini", "web_search_billing_unit": "per_query"}),
         Billing { web_search: WebSearchUnit::PerQuery, ..Billing::default() }
