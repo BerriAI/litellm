@@ -43,6 +43,8 @@ class _Ledger:
     attempts: int = 0
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT 1 AS acquired"):
+            return ({"acquired": 1},)
         if query.startswith("SELECT delivery_id, attempts"):
             if not self.pending or self.attempts or args[1] is True:
                 return ()
@@ -119,6 +121,8 @@ class _CustomerLedger:
         self.entities: Mapping[str, float] = {}
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT 1 AS acquired"):
+            return ({"acquired": 1},)
         if query.startswith("SELECT delivery_id, attempts"):
             if not self.pending or (self.attempts > 0) is not args[1]:
                 return ()
