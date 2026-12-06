@@ -154,7 +154,8 @@ impl TenantFixture {
         }
         let mut tx = pool.begin().await?;
         sqlx::query!(
-            "INSERT INTO organizations (id, name) SELECT * FROM unnest($1::uuid[], $2::text[])",
+            "INSERT INTO organizations (id, name)
+             SELECT o.id, o.name FROM unnest($1::uuid[], $2::text[]) AS o(id, name)",
             &org_rows.0,
             &org_rows.1
         )
@@ -162,7 +163,8 @@ impl TenantFixture {
         .await?;
         sqlx::query!(
             "INSERT INTO teams (id, org_id, name)
-             SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[])",
+             SELECT t.id, t.org_id, t.name
+               FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS t(id, org_id, name)",
             &team_rows.0,
             &team_rows.1,
             &team_rows.2
@@ -171,7 +173,8 @@ impl TenantFixture {
         .await?;
         sqlx::query!(
             "INSERT INTO users (id, email, home_org_id)
-             SELECT * FROM unnest($1::uuid[], $2::text[], $3::uuid[])",
+             SELECT u.id, u.email, u.home_org_id
+               FROM unnest($1::uuid[], $2::text[], $3::uuid[]) AS u(id, email, home_org_id)",
             &user_rows.0,
             &user_rows.1,
             &user_rows.2

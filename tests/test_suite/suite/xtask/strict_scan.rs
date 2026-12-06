@@ -7,10 +7,13 @@ const IGNORE: &str = concat!("#[", "ignore");
 const ENV_VAR: &str = concat!("std::env::", "var(\"X\")");
 const ENV_VAR_OS: &str = concat!("std::env::", "var_os(NAME)");
 const SKIP_FILE: &str = concat!("skipped", ".tsv");
+const QUERY: &str = concat!("sqlx::query", "!(");
+const QUERY_AS: &str = concat!("sqlx::query_as", "!(");
+const QUERY_SCALAR: &str = concat!("sqlx::query_scalar", "!(");
 
 fn fixture(case: &str, files: &[(&str, String)]) -> PathBuf {
     let root = dist_dir(case).unwrap();
-    for entry in ["tests", "xtask"] {
+    for entry in ["crates", "tests", "xtask"] {
         std::fs::remove_dir_all(root.join(entry)).ok();
     }
     for (rel, body) in files {
@@ -172,6 +175,55 @@ fn braces_inside_strings_and_comments_do_not_end_a_function_body() {
     let root = fixture(
         "strict_scan_braces",
         &[("tests/test_suite/suite/a.rs", body.to_owned())],
+    );
+    assert!(rules(&root).is_empty());
+}
+
+#[test]
+fn star_projections_in_sqlx_macro_text_are_rejected_and_other_stars_are_not() {
+    let crate_body = format!(
+        r##"fn a() {{
+    {QUERY}r#"WITH g AS (SELECT 1 AS n)
+       SELECT * FROM g"#);
+    {QUERY_AS}Row, "SELECT DISTINCT t.* FROM t");
+    {QUERY_SCALAR}"DELETE FROM t RETURNING *");
+    {QUERY}"SELECT count(*), sum(a * b), f(t.*) FROM t WHERE x = '*' -- , *");
+    {QUERY}"SELECT a, * FROM t");
+    let prose = "SELECT * FROM t";
+}}
+"##
+    );
+    let root = fixture(
+        "strict_scan_select_star",
+        &[
+            ("crates/x/src/a.rs", crate_body),
+            (
+                "tests/test_suite/suite/a.rs",
+                format!("fn t() {{ {QUERY}\"SELECT * FROM t\"); }}\n"),
+            ),
+        ],
+    );
+    let star = |rel: &str, line| (rel.to_owned(), line, ScanRule::SelectStar);
+    assert_eq!(
+        rules(&root),
+        [
+            star("tests/test_suite/suite/a.rs", 1),
+            star("crates/x/src/a.rs", 3),
+            star("crates/x/src/a.rs", 4),
+            star("crates/x/src/a.rs", 5),
+            star("crates/x/src/a.rs", 7),
+        ]
+    );
+}
+
+#[test]
+fn crates_are_scanned_only_for_star_projections() {
+    let root = fixture(
+        "strict_scan_select_star_only",
+        &[(
+            "crates/x/src/a.rs",
+            format!("{IGNORE}]\nfn f() {{ let _ = {ENV_VAR}; }}\n"),
+        )],
     );
     assert!(rules(&root).is_empty());
 }

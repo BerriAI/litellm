@@ -629,7 +629,8 @@ impl KeyRepo for PgKeyRepo {
                           AS has_pending
                    FROM api_keys k JOIN due ON due.id = k.id),
                dated AS (
-                 SELECT keyed.*,
+                 SELECT keyed.id, keyed.state, keyed.block_reasons, keyed.expires_at, keyed.grace_until,
+                        keyed.claim_expires_at, keyed.next_rotation_at, keyed.has_pending,
                         least(CASE WHEN state IN ('active', 'blocked') AND expires_at <= p.now
                                    THEN expires_at END,
                               CASE WHEN state = 'rotating' AND grace_until <= p.now
