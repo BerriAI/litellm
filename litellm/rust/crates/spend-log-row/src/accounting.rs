@@ -82,7 +82,7 @@ fn entry_cost(entry: &Value) -> f64 {
     };
     let cost = match lookup(fields, "guardrail_cost") {
         None | Some(Value::None) => None,
-        Some(found) => match pydantic::lax_float(found) {
+        Some(found) => match pydantic::validate_float(found) {
             Some(cost) => Some(cost),
             None => return 0.0,
         },
@@ -90,7 +90,7 @@ fn entry_cost(entry: &Value) -> f64 {
     let in_spend = match lookup(fields, "guardrail_cost_in_spend") {
         None => Some(true),
         Some(Value::None) => None,
-        Some(found) => match pydantic::lax_bool(found) {
+        Some(found) => match pydantic::validate_bool(found) {
             Some(flag) => Some(flag),
             None => return 0.0,
         },
@@ -273,12 +273,14 @@ impl SpendLogRow {
                 optional_text(self.mcp_namespaced_tool_name.as_deref()),
             ),
         ];
+        let mut columns: Vec<_> = columns.into();
+        columns.extend(self.ai_tool.as_deref().map(|tool| ("ai_tool", text(tool))));
         debug_assert!(
             columns
                 .iter()
                 .all(|(name, _)| ACCOUNTING_FIELDS.contains(name))
         );
-        columns.into()
+        columns
     }
 
     /// The row as the writer stores it on the ledger path: spend set to the billable cost, a

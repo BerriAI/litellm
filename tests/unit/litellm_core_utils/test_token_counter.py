@@ -372,6 +372,36 @@ def test_token_counter_normal_plus_function_calling():
 # test_token_counter_normal_plus_function_calling()
 
 
+def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain_id: Final = "call_abc123_" + "weather" * 20
+
+    unsigned: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(plain_id))
+    signed: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(f"{plain_id}__thought__{signature}"))
+    short_id: Final = token_counter_new(model="gpt-4o", messages=_tool_turn("call_abc123"))
+
+    assert signed == unsigned
+    assert unsigned > short_id
+
+
 def test_token_counter_legacy_function_call_counts_arguments():
     """
     Regression for VERIA-492 (Token-counter function_call bypass).
@@ -780,8 +810,18 @@ def test_token_counter_tool_choice_adds_nothing_for_gemini(model: str, tool_choi
 
 # xAI grok-4.3 and grok-4-1-fast-reasoning each billed 275 prompt tokens for the weather tool with no tool_choice,
 # 296 with "none", 286 with "required" and 289 with the named tool on 2026-11-10, and OpenRouter, which served
-# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11
-@pytest.mark.parametrize("model", ["xai/grok-4.3", "grok-4-1-fast-reasoning", "openrouter/x-ai/grok-4.3"])
+# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11. xAI grok-4.5 to 4.7 and grok-4.20 billed the same three
+# costs over no tool_choice on 2026-12-03
+@pytest.mark.parametrize(
+    "model",
+    [
+        "xai/grok-4.3",
+        "grok-4-1-fast-reasoning",
+        "openrouter/x-ai/grok-4.3",
+        "xai/grok-4.7",
+        "xai/grok-4.20-0309-reasoning",
+    ],
+)
 @pytest.mark.parametrize(
     ("tool_choice", "billed_over_unset"),
     [
@@ -805,6 +845,27 @@ def test_token_counter_counts_each_grok_tool_choice_the_way_xai_bills_it(
         - token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools)
         == billed_over_unset
     )
+
+
+@pytest.mark.parametrize("new_model", ["xai/grok-9", "grok-9"])
+@pytest.mark.parametrize(("template", "named_model"), [("grok-4.1", "grok-4-1-fast-reasoning"), ("grok-4.3", "grok-4.3")])
+def test_token_counter_counts_tools_with_the_grok_template_a_new_model_names_in_the_cost_map(
+    monkeypatch: pytest.MonkeyPatch, template: str, named_model: str, new_model: str
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "xai/grok-9",
+        {"litellm_provider": "xai", "mode": "chat", "token_count_tool_template": template},
+    )
+    tools: Final = [_openai_tool(_WEATHER_FUNCTION)]
+
+    def counts(model: str) -> tuple[int, int]:
+        return (
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools),
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools, tool_choice="none"),
+        )
+
+    assert counts(new_model) == counts(named_model)
 
 
 # Azure AI Foundry grok-4-1 billed 351 prompt tokens for the weather tool with no tool_choice, 163 with "none" and
@@ -1631,9 +1692,9 @@ class _NativePanic(BaseException):
 
 
 def _fork_guard_error() -> BaseException:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
-    return ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    return ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
 
 def _native_panic() -> BaseException:
@@ -1731,14 +1792,14 @@ def test_retry_thread_that_cannot_start_answers_the_count_and_retries_after_the_
 
 
 def test_fork_guard_error_while_loading_a_tokenizer_is_raised_and_not_remembered():
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
     model: Final = "databricks/databricks-meta-llama-3-3-70b-instruct"
-    forked: Final = ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    forked: Final = ForkedAfterRustRuntimeStarted("native runtime started before fork")
     try:
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=forked):
-            with pytest.raises(ForkedAfterNativeRuntimeStarted):
+            with pytest.raises(ForkedAfterRustRuntimeStarted):
                 _select_tokenizer_helper(model)
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
             loaded: Final = _select_tokenizer_helper(model)

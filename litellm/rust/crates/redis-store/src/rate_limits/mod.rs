@@ -228,7 +228,7 @@ impl RateLimits {
         };
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.settled().await else {
+            let Err(error) = declared.await_reply().await else {
                 return;
             };
             crate::failure_log::redis_failure!(
@@ -252,7 +252,7 @@ impl RateLimits {
         let declared = scripts::guarded_increment(&batch, &increment);
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.settled().await else {
+            let Err(error) = declared.await_reply().await else {
                 return;
             };
             crate::failure_log::redis_failure!(&error, failed);
@@ -281,7 +281,7 @@ impl RateLimits {
             return false;
         };
         request.spawn(async move {
-            if let Err(error) = declared.settled().await {
+            if let Err(error) = declared.await_reply().await {
                 crate::failure_log::redis_failure!(
                     &error,
                     "parallel_release_script failed, the slot stays released in memory only"

@@ -246,7 +246,7 @@ _DEFAULT_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def _default_cached_client_timeout() -> httpx.Timeout:
+def default_cached_client_timeout() -> httpx.Timeout:
     """Timeout for cached default httpx clients; honors an explicit litellm.request_timeout."""
     configured: Final = get_configured_request_timeout()
     if configured is None:
@@ -2170,7 +2170,7 @@ def get_async_httpx_client(
         _new_client = AsyncHTTPHandler(**handler_params)
     else:
         _new_client = AsyncHTTPHandler(
-            timeout=_default_cached_client_timeout(),
+            timeout=default_cached_client_timeout(),
             shared_session=shared_session,
         )
 
@@ -2218,7 +2218,7 @@ def get_httpx_client(params: dict | None = None) -> HTTPHandler:
         handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
         _new_client = HTTPHandler(**handler_params)
     else:
-        _new_client = HTTPHandler(timeout=_default_cached_client_timeout())
+        _new_client = HTTPHandler(timeout=default_cached_client_timeout())
 
     cache.set_cache(
         key=_cache_key_name,

@@ -3559,6 +3559,19 @@ def test_handle_exception_on_proxy_preserves_status_code():
     assert int(result.code) == 429, f"Expected 429, got {result.code}"
 
 
+def test_handle_exception_on_proxy_answers_only_the_proxys_call_id_when_the_raised_error_carries_one():
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    raised: Final = HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+    )
+
+    assert handle_exception_on_proxy(raised, "proxy-call-id").headers == {
+        "Retry-After": "3",
+        "x-litellm-call-id": "proxy-call-id",
+    }
+
+
 def test_handle_exception_on_proxy_defaults_to_500_for_unknown_exceptions():
     """
     Generic exceptions with no status_code should still return 500.
@@ -3710,6 +3723,23 @@ async def test_query_raw_within_statement_timeout_reports_a_cancelled_read_as_50
 
     prisma: Final = MagicMock()
     statement_timeout_reads(prisma, AsyncMock(side_effect=statement_timeout_error()))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await query_raw_within_statement_timeout(prisma, "SELECT 1", what="Spend per user")
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": "Spend per user took longer than 30s. Pick a shorter date range"}
+
+
+@pytest.mark.asyncio
+async def test_query_raw_within_statement_timeout_reports_prisma_giving_up_first_as_the_same_503() -> None:
+    import httpx
+
+    from litellm.proxy.utils import query_raw_within_statement_timeout
+    from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads
+
+    prisma: Final = MagicMock()
+    statement_timeout_reads(prisma, AsyncMock(side_effect=httpx.ReadTimeout("")))
 
     with pytest.raises(HTTPException) as exc_info:
         await query_raw_within_statement_timeout(prisma, "SELECT 1", what="Spend per user")

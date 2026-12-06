@@ -14,7 +14,7 @@ from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.team_grants import team_grants
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     JWT_ID_JAG_TYP,
     RustAuth,
     RustAuthOutcome,
@@ -51,6 +51,7 @@ class JwtIdentity:
     user_id: str | None
     user_object: LiteLLM_UserTable | None
     agent_id: str | None
+    is_proxy_admin: bool = False
 
 
 def is_jwt(token: str | None) -> bool:
@@ -77,13 +78,21 @@ async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome
 
 
 def _raise_if_denied(outcome: RustAuthOutcome) -> None:
-    if outcome.denied:
+    if outcome.is_denied:
         auth_denial.raise_denial(outcome)
 
 
-async def verify(settings: RustAuthSettings, token: str) -> dict[str, object]:
+async def verify(settings: RustAuthSettings, token: str, *, audience: Sequence[str] | None = None) -> dict[str, object]:
     """`auth_jwt`: the verified claims, or the proxy's error for a token it refuses."""
-    outcome: Final = await _drive(RustAuth.verify_jwt(token, time.time(), settings), token)
+    outcome: Final = await _drive(
+        RustAuth.verify_jwt(
+            token,
+            time.time(),
+            settings,
+            audience=None if audience is None else list(audience),
+        ),
+        token,
+    )
     _raise_if_denied(outcome)
     verified: Final = outcome.claims
     if verified is None:
@@ -124,6 +133,7 @@ async def authorize(
     headers: Mapping[str, str] | None = None,
     model: str | None = None,
     provisioning: bool,
+    audience: Sequence[str] | None = None,
 ) -> JWTAuthBuilderResult:
     """`JWTAuthManager.authorize_jwt`; `provisioning` is what `auth_builder` passes."""
     outcome: Final = await _drive(
@@ -131,6 +141,7 @@ async def authorize(
             core.request(token, route, request_method, headers=headers, model=model),
             settings,
             provisioning=provisioning,
+            audience=None if audience is None else list(audience),
         ),
         token,
         route,
@@ -210,7 +221,12 @@ async def resolve_identity(settings: RustAuthSettings, token: str) -> JwtIdentit
     identity: Final = outcome.claim_identity
     if identity is None:
         raise RuntimeError("rust auth resolved a JWT without an identity")
-    return JwtIdentity(user_id=identity.user_id, user_object=identity.user, agent_id=identity.agent_id)
+    return JwtIdentity(
+        user_id=identity.user_id,
+        user_object=identity.user,
+        agent_id=identity.agent_id,
+        is_proxy_admin=identity.is_proxy_admin,
+    )
 
 
 async def resolve_mapping(settings: RustAuthSettings, token: str) -> UserAPIKeyAuth | RustJwtMapping:

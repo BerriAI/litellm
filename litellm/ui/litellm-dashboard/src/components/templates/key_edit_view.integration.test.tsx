@@ -2605,8 +2605,6 @@ describe("KeyEditView", () => {
     throttle_on_budget_exceeded: false,
     enable_prompt_caching: false,
     max_parallel_requests: 10,
-    model_tpm_limit: undefined,
-    model_rpm_limit: undefined,
     guardrails: undefined,
     disable_global_guardrails: false,
     policies: undefined,
@@ -2770,8 +2768,6 @@ describe("KeyEditView", () => {
       await retype("TPM Limit", "111");
       await retype("RPM Limit", "222");
       await retype("Max Parallel Requests", "3");
-      await retype("Model TPM Limit", '{{"gpt-4": 7}');
-      await retype("Model RPM Limit", '{{"gpt-4": 8}');
       await retype("Metadata", '{{"typed": true}');
 
       await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
@@ -2785,8 +2781,6 @@ describe("KeyEditView", () => {
         tpm_limit: "111",
         rpm_limit: "222",
         max_parallel_requests: "3",
-        model_tpm_limit: '{"gpt-4": 7}',
-        model_rpm_limit: '{"gpt-4": 8}',
         metadata: '{"typed": true}',
       });
     });
@@ -3191,6 +3185,103 @@ describe("KeyEditView", () => {
         expect(onSubmitMock).toHaveBeenCalled();
       });
       expect(onSubmitMock.mock.calls[0][0]).toHaveProperty("tag_rpm_limit", { "test-tag": 7 });
+    });
+
+    const keyWithModelLimits = {
+      ...MOCK_KEY_DATA,
+      metadata: {
+        ...MOCK_KEY_DATA.metadata,
+        model_tpm_limit: { "gpt-4": 1000 },
+        model_rpm_limit: { "gpt-4": 5 },
+      },
+    } as KeyResponse;
+
+    it("leaves the per-model limits off the payload on an untouched save", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("model_rpm_limit");
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("model_tpm_limit");
+    });
+
+    it("submits an edited per-model limit as model_tpm_limit and model_rpm_limit maps", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      fireEvent.change(screen.getByRole("spinbutton", { name: "Model RPM limit" }), { target: { value: "9" } });
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][0]).toMatchObject({
+        model_tpm_limit: { "gpt-4": 1000 },
+        model_rpm_limit: { "gpt-4": 9 },
+      });
+    });
+
+    it("reports edited per-model limits as dirty so a restricted editor is not told they saved", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      fireEvent.change(screen.getByRole("spinbutton", { name: "Model RPM limit" }), { target: { value: "9" } });
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][1]).toEqual(expect.arrayContaining(["model_tpm_limit", "model_rpm_limit"]));
+    });
+
+    it("keeps limits saved elsewhere when the key data refreshes before an untouched save", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      const { rerender } = renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      const refreshedKey = {
+        ...keyWithModelLimits,
+        metadata: { ...keyWithModelLimits.metadata, model_rpm_limit: { "gpt-4": 50 } },
+      } as KeyResponse;
+      rerender(
+        <KeyEditView
+          keyData={refreshedKey}
+          onCancel={() => {}}
+          onSubmit={onSubmitMock}
+          accessToken={"test-token"}
+          userID={"test-user"}
+          userRole={"Admin"}
+          premiumUser={true}
+        />,
+      );
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][0]).not.toHaveProperty("model_rpm_limit");
+      expect(onSubmitMock.mock.calls[0][1]).not.toContain("model_rpm_limit");
+    });
+
+    it("clears the stored per-model limits when the last row is removed", async () => {
+      const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+      renderForPayload(onSubmitMock, keyWithModelLimits);
+      await screen.findByRole("button", { name: /save changes/i });
+
+      await userEvent.click(screen.getByRole("button", { name: "Remove model limit" }));
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(onSubmitMock).toHaveBeenCalled();
+      });
+      expect(onSubmitMock.mock.calls[0][0]).toMatchObject({ model_tpm_limit: {}, model_rpm_limit: {} });
     });
 
     const setRpmLimit = (value: string) => {

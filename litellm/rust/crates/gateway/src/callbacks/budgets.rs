@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_redis_store::spend_counters::SpendCounter;
 
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 /// `general_settings.apply_user_budget_to_team_keys`: a key in a team is held to its owner's
 /// budget too. `admit` sends a config that sets it to Python, so the gateway plans with it off.
@@ -26,7 +26,7 @@ pub(crate) struct Settings {
 }
 
 /// The counter `entity_type` `entity_id` is held to, when it has a budget.
-fn planned(
+fn plan_counter(
     counter: SpendCounter,
     entity_type: &str,
     entity_id: String,
@@ -46,7 +46,7 @@ fn planned(
 /// The counters `identity` reserves against. The master key belongs to nothing, so it holds only
 /// the budget of the end user its request names, as Python's does.
 pub(crate) fn counters(
-    identity: &Authenticated<NativeRows>,
+    identity: &Authenticated<RustRows>,
     settings: Settings,
 ) -> Vec<PlannedCounter> {
     let Caller {
@@ -72,7 +72,7 @@ pub(crate) fn counters(
     let stored_user = || {
         holder
             .user()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .map(|user| &user.record)
     };
     let user = stored_user().filter(|_| !is_team_key || settings.apply_user_budget_to_team_keys);
@@ -84,7 +84,7 @@ pub(crate) fn counters(
                 .or(team.member_max_budget),
             spend: membership.map_or(0.0, |membership| membership.budget.spend),
         };
-        planned(
+        plan_counter(
             SpendCounter::TeamMember {
                 user_id: user.user_id.clone(),
                 team_id: team.team_id.clone(),
@@ -96,7 +96,7 @@ pub(crate) fn counters(
     });
     [
         key.zip(token).and_then(|(key, token)| {
-            planned(
+            plan_counter(
                 SpendCounter::Key {
                     token: token.clone(),
                     window: None,
@@ -107,7 +107,7 @@ pub(crate) fn counters(
             )
         }),
         team.and_then(|team| {
-            planned(
+            plan_counter(
                 SpendCounter::Team {
                     team_id: team.team_id.clone(),
                     window: None,
@@ -118,7 +118,7 @@ pub(crate) fn counters(
             )
         }),
         user.and_then(|user| {
-            planned(
+            plan_counter(
                 SpendCounter::User(user.user_id.clone()),
                 "User",
                 user.user_id.clone(),
@@ -127,7 +127,7 @@ pub(crate) fn counters(
         }),
         end_user.as_ref().and_then(|end_user| {
             let end_user_id = end_user.end_user_id.as_ref()?;
-            planned(
+            plan_counter(
                 SpendCounter::EndUser(end_user_id.clone()),
                 "EndUser",
                 end_user_id.clone(),
@@ -135,8 +135,8 @@ pub(crate) fn counters(
             )
         }),
         member,
-        org.as_ref().and_then(Named::stored).and_then(|org| {
-            planned(
+        org.as_ref().and_then(Named::as_stored).and_then(|org| {
+            plan_counter(
                 SpendCounter::Org(org.id().to_owned()),
                 "Organization",
                 org.id().to_owned(),
@@ -145,9 +145,9 @@ pub(crate) fn counters(
         }),
         project
             .as_ref()
-            .and_then(Named::stored)
+            .and_then(Named::as_stored)
             .and_then(|project| {
-                planned(
+                plan_counter(
                     SpendCounter::Project(project.id().to_owned()),
                     "Project",
                     project.id().to_owned(),
@@ -212,10 +212,10 @@ mod tests {
         }
     }
 
-    fn caller(holder: Holder<NativeRows>, end_user: EndUserRecord) -> Authenticated<NativeRows> {
+    fn caller(holder: Holder<RustRows>, end_user: EndUserRecord) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(Budget {
+                key: Key::from_hash("hash", None).with_budget(Budget {
                     max: Some(10.0),
                     spend: 0.5,
                 }),
@@ -257,7 +257,7 @@ mod tests {
     }
 
     fn planned(
-        identity: &Authenticated<NativeRows>,
+        identity: &Authenticated<RustRows>,
         settings: Settings,
     ) -> Vec<(String, String, String, f64, f64)> {
         counters(identity, settings)
@@ -341,7 +341,7 @@ mod tests {
     }, false)]
     #[case::a_personal_key(Holder::User(Named::Stored(user(Some(30.0)))), true)]
     fn a_team_key_skips_its_owners_budget_unless_told_to_apply_it(
-        #[case] holder: Holder<NativeRows>,
+        #[case] holder: Holder<RustRows>,
         #[case] holds_the_user: bool,
     ) {
         let kinds = planned(
@@ -397,7 +397,7 @@ mod tests {
         membership: None,
     }, None)]
     fn a_members_counter_needs_the_owners_row_and_starts_from_zero_without_a_membership(
-        #[case] holder: Holder<NativeRows>,
+        #[case] holder: Holder<RustRows>,
         #[case] expected: Option<(f64, f64)>,
     ) {
         let held = counters(

@@ -22,7 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
-claude_code_looks_listed: Final = _native.claude_code_looks_listed
-claude_code_picker_accepts: Final = _native.claude_code_picker_accepts
+claude_code_looks_listed: Final = _rust.claude_code_looks_listed
+claude_code_picker_accepts: Final = _rust.claude_code_picker_accepts
 
 
 def configured_display_names(
@@ -117,10 +117,7 @@ def claude_code_view_ids(
     if not is_claude_code_client(headers):
         return MappingProxyType({})
     return MappingProxyType(
-        {
-            row["id"]: _native.claude_code_listed_id(row["id"], row.get("max_input_tokens"), routing_names)
-            for row in rows
-        }
+        {row["id"]: _rust.claude_code_listed_id(row["id"], row.get("max_input_tokens"), routing_names) for row in rows}
     )
 
 
@@ -390,7 +387,7 @@ def claude_code_requested_group(
     team_id: str | None,
     alias_maps: tuple[object, ...] = (),
 ) -> str | None:
-    return _native.claude_code_read_back(requested, ClaudeCodeRoutingNames(llm_router, team_id, alias_maps))
+    return _rust.claude_code_read_back(requested, ClaudeCodeRoutingNames(llm_router, team_id, alias_maps))
 
 
 class TeamModelNameTranslator:

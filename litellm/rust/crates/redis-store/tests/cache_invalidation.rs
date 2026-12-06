@@ -199,7 +199,7 @@ async fn an_open_breaker_does_not_hold_back_an_invalidation() {
         arrived(&mut received).await
     })
     .await;
-    breaker.failed(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
 
     assert!(publisher.publish(&evict("team_id:t1")));
     let single = eventually(async || {
