@@ -1876,7 +1876,7 @@ async def handle_bedrock_count_tokens(
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
-    from litellm.llms.bedrock.common_utils import BedrockError, get_bedrock_base_model, is_bedrock_mantle_route
+    from litellm.llms.bedrock.common_utils import BedrockError, get_bedrock_base_model, is_bedrock_mantle_model
     from litellm.llms.bedrock.count_tokens.handler import (
         BedrockCountTokensHandler,
         BedrockCountTokensRequestError,
@@ -1926,16 +1926,19 @@ async def _bedrock_count_tokens(
         verbose_proxy_logger.debug("Count tokens litellm_params: %s", litellm_params)
         verbose_proxy_logger.debug("Resolved model: %s", resolved_model)
 
-        unpinned_mantle_deployment: Final = is_bedrock_mantle_route(resolved_model) and not (
-            litellm_params.get("api_base") or litellm_params.get("aws_bedrock_runtime_endpoint")
+        mantle_count: Final = (
+            is_bedrock_mantle_model(resolved_model)
+            and isinstance(request_body.get("messages"), list)
+            and not (litellm_params.get("api_base") or litellm_params.get("aws_bedrock_runtime_endpoint"))
         )
+        counted_model: Final = resolved_model.removeprefix("bedrock_mantle/") if mantle_count else resolved_model
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
                 litellm_params=litellm_params,
-                resolved_model=get_bedrock_base_model(resolved_model),
+                resolved_model=get_bedrock_base_model(counted_model),
             )
-            if unpinned_mantle_deployment
+            if mantle_count
             else BedrockCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
                 litellm_params=litellm_params,
@@ -1947,7 +1950,7 @@ async def _bedrock_count_tokens(
             litellm_call_id=litellm_call_id,
             request_model=model,
             model_id=deployment_model_id(deployment),
-            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, resolved_model),
+            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, counted_model),
         )
 
     except BedrockError as e:

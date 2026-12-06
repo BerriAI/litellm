@@ -1507,6 +1507,10 @@ def is_bedrock_mantle_route(model: str) -> bool:
     return "mantle/" in model and BedrockModelInfo.named_bedrock_route(model, None) == "mantle"
 
 
+def is_bedrock_mantle_model(model: str) -> bool:
+    return model.startswith("bedrock_mantle/") or is_bedrock_mantle_route(model)
+
+
 def strip_bedrock_throughput_suffix(model: str) -> str:
     """Strip throughput tier suffixes and context window suffixes from Bedrock model names."""
     import re

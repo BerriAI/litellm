@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from typing import Final
 
 import httpx
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -33,6 +33,11 @@ _COUNT_OPTIONS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mappin
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 
+def _count_request_problem(error: ValidationError) -> str:
+    first: Final = error.errors()[0]
+    return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
+
+
 class BedrockMantleCountTokensHandler(BaseAWSLLM):
     """Counts tokens through Anthropic's count_tokens on the bedrock-mantle endpoint.
 
@@ -60,9 +65,16 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
     ) -> dict[str, JsonValue]:
         try:
             request: Final = _COUNT_REQUEST.validate_python(request_data)
-            problem: Final = count_tokens_messages_problem(request["messages"])
-            if problem is not None:
-                raise BedrockCountTokensRequestError(problem)
+        except ValidationError as e:
+            raise BedrockCountTokensRequestError(_count_request_problem(e)) from e
+        problem: Final = (
+            count_tokens_messages_problem(request["messages"])
+            if request["messages"]
+            else "messages parameter is required"
+        )
+        if problem is not None:
+            raise BedrockCountTokensRequestError(problem)
+        try:
             aws_region_name: Final = await run_aws_signing(
                 self.get_aws_region_name, optional_params=litellm_params, model=resolved_model, model_id=None
             )

@@ -9876,11 +9876,15 @@ async def test_bedrock_native_count_tokens_with_a_region_only_model_answers_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_model", ("bedrock/mantle/anthropic.claude-opus-5-5", "bedrock_mantle/anthropic.claude-opus-5-5")
+)
 async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_the_mantle_count_path(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
     respx_mock: respx.MockRouter,
     token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    deployment_model: str,
 ) -> None:
     monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
     respx_mock.post(host="bedrock-mantle.us-east-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
@@ -9893,9 +9897,7 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
         Response(),
         model_list=(
-            _bedrock_count_deployment(
-                _BEDROCK_COUNT_ALIAS, "bedrock/mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
-            ),
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
         ),
     )
 
@@ -9904,6 +9906,65 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
     ]
     assert token_count_log_lines()[-1]["model_used"] == "anthropic.claude-opus-5-5"
+
+
+_MANTLE_COUNT_DEPLOYMENT: Final = _bedrock_count_deployment(
+    _BEDROCK_COUNT_ALIAS, "bedrock/mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("malformed_fields", "problem"),
+    (
+        ({"messages": ["hi"]}, "messages.0: Input should be a valid dictionary"),
+        ({"messages": []}, "messages parameter is required"),
+        ({"messages": [{"role": "user", "content": "hi"}], "tools": "search"}, "tools: Input should be a valid list"),
+    ),
+)
+async def test_bedrock_native_count_tokens_refuses_a_malformed_mantle_count_as_the_callers_400(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    malformed_fields: Mapping[str, object],
+    problem: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, **malformed_fields},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert (exc_info.value.status_code, exc_info.value.detail) == (400, {"error": problem})
+    assert respx_mock.calls.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_sends_a_mantle_count_without_messages_where_main_did(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, "system": "You are terse."},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert [call.request.url.host for call in respx_mock.calls] == ["bedrock-runtime.us-east-1.amazonaws.com"]
 
 
 @pytest.mark.asyncio
