@@ -115,7 +115,7 @@ impl ParsedQuery {
     }
 }
 
-fn invalid(reason: impl Into<String>) -> AppError {
+pub(super) fn invalid(reason: impl Into<String>) -> AppError {
     AppError::InvalidRequest {
         reason: reason.into(),
     }
@@ -134,7 +134,7 @@ fn text_of(content: &Value) -> Option<&str> {
     }
 }
 
-fn last_user_text(messages: &[Value]) -> Result<String, AppError> {
+pub(super) fn last_user_text(messages: &[Value]) -> Result<String, AppError> {
     let last = messages
         .last()
         .ok_or_else(|| invalid("`messages` is empty"))?;
@@ -149,7 +149,7 @@ fn last_user_text(messages: &[Value]) -> Result<String, AppError> {
     Ok(text.to_owned())
 }
 
-fn settings<'a>(
+pub(super) fn settings<'a>(
     name: &str,
     value: &'a Value,
     allowed: &[&str],
@@ -163,7 +163,12 @@ fn settings<'a>(
     }
 }
 
-fn count(name: &str, value: Option<&Value>, default: u32, max: u32) -> Result<u32, AppError> {
+pub(super) fn count(
+    name: &str,
+    value: Option<&Value>,
+    default: u32,
+    max: u32,
+) -> Result<u32, AppError> {
     let Some(value) = value else {
         return Ok(default);
     };
@@ -333,10 +338,30 @@ pub fn context_of(chunks: &[String], limits: &RagQueryLimits) -> Option<Context>
         used += 1;
     }
     (used > 0).then(|| Context {
-        text: format!("{CONTEXT_PREFIX}{FENCE_NOTICE}{FENCE_OPEN}\n{body}{FENCE_CLOSE}"),
+        text: fence(&body),
         used,
         dropped: chunks.len().saturating_sub(used),
     })
+}
+
+/// The context message text of `body`, chunk text already neutralized: the prefix, the notice
+/// and the fence around it.
+fn fence(body: &str) -> String {
+    format!("{CONTEXT_PREFIX}{FENCE_NOTICE}{FENCE_OPEN}\n{body}{FENCE_CLOSE}")
+}
+
+/// Every chunk of `chunks`, neutralized and fenced as data in one context message, with the
+/// bytes of the fenced chunk text (what the context caps count). `None` when there is no chunk.
+/// Nothing is dropped: a caller that must stay within the caps refuses instead.
+pub(super) fn fenced_all(chunks: &[String]) -> Option<(String, usize)> {
+    if chunks.is_empty() {
+        return None;
+    }
+    let body: String = chunks
+        .iter()
+        .map(|chunk| format!("{}\n\n", neutralize(chunk)))
+        .collect();
+    Some((fence(&body), body.len()))
 }
 
 /// The chat body with the context as a `user` message before the last message.
@@ -781,7 +806,7 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
 
 /// The run of an operation that ended the request: it is settled as it ran (`sent` says whether
 /// the provider may have been reached) and the request answers `error`.
-fn refused_run(resource: ResourceRef, sent: bool) -> impl Fn(AppError) -> AttachedRun {
+pub(super) fn refused_run(resource: ResourceRef, sent: bool) -> impl Fn(AppError) -> AttachedRun {
     move |error| AttachedRun {
         end: if sent {
             CallEnd::NoEvidence

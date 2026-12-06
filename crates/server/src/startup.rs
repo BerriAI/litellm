@@ -2104,6 +2104,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         attached,
         cfg.rag.query_limits(),
     ));
+    let precall_attached = Arc::new(litellm_app::inference::rag::VectorStorePreCall::over(
+        Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        cfg.rag.query_limits(),
+    ));
     let loaded_tokenizers = Arc::new(tokenizers(cfg)?);
     let gateway_plugins = p9_wiring::gateway_plugins(p9_wiring::PluginParts {
         cfg,
@@ -2136,7 +2140,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         semantic,
         plugins: gateway_plugins.bindings(),
         guardrails: p8.guardrails(),
-        attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        attached: Arc::clone(&precall_attached) as Arc<dyn AttachedRuntime>,
         prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
             pools,
             http: &boot.http,
@@ -2194,6 +2198,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
+    precall_attached.connect(&services);
     // The embedder runs through the services the filter sits in, so it exists only now. The services
     // and the filter then hold each other for the life of the process.
     filter_embedder.set(Arc::new(UnbookedEmbedder::new(Arc::clone(&services))));
