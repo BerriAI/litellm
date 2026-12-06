@@ -13,6 +13,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2680,7 +2681,11 @@ async def _relay_natively(
 
 
 async def _relay_managed(
-    websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth", served_turn: Callable[[], str]
+    websocket: _ClientSocket,
+    first_message: str,
+    user_api_key_dict: "UserAPIKeyAuth",
+    served_turn: Callable[[], str],
+    deployment_params: Mapping[str, object] = MappingProxyType({}),
 ) -> int:
     from unittest.mock import patch
 
@@ -2714,6 +2719,7 @@ async def _relay_managed(
             user_api_key_dict=user_api_key_dict,
             litellm_metadata={"model_group": "gpt-4o"},
             first_message=first_message,
+            **deployment_params,
         )
     return len(provider_calls)
 
@@ -3823,6 +3829,39 @@ class TestWebSocketTurnAdmission:
         relayed: Final = await _relay_on_a_tpm_limited_key(
             monkeypatch,
             partial(_relay_natively, request_defaults=request_defaults),
+            websocket,
+            json.dumps({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, **frame_cap}),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame_cap, deployment_params, refused, outcome",
+        [
+            ({}, {"max_output_tokens": 16}, False, (1, 400 + 16)),
+            ({"max_output_tokens": 16}, {"max_output_tokens": 500}, True, (0, 0)),
+        ],
+        ids=["deployment-sets-a-missing-cap", "deployment-replaces-the-frame-cap"],
+    )
+    async def test_a_managed_turn_reserves_the_output_cap_the_deployment_sends(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame_cap: dict[str, object],
+        deployment_params: dict[str, object],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply()
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_managed, deployment_params=deployment_params),
             websocket,
             json.dumps({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, **frame_cap}),
             tpm_limit=600,

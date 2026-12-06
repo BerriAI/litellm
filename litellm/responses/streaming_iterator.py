@@ -90,7 +90,11 @@ from litellm.types.llms.openai import (
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
-from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory, ResponsesWsTurnTokenReserver
+from litellm.types.responses.streaming_websocket import (
+    ResponsesWebSocketRequestDefaults,
+    ResponsesWsTurnHistory,
+    ResponsesWsTurnTokenReserver,
+)
 from litellm.types.utils import CallTypes, ModelResponse
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
@@ -101,7 +105,6 @@ if TYPE_CHECKING:
         PresidioGuardrailCallback,
         ResponsesBackendWebSocket,
         ResponsesClientWebSocket,
-        ResponsesWebSocketRequestDefaults,
         ResponsesWsQuotaRefund,
     )
     from litellm.types.router import LiteLLM_Params
@@ -3666,6 +3669,12 @@ class ManagedResponsesWebSocketHandler:
         self._failure: Exception | None = None
         # Carry through safe pass-through kwargs (e.g. extra_headers)
         self.extra_kwargs: dict[str, object] = {k: v for k, v in kwargs.items() if k not in _MANAGED_WS_SKIP_KWARGS}
+        self.deployment_request_params: ResponsesWebSocketRequestDefaults = ResponsesWebSocketRequestDefaults(
+            fill_missing=MappingProxyType({}),
+            overrides=MappingProxyType(
+                dict(ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(self.extra_kwargs)))
+            ),
+        )
         # In-memory session history: response_id → full accumulated message list.
         # Keyed by the DECODED (pre-encoding) response ID from response.completed.
         # This avoids the async DB-write race condition where spend logs haven't
@@ -4158,7 +4167,9 @@ class ManagedResponsesWebSocketHandler:
             )
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
-        verdict: Final = await _admit_frame_turn(turn_admission, self.token_limits, self._served_histories, raw_message)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_histories, raw_message, self.deployment_request_params
+        )
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:
                 self._failure = verdict.rejection
