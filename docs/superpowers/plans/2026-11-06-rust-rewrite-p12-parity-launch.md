@@ -1275,3 +1275,25 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
 
 结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 134，lane authz-matrix-rows）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。ruling 134：`AdminResource` 每个变体在 `tests/test_suite/fixtures/admin/authz_matrix.toml` 有行。本 lane 为 `MATRIX_ROW_PENDING` 中除 `McpToolPrices`、`System`（lane visible-scope-sweep）外的 40 个变体补行，行描述 `domain::authz::authorize` 现行规则，不改授权行为。矩阵用例新增 8 个关系（`own_org_provider`、`other_org_provider`、`platform_provider`、`own_org_owner_org_only`、`own_org_owner_other_orgs_too`、`own_org_owner_platform`、`own_org_provider_owner_org_only`、`own_org_provider_owner_other_orgs_too`），使身份资源与 owner 上限资源也有 allow 行。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §6.2 RBAC：每个资源有对应权限 | 40 个变体的矩阵行；用例 `domain::authz_matrix::every_role_scope_resource_action_cell_matches_the_table` | Task 7 补丁（矩阵覆盖规则的数据侧） |
+| §8.11.2 users、memberships、tags、end-users、access-groups、grants、tenant-defaults | `Users`、`Memberships`、`Tags`、`EndUsers`、`AccessGroups`、`Grants`、`TenantDefaults` 行（P；O；memberships 另有 T 与 viewer 读） | 同上 |
+| §8.11.1 invitations、oauth-clients | `Invitations`（P；O；T）、`OauthClients`（现行规则仅 P，见 progress 发现 F2） | 同上 |
+| §8.11.4 model-groups、deployments | `ModelGroups`、`Deployments` 行（P 全局，O 组织私有） | 同上 |
+| §6.2 插件权限 | `Plugins` 行 | 同上 |
+| §8.11.8 audit-logs | `AuditLogs` 行（P；O 读） | 同上 |
+| §8.21.12 RBAC 补充 | `IdentityProviders`、`RoleMappings`、`ScimTokens`、`ScimGuard`、`EmailDomains`、`JwtKeyMappings`、`UserIdentities`、`AuthSettings`、`AuthPolicy`、`Sessions` 行；新用例 `app::identity::scim::scim_guard_state_and_reset_are_refused_outside_the_providers_owner` | 同上 |
+| §8.17.15 授权管理 API | `License`、`DeploymentIdentity`、`GatedConfigs` 行 | 同上 |
+| §8.10.7、§8.10.23 MCP 授权 | `McpOpenapiSpecs`、`McpStdioSpecs`、`McpToolsets`、`McpGrants`、`McpSubmissions`、`McpSessions`、`McpUserCredentials`、`McpPermissions`、`McpSettings`、`McpCatalog` 行 | 同上 |
+| §8.11.5 tools | `Tools` 行（平台 Target；O 经 `McpServers` 到达本组织 server 的工具） | 同上 |
+| §8.11 平台级资源 | `ProviderSpecs`、`Cache`、`JobRuns` 行 | 同上 |
+
+**双向审查结论**：核对范围为 ruling 134、`feature/caps-refuse` 的 `MATRIX_ROW_PENDING`（42 项）、`crates/domain/src/authz.rs` 的 `role_allows`、`org_manages`、`within_owner_ceiling`、`org_admin_provider_allows`、`self_service_allows`，以及各用例构造 Target 的位置。正向：40 个变体各有行，`McpToolPrices`、`System` 不在本 lane。反向：两个提交只改矩阵 toml、矩阵用例与 scim 用例，全部追溯到上表。不匹配项（规则窄于设计，未改行为，见 progress 本 lane 发现）：§8.10.23 `mcp-settings` 组织覆盖与 `mcp-catalog` 的 org_admin 读、§8.11.5 `tools` 的 O、T 作用域、§8.11.1 `oauth-clients` 的 M 作用域与路由缺失；`McpSubmissions` 变体无用例使用。结论：本 lane 范围内双向无未处理项，上述发现交协调方裁定。
