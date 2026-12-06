@@ -9,7 +9,7 @@ use super::pages_common::run_batch;
 #[serial(pg_heavy)]
 async fn tenancy_pages_vitest_suite_passes_against_a_real_gateway() {
     run_batch(
-        "console_pages::tenancy",
+        &litellm_test_suite::test_id!(),
         "src/pages/tenancy.test.tsx",
         &[
             "api-keys",
@@ -37,7 +37,7 @@ async fn tenancy_pages_vitest_suite_passes_against_a_real_gateway() {
 #[serial(pg_heavy)]
 async fn budget_adjustment_forms_vitest_suite_passes_against_a_real_gateway() {
     run_batch(
-        "console_pages::budget_adjustments",
+        &litellm_test_suite::test_id!(),
         "src/pages/budgetAdjustments.test.tsx",
         &[],
         &[

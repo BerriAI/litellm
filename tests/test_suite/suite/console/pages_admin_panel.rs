@@ -9,7 +9,7 @@ use super::pages_common::run_batch;
 #[serial(pg_heavy)]
 async fn admin_panel_vitest_suite_passes_against_a_real_gateway() {
     run_batch(
-        "console_pages::admin_panel",
+        &litellm_test_suite::test_id!(),
         "src/pages/adminPanel.test.tsx",
         &["admin-panel"],
         &[
