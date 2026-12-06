@@ -34,6 +34,7 @@ const LEGACY_PAGE_ROUTES: ReadonlyMap<string, string> = new Map(
     lens: "lens",
     "admin-panel": "admin-panel",
     "logging-and-alerts": "logging-and-alerts",
+    "client-configuration": "client-configuration",
     "model-hub-table": "model-hub-table",
     new_usage: "usage",
     usage: "usage",

@@ -450,6 +450,12 @@ const menuGroups: MenuGroup[] = [
     groupLabel: "DEVELOPER TOOLS",
     items: [
       {
+        key: "client-configuration",
+        page: "client-configuration",
+        label: "shell.nav.items.clientConfiguration",
+        icon: <Terminal {...ICON} />,
+      },
+      {
         key: "model-hub-table",
         page: "model-hub-table",
         label: "shell.nav.items.aiHub",

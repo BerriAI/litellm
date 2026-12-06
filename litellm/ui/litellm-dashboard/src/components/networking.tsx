@@ -540,7 +540,7 @@ export const apiClient = createApiClient({
   onError: handleError,
 });
 
-const gatewayApiClient = createApiClient({
+export const gatewayApiClient = createApiClient({
   getBaseUrl: getGatewayBaseUrl,
   getAuthHeaderName: getGlobalLitellmHeaderName,
   onError: handleError,

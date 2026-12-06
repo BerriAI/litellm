@@ -358,6 +358,7 @@ describe("Sidebar (leftnav)", () => {
       "Access Groups",
       "Budgets",
       "AI Hub",
+      "Client Configuration",
       "Experimental",
       "Settings",
     ];
