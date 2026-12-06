@@ -30,7 +30,7 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
         Azure requires trainingType in extra_body. Default to 1 (supervised) if omitted.
         """
         extra_body: Final = create_fine_tuning_job_data.get("extra_body") or {}
-        if extra_body.get("trainingType") is not None:
+        if extra_body.get("trainingType") is not None or create_fine_tuning_job_data.get("trainingType") is not None:
             return create_fine_tuning_job_data
         verbose_logger.debug("Azure fine-tuning: defaulting trainingType=1 (supervised)")
         return {**create_fine_tuning_job_data, "extra_body": {**extra_body, "trainingType": _SUPERVISED_TRAINING}}
