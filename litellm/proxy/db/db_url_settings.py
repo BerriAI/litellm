@@ -137,7 +137,7 @@ def add_missing_query_params(url: str, params: Mapping[str, str | int | float]) 
 
 
 LIBPQ_VERIFY_SSLMODES: Final[frozenset[str]] = frozenset({"verify-ca", "verify-full"})
-PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslcert", "sslaccept"})
+TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslrootcert", "sslcert", "sslaccept"})
 PEM_CERT_HEADER: Final = b"-----BEGIN CERTIFICATE-----"
 PG_SSL_REQUEST: Final = struct.pack("!ii", 8, 80877103)
 TLS_PROBE_TIMEOUT_SECONDS: Final = 10.0
@@ -231,9 +231,7 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
     bundle down to the server's root), and either one turns on
     ``sslaccept=strict`` (chain and hostname), matching libpq where a root
     cert makes ``require`` verify. Prisma params the operator pinned
-    themselves win; anything else is left untouched. A ``verify-ca`` is also kept as
-    ``libpq_sslmode=verify-ca``, which Prisma discards and the Rust pool reads
-    to check the chain without the hostname, as libpq does.
+    themselves win; anything else is left untouched.
     """
     parsed: Final = urllib.parse.urlsplit(url)
     pairs: Final = tuple(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -252,8 +250,7 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
         if key == "sslrootcert" and "sslcert" not in keys
     )
     strict: Final = () if "sslaccept" in keys else (("sslaccept", "strict"),)
-    ca_only: Final = tuple(("libpq_sslmode", value) for key, value in pairs if (key, value) == ("sslmode", "verify-ca"))
-    query: Final = urllib.parse.urlencode(translated + root_cert + strict + ca_only)
+    query: Final = urllib.parse.urlencode(translated + root_cert + strict)
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
@@ -328,16 +325,14 @@ def connection_params_from_url(url: str) -> Mapping[str, str | int | float]:
 # reader allowlist it may also carry ``options``: that is where the server-side
 # timeouts (statement, lock, idle-in-transaction) live, and a refresh that
 # dropped them would leave the replacement engine's sessions unbounded.
-TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = (
-    CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"libpq_sslmode", "options"})
-)
+TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = CONNECTION_PARAM_KEYS | TLS_PARAM_KEYS | frozenset({"options"})
 
 
 def token_refresh_params_from_url(url: str) -> Mapping[str, str | int | float]:
     """Return the params a re-minted token URL carries over from the URL it replaces.
 
-    The pool and timeout params, Prisma's TLS params (already translated from
-    libpq spelling) and the ``options`` string, so a refreshed URL keeps verifying
+    The pool and timeout params, the TLS params in libpq's spelling and in
+    Prisma's, and the ``options`` string, so a refreshed URL keeps verifying
     the server and bounding its sessions the way the first one did.
     """
     return MappingProxyType(
@@ -658,11 +653,6 @@ class DatabaseURLSettings(BaseSettings):
         self._raise_for_unsupported_scheme()
         wrote_writer: Final = self.apply_writer_url_to_env()
 
-        for env_var in ("DATABASE_URL", "DIRECT_URL"):
-            url = os.environ.get(env_var)
-            if url:
-                os.environ[env_var] = translate_libpq_ssl_params(url)
-
         # DATABASE_DISABLE_PREPARED_STATEMENTS maps to Prisma's `pgbouncer=true`
         # URL param, same as the CLI's `database_disable_prepared_statements`
         # config key. An explicit `pgbouncer` value already on the URL wins.
@@ -684,8 +674,7 @@ class DatabaseURLSettings(BaseSettings):
         reader_url: Final = self.build_reader_url() or self.database_url_read_replica
         if reader_url is not None:
             os.environ["DATABASE_URL_READ_REPLICA"] = add_missing_query_params(
-                translate_libpq_ssl_params(reader_url),
-                connection_params_from_url(os.environ.get("DATABASE_URL", "")),
+                reader_url, connection_params_from_url(os.environ.get("DATABASE_URL", ""))
             )
 
         return wrote_writer

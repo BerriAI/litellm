@@ -1889,7 +1889,6 @@ def run_server(
                 postgres_connection_budget_message,
                 prisma_default_params,
                 reader_shareable_params,
-                translate_libpq_ssl_params,
                 unsupported_db_scheme,
                 unsupported_db_scheme_message,
             )
@@ -1979,15 +1978,11 @@ def run_server(
                     writer_url,
                     dict(prisma_url_params),
                 )
-                os.environ["DATABASE_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, prisma_defaults)
-                )
+                os.environ["DATABASE_URL"] = add_missing_query_params(modified_url, prisma_defaults)
             if os.getenv("DIRECT_URL", None) is not None:
                 database_url = os.getenv("DIRECT_URL")
                 modified_url = append_query_params(database_url, connection_url_params)
-                os.environ["DIRECT_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, lifetime_params)
-                )
+                os.environ["DIRECT_URL"] = add_missing_query_params(modified_url, lifetime_params)
             if read_replica_url and reader_budget is not None:
                 reader_options: Final[str] = _pg_options_with_timeouts(
                     _url_query_value(read_replica_url, "options"),
@@ -2000,14 +1995,12 @@ def run_server(
                     if reader_options
                     else read_replica_url
                 )
-                os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
+                os.environ["DATABASE_URL_READ_REPLICA"] = add_missing_query_params(
                     add_missing_query_params(
-                        add_missing_query_params(
-                            _with_query_value(reader_url, "connection_limit", str(reader_budget.python)),
-                            reader_shareable_params(prisma_url_params),
-                        ),
-                        prisma_defaults,
-                    )
+                        _with_query_value(reader_url, "connection_limit", str(reader_budget.python)),
+                        reader_shareable_params(prisma_url_params),
+                    ),
+                    prisma_defaults,
                 )
             print_startup_message(
                 postgres_connection_budget_message(

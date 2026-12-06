@@ -70,7 +70,7 @@ impl Observer for PythonEvents {
     }
 }
 
-/// The Rust pool's endpoint for the url Prisma connects with.
+/// The Rust pool's endpoint for the database url the Python host assembled, in the operator's spelling.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(Endpoint);
 
