@@ -1039,3 +1039,13 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 97 补行）
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ①：realtime `session.update` 输出上限超过 deployment 上限时拒帧、发 error 事件、会话保持、不计费 | `session::SessionEndpoint::refuse_client`、`session::realtime::RealtimeEndpoint::{refuse_client, rewrite_client}`、`session::engine` 客户端帧处理；测试 `app::session::realtime::a_session_update_above_the_output_cap_is_refused_and_the_session_stays_open`、`app::session::realtime::every_entry_point_arms_before_connect_and_keeps_the_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。

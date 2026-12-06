@@ -1257,3 +1257,13 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 ### 双向审查结论（ruling 97 补行）
 
 **核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ②：smart router 在策略运行前按容量过滤档位 | `router::smart::hook::SmartCtx::resolve`、`inference::pipeline::{smart_state, router_fallback, route_smart}`、`inference::group_output_capacity`、`covers_requested_output`；测试 `app::inference::smart_complexity::a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_it_unchanged` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ②。**正向**：有一行（① 见 P4 计划）。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
