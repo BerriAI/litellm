@@ -583,7 +583,9 @@ impl Rig {
         for spec in &specs {
             let id = McpServerId::new(Ulid::new());
             let server_def = def(spec.name, spec);
-            repo.insert_server(id, &server_def, None).await.unwrap();
+            repo.insert_server(id, &server_def, litellm_domain::money::Money::ZERO, None)
+                .await
+                .unwrap();
             fake.set(spec.name, spec.script.clone());
             creds.set(spec.name, spec.mode);
             ids.insert(spec.name, id);
@@ -603,6 +605,7 @@ impl Rig {
                 max_concurrent_requests: None,
                 features: Default::default(),
                 version: 1,
+                default_price: Some(litellm_domain::money::Money::ZERO),
             });
         }
         let mut world = World::new();
@@ -1703,7 +1706,9 @@ async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
         server_def.visibility = visibility;
         server_def.owner_org = owner;
         if owner.is_none() {
-            repo.insert_server(id, &server_def, None).await.unwrap();
+            repo.insert_server(id, &server_def, litellm_domain::money::Money::ZERO, None)
+                .await
+                .unwrap();
         }
         fake.set(
             name,
@@ -1734,6 +1739,7 @@ async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
             rpm: None,
             max_concurrent_requests: None,
             version: 1,
+            default_price: Some(litellm_domain::money::Money::ZERO),
             features: Default::default(),
         });
     }

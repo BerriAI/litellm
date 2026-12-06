@@ -28,7 +28,7 @@ use litellm_domain::mcp::permission::{
     Effective, Layer, McpPermissionSet, ToolsetDef, TriState, effective, toolset_scope,
 };
 use litellm_domain::mcp::pin::{Drift, PinnedCatalog, ToolDef, drift, drift_signature, served};
-use litellm_domain::mcp::price::{PriceKey, ToolPrice, price_for};
+use litellm_domain::mcp::price::{PriceKey, TOOL_PRICE_MISSING, ToolPrice, price_for};
 use litellm_domain::mcp::server::{
     ApprovalStatus, LinkedClientFacts, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion,
     ServerInvalid, ServerWriteContext, UpstreamTransport, Visibility, validate_server,
@@ -1198,7 +1198,7 @@ fn outcome_serialization_has_no_url_or_body() {
 }
 
 #[test]
-fn price_matching_exact_then_star_then_an_explicit_zero() {
+fn price_matching_takes_the_exact_tool_then_the_server_default_and_refuses_a_tool_without_either() {
     let money = |s: &str| Money::new(s.parse().unwrap());
     let price = |s: u64, tool: PriceKey, unit: &str| ToolPrice {
         server: server(s),
@@ -1211,13 +1211,26 @@ fn price_matching_exact_then_star_then_an_explicit_zero() {
         price(1, PriceKey::Exact("free".into()), "0"),
         price(2, PriceKey::Exact("only".into()), "0.20"),
     ];
-    assert_eq!(price_for(&prices, server(1), "pricey"), money("0.50"));
-    assert_eq!(price_for(&prices, server(1), "other"), money("0.01"));
-    assert_eq!(price_for(&prices, server(1), "free"), Money::ZERO);
-    assert_eq!(price_for(&prices, server(2), "only"), money("0.20"));
-    assert_eq!(price_for(&prices, server(2), "other"), Money::ZERO);
-    assert_eq!(price_for(&prices, server(3), "pricey"), Money::ZERO);
-    assert_eq!(price_for(&[], server(1), "x"), Money::ZERO);
+    assert_eq!(price_for(&prices, server(1), "pricey"), Ok(money("0.50")));
+    assert_eq!(price_for(&prices, server(1), "other"), Ok(money("0.01")));
+    assert_eq!(price_for(&prices, server(1), "free"), Ok(Money::ZERO));
+    assert_eq!(price_for(&prices, server(2), "only"), Ok(money("0.20")));
+    // A tool its server prices with no row and no `*` default is refused, never billed at an
+    // implicit 0 (user ruling 2026-12-06, ruling 108).
+    assert_eq!(
+        price_for(&prices, server(2), "other"),
+        Err(TOOL_PRICE_MISSING)
+    );
+    assert_eq!(
+        price_for(&prices, server(3), "pricey"),
+        Err(TOOL_PRICE_MISSING)
+    );
+    assert_eq!(price_for(&[], server(1), "x"), Err(TOOL_PRICE_MISSING));
+    assert!(TOOL_PRICE_MISSING.refused_under_every_scope());
+    assert_eq!(
+        TOOL_PRICE_MISSING.reason,
+        litellm_domain::cost::bound::PRICE_MISSING
+    );
 }
 
 #[test]

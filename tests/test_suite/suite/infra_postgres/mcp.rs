@@ -207,7 +207,12 @@ impl Env {
     async fn server(&self, owner: Option<OrgId>, name: &str) -> McpServerId {
         let id = McpServerId::new(Ulid::new());
         self.repo
-            .insert_server(id, &def(owner, name), None)
+            .insert_server(
+                id,
+                &def(owner, name),
+                litellm_domain::money::Money::ZERO,
+                None,
+            )
             .await
             .unwrap();
         id
@@ -1119,7 +1124,12 @@ async fn org_private_server_name_may_repeat_across_orgs() {
         for owner in [Some(a), None] {
             assert_eq!(
                 e.repo
-                    .insert_server(McpServerId::new(Ulid::new()), &def(owner, "tools"), None)
+                    .insert_server(
+                        McpServerId::new(Ulid::new()),
+                        &def(owner, "tools"),
+                        litellm_domain::money::Money::ZERO,
+                        None
+                    )
                     .await
                     .unwrap_err(),
                 McpRepoError::NameTaken
@@ -1128,14 +1138,24 @@ async fn org_private_server_name_may_repeat_across_orgs() {
         let mut prefixed = def(Some(a), "p1");
         prefixed.short_prefix = Some("px".to_owned());
         e.repo
-            .insert_server(McpServerId::new(Ulid::new()), &prefixed, None)
+            .insert_server(
+                McpServerId::new(Ulid::new()),
+                &prefixed,
+                litellm_domain::money::Money::ZERO,
+                None,
+            )
             .await
             .unwrap();
         let mut clash = def(Some(b), "p2");
         clash.short_prefix = Some("px".to_owned());
         assert_eq!(
             e.repo
-                .insert_server(McpServerId::new(Ulid::new()), &clash, None)
+                .insert_server(
+                    McpServerId::new(Ulid::new()),
+                    &clash,
+                    litellm_domain::money::Money::ZERO,
+                    None
+                )
                 .await
                 .unwrap_err(),
             McpRepoError::PrefixTaken
@@ -1270,7 +1290,9 @@ async fn snapshot_loads_model_group_grants_and_mcp_grants_separately() {
         .await
         .unwrap();
         sqlx::query!(
-            "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, '*', 0.25), ($1, 'read', 1.5), ($2, '*', 9)",
+            // Each server states its default price when it is inserted (ruling 108): these replace it.
+            "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, '*', 0.25), ($1, 'read', 1.5), ($2, '*', 9)
+             ON CONFLICT (server_id, tool_name) DO UPDATE SET unit_price = EXCLUDED.unit_price",
             to_uuid(global.ulid()),
             to_uuid(foreign.ulid())
         )
@@ -1352,7 +1374,10 @@ async fn snapshot_loads_model_group_grants_and_mcp_grants_separately() {
                 .any(|p| p.tool == PriceKey::Star && p.unit.amount().to_string() == "0.25")
         );
         assert_eq!(snapshot.orgs[&b].mcp.prices.len(), 1);
-        assert!(org_a.mcp.prices.is_empty());
+        // The private server states its default price of 0 (ruling 108); no other price is the org's.
+        assert_eq!(org_a.mcp.prices.len(), 1);
+        assert!(org_a.mcp.prices[0].server == private && org_a.mcp.prices[0].tool == PriceKey::Star);
+        assert!(org_a.mcp.prices[0].unit.amount().is_zero());
 
         assert_eq!(org_a.mcp.permissions.len(), 1);
         let permission = &org_a.mcp.permissions[0];

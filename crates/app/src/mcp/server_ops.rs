@@ -23,6 +23,7 @@ use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ServerInvalid, UpstreamTransport};
 use litellm_domain::mcp::variable::VarScope;
+use litellm_domain::money::Money;
 use litellm_domain::secret_ref::SCHEME;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::{ConfigScope, McpServerRow};
@@ -47,8 +48,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::servers::{
-    IdempotencyRequest, ReferencedFacts, ServerAdminError, check, idempotency_key, validate,
-    visible,
+    IdempotencyRequest, ReferencedFacts, ServerAdminError, check, idempotency_key,
+    stated_default_price, validate, visible,
 };
 use crate::admin::tenancy::audit_entry;
 use crate::platform::{acting_user, allowed};
@@ -654,10 +655,11 @@ pub struct ImportReport {
 }
 
 pub trait ServerOpsFlows: Send + Sync + 'static {
+    /// Each server comes with its default per-call price (ruling 108).
     fn import(
         &self,
         actor: &Actor,
-        defs: Vec<McpServerDef>,
+        defs: Vec<(McpServerDef, Money)>,
     ) -> impl Future<Output = Result<ImportReport, ServerAdminError>> + Send;
 
     fn probe(
@@ -752,6 +754,7 @@ pub trait ServerOpsFlows: Send + Sync + 'static {
         actor: &Actor,
         id: &str,
         def: McpServerDef,
+        default_price: Money,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
 }
@@ -982,15 +985,18 @@ where
     async fn import(
         &self,
         actor: &Actor,
-        defs: Vec<McpServerDef>,
+        defs: Vec<(McpServerDef, Money)>,
     ) -> Result<ImportReport, ServerAdminError> {
         if defs.len() > self.config.import_max {
             return Err(ServerAdminError::TooLarge);
         }
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        for (_, price) in &defs {
+            stated_default_price(*price)?;
+        }
         let mut items: Vec<Option<ImportItemError>> = Vec::with_capacity(defs.len());
         let mut entries = Vec::with_capacity(defs.len());
-        for mut def in defs {
+        for (mut def, default_price) in defs {
             let write = Action::Write(AdminResource::McpServers);
             if !allowed(actor, write, def.owner_org) {
                 items.push(Some(ImportItemError::Forbidden));
@@ -1012,6 +1018,7 @@ where
                 audit: audit_entry(actor, EventId::new(self.ids.ulid())),
                 id: McpServerId::new(self.ids.ulid()),
                 def,
+                default_price,
             });
         }
         if items.iter().any(Option::is_some) {
@@ -1321,6 +1328,7 @@ where
         actor: &Actor,
         id: &str,
         mut def: McpServerDef,
+        default_price: Money,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
         let (record, user) = self.load_draft(actor, id).await?;
@@ -1336,6 +1344,7 @@ where
             )));
         }
         def.approval_status = ApprovalStatus::Active;
+        let default_price = stated_default_price(default_price)?;
         validate(actor, &def, ReferencedFacts::default())?;
         let server = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
@@ -1353,6 +1362,7 @@ where
                 &audit,
                 server,
                 &def,
+                default_price,
                 &litellm_ports::mcp::ServerCredentialRefs::default(),
                 user,
                 promoted.as_ref(),

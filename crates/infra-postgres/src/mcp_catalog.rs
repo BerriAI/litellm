@@ -794,6 +794,27 @@ impl PermissionAdminRepo for PgMcpCatalogRepo {
 // Tool prices
 // ---------------------------------------------------------------------------------------------
 
+/// Writes the price of `tool` on `server` (`*` is the server's default price) inside the caller's
+/// transaction: the one statement behind a price write and a server's registration (ruling 108).
+pub(crate) async fn put_price_row(
+    tx: &mut PgConnection,
+    server: McpServerId,
+    tool: &str,
+    unit_price: Money,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, $2, $3)
+             ON CONFLICT (server_id, tool_name)
+             DO UPDATE SET unit_price = EXCLUDED.unit_price, updated_at = now()",
+        server_uuid(&server),
+        tool,
+        unit_price.amount()
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 impl ToolPriceRepo for PgMcpCatalogRepo {
     async fn server_owner(
         &self,
@@ -827,23 +848,15 @@ impl ToolPriceRepo for PgMcpCatalogRepo {
         row: &ToolPriceRow,
     ) -> Result<(), CatalogRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query!(
-            "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, $2, $3)
-             ON CONFLICT (server_id, tool_name)
-             DO UPDATE SET unit_price = EXCLUDED.unit_price, updated_at = now()",
-            server_uuid(&row.server),
-            row.tool,
-            row.unit_price.amount()
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| {
-            if sql_state(&error, FOREIGN_KEY_VIOLATION) {
-                CatalogRepoError::NotFound
-            } else {
-                db(error)
-            }
-        })?;
+        put_price_row(&mut tx, row.server, &row.tool, row.unit_price)
+            .await
+            .map_err(|error| {
+                if sql_state(&error, FOREIGN_KEY_VIOLATION) {
+                    CatalogRepoError::NotFound
+                } else {
+                    db(error)
+                }
+            })?;
         bump(&mut tx, &scope_of(owner)).await?;
         audit(
             &mut tx,
