@@ -2122,14 +2122,14 @@ class Logging(LiteLLMLoggingBaseClass):
         cost_custom_llm_provider: Final = cast(  # cast-ok: preserve callback metadata for downstream cost calculation
             str | None, provider_value
         )
-        result_hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
-        stored_cost: float | None = None
-        if isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent)) and hasattr(
+        has_response_metadata: Final = isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent)) and hasattr(
             priced_result, "_hidden_params"
-        ):
-            hidden_params: Final = result_hidden_params
-            stored_cost = hidden_params.get("response_cost")
-            router_model_id = router_model_id or hidden_params.get("model_id")
+        )
+        hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
+        stored_cost: Final[float | None] = hidden_params.get("response_cost") if has_response_metadata else None
+        response_router_model_id: Final = (
+            (router_model_id or hidden_params.get("model_id")) if has_response_metadata else router_model_id
+        )
 
         attach_scheduled_pricing: Final = (
             isinstance(priced_result, ModelResponse)
@@ -2138,37 +2138,41 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         try:
-            data_residency = vertex_location = None
-            if stored_cost is None or attach_scheduled_pricing:
-                litellm_params: Final = object_mapping(getattr(self, "litellm_params", None))
-                raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
-                data_residency = raw_data_residency if isinstance(raw_data_residency, str) else None
-                vertex_location = resolve_vertex_location_for_cost(
+            needs_region: Final = stored_cost is None or attach_scheduled_pricing
+            litellm_params: Final = object_mapping(getattr(self, "litellm_params", None)) if needs_region else None
+            raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
+            data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
+            vertex_location: Final = (
+                resolve_vertex_location_for_cost(
                     custom_llm_provider=provider_value if isinstance(provider_value, str) else None,
                     litellm_params=litellm_params,
                     optional_params=object_mapping(getattr(self, "optional_params", None)),
                     model=model_value,
                 )
-                if isinstance(priced_result, ModelResponse) and self.scheduled_sdk_price_entry is not None:
-                    priced_result.scheduled_sdk_pricing = ScheduledSdkPricing(
-                        model=model_value,
-                        prices=self.scheduled_sdk_price_entry,
-                        data_residency=data_residency,
-                        vertex_location=vertex_location,
-                    )
+                if needs_region
+                else None
+            )
+            if needs_region and isinstance(priced_result, ModelResponse) and self.scheduled_sdk_price_entry is not None:
+                priced_result.scheduled_sdk_pricing = ScheduledSdkPricing(
+                    model=model_value,
+                    prices=self.scheduled_sdk_price_entry,
+                    data_residency=data_residency,
+                    vertex_location=vertex_location,
+                )
 
             if stored_cost is not None:
                 self._record_zero_cost_diagnostic(
                     priced_result,
                     stored_cost,
                     litellm_model_name=litellm_model_name,
-                    router_model_id=router_model_id,
+                    router_model_id=response_router_model_id,
                 )
                 return stored_cost
 
             # Responses API streams may only carry the deployment id in the request.
-            if router_model_id is None:
-                router_model_id = self.get_router_model_id()
+            cost_router_model_id: Final = (
+                self.get_router_model_id() if response_router_model_id is None else response_router_model_id
+            )
 
             custom_pricing: Final = self.a2a_agent_price_entry is not None or self.custom_pricing_for(priced_result)
             base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
@@ -2190,7 +2194,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
                 "prompt": self._prompt_for_cost_calculation(),
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
-                "router_model_id": router_model_id,
+                "router_model_id": cost_router_model_id,
                 "litellm_logging_obj": self,
                 "data_residency": data_residency,
                 "vertex_location": vertex_location,
@@ -2231,7 +2235,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 priced_result,
                 total_response_cost,
                 litellm_model_name=litellm_model_name,
-                router_model_id=router_model_id,
+                router_model_id=cost_router_model_id,
             )
             return total_response_cost
         except Exception as e:  # error calculating cost
@@ -2252,7 +2256,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 None,
                 calculation_failed=True,
                 litellm_model_name=litellm_model_name,
-                router_model_id=router_model_id,
+                router_model_id=cost_router_model_id,
             )
 
         return None
