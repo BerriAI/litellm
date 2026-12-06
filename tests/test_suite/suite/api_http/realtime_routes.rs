@@ -845,7 +845,7 @@ async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
         // naming the limit, never lowered; nothing is admitted or sent.
         let session = |cap: Value| {
             json!({
-                "expires_after": {"anchor": "created_at", "seconds": 7200},
+                "expires_after": {"anchor": "created_at", "seconds": 60},
                 "session": {"model": GROUP, "max_output_tokens": cap,
                             "audio": {"input": {"transcription": {"model": GROUP}}}},
             })
@@ -894,6 +894,64 @@ async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
                 MODEL
             );
         }
+        w.site.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06 (ruling 125): a short-lived key asked to outlive the deployment's longest
+/// call (60 seconds here) or to live less than the realtime API's 10 seconds is refused with 400
+/// naming the range, never shortened or lengthened; nothing is admitted or sent. A key that states
+/// no lifetime lives the longest call.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_short_lived_key_outside_the_longest_call_is_refused_not_shortened() {
+    bounded(async {
+        let w = world("rt_key_lifetime", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        let refused = [
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": 7200}})),
+            (SECRET_PATHS[1], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": 5}})),
+            (SECRET_PATHS[0], json!({"session": {"model": GROUP},
+                "expires_after": {"anchor": "created_at", "seconds": "61"}})),
+            (SECRET_PATHS[2], json!({"model": GROUP,
+                "client_secret": {"expires_at": {"anchor": "created_at", "seconds": 600}}})),
+        ];
+        for (path, body) in &refused {
+            let (status, _, answer) = send(
+                &w.site.app,
+                post(path, Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+            let text = String::from_utf8_lossy(&answer).to_string();
+            assert!(text.contains("from 10 to 60"), "{path} {body}: {text}");
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
+        assert_eq!(operations(&w).await, 0);
+        for body in [
+            json!({"session": {"model": GROUP}, "expires_after": {"anchor": "created_at", "seconds": 30}}),
+            json!({"session": {"model": GROUP}}),
+        ] {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(SECRET_PATHS[0], Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let sent: Vec<Value> = w
+            .site
+            .rig
+            .stub_realtime
+            .helper_calls()
+            .iter()
+            .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+            .collect();
+        assert_eq!(sent[0]["expires_after"]["seconds"], 30, "sent as asked");
+        assert_eq!(sent[1]["expires_after"]["seconds"], 60, "a missing lifetime is the longest call");
         w.site.close().await;
     })
     .await;
