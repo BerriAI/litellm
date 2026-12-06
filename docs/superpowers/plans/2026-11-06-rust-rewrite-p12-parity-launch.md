@@ -275,6 +275,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [x] **Step 3: 实现** `source_tip`、`artifact_only_diff`（经 `git` 命令，沿用 `xtask::repo` 的调用方式）、`evaluate` 与 CLI。报告以 JSON 写 `--out`，同时向 stdout 打印 `rule row detail` 行。
 - [x] **Step 4: 运行确认通过**。
 - [x] **Step 5: 提交** `feat(xtask): add xtask parity with rc and cutover profiles and the source tip rule`。
+- **实现期回写（2026-12-06，lane parity-s11，审计 P0-1）**：原实现把 §11 行一律抽成 `未开始`，`evaluate` 不读 evidence 就记 R2，`cutover` 永远不能通过，§11 evidence 的 test id 也从不校验。现为：§11 行的状态是 `RowStatus::FromEvidence`（没有状态格可解析成它）；台账无 evidence 时为 open（R2，`cutover` 阻塞、`rc` 只报告）；有 evidence 时按"已验收"走 `accepted_findings`，test id 须在有效运行中通过（R3）、在新鲜窗口内（R6），产物须有效（R3），`[ENT]` 行须有 `license_gate`（R10），evidence 不能凭文本使行通过；棘轮把基线台账有 evidence 的 §11 行视为已验收，丢掉全部 evidence 或任一 test id 即 R8。R9 新增 A.1 计数核对：抽取器读 A.1 序言"其中 N 个 provider 逐行列出"（缺此句即抽取失败），与 `A1:` 行数比较。用例：`parity::gate_rules::{s11_rows_need_evidence_like_any_other_row, s11_evidence_never_passes_a_row_by_its_text_alone, s11_drill_evidence_with_an_invalid_artifact_fails, enterprise_s11_row_needs_a_license_gate_evidence, s11_row_that_loses_its_evidence_or_a_test_fails_the_ratchet_and_gaining_evidence_does_not, s11_drill_evidence_removed_since_the_baseline_fails_the_ratchet, empty_ledger_on_the_real_design_reports_every_non_accepted_row_open, counts_check_flags_an_a1_row_count_that_differs_from_the_design_statement, real_design_and_ledger_pass_every_count_check}`、`parity::a1_stated_provider_count_is_read_from_the_design_and_a_section_without_it_is_an_error`。
 
 ### Task 6: 棘轮、waiver 作者校验与 cutover 基线
 
@@ -869,7 +870,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Files:** `docs/parity/ledger.toml`。覆盖 Cache 管理至 Health（g38 至 g49，P2、P3、P8、P9、P10）。`/health/*` 行按 P1 D24 的分配：P1 验收 6 行，其余分属 P3、P6、P8、P10。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a2 g38 to g49`。
 
 ### Task 42e: 回填 A.3 与 §11 场景表
-**Files:** `docs/parity/ledger.toml`。A.3 各清单的状态已在设计的表里（Task 2a），这里只绑定 evidence。§11 场景表每行绑定：本地用例、live 用例或 `drill` 产物，P12 自己的演练行绑定 Task 31 至 35 的用例。A.3.3.1 的 D-* 行按 P3 验收后的状态。- [ ] Step 1 写 `parity::every_s11_row_has_an_evidence_entry_or_is_reported_open`；- [ ] Step 2 回填；- [ ] Step 3 提交 `chore(parity): backfill the ledger for appendix a3 and the section 11 matrix`。
+**Files:** `docs/parity/ledger.toml`。A.3 各清单的状态已在设计的表里（Task 2a），这里只绑定 evidence。§11 场景表每行绑定：本地用例、live 用例或 `drill` 产物，P12 自己的演练行绑定 Task 31 至 35 的用例。A.3.3.1 的 D-* 行按 P3 验收后的状态。- [x] Step 1 写 `parity::gate_rules::every_s11_row_has_an_evidence_entry_or_is_reported_open`（2026-12-06，lane parity-s11：真实设计与真实台账，`rc`、无运行、产物一律无效；有 evidence 的 §11 行不在 open 且必有 R3，没有的只报 R2 并列入 open，测试把 open 清单打印到 stderr）；- [ ] Step 2 回填；- [ ] Step 3 提交 `chore(parity): backfill the ledger for appendix a3 and the section 11 matrix`。
 
 ### Task 42f: 回填 A.4 与 A.4.1
 **Files:** `docs/parity/ledger.toml`。依据 P11（CLI、VS Code 扩展、Terraform provider、镜像、Helm、compose、Homebrew）的验收用例。`不适用` 行的理由由设计原文携带，不重复。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a4`。
@@ -908,7 +909,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §11 对等矩阵门禁 | 每个"已验收"有 test id | 1 至 6 |
 | §11 Provider 与发布门禁 | release 与 record 缺依赖失败，分层 72 小时与 7 天，报告字段 | 7、8、9、3（`fresh`）、5（R6）、D12 |
 | §11 协议一致性 | MCP 矩阵、Playwright、VS Code 与 Terraform、SDK 契约 | 42c、42f（evidence `kind = "sdk"` 与 `local`） |
-| §11 集成与故障注入表 | 每行必须进发布矩阵 | 2（`S11:` 行抽取）、42e |
+| §11 集成与故障注入表 | 每行必须进发布矩阵 | 2（`S11:` 行抽取）、5（`FromEvidence`：无 evidence 为 open，有 evidence 按已验收走 R3、R6、R10，2026-12-06 回写）、6（R8 对 §11 evidence）、42e |
 | §11 压力验收 | k6 开环加 Rust TTFB 探针，span 采样，检查未决 operation | 16、18、19、21 |
 | §11 P2 回写（故障注入本地方式） | 只终止本用例后端与 CLIENT KILL | 30（目标策略沿用同一原则） |
 | §13 门禁 1 | 附录 A 100%，带审阅理由的不适用 | 5（R2、R4）、6、D4 |
