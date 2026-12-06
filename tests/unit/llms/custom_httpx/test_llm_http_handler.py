@@ -1,11 +1,12 @@
 import asyncio
 import base64
+import datetime
 import inspect
 import json
 import logging
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,6 +15,7 @@ import httpx
 import pytest
 import respx
 from botocore.credentials import RefreshableCredentials
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -61,6 +63,7 @@ from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorSt
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
+from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -643,15 +646,15 @@ class _LookupLoop(CustomLogger):
 
     async def async_run_agentic_loop(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         anthropic_messages_provider_config: object,
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: object,
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> object:
         self.runs += 1
         return response
@@ -5966,3 +5969,591 @@ def test_handle_error_keeps_the_status_a_provider_config_remapped():
     assert caught.value.status_code == 400
     assert caught.value.response.status_code == 400
     assert caught.value.response.content == wire_body
+
+
+_MANTLE_OVERFLOW_MESSAGE: Final = (
+    'ErrorEvent { error: APIError { type: "invalid_request_error", code: Some(400), message: '
+    '"The engine prompt length 165068 exceeds the max_model_len 131072. Please reduce prompt.", '
+    'param: Some("input") } }'
+)
+
+
+def _responses_body(status: str, **fields: object) -> dict[str, object]:
+    return {
+        "id": f"resp_{status}",
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "model": "openai.gpt-oss-20b",
+        "output": [],
+        **fields,
+    }
+
+
+def _mantle_overflow(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=_responses_body("failed", error={"code": "invalid_prompt", "message": _MANTLE_OVERFLOW_MESSAGE}),
+        headers={"x-amzn-requestid": "req_mantle_overflow"},
+    )
+
+
+def _openai_answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=_responses_body(
+            "completed", model="gpt-5.4-nano", usage={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        ),
+    )
+
+
+_MANTLE_GPT_OSS_PARAMS: Final = MappingProxyType(
+    {"model": "bedrock_mantle/openai.gpt-oss-20b", "api_key": "mantle-test-key", "aws_region_name": "us-east-1"}
+)
+
+
+@pytest.mark.asyncio
+async def test_router_context_window_fallback_answers_a_non_streamed_response_the_provider_failed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    mantle: Final = respx_mock.route(host="bedrock-mantle.us-east-1.api.aws").mock(side_effect=_mantle_overflow)
+    openai: Final = respx_mock.route(host="api.openai.com").mock(side_effect=_openai_answer)
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-oss-20b", "litellm_params": dict(_MANTLE_GPT_OSS_PARAMS)},
+            {"model_name": "gpt-5.4-nano", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}},
+        ],
+        context_window_fallbacks=[{"gpt-oss-20b": ["gpt-5.4-nano"]}],
+    )
+
+    response: Final = await router.aresponses(model="gpt-oss-20b", input="hello")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Router.aresponses kwargs are untyped
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "completed"
+    assert mantle.call_count == 1
+    assert openai.call_count == 1
+
+
+def test_responses_raises_context_window_error_when_the_provider_answers_status_failed():
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        litellm.responses(
+            input="hello",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_mantle_overflow))),
+            **_MANTLE_GPT_OSS_PARAMS,
+        )
+
+    assert "prompt is too long: 165068 tokens > 131072 maximum" in str(raised.value)
+    response_headers: Final[object] = getattr(raised.value, "litellm_response_headers", None)
+    assert isinstance(response_headers, httpx.Headers)
+    assert response_headers.get("x-amzn-requestid") == "req_mantle_overflow"
+
+
+def test_responses_returns_an_incomplete_response_without_raising():
+    def answer_incomplete(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=_responses_body("incomplete", incomplete_details={"reason": "max_output_tokens"})
+        )
+
+    response: Final = litellm.responses(
+        input="hello",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_incomplete))),
+        **_MANTLE_GPT_OSS_PARAMS,
+    )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "incomplete"
+
+
+_HOSTED_VLLM_PARAMS: Final = MappingProxyType(
+    {"model": "hosted_vllm/served-model", "api_base": "https://fake-vllm.test/v1", "api_key": "transport-only"}
+)
+_INVALID_PROMPT: Final = MappingProxyType(
+    {"type": "invalid_request_error", "code": "invalid_prompt", "message": "the prompt was rejected"}
+)
+
+
+def _failed_with(error: Mapping[str, object], **fields: object) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_responses_body("failed", error=dict(error), **fields))
+
+    return answer
+
+
+def test_responses_raises_for_a_fake_streamed_response_the_provider_failed():
+    with pytest.raises(litellm.BadRequestError, match="the prompt was rejected"):
+        litellm.responses(
+            input="hello",
+            stream=True,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_failed_with(_INVALID_PROMPT)))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+
+@pytest.mark.asyncio
+async def test_aresponses_raises_for_a_fake_streamed_response_the_provider_failed():
+    with pytest.raises(litellm.BadRequestError, match="the prompt was rejected"):
+        await litellm.aresponses(
+            input="hello",
+            stream=True,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(_failed_with(_INVALID_PROMPT))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+
+@pytest.mark.parametrize(
+    "unparseable_body",
+    [
+        pytest.param(b"<html>502 Bad Gateway</html>", id="a body that is not JSON"),
+        pytest.param(b'{"status": "completed", "note": "Bad Gateway"}', id="a JSON body that did not fail"),
+    ],
+)
+def test_responses_keeps_the_parse_error_for_an_unparseable_body_that_did_not_fail(unparseable_body: bytes):
+    def answer_unparseable(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=unparseable_body, headers={"x-request-id": "req_unparseable"})
+
+    with pytest.raises(litellm.APIError) as raised:
+        litellm.responses(
+            input="hello",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_unparseable))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+    assert unparseable_body.decode() in str(raised.value)
+    assert getattr(raised.value, "litellm_response_headers", None) is None
+
+
+def test_responses_names_a_failed_response_that_carries_no_error():
+    def answer_failed_without_error(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_responses_body("failed", error=None))
+
+    with pytest.raises(litellm.InternalServerError, match="The provider reported a failed response"):
+        litellm.responses(
+            input="hello",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_failed_without_error))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+
+def test_a_failed_response_whose_error_is_a_string_raises_with_that_message():
+    def answer_failed_with_a_string_error(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_responses_body("failed", error="Model quota exceeded"))
+
+    with pytest.raises(litellm.InternalServerError, match="Model quota exceeded"):
+        litellm.responses(
+            input="hello",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_failed_with_a_string_error))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+
+_RATE_LIMIT_HEADERS: Final = MappingProxyType(
+    {
+        "retry-after": "7",
+        "x-ratelimit-limit-requests": "100",
+        "x-ratelimit-remaining-requests": "0",
+        "x-request-id": "req_rate_limited",
+    }
+)
+_RATE_LIMITED: Final = MappingProxyType(
+    {"type": "rate_limit_exceeded", "code": "rate_limit_exceeded", "message": "slow down"}
+)
+_EXCEPTION_HEADERS: Final = TypeAdapter(Mapping[str, str])
+
+
+def _rate_limited_over_http(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(429, json={"error": dict(_RATE_LIMITED)}, headers=dict(_RATE_LIMIT_HEADERS))
+
+
+def _rate_limited_in_a_failed_body(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, json=_responses_body("failed", error=dict(_RATE_LIMITED)), headers=dict(_RATE_LIMIT_HEADERS)
+    )
+
+
+def _rate_limit_headers_raised_for(answer: Callable[[httpx.Request], httpx.Response]) -> Mapping[str, str | None]:
+    with pytest.raises(litellm.RateLimitError) as raised:
+        litellm.responses(
+            input="hello",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            **_HOSTED_VLLM_PARAMS,
+        )
+    headers: Final = _EXCEPTION_HEADERS.validate_python(getattr(raised.value, "litellm_response_headers", None))
+    return {name: headers.get(name) for name in _RATE_LIMIT_HEADERS}
+
+
+def test_a_failed_response_raises_with_the_provider_headers_an_http_error_from_that_provider_carries():
+    http_error_headers: Final = _rate_limit_headers_raised_for(_rate_limited_over_http)
+    failed_body_headers: Final = _rate_limit_headers_raised_for(_rate_limited_in_a_failed_body)
+
+    assert failed_body_headers == http_error_headers
+    assert failed_body_headers["retry-after"] == _RATE_LIMIT_HEADERS["retry-after"]
+    assert failed_body_headers["x-request-id"] == _RATE_LIMIT_HEADERS["x-request-id"]
+
+
+class _FailureCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_costs: Final[asyncio.Queue[object]] = asyncio.Queue()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failure_costs.put_nowait(kwargs.get("response_cost"))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_response_bills_the_usage_the_provider_reported(monkeypatch: pytest.MonkeyPatch):
+    recorder: Final = _FailureCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    failed_with_usage: Final = _failed_with(
+        _INVALID_PROMPT, usage={"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.aresponses(
+            input="hello",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(failed_with_usage)),
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+    assert await asyncio.wait_for(recorder.failure_costs.get(), timeout=5) == pytest.approx(5 * 0.001 + 3 * 0.002)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_response_with_usage_litellm_cannot_read_still_raises_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _FailureCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    failed_with_unreadable_usage: Final = _failed_with(
+        _INVALID_PROMPT, usage={"input_tokens": 5, "output_tokens": 3, "total_tokens": 8, "reasoning_tokens": "many"}
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="the prompt was rejected"):
+        await litellm.aresponses(
+            input="hello",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(failed_with_unreadable_usage)),
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+    assert not await asyncio.wait_for(recorder.failure_costs.get(), timeout=5)
+
+
+_FAILED_ATTEMPT_USAGE: Final = MappingProxyType({"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500})
+_ANSWER_USAGE: Final = MappingProxyType({"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+_ATTEMPT_PRICES: Final = MappingProxyType({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002})
+_FALLBACK_VLLM_PARAMS: Final = MappingProxyType(
+    {**_HOSTED_VLLM_PARAMS, "api_base": "https://fake-vllm-fallback.test/v1"}
+)
+
+_ANSWER_WITH_TEXT: Final = MappingProxyType(
+    _responses_body(
+        "completed",
+        usage=dict(_ANSWER_USAGE),
+        output=[
+            {
+                "type": "message",
+                "id": "msg_answer",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+            }
+        ],
+    )
+)
+
+
+def _attempt_cost(usage: Mapping[str, int]) -> float:
+    return (
+        usage["input_tokens"] * _ATTEMPT_PRICES["input_cost_per_token"]
+        + usage["output_tokens"] * _ATTEMPT_PRICES["output_cost_per_token"]
+    )
+
+
+_SERVER_ERROR_FAILURE: Final = MappingProxyType(
+    {"type": "server_error", "code": "server_error", "message": "upstream crashed"}
+)
+
+
+def _failed_attempt(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, json=_responses_body("failed", error=dict(_SERVER_ERROR_FAILURE), usage=dict(_FAILED_ATTEMPT_USAGE))
+    )
+
+
+def _answered_attempt(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=_responses_body("completed", usage=dict(_ANSWER_USAGE)))
+
+
+class _SuccessRowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.success_rows: Final[asyncio.Queue[tuple[object, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        row: Final = kwargs.get("standard_logging_object")
+        assert isinstance(row, dict)
+        self.success_rows.put_nowait((row.get("response_cost"), row.get("total_tokens")))
+
+
+def _request_logging_obj(recorder: CustomLogger, call_id: str) -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="hosted_vllm/served-model",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+    )
+
+
+async def _sent_through_a_router_retrying_twice(logging_obj: LiteLLMLoggingObj) -> object:
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "served-model", "litellm_params": {**_HOSTED_VLLM_PARAMS, **_ATTEMPT_PRICES}}],
+        num_retries=2,
+        retry_after=0,
+    )
+    return await router.aresponses(model="served-model", input="hello", litellm_logging_obj=logging_obj)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Router.aresponses kwargs are untyped
+
+
+async def _sent_with_two_sdk_retries() -> object:
+    return await litellm.aresponses(input="hello", num_retries=2, **_HOSTED_VLLM_PARAMS)
+
+
+async def _sent_with_two_sync_sdk_retries() -> object:
+    return litellm.responses(input="hello", num_retries=2, **_HOSTED_VLLM_PARAMS)
+
+
+_BRIDGED_CHAT_COMPLETION_PARAMS: Final = MappingProxyType(
+    {**_HOSTED_VLLM_PARAMS, "model": "hosted_vllm/responses/served-model", "num_retries": 2}
+)
+
+
+async def _sent_as_a_bridged_chat_completion_with_two_sdk_retries() -> object:
+    return await litellm.acompletion(messages=[{"role": "user", "content": "hello"}], **_BRIDGED_CHAT_COMPLETION_PARAMS)
+
+
+async def _sent_as_a_bridged_sync_chat_completion_with_two_sdk_retries() -> object:
+    return litellm.completion(messages=[{"role": "user", "content": "hello"}], **_BRIDGED_CHAT_COMPLETION_PARAMS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "send",
+    [
+        pytest.param(
+            lambda: _sent_through_a_router_retrying_twice(
+                _request_logging_obj(_SuccessRowRecorder(), "failed-body-retried")
+            ),
+            id="a router retrying twice",
+        ),
+        pytest.param(_sent_with_two_sdk_retries, id="two SDK retries"),
+        pytest.param(_sent_with_two_sync_sdk_retries, id="two sync SDK retries"),
+        pytest.param(_sent_as_a_bridged_chat_completion_with_two_sdk_retries, id="a bridged chat completion"),
+        pytest.param(_sent_as_a_bridged_sync_chat_completion_with_two_sdk_retries, id="a bridged sync chat completion"),
+    ],
+)
+@pytest.mark.parametrize("usage", [pytest.param(dict(_FAILED_ATTEMPT_USAGE), id="billed"), pytest.param(None, id="unbilled")])
+@pytest.mark.parametrize(
+    "failed_body",
+    [
+        pytest.param(_responses_body("failed", error=dict(_SERVER_ERROR_FAILURE)), id="a server error"),
+        pytest.param(_responses_body("failed", error=None), id="no error at all"),
+        pytest.param(
+            {"status": "failed", "error": {"message": "Model quota exceeded"}},
+            id="a body the responses model cannot parse",
+        ),
+    ],
+)
+async def test_a_response_the_provider_failed_is_retried_like_an_http_500(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    send: Callable[[], Awaitable[object]],
+    usage: Mapping[str, int] | None,
+    failed_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failed_attempt: Final = httpx.Response(200, json={**failed_body, "usage": usage})
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(
+        side_effect=[failed_attempt, failed_attempt, httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))]
+    )
+
+    response: Final = await send()
+
+    assert isinstance(response, ResponsesAPIResponse | ModelResponse)
+    assert vllm.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_response_the_provider_failed_under_retries_bills_every_attempt_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessRowRecorder()
+    logging_obj: Final = _request_logging_obj(recorder, "failed-body-billed-per-attempt")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_failed_attempt)
+
+    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
+        await _sent_through_a_router_retrying_twice(logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, litellm.Usage)
+    assert vllm.call_count == 3
+    assert billed_usage.total_tokens == vllm.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(vllm.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE))
+    assert recorder.success_rows.empty()
+
+
+class _ToolFollowUpLoop(CustomLogger):
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        return True, {"tool_calls": [{"id": "call_lookup", "name": "lookup"}]}
+
+    async def async_run_agentic_loop(
+        self,
+        tools: dict[str, object],
+        model: str,
+        messages: list[dict[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict[str, object],
+    ) -> object:
+        return await litellm.aresponses(
+            input="lookup result", _agentic_loop_depth=1, num_retries=2, **_HOSTED_VLLM_PARAMS, **_ATTEMPT_PRICES
+        )
+
+
+def _follow_up_failed(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["input"] == "hello":
+        return httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))
+    return _failed_attempt(request)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_both_rounds(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ToolFollowUpLoop()])
+    logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-tool-follow-up")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_follow_up_failed)
+
+    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
+        await _sent_through_a_router_retrying_twice(logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, litellm.Usage)
+    assert vllm.call_count == 2
+    assert billed_usage.total_tokens == _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(
+        _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
+    )
+
+
+class _TwoToolFollowUpsLoop(_ToolFollowUpLoop):
+    def __init__(self) -> None:
+        super().__init__()
+        self.follow_ups_sent = 0
+
+    async def async_run_agentic_loop(
+        self,
+        tools: dict[str, object],
+        model: str,
+        messages: list[dict[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict[str, object],
+    ) -> object:
+        self.follow_ups_sent += 1
+        return await litellm.aresponses(
+            input=f"lookup result {self.follow_ups_sent}",
+            _agentic_loop_depth=self.follow_ups_sent,
+            num_retries=2,
+            **_HOSTED_VLLM_PARAMS,
+            **_ATTEMPT_PRICES,
+        )
+
+
+def _second_follow_up_failed(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["input"] == "lookup result 2":
+        return _failed_attempt(request)
+    return httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))
+
+
+@pytest.mark.asyncio
+async def test_a_third_round_the_provider_failed_bills_every_round_before_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TwoToolFollowUpsLoop()])
+    logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-third-round")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_second_follow_up_failed)
+
+    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
+        await _sent_through_a_router_retrying_twice(logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, litellm.Usage)
+    assert vllm.call_count == 3
+    assert billed_usage.total_tokens == 2 * _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(
+        2 * _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_charged_for(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessRowRecorder()
+    primary: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_failed_attempt)
+    fallback: Final = respx_mock.route(host="fake-vllm-fallback.test").mock(side_effect=_answered_attempt)
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "served-model", "litellm_params": {**_HOSTED_VLLM_PARAMS, **_ATTEMPT_PRICES}},
+            {"model_name": "fallback-model", "litellm_params": {**_FALLBACK_VLLM_PARAMS, **_ATTEMPT_PRICES}},
+        ],
+        fallbacks=[{"served-model": ["fallback-model"]}],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    response: Final = await router.aresponses(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Router.aresponses kwargs are untyped
+        model="served-model", input="hello", litellm_logging_obj=_request_logging_obj(recorder, "recovered-failed-body")
+    )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "completed"
+    assert (primary.call_count, fallback.call_count) == (3, 1)
+    response_cost, total_tokens = await asyncio.wait_for(recorder.success_rows.get(), timeout=5)
+    assert response_cost == pytest.approx(
+        primary.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE) + _attempt_cost(_ANSWER_USAGE)
+    )
+    assert total_tokens == primary.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"] + _ANSWER_USAGE["total_tokens"]

@@ -39,9 +39,15 @@ import litellm.types.utils
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
+from litellm.cost_calculator import BaseTokenUsageProcessor
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.retries import async_retried, retried
+from litellm.litellm_core_utils.agentic_followup_failure import (
+    is_failed_response,
+    later_round_failures_marked,
+    mark_agentic_followup_failure,
+)
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
 from litellm.litellm_core_utils.agentic_loop_settings import (
     DEFAULT_MAX_AGENTIC_LOOPS,
@@ -132,6 +138,10 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     ResponsesWsFrameCheck,
     SyncResponsesAPIStreamingIterator,
+    carry_failed_response_bill,
+    checked_responses_api_response,
+    failed_response_bill,
+    response_usage_and_cost,
 )
 from litellm.types.containers.main import (
     ContainerFileListResponse,
@@ -2856,9 +2866,9 @@ class BaseLLMHTTPHandler:
                     stream=stream,
                     **body_kwargs,
                 )
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return MockResponsesAPIStreamingIterator(
+                if fake_stream is not True:
+                    if caller_requested_stream:
+                        return SyncResponsesAPIStreamingIterator(
                             response=response,
                             model=model,
                             logging_obj=logging_obj,
@@ -2868,18 +2878,7 @@ class BaseLLMHTTPHandler:
                             request_data=request_context,
                             call_type=CallTypes.responses.value,
                         )
-
-                    return SyncResponsesAPIStreamingIterator(
-                        response=response,
-                        model=model,
-                        logging_obj=logging_obj,
-                        responses_api_provider_config=responses_api_provider_config,
-                        litellm_metadata=litellm_metadata,
-                        custom_llm_provider=custom_llm_provider,
-                        request_data=request_context,
-                        call_type=CallTypes.responses.value,
-                    )
-                response.read()
+                    response.read()
             else:
                 response = sync_httpx_client.post(
                     url=api_base,
@@ -2893,11 +2892,20 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        initial_response: Final = checked_responses_api_response(
+            responses_api_provider_config, model, response, custom_llm_provider, logging_obj
         )
+
+        if is_stream_request and caller_requested_stream:
+            return MockResponsesAPIStreamingIterator(
+                transformed=initial_response,
+                model=model,
+                logging_obj=logging_obj,
+                litellm_metadata=litellm_metadata,
+                custom_llm_provider=custom_llm_provider,
+                request_data=request_context,
+                call_type=CallTypes.responses.value,
+            )
 
         if self._has_agentic_completion_hook(logging_obj):
             agentic_kwargs: Final = dict(litellm_params)
@@ -2917,10 +2925,11 @@ class BaseLLMHTTPHandler:
             result: Final = final_response if final_response is not None else initial_response
             if converted_stream_requested(agentic_kwargs) and not agentic_kwargs.get("_agentic_loop_depth"):
                 return MockResponsesAPIStreamingIterator(
-                    response=self._completed_result_as_raw_response(result),
+                    transformed=self._completed_result_retransformed(
+                        result, model, responses_api_provider_config, logging_obj
+                    ),
                     model=model,
                     logging_obj=logging_obj,
-                    responses_api_provider_config=responses_api_provider_config,
                     litellm_metadata=litellm_metadata,
                     custom_llm_provider=custom_llm_provider,
                     request_data=request_context,
@@ -3055,9 +3064,9 @@ class BaseLLMHTTPHandler:
                     **body_kwargs,
                 )
 
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return MockResponsesAPIStreamingIterator(
+                if fake_stream is not True:
+                    if caller_requested_stream:
+                        return ResponsesAPIStreamingIterator(
                             response=response,
                             model=model,
                             logging_obj=logging_obj,
@@ -3067,18 +3076,7 @@ class BaseLLMHTTPHandler:
                             request_data=request_context,
                             call_type=CallTypes.responses.value,
                         )
-
-                    return ResponsesAPIStreamingIterator(
-                        response=response,
-                        model=model,
-                        logging_obj=logging_obj,
-                        responses_api_provider_config=responses_api_provider_config,
-                        litellm_metadata=litellm_metadata,
-                        custom_llm_provider=custom_llm_provider,
-                        request_data=request_context,
-                        call_type=CallTypes.responses.value,
-                    )
-                await response.aread()
+                    await response.aread()
             else:
                 response = await async_httpx_client.post(
                     url=api_base,
@@ -3094,11 +3092,20 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        initial_response: Final = checked_responses_api_response(
+            responses_api_provider_config, model, response, custom_llm_provider, logging_obj
         )
+
+        if is_stream_request and caller_requested_stream:
+            return MockResponsesAPIStreamingIterator(
+                transformed=initial_response,
+                model=model,
+                logging_obj=logging_obj,
+                litellm_metadata=litellm_metadata,
+                custom_llm_provider=custom_llm_provider,
+                request_data=request_context,
+                call_type=CallTypes.responses.value,
+            )
 
         agentic_kwargs: Final = dict(litellm_params)
         final_response: Final = await self._call_agentic_completion_hooks(
@@ -3117,10 +3124,11 @@ class BaseLLMHTTPHandler:
         result: Final = final_response if final_response is not None else initial_response
         if converted_stream_requested(agentic_kwargs) and not agentic_kwargs.get("_agentic_loop_depth"):
             return MockResponsesAPIStreamingIterator(
-                response=self._completed_result_as_raw_response(result),
+                transformed=self._completed_result_retransformed(
+                    result, model, responses_api_provider_config, logging_obj
+                ),
                 model=model,
                 logging_obj=logging_obj,
-                responses_api_provider_config=responses_api_provider_config,
                 litellm_metadata=litellm_metadata,
                 custom_llm_provider=custom_llm_provider,
                 request_data=request_context,
@@ -5915,9 +5923,16 @@ class BaseLLMHTTPHandler:
             )
 
     @staticmethod
-    def _completed_result_as_raw_response(result: ResponsesAPIResponse) -> httpx.Response:
+    def _completed_result_retransformed(
+        result: ResponsesAPIResponse,
+        model: str,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> ResponsesAPIResponse:
         payload: Final = result.model_dump() if hasattr(result, "model_dump") else result
-        return httpx.Response(status_code=200, json=payload)
+        return responses_api_provider_config.transform_response_api_response(
+            model=model, raw_response=httpx.Response(status_code=200, json=payload), logging_obj=logging_obj
+        )
 
     async def _execute_chat_completion_agentic_plan(
         self,
@@ -6015,6 +6030,24 @@ class BaseLLMHTTPHandler:
             )
             return FakeAnthropicMessagesStreamIterator(response=cast(AnthropicMessagesResponse, response))
         return response
+
+    @staticmethod
+    def _raise_a_failed_followup(error: Exception, response: object, logging_obj: "LiteLLMLoggingObj") -> None:
+        if not is_failed_response(error):
+            return
+        first_round: Final = (
+            response_usage_and_cost(response, logging_obj) if isinstance(response, ResponsesAPIResponse) else None
+        )
+        billed_rounds: Final = tuple(bill for bill in (first_round, failed_response_bill(error)) if bill is not None)
+        if billed_rounds:
+            every_round: Final = (
+                BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in billed_rounds]),
+                sum(cost for _, cost in billed_rounds),
+            )
+            logging_obj.record_partial_usage_for_failure(*every_round)
+            carry_failed_response_bill(error, every_round)
+        mark_agentic_followup_failure(error)
+        raise error
 
     async def _call_agentic_completion_hooks(
         self,
@@ -6114,13 +6147,28 @@ class BaseLLMHTTPHandler:
                 )
 
             try:
-                kwargs_with_provider = hook_kwargs.copy()
-                kwargs_with_provider["custom_llm_provider"] = custom_llm_provider
-                build_plan_overridden = (
-                    callback.__class__.async_build_agentic_loop_plan is not CustomLogger.async_build_agentic_loop_plan
-                )
-                if not build_plan_overridden:
-                    agentic_result: object = await callback.async_run_agentic_loop(
+                with later_round_failures_marked():
+                    kwargs_with_provider = hook_kwargs.copy()
+                    kwargs_with_provider["custom_llm_provider"] = custom_llm_provider
+                    build_plan_overridden = (
+                        callback.__class__.async_build_agentic_loop_plan
+                        is not CustomLogger.async_build_agentic_loop_plan
+                    )
+                    if not build_plan_overridden:
+                        agentic_result: object = await callback.async_run_agentic_loop(
+                            tools=tool_calls,
+                            model=model,
+                            messages=messages,
+                            response=response,
+                            anthropic_messages_provider_config=anthropic_messages_provider_config,
+                            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
+                            stream=stream,
+                            kwargs=kwargs_with_provider,
+                        )
+                        return self._maybe_wrap_in_fake_stream(agentic_result, logging_obj, api_surface)
+
+                    plan = await callback.async_build_agentic_loop_plan(
                         tools=tool_calls,
                         model=model,
                         messages=messages,
@@ -6131,73 +6179,63 @@ class BaseLLMHTTPHandler:
                         stream=stream,
                         kwargs=kwargs_with_provider,
                     )
-                    return self._maybe_wrap_in_fake_stream(agentic_result, logging_obj, api_surface)
 
-                plan = await callback.async_build_agentic_loop_plan(
-                    tools=tool_calls,
-                    model=model,
-                    messages=messages,
-                    response=response,
-                    anthropic_messages_provider_config=anthropic_messages_provider_config,
-                    anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-                    logging_obj=logging_obj,
-                    stream=stream,
-                    kwargs=kwargs_with_provider,
-                )
+                    if plan.response_override is not None:
+                        return self._maybe_wrap_in_fake_stream(plan.response_override, logging_obj, api_surface)
+                    if plan.terminate:
+                        verbose_logger.debug(
+                            "Agentic loop terminated by callback=%s reason=%s",
+                            callback.__class__.__name__,
+                            plan.stop_reason,
+                        )
+                        return self._maybe_wrap_in_fake_stream(
+                            await callback.async_post_agentic_loop_response_hook(
+                                response=self._finalize_refused_agentic_response(
+                                    response=response, tool_calls=tool_calls
+                                ),
+                                plan=plan,
+                                kwargs=kwargs_with_provider,
+                            ),
+                            logging_obj,
+                            api_surface,
+                        )
+                    if not plan.run_agentic_loop:
+                        continue
 
-                if plan.response_override is not None:
-                    return self._maybe_wrap_in_fake_stream(plan.response_override, logging_obj, api_surface)
-                if plan.terminate:
-                    verbose_logger.debug(
-                        "Agentic loop terminated by callback=%s reason=%s",
-                        callback.__class__.__name__,
-                        plan.stop_reason,
-                    )
-                    return self._maybe_wrap_in_fake_stream(
-                        await callback.async_post_agentic_loop_response_hook(
-                            response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
+                    if api_surface == "responses":
+                        return await self._execute_responses_agentic_plan(
                             plan=plan,
+                            model=model,
+                            response_api_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
                             kwargs=kwargs_with_provider,
+                            depth=depth,
+                            max_loops=max_loops,
+                            fingerprints=fingerprints,
+                            fingerprint=fingerprint,
+                            callback=callback,
+                        )
+
+                    return self._maybe_wrap_in_fake_stream(
+                        await self._execute_anthropic_agentic_plan(
+                            plan=plan,
+                            model=model,
+                            messages=messages,
+                            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
+                            kwargs=kwargs_with_provider,
+                            depth=depth,
+                            max_loops=max_loops,
+                            fingerprints=fingerprints,
+                            fingerprint=fingerprint,
+                            stream=stream,
+                            callback=callback,
                         ),
                         logging_obj,
                         api_surface,
                     )
-                if not plan.run_agentic_loop:
-                    continue
-
-                if api_surface == "responses":
-                    return await self._execute_responses_agentic_plan(
-                        plan=plan,
-                        model=model,
-                        response_api_optional_request_params=anthropic_messages_optional_request_params,
-                        logging_obj=logging_obj,
-                        kwargs=kwargs_with_provider,
-                        depth=depth,
-                        max_loops=max_loops,
-                        fingerprints=fingerprints,
-                        fingerprint=fingerprint,
-                        callback=callback,
-                    )
-
-                return self._maybe_wrap_in_fake_stream(
-                    await self._execute_anthropic_agentic_plan(
-                        plan=plan,
-                        model=model,
-                        messages=messages,
-                        anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-                        logging_obj=logging_obj,
-                        kwargs=kwargs_with_provider,
-                        depth=depth,
-                        max_loops=max_loops,
-                        fingerprints=fingerprints,
-                        fingerprint=fingerprint,
-                        stream=stream,
-                        callback=callback,
-                    ),
-                    logging_obj,
-                    api_surface,
-                )
             except Exception as e:
+                self._raise_a_failed_followup(e, response, logging_obj)
                 _call_id = getattr(logging_obj, "litellm_call_id", "unknown")
                 verbose_logger.exception(
                     "LiteLLM.AgenticHookError: Exception in agentic completion hooks [call_id=%s model=%s]: %s",

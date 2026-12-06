@@ -13,7 +13,7 @@ import threading
 import wave
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
@@ -9849,6 +9849,38 @@ def test_get_assembled_streaming_response_bills_a_provider_reported_usage_cost()
     assert logging_obj.response_cost_calculator(result=assembled) == 0.0042
 
 
+async def _logged_through_the_async_handler(logging_obj: LitellmLogging, event: ResponseCompletedEvent) -> None:
+    now: Final = datetime.datetime.now()
+    await logging_obj.async_success_handler(event, now, now)
+
+
+async def _logged_through_the_sync_handler(logging_obj: LitellmLogging, event: ResponseCompletedEvent) -> None:
+    now: Final = datetime.datetime.now()
+    logging_obj.success_handler(event, now, now)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "log", [_logged_through_the_async_handler, _logged_through_the_sync_handler], ids=["async", "sync"]
+)
+async def test_a_responses_stream_served_after_a_billed_failure_bills_both_attempts(
+    log: Callable[[LitellmLogging, ResponseCompletedEvent], Awaitable[None]],
+) -> None:
+    logging_obj: Final = _responses_stream_logging_obj()
+    logging_obj.owe_failed_attempt_on_success(
+        litellm.Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.02
+    )
+
+    await log(
+        logging_obj,
+        _completed_responses_event(ResponseAPIUsage(input_tokens=12, output_tokens=2, total_tokens=14, cost=0.0042)),
+    )
+
+    logged: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert logged["response_cost"] == pytest.approx(0.0242)
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1012, 502, 1514)
+
+
 
 
 def test_response_cost_calculator_prices_terminal_responses_event_from_its_response():
@@ -12842,3 +12874,39 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+@pytest.mark.asyncio
+async def test_a_round_logged_after_a_later_round_failed_keeps_its_own_usage_on_the_success_row() -> None:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.6",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="mcp-rounds",
+        function_id="mcp-rounds",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    first_round: Final = ResponsesAPIResponse(
+        id="resp_round_one",
+        created_at=1,
+        model="gpt-5.6",
+        output=[],
+        usage={"input_tokens": 71, "output_tokens": 19, "total_tokens": 90},
+    )
+    now: Final = datetime.datetime.now()
+
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=149, completion_tokens=5, total_tokens=154), 0.159
+    )
+    await logging_obj.async_failure_handler(Exception("The model stopped mid-answer"), "", now, now)
+    failed: Final = logging_obj.model_call_details["standard_logging_object"]
+    await logging_obj.async_success_handler(first_round, now, now)
+    succeeded: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert (succeeded["status"], succeeded["prompt_tokens"], succeeded["completion_tokens"]) == ("success", 71, 19)
+    assert (failed["status"], failed["prompt_tokens"], failed["completion_tokens"]) == ("failure", 149, 5)
+    assert failed["response_cost"] == pytest.approx(0.159)

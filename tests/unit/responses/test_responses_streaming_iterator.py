@@ -637,3 +637,12 @@ async def test_a_provider_failure_while_draining_leaves_the_relayed_text_billabl
     assert recorder.failure_payloads == ()
     assert incomplete_event is not None, "nothing else bills the text relayed before the provider failed"
     assert incomplete_event.response.output[0].content[0].text == "Once upon a time"
+
+
+def test_a_failed_round_billed_a_whole_number_cost_still_reaches_the_next_round() -> None:
+    usage: Final = litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    failure: Final = RuntimeError("upstream crashed")
+
+    responses_streaming_iterator_module.carry_failed_response_bill(failure, (usage, 3))
+
+    assert responses_streaming_iterator_module.failed_response_bill(failure) == (usage, 3.0)

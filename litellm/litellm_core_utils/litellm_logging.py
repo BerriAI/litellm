@@ -842,6 +842,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._usage_billed_on_failure: Usage | None = None
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2535,8 +2536,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_partial_usage_for_failure(self, usage: Usage, response_cost: float) -> None:
         """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
+        self._usage_billed_on_failure = usage
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
+
+    @property
+    def usage_billed_on_failure(self) -> Usage | None:
+        return self._usage_billed_on_failure
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
@@ -3357,6 +3363,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["response_cost"] = self.response_cost_calculator(
                     result=complete_streaming_response
                 )
+                self._add_failed_attempts_spend(complete_streaming_response, None)
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
                 logged_streaming_response: Final = self._with_full_tool_names(
                     self._with_client_facing_stream_model(complete_streaming_response)
@@ -3932,6 +3939,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.model,
                 )
                 self.model_call_details["response_cost"] = None
+            self._add_failed_attempts_spend(complete_streaming_response, None)
 
             self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
 
@@ -7301,10 +7309,13 @@ def get_standard_logging_object_payload(
         completion_start_time: Final = kwargs.get("completion_start_time", end_time)
         call_type: Final = kwargs.get("call_type")
         cache_hit: Final = kwargs.get("cache_hit", False)
+        stashed_usage: Final = cast(Usage | None, kwargs.get("combined_usage_object"))
         # Extract usage as a plain dict, avoiding Pydantic round-trip
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
             response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
-            combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object")),
+            combined_usage_object=None
+            if status == "success" and stashed_usage is logging_obj.usage_billed_on_failure
+            else stashed_usage,
         )
         usage_dict: Final = (
             {**raw_usage_dict, "output_image_count": len(init_response_obj.data)}

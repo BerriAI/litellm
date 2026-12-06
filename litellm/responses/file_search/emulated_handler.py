@@ -14,14 +14,21 @@ Flow:
 import json
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast  # noqa: TID251  # see kwargs-ok / cast-ok markers
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
+from litellm.cost_calculator import BaseTokenUsageProcessor
+from litellm.litellm_core_utils.agentic_followup_failure import later_round_failures_marked
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
+from litellm.types.utils import Usage
 from litellm.types.vector_stores import VectorStoreSearchResult
 
 if TYPE_CHECKING:
@@ -384,6 +391,50 @@ def _synthesize_responses_api_response(
     return synthesized
 
 
+def _known_cost(cost: object) -> float:
+    return float(cost) if isinstance(cost, (int, float)) else 0.0
+
+
+def _first_round_spend(first_response: ResponsesAPIResponse) -> tuple[Usage, float] | None:
+    if first_response.usage is None or served_from_cache(first_response):
+        return None
+    hidden_params: Final = get_hidden_params(first_response)
+    return (
+        ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(first_response.usage),
+        _known_cost(None if hidden_params is None else hidden_params.get("response_cost")),
+    )
+
+
+def _bill_first_round_on_failure(
+    logging_obj: LiteLLMLoggingObj, first_round: tuple[Usage, float], usage_before: object
+) -> None:
+    first_usage, first_cost = first_round
+    failed_round_usage: Final = logging_obj.model_call_details.get("combined_usage_object")
+    if failed_round_usage is usage_before or not isinstance(failed_round_usage, Usage):
+        logging_obj.record_partial_usage_for_failure(first_usage, first_cost)
+        return
+    logging_obj.record_partial_usage_for_failure(
+        BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[first_usage, failed_round_usage]),
+        first_cost + _known_cost(logging_obj.model_call_details.get("response_cost")),
+    )
+
+
+@contextmanager
+def _first_round_billed_on_failure(logging_obj: object, first_response: ResponsesAPIResponse) -> Generator[None]:
+    usage_before: Final = (
+        logging_obj.model_call_details.get("combined_usage_object")
+        if isinstance(logging_obj, LiteLLMLoggingObj)
+        else None
+    )
+    try:
+        yield
+    except Exception:
+        first_round: Final = _first_round_spend(first_response)
+        if first_round is not None and isinstance(logging_obj, LiteLLMLoggingObj):
+            _bill_first_round_on_failure(logging_obj, first_round, usage_before)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -581,37 +632,41 @@ async def aresponses_with_emulated_file_search(
             message_output=_build_message_output(response_text, []),
         )
 
-    # 4. Execute each file_search tool call
-    file_search_call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
-    tool_results, all_queries, all_results = await _execute_file_search_tool_calls(
-        file_search_calls=file_search_calls,
-        all_vs_ids=all_vs_ids,
-        input=input,
-        file_search_call_id=file_search_call_id,
-    )
-
-    # 5. Build follow-up input: original messages + ALL first-response output items + tool results
-    follow_up_input: Final = _build_follow_up_input(
-        input=input,
-        first_response=first_response,
-        tool_results=tool_results,
-    )
-
-    # 6. Follow-up call — provider writes the final answer given search results.
-    # Also an internal sub-call; billing is suppressed so the outer call fires once.
-    is_internal_call.set(True)
-    try:
-        final_response: Final[ResponsesAPIResponse] = cast(
-            ResponsesAPIResponse,
-            await _call_aresponses(
-                input=follow_up_input,
-                model=model,
-                tools=None,  # no tools needed for the answer step
-                **call_kwargs,
-            ),
+    with (
+        later_round_failures_marked(),
+        _first_round_billed_on_failure(call_kwargs.get("litellm_logging_obj"), first_response),
+    ):
+        # 4. Execute each file_search tool call
+        file_search_call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
+        tool_results, all_queries, all_results = await _execute_file_search_tool_calls(
+            file_search_calls=file_search_calls,
+            all_vs_ids=all_vs_ids,
+            input=input,
+            file_search_call_id=file_search_call_id,
         )
-    finally:
-        is_internal_call.set(_prev_internal)
+
+        # 5. Build follow-up input: original messages + ALL first-response output items + tool results
+        follow_up_input: Final = _build_follow_up_input(
+            input=input,
+            first_response=first_response,
+            tool_results=tool_results,
+        )
+
+        # 6. Follow-up call — provider writes the final answer given search results.
+        # Also an internal sub-call; billing is suppressed so the outer call fires once.
+        is_internal_call.set(True)
+        try:
+            final_response: Final[ResponsesAPIResponse] = cast(
+                ResponsesAPIResponse,
+                await _call_aresponses(
+                    input=follow_up_input,
+                    model=model,
+                    tools=None,  # no tools needed for the answer step
+                    **call_kwargs,
+                ),
+            )
+        finally:
+            is_internal_call.set(_prev_internal)
 
     # 7. Synthesize OpenAI-format output
     response_text = _extract_text_from_responses_output(final_response)
