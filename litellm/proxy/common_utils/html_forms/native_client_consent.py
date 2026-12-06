@@ -20,6 +20,26 @@ def _consent_description(grant: HostedGrant | None) -> str:
     )
 
 
+def _form_content(
+    client_origin: str, user_id: str, hosted_grant: HostedGrant | None, *, choose_team_only: bool
+) -> tuple[str, str, str]:
+    if choose_team_only:
+        return (
+            "Choose a team for Moyai",
+            f"<p>You’re signed in as <strong>{escape(user_id)}</strong>. Choose the team to use in Moyai.</p>",
+            '<button type="submit" class="approve">Continue</button>',
+        )
+    client: Final = "A command-line client" if hosted_grant is None else "Moyai"
+    return (
+        "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access",
+        f"<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as "
+        f"<strong>{escape(user_id)}</strong>.</p>"
+        f"<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>",
+        '<button type="submit" name="decision" value="deny" class="deny">Deny</button>'
+        '<button type="submit" name="decision" value="approve" class="approve">Approve</button>',
+    )
+
+
 def render_native_client_consent_page(
     *,
     client_origin: str,
@@ -30,22 +50,7 @@ def render_native_client_consent_page(
     hosted_grant: HostedGrant | None = None,
     choose_team_only: bool = False,
 ) -> str:
-    if choose_team_only:
-        title = "Choose a team for Moyai"
-        description = f"<p>You’re signed in as <strong>{escape(user_id)}</strong>. Choose the team to use in Moyai.</p>"
-        actions = '<button type="submit" class="approve">Continue</button>'
-    else:
-        title = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
-        client: Final = "A command-line client" if hosted_grant is None else "Moyai"
-        description = (
-            f"<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as "
-            f"<strong>{escape(user_id)}</strong>.</p>"
-            f"<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>"
-        )
-        actions = (
-            '<button type="submit" name="decision" value="deny" class="deny">Deny</button>'
-            '<button type="submit" name="decision" value="approve" class="approve">Approve</button>'
-        )
+    title, description, actions = _form_content(client_origin, user_id, hosted_grant, choose_team_only=choose_team_only)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
