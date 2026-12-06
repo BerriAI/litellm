@@ -195,3 +195,89 @@ it.each<[string, string[]]>([
     expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
   },
 );
+
+it("copies a curated catalog and exact Claude pickers and clears selected models on scope change", async () => {
+  const user = userEvent.setup();
+  const one = {
+    slug: "provider/model[1m]",
+    context_window: 321000,
+    max_context_window: 1100000,
+    base_instructions: "gateway instructions",
+    supported_reasoning_levels: [{ effort: "high" }],
+  };
+  const two = { slug: "custom-route", context_window: 72000 };
+  const excluded = { slug: "not-selected" };
+  serveDashboard((url) => {
+    const entries = url.searchParams.get("team_id") === "b" ? [excluded] : [one, two, excluded];
+    if (url.searchParams.has("client_version")) return Response.json({ models: entries });
+    return Response.json({
+      data: entries.map((row) => ({ id: row.slug, mode: "chat", max_input_tokens: row === one ? 1100000 : 72000 })),
+    });
+  });
+  renderWithProviders(<ClientConfigurationPage />);
+  await screen.findByRole("button", { name: "Copy file" });
+  await user.click(await screen.findByRole("radio", { name: "Selected models" }));
+  expect(screen.queryByRole("button", { name: "Copy file" })).not.toBeInTheDocument();
+  const input = screen.getByRole("combobox", { name: "Search models" });
+  await user.type(input, "provider/");
+  await user.click(await screen.findByRole("option", { name: /provider\/model/ }));
+  expect(await screen.findByLabelText(one.slug)).toBeInTheDocument();
+  await user.type(input, "custom-route");
+  await user.click(await screen.findByRole("option", { name: /custom-route/ }));
+  expect(await screen.findByLabelText(two.slug)).toBeInTheDocument();
+  await user.click(screen.getByRole("heading", { name: "Available models" }));
+  for (const tab of ["Codex", "Codex Desktop", "Claude Code", "Claude Desktop"]) {
+    await user.click(screen.getByRole("tab", { name: tab }));
+    await user.click(await screen.findByRole("button", { name: "Copy file" }));
+    const config = await navigator.clipboard.readText();
+    if (tab.startsWith("Codex")) {
+      expect(config).toContain('model_catalog_json = "litellm-models.json"');
+      await user.click(screen.getByRole("button", { name: "Copy catalog" }));
+      expect(JSON.parse(await navigator.clipboard.readText()).models).toEqual([one, two]);
+    } else if (tab === "Claude Code") {
+      expect(JSON.parse(config).env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBeUndefined();
+      const expectedSettings = {
+        modelPicker: { replaceBuiltInOptions: true, options: [{ model: one.slug }, { model: two.slug }] },
+        modelSettings: { "provider/model": { autoCompactWindow: 1_100_000 } },
+        availableModels: [one.slug, two.slug],
+        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" },
+      };
+      expect(JSON.parse(config)).toMatchObject(expectedSettings);
+    } else {
+      expect(JSON.parse(config).models).toMatchObject({
+        discoveryEnabled: false,
+        list: [{ name: one.slug, supports1m: true }, two.slug],
+      });
+    }
+  }
+  await chooseSelectOption(user, screen.getByRole("combobox", { name: "Team or individual" }), /Beta/);
+  expect(screen.queryByRole("button", { name: "Copy file" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("radio", { name: "All models (live discovery)" }));
+  await user.click(await screen.findByRole("button", { name: "Copy file" }));
+  expect(JSON.parse(await navigator.clipboard.readText()).models).toBeUndefined();
+});
+
+it("writes the gateway's reported context limit for a single curated Claude Code alias", async () => {
+  const user = userEvent.setup();
+  serveDashboard(() =>
+    Response.json({
+      data: [
+        { id: "route-a", mode: "chat", max_input_tokens: 176000 },
+        { id: "other-route", mode: "chat", max_input_tokens: 90000 },
+      ],
+    }),
+  );
+  renderWithProviders(<ClientConfigurationPage />, { searchParams: { client: "claudeCode", mode: "selected" } });
+  const input = await screen.findByRole("combobox", { name: "Search models" });
+  await user.type(input, "route-a");
+  await user.click(await screen.findByRole("option", { name: /route-a/ }));
+  await user.click(await screen.findByRole("button", { name: "Copy file" }));
+  const settings = JSON.parse(await navigator.clipboard.readText());
+  expect(settings.modelSettings).toEqual({ "route-a": { autoCompactWindow: 176000 } });
+  expect(settings.env).toMatchObject({
+    ANTHROPIC_MODEL: "route-a",
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS: "176000",
+  });
+  await user.click(screen.getByRole("button", { name: "Clear all" }));
+  expect(screen.queryByRole("button", { name: "Copy file" })).not.toBeInTheDocument();
+});

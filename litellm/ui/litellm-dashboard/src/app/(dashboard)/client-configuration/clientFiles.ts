@@ -14,7 +14,7 @@ export const setupGuide = {
   claudeDesktop: "claude_desktop",
 } as const;
 
-type ModelList = { data: { id: string; mode?: string }[] };
+type ModelList = { data: { id: string; mode?: string; max_input_tokens?: number }[] };
 
 export async function verifiedPersonalModels(accessToken: string, userId: string, teams: Team[], signal: AbortSignal) {
   const user = await userGetInfoV2(accessToken);
@@ -52,45 +52,82 @@ export async function verifiedPersonalModels(accessToken: string, userId: string
   return grants.every((id) => allowedIds.has(id) && !groupNames.has(id)) ? grants : null;
 }
 
+export type ClientModel = { id: string; contextWindow?: number; maxContextWindow?: number };
+type CodexCatalog = { models: { slug: string; context_window?: number; max_context_window?: number }[] };
+export type ClientModels = { models: ClientModel[]; catalog?: CodexCatalog };
+
 export async function listClientModels(
   client: Client,
   accessToken: string,
   scope: { teamId?: string; personal?: string[] },
   signal: AbortSignal,
-): Promise<{ names: string[]; catalog: string | null }> {
-  const { teamId, personal } = scope;
-  const matchesScope = (name: string) => !personal || personal.includes(name);
-  const query = { team_id: teamId, return_wildcard_routes: false };
+): Promise<ClientModels> {
+  const matchesScope = (name: string) => !scope.personal || scope.personal.includes(name);
+  const query = { team_id: scope.teamId, return_wildcard_routes: false };
   if (client === "codex" || client === "codexDesktop") {
-    return gatewayApiClient
-      .get<{ models: { slug: string }[] }>("/v1/models", {
-        accessToken,
-        signal,
-        query: { ...query, client_version: "0.166.0" },
-      })
-      .then((catalog) => {
-        const models = catalog.models.filter((model) => matchesScope(model.slug));
-        return { names: models.map((model) => model.slug), catalog: JSON.stringify({ ...catalog, models }) };
-      });
-  }
-  return gatewayApiClient.get<ModelList>("/v1/models", { accessToken, signal, query }).then(({ data }) => {
-    const chatModels = data.filter(({ mode }) => !mode || mode === "chat" || mode === "responses");
-    const names = chatModels.map(({ id }) => id).filter((id) => !id.includes("*") && matchesScope(id));
+    const catalog = await gatewayApiClient.get<CodexCatalog>("/v1/models", {
+      accessToken,
+      signal,
+      query: { ...query, client_version: "0.166.0" },
+    });
+    const entries = catalog.models.filter((model) => matchesScope(model.slug));
     return {
-      names,
-      catalog: null,
+      models: entries.map((row) => ({
+        id: row.slug,
+        contextWindow: row.context_window,
+        maxContextWindow: row.max_context_window,
+      })),
+      catalog: { ...catalog, models: entries },
     };
-  });
+  }
+  const { data } = await gatewayApiClient.get<ModelList>("/v1/models", { accessToken, signal, query });
+  const chatModels = data.filter(({ mode }) => !mode || mode === "chat" || mode === "responses");
+  return {
+    models: chatModels
+      .filter(({ id }) => !id.includes("*") && matchesScope(id))
+      .map((row) => ({ id: row.id, contextWindow: row.max_input_tokens })),
+  };
 }
 
-export function configurationFile(client: Client, gateway: string, model: string, personal?: string[]) {
+export function copyCatalog(catalog: CodexCatalog, selected?: Set<string>) {
+  if (!selected) return JSON.stringify(catalog);
+  return JSON.stringify({ ...catalog, models: catalog.models.filter((model) => selected.has(model.slug)) });
+}
+
+function claudeContextSettings(models: ClientModel[]) {
+  const window = models[0]?.contextWindow;
+  const validWindow = window !== undefined && Number.isSafeInteger(window) && window > 0;
+  const sharedWindow = validWindow && models.every((row) => row.contextWindow === window) ? window : undefined;
+  const limits = new Map<string, number | undefined>();
+  for (const { id, contextWindow } of models) {
+    const key = id.replace(/\[1m\]$/i, "");
+    const consistent = !limits.has(key) || limits.get(key) === contextWindow;
+    limits.set(key, consistent ? contextWindow : undefined);
+  }
+  const settings = Array.from(limits).flatMap(([id, limit]) =>
+    limit && Number.isSafeInteger(limit) && limit >= 100_000 ? [[id, { autoCompactWindow: limit }] as const] : [],
+  );
+  return {
+    env: sharedWindow ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(sharedWindow) } : undefined,
+    modelSettings: settings.length ? Object.fromEntries(settings) : undefined,
+  };
+}
+
+export function configurationFile(client: Client, gateway: string, model: string, fixedModels?: ClientModel[]) {
   const root = gateway.replace(/\/+$/, "");
   if (client === "claudeDesktop") {
     return {
       name: "claude-desktop.json",
       text: JSON.stringify(
         {
-          ...(personal && { models: { discoveryEnabled: false, list: personal } }),
+          ...(fixedModels && {
+            models: {
+              discoveryEnabled: false,
+              list: fixedModels.map(({ id, contextWindow }) =>
+                contextWindow && contextWindow >= 1_000_000 ? { name: id, supports1m: true } : id,
+              ),
+            },
+          }),
           inference: {
             provider: "gateway",
             baseUrl: root,
@@ -103,15 +140,21 @@ export function configurationFile(client: Client, gateway: string, model: string
     };
   }
   if (client === "claudeCode") {
+    const context = claudeContextSettings(fixedModels ?? []);
     return {
       name: "settings.json",
       text: JSON.stringify(
         {
-          ...(personal && { availableModels: personal }),
+          ...(fixedModels && {
+            modelSettings: context.modelSettings,
+            availableModels: fixedModels.map(({ id }) => id),
+            modelPicker: { replaceBuiltInOptions: true, options: fixedModels.map(({ id }) => ({ model: id })) },
+          }),
           env: {
+            ...context.env,
             ANTHROPIC_BASE_URL: root,
             ANTHROPIC_MODEL: model,
-            CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: personal ? "0" : "1",
+            CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: fixedModels ? "0" : "1",
           },
         },
         null,
@@ -125,12 +168,14 @@ export function configurationFile(client: Client, gateway: string, model: string
       `model = ${JSON.stringify(model)}`,
       'model_provider = "litellm"',
       "",
-      ...(personal ? [`model_catalog_json = "${catalogFilename}"`] : ["[features]", "api_key_model_discovery = true"]),
+      ...(fixedModels
+        ? [`model_catalog_json = "${catalogFilename}"`]
+        : ["[features]", "api_key_model_discovery = true"]),
       "",
       "[model_providers.litellm]",
       `name = "${productNames.liteLLM}"`,
       `base_url = ${JSON.stringify(root + "/v1")}`,
-      ...(personal ? [] : [`model_catalog_url = ${JSON.stringify(root + "/v1/models")}`]),
+      ...(fixedModels ? [] : [`model_catalog_url = ${JSON.stringify(root + "/v1/models")}`]),
       'env_key = "LITELLM_API_KEY"',
       'wire_api = "responses"',
     ].join("\n"),

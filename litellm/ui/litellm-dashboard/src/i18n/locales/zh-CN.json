@@ -1,7 +1,17 @@
 {
   "clientConfiguration": {
+    "claudeFixedHint": "请用复制的值替换已有的 availableModels 和 modelPicker 条目。应用此文件前，请移除原有的 CLAUDE_CODE_MAX_CONTEXT_TOKENS 覆盖值。如果所选模型的上限相同，将为自定义 ID 设置该上下文上限。modelSettings 会为支持的模型设置压缩偏好（Claude Code 2.1.288 或更新版本）。请使用 /context 查看实际上下文窗口。",
+    "claudeDiscoveryHint": "请移除原有的 availableModels、modelPicker 和 CLAUDE_CODE_MAX_CONTEXT_TOKENS 条目以恢复网关发现。",
+    "modelSelection": "模型选择",
+    "allDiscovery": "所有模型（实时发现）",
+    "allVerified": "所有已验证的模型",
+    "selectedModels": "选定模型",
+    "searchModels": "搜索模型",
+    "selectAtLeastOne": "请至少选择一个模型以复制配置文件。",
+    "contextTokens": "{{window}} 个上下文令牌",
+    "contextMax": "{{window}} 个上下文令牌（最多 {{max}} 个）",
     "gatewayModels": "网关模型",
-    "personalCatalogHint": "将此 Codex 0.166.0 目录保存为 litellm-models.json，与 config.toml 放在同一目录下。 从团队配置切换时，请从原提供商设置中移除 model_catalog_url。",
+    "personalCatalogHint": "将此 Codex 0.166.0 目录保存为 litellm-models.json，与 config.toml 放在同一目录下。 从实时发现切换时，请从原提供商设置中移除 model_catalog_url。",
     "personalDisabled": "此账户已禁用个人密钥。",
     "personalUnverified": "可以验证个人模型分配时，才会显示个人选项。",
     "description": "选择访问范围，然后复制客户端的配置文件。",
@@ -21,7 +31,7 @@
     "codexDesktop": "将 config.toml 合并到 ~/.codex/config.toml，在 ~/.codex/.env 中设置 LITELLM_API_KEY 并重启应用。",
     "claudeCode": "将 settings.json 合并到 ~/.claude/settings.json。在启动 Claude Code 前，将 ANTHROPIC_AUTH_TOKEN 设置为此范围的虚拟密钥。 在当前会话中取消设置已有的 ANTHROPIC_API_KEY。",
     "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。 Claude Desktop 会从此列表中选择兼容的模型。",
-    "catalogHint": "此快照适用于 Codex 0.166.0。其他版本请移除已有的 model_catalog_json 设置，并使用复制的配置中的实时目录。如需使用快照，请保存文件，并在 config.toml 顶部将 model_catalog_json 设为其绝对路径。",
+    "catalogHint": "此快照适用于 Codex 0.166.0。请移除已有的 model_catalog_json 设置以启用实时发现。其他版本请使用实时发现。如需使用快照，请保存文件，并在 config.toml 顶部将 model_catalog_json 设为其绝对路径。",
     "client": "客户端"
   },
   "lensControls": {
