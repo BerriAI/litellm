@@ -541,6 +541,17 @@ async fn check_config_bounds_the_guardrail_keys() {
         &toml::to_string(&valid).unwrap(),
     );
     assert_eq!(code, Some(0), "{stderr}");
+    // User ruling 2026-12-06 (ruling 73): both ends of the range are accepted as written.
+    for edge in [1, 4096] {
+        let text = with(
+            &fx,
+            "guardrails.output_chars_per_token",
+            toml::Value::Integer(edge),
+        );
+        let (code, stderr) =
+            check_config(&format!("server_config_guardrails_chars_{edge}"), &text);
+        assert_eq!(code, Some(0), "output_chars_per_token={edge}: {stderr}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

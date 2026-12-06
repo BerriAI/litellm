@@ -667,6 +667,10 @@ notify_recovery = false
 # endpoint = "https://api.openai.com/v1/organization/costs"
 
 [guardrails]
+# The most characters one output token of a response is assumed to carry when a priced guardrail
+# check of the response is bounded from the output token cap (1 to 4096; default 64). A value
+# outside the range is refused at startup, never clamped.
+# output_chars_per_token = 64
 # The bound on one vendor call of a guardrail that sets no timeout of its own.
 default_timeout = "10s"
 # The retrieve tool of a compressing guardrail (headroom or compresr with `enable_retrieval`):
