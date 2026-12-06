@@ -1619,6 +1619,7 @@ class _TokenCountPayload(TypedDict):
     messages: ReadOnly[tuple[Mapping[str, object], ...]]
     tools: ReadOnly[object]
     tool_choice: ReadOnly[object]
+    response_format: ReadOnly[object]
 
 
 class _TokenCounter(Protocol):
@@ -1822,6 +1823,14 @@ def _missing_responses_param_response(param: str, body_call_id: str | None) -> J
     )
 
 
+def _responses_text_format_as_response_format(request_params: Mapping[str, object]) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    return LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(request_params.get("text"))
+
+
 def _responses_input_as_token_count_messages(
     input_value: str | ResponseInputParam,
     request_params: Mapping[str, object],
@@ -1948,12 +1957,14 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     try:
         payload: Final[_TokenCountPayload] = {
             "model": model_name,
             "messages": _responses_input_as_token_count_messages(input_value=input_value, request_params=data),
             "tools": token_fields.get("tools"),
             "tool_choice": token_fields.get("tool_choice"),
+            "response_format": _responses_text_format_as_response_format(request_fields),
         }
         token_request: Final = TokenCountRequest.model_validate(payload)
     except ValidationError as e:
@@ -1976,7 +1987,6 @@ async def _responses_input_tokens(
             model_name,
         )
 
-    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
