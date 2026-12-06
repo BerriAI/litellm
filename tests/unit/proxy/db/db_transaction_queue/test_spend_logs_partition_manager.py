@@ -3,9 +3,10 @@ Tests for SpendLogsPartitionManager: partition naming/bounds math, retention
 selection, the non-partitioned no-op safety path, and the drop/ensure SQL flow.
 """
 
-from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -97,8 +98,9 @@ def test_upcoming_partitions_count_and_contiguous_ranges():
         assert upper == next_lower
 
 
-def test_parse_partition_upper_bound_extracts_to_value():
-    bound = "FOR VALUES FROM ('2026-06-01 00:00:00') TO ('2026-06-02 00:00:00')"
+@pytest.mark.parametrize("upper", ["2026-06-02 00:00:00", "2026-06-02 00:00:00+00", "2026-06-02 09:30:00+09:30"])
+def test_parse_partition_upper_bound_extracts_utc_naive_to_value(upper: str) -> None:
+    bound: Final = f"FOR VALUES FROM ('2026-06-01 00:00:00') TO ('{upper}')"
     assert parse_partition_upper_bound(bound) == datetime(2026, 6, 2, 0, 0, 0)
 
 
@@ -211,6 +213,9 @@ async def test_ensure_partitions_attaches_a_standalone_table_for_each_period() -
     first_sql = client.db.execute_raw.call_args_list[0].args[0]
     assert f'CREATE TABLE "{created[0]}" (LIKE "LiteLLM_SpendLogs" INCLUDING ALL);' in first_sql
     assert f'ALTER TABLE "LiteLLM_SpendLogs" ATTACH PARTITION "{created[0]}"' in first_sql
+    lower: Final = datetime.strptime(created[0][-8:], "%Y%m%d").date()
+    upper: Final = lower + timedelta(days=1)
+    assert f"FOR VALUES FROM ('{lower} 00:00:00+00') TO ('{upper} 00:00:00+00')" in first_sql
 
 
 @pytest.mark.asyncio
@@ -242,6 +247,7 @@ async def test_partition_ddl_carries_a_statement_and_lock_timeout():
     # a lock also carry a lock timeout, since the catalog read takes none.
     assert session_settings.count("SET LOCAL statement_timeout = 7000") == 3
     assert session_settings.count("SET LOCAL lock_timeout = 7000") == 2
+    assert session_settings.count("SET LOCAL timezone = 'UTC'") == 3
 
 
 @pytest.mark.asyncio
@@ -263,9 +269,7 @@ async def test_catalog_queries_carry_a_statement_timeout():
 
     session_settings.clear()
     await mgr._list_partitions(client, 4000)
-    assert session_settings == ["SET LOCAL statement_timeout = 4000"], (
-        f"_list_partitions issued no statement timeout: {session_settings}"
-    )
+    assert session_settings == ["SET LOCAL statement_timeout = 4000", "SET LOCAL timezone = 'UTC'"]
 
 
 @pytest.mark.asyncio

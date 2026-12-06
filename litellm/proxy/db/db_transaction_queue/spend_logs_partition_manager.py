@@ -111,7 +111,9 @@ def parse_partition_upper_bound(bound_expr: str) -> datetime | None:
     if match is None:
         return None
     try:
-        return datetime.fromisoformat(match.group(1))
+        # pg_get_expr in UTC prints +00, which fromisoformat does not accept before Python 3.11.
+        upper: Final = datetime.fromisoformat(match.group(1).removesuffix("+00"))
+        return upper if upper.tzinfo is None else upper.astimezone(timezone.utc).replace(tzinfo=None)
     except ValueError:
         return None
 
@@ -208,6 +210,7 @@ class SpendLogsPartitionManager:
         ):
             await tx.execute_raw(f"SET LOCAL statement_timeout = {timeout_ms}")
             await tx.execute_raw(f"SET LOCAL lock_timeout = {timeout_ms}")
+            await tx.execute_raw("SET LOCAL timezone = 'UTC'")
             await tx.execute_raw(statement)
 
     async def ensure_partitions(
@@ -254,7 +257,7 @@ class SpendLogsPartitionManager:
                                 END IF;
                                 CREATE TABLE "{name}" (LIKE "{SPEND_LOGS_TABLE}" INCLUDING ALL);
                                 ALTER TABLE "{SPEND_LOGS_TABLE}" ATTACH PARTITION "{name}"
-                                    FOR VALUES FROM ('{lower.isoformat()}') TO ('{upper.isoformat()}');
+                                    FOR VALUES FROM ('{lower} 00:00:00+00') TO ('{upper} 00:00:00+00');
                             END IF;
                         END IF;
                     END
@@ -283,6 +286,7 @@ class SpendLogsPartitionManager:
             bounded_tx(prisma_client, timeout_ms) as tx,
         ):
             await tx.execute_raw(f"SET LOCAL statement_timeout = {timeout_ms}")
+            await tx.execute_raw("SET LOCAL timezone = 'UTC'")
             rows: Final = await tx.query_raw(
                 """
                 SELECT c.relname AS name,
