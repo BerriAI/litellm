@@ -850,6 +850,13 @@ pub fn bench_verdicts_stage(ctx: &Context, head: &str) -> StageResult {
                 "the verdict has no attestation".to_owned(),
             ));
         }
+        let gate_set = verdict.gate_set_problems();
+        if !gate_set.is_empty() {
+            return Err(XtaskError::Bench(format!(
+                "the verdict is not complete: {}",
+                gate_set.join(", ")
+            )));
+        }
         if !verdict.all_pass() {
             return Err(XtaskError::Bench("not every gate passed".to_owned()));
         }

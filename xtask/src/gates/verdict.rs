@@ -28,6 +28,8 @@ const G1_SHAPES: [Shape; 6] = [
     Shape::PollOrResourceGet,
 ];
 const G6_PARTS: [&str; 3] = ["g6a", "g6b", "g6c"];
+/// The G6 result that aggregates its three parts; a complete verdict carries it next to `GATES`.
+const G6_AGGREGATE: &str = "g6";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,10 +241,36 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    pub fn all_pass(&self) -> bool {
-        self.gates
+    /// The gates the verdict should carry but does not, and the names it carries more than once or
+    /// that are not gates (design §10, §13 gate 3: every one of G1-G9). Empty for a complete verdict.
+    pub fn gate_set_problems(&self) -> Vec<String> {
+        let expected: Vec<&str> = GATES.iter().copied().chain([G6_AGGREGATE]).collect();
+        let missing = expected
             .iter()
-            .all(|gate| gate.conclusion == Conclusion::Pass)
+            .filter(|name| !self.gates.iter().any(|gate| gate.gate == **name))
+            .map(|name| format!("missing gate `{name}`"));
+        let extra = self.gates.iter().enumerate().filter_map(|(index, gate)| {
+            if !expected.contains(&gate.gate.as_str()) {
+                Some(format!("unknown gate `{}`", gate.gate))
+            } else if self.gates[..index]
+                .iter()
+                .any(|seen| seen.gate == gate.gate)
+            {
+                Some(format!("duplicate gate `{}`", gate.gate))
+            } else {
+                None
+            }
+        });
+        missing.chain(extra).collect()
+    }
+
+    /// True only when the gate set is complete and every gate passed: a missing gate is a failure.
+    pub fn all_pass(&self) -> bool {
+        self.gate_set_problems().is_empty()
+            && self
+                .gates
+                .iter()
+                .all(|gate| gate.conclusion == Conclusion::Pass)
     }
 
     pub fn gate(&self, name: &str) -> Option<&GateResult> {
@@ -576,7 +604,7 @@ fn g6_aggregate(gates: &[GateResult]) -> GateResult {
         Conclusion::NoVerdict
     };
     GateResult {
-        gate: "g6".to_owned(),
+        gate: G6_AGGREGATE.to_owned(),
         environment,
         conclusion,
         advice: None,
