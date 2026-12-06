@@ -9,7 +9,7 @@ function serveDashboard(
   list: (url: URL) => Promise<Response> | Response,
   individual = true,
   role = "proxy_admin",
-  grants = ["personal-assistant"],
+  { grants = ["personal-assistant"], teamModels = [] }: { grants?: string[]; teamModels?: string[] } = {},
 ) {
   const claims = {
     key: "ui-session-secret",
@@ -27,7 +27,7 @@ function serveDashboard(
       return Response.json({
         teams: [
           { team_id: "a", team_alias: "Alpha", models: ["unrelated"] },
-          { team_id: "b", team_alias: "Beta", models: [] },
+          { team_id: "b", team_alias: "Beta", models: teamModels },
         ],
         total_pages: 1,
       });
@@ -115,44 +115,49 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
   expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
 });
 
-it("exports only verified personal assignments when an unrestricted team follows a restricted team", async () => {
-  const user = userEvent.setup();
-  const personal = { slug: "personal-assistant", base_instructions: "Retain original instructions" };
-  const extra = { slug: "claude-team-only" };
-  serveDashboard(
-    (url) => {
-      if (url.searchParams.has("only_model_access_groups")) return Response.json({ data: [] });
-      if (url.searchParams.has("client_version")) return Response.json({ models: [personal, extra] });
-      if (url.searchParams.get("team_id") === "a") return Response.json({ data: [{ id: "unrelated" }] });
-      return Response.json({ data: [personal, extra].map(({ slug }) => ({ id: slug })) });
-    },
-    true,
-    "internal_user",
-  );
-  renderWithProviders(<ClientConfigurationPage />);
-  const scope = await screen.findByRole("combobox", { name: "Team or individual" });
-  await screen.findByRole("button", { name: "Copy catalog" });
-  await chooseSelectOption(user, scope, "Individual");
-  for (const tab of ["Codex", "Codex Desktop", "Claude Code", "Claude Desktop"]) {
-    await user.click(screen.getByRole("tab", { name: tab }));
-    await user.click(await screen.findByRole("button", { name: "Copy file" }));
-    const config = await navigator.clipboard.readText();
-    expect(screen.queryByText(extra.slug)).not.toBeInTheDocument();
-    if (tab.startsWith("Codex")) {
-      expect(config).toContain('model_catalog_json = "litellm-models.json"');
-      expect(config).not.toContain("model_catalog_url");
-      await user.click(screen.getByRole("button", { name: "Copy catalog" }));
-      expect(JSON.parse(await navigator.clipboard.readText())).toEqual({ models: [personal] });
-    } else if (tab === "Claude Code") {
-      expect(JSON.parse(config)).toMatchObject({
-        availableModels: [personal.slug],
-        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" },
-      });
-    } else {
-      expect(JSON.parse(config).models).toEqual({ discoveryEnabled: false, list: [personal.slug] });
+it.each([[], ["all-proxy-models"], ["all-team-models"]].map((teamModels) => ({ teamModels })))(
+  "exports personal assignments when a team with $teamModels follows a restricted team",
+  async ({ teamModels }) => {
+    const user = userEvent.setup();
+    const personal = { slug: "personal-assistant", base_instructions: "Retain original instructions" };
+    const extra = { slug: "claude-team-only" };
+    serveDashboard(
+      (url) => {
+        if (url.searchParams.has("only_model_access_groups")) return Response.json({ data: [] });
+        if (url.searchParams.has("client_version")) return Response.json({ models: [personal, extra] });
+        if (url.searchParams.get("team_id") === "a") return Response.json({ data: [{ id: "unrelated" }] });
+        return Response.json({ data: [personal, extra].map(({ slug }) => ({ id: slug })) });
+      },
+      true,
+      "internal_user",
+      { teamModels },
+    );
+    renderWithProviders(<ClientConfigurationPage />);
+    const scope = await screen.findByRole("combobox", { name: "Team or individual" });
+    await screen.findByRole("button", { name: "Copy catalog" });
+    await chooseSelectOption(user, scope, "Individual");
+    for (const tab of ["Codex", "Codex Desktop", "Claude Code", "Claude Desktop"]) {
+      await user.click(screen.getByRole("tab", { name: tab }));
+      await user.click(await screen.findByRole("button", { name: "Copy file" }));
+      const config = await navigator.clipboard.readText();
+      expect(screen.queryByText(extra.slug)).not.toBeInTheDocument();
+      if (tab.startsWith("Codex")) {
+        expect(config).toContain('model_catalog_json = "litellm-models.json"');
+        expect(config).not.toContain("model_catalog_url");
+        expect(screen.getByText(/remove model_catalog_url from the old provider settings/i)).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Copy catalog" }));
+        expect(JSON.parse(await navigator.clipboard.readText())).toEqual({ models: [personal] });
+      } else if (tab === "Claude Code") {
+        expect(JSON.parse(config)).toMatchObject({
+          availableModels: [personal.slug],
+          env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" },
+        });
+      } else {
+        expect(JSON.parse(config).models).toEqual({ discoveryEnabled: false, list: [personal.slug] });
+      }
     }
-  }
-});
+  },
+);
 
 it.each<[string, string[]]>([
   ["internal_user", ["only-individual"]],
@@ -176,7 +181,7 @@ it.each<[string, string[]]>([
       },
       true,
       role,
-      grants,
+      { grants },
     );
     renderWithProviders(<ClientConfigurationPage />, { searchParams: { scope: "individual" } });
     await screen.findByRole("button", { name: "Copy catalog" });

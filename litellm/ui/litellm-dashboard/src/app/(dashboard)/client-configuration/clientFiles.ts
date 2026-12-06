@@ -1,3 +1,4 @@
+import { hasAllModelsSentinel } from "@/components/key_team_helpers/fetch_available_models_team_key";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { gatewayApiClient, userGetInfoV2 } from "@/components/networking";
 import { productNames } from "@/i18n/untranslated/productNames";
@@ -31,7 +32,7 @@ export async function verifiedPersonalModels(accessToken: string, userId: string
   const activeTeams = teams.filter((team) => !team.blocked && user.teams?.includes(team.team_id));
   const team =
     activeTeams.find((team) => grants.every((id) => team.models?.includes(id))) ??
-    activeTeams.find((team) => team.models?.length === 0) ??
+    activeTeams.find(({ models }) => models && (models.length === 0 || hasAllModelsSentinel(models))) ??
     activeTeams[0];
   if (!team) return null;
 
