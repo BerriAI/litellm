@@ -217,6 +217,13 @@ pub fn strip_agent_model_prefix(requested: &str) -> &str {
         .unwrap_or(requested)
 }
 
+/// Whether a requested `model` lists several models (design A.3.13.1 "`model` 逗号分隔", refused):
+/// a comma-separated name is never fanned out and never one group, so it names no group in any
+/// tier and a wildcard's `*` never captures it.
+pub fn names_several_models(requested: &str) -> bool {
+    requested.contains(',')
+}
+
 pub fn resolve_model_group(
     requested: &str,
     team_aliases: &BTreeMap<String, ModelGroupId>,
@@ -224,6 +231,9 @@ pub fn resolve_model_group(
     candidates: &[ModelCandidate],
     wildcards: &[WildcardCandidate],
 ) -> Resolution {
+    if names_several_models(requested) {
+        return Resolution::NotFound;
+    }
     let visible = |tier: Tier, c: &ModelCandidate| tier.admits(caller_org, c.owner_org, c.granted);
     let exact = |c: &ModelCandidate| {
         if c.available {

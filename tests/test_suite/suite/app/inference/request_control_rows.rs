@@ -550,8 +550,9 @@ async fn capability_controls_are_refused_without_the_grant() {
 }
 
 /// A.3.13.1 "`model` 逗号分隔（批量多模型）": refused, never fanned out to several models and
-/// never sent upstream as one name. The groups of both names exist and a wildcard group would
-/// capture the comma, so only a refusal of the comma itself keeps the stub untouched.
+/// never sent upstream as one name: a 400 naming `model` before any group resolution (ruling 130).
+/// The groups of both names exist and a wildcard group would capture the comma, so only a refusal
+/// of the comma itself keeps the stub untouched.
 #[tokio::test]
 async fn a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves()
 {
@@ -573,8 +574,11 @@ async fn a_comma_separated_model_is_refused_before_any_upstream_call_even_when_e
         ] {
             let outcome = rig.call(chat(model), &[]).await;
             assert!(
-                matches!(outcome, Err(AppError::ModelNotFound | AppError::Control(_))),
-                "{row}: {model}: {outcome:?}"
+                matches!(
+                    &outcome,
+                    Err(AppError::InvalidRequest { reason }) if reason.contains("`model`")
+                ),
+                "{row}: {model}: a 400 naming the field: {outcome:?}"
             );
         }
         assert_eq!(
