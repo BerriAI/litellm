@@ -2898,6 +2898,7 @@ def native_redacted_thinking_data(data: str) -> str:
 
 
 _SIGNED_REASONING_TAG: Final = "rsn_"
+_COMPACT_JWS: Final = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
 class _SignedReasoningHeader(BaseModel):
@@ -2945,15 +2946,22 @@ def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | Non
 
 
 def _signers(token: str) -> frozenset[str]:
-    try:
-        header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
-        claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
-    except (ValueError, IndexError):
+    providers: Final = _certificate_providers(token) if _COMPACT_JWS.fullmatch(token) else None
+    if providers is None:
         verbose_logger.warning(
             "Dropped Bedrock Converse signed reasoning whose signer could not be read. A signature cut short, like one"
             " stored past MAX_STRING_LENGTH_PROMPT_IN_DB, reads this way"
         )
         return frozenset()
+    return providers
+
+
+def _certificate_providers(token: str) -> frozenset[str] | None:
+    try:
+        header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
+        claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
+    except (ValueError, IndexError):
+        return None
     return frozenset(claims.providers)
 
 
