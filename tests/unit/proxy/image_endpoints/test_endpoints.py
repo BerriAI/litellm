@@ -678,6 +678,114 @@ def test_failed_image_generation_that_billed_nothing_sends_no_cost_header(monkey
     assert "x-litellm-response-cost" not in response.headers
 
 
+class _ModerationBlockedImageHandler(litellm.CustomLLM):
+    async def aimage_generation(
+        self,
+        model: str,
+        prompt: str,
+        model_response: ImageResponse,
+        api_key: str | None,
+        api_base: str | None,
+        optional_params: Mapping[str, object],
+        logging_obj: object,
+        timeout: object | None = None,
+        client: object | None = None,
+    ) -> ImageResponse:
+        message: Final = "Your request was rejected by the safety system."
+        raise litellm.ContentPolicyViolationError(
+            message=f"ContentPolicyViolationError: OpenAIException - {message}",
+            model=model,
+            llm_provider="openai",
+            response=httpx.Response(400, request=httpx.Request("POST", "https://openai.invalid")),
+            body={
+                "message": message,
+                "type": "image_generation_user_error",
+                "param": None,
+                "code": "moderation_blocked",
+            },
+        )
+
+    async def aimage_edit(
+        self,
+        model: str,
+        image: object,
+        prompt: str | None,
+        model_response: ImageResponse,
+        api_key: str | None,
+        api_base: str | None,
+        optional_params: Mapping[str, object],
+        logging_obj: object,
+        timeout: object | None = None,
+        client: object | None = None,
+    ) -> ImageResponse:
+        return await self.aimage_generation(
+            model, prompt or "", model_response, api_key, api_base, optional_params, logging_obj
+        )
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_moderation_blocked_image_request_relays_the_provider_error_code(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    app: Final = _image_regression_app(
+        monkeypatch, UserAPIKeyAuth(api_key="sk-test"), {"A": _ModerationBlockedImageHandler()}
+    )
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["provider_specific_fields"] == {"code": "moderation_blocked"}
+
+
+class _ContentPolicyErrorRewriter(CustomLogger):
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        if isinstance(original_exception, litellm.ContentPolicyViolationError):
+            return HTTPException(
+                status_code=422,
+                detail="Blocked by content policy, please rephrase your prompt",
+                headers={"Retry-After": "7"},
+            )
+        return None
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_failed_image_request_answers_with_the_error_a_failure_hook_returns(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ContentPolicyErrorRewriter()])
+    app: Final = _image_regression_app(
+        monkeypatch, UserAPIKeyAuth(api_key="sk-test"), {"A": _ModerationBlockedImageHandler()}
+    )
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "Blocked by content policy, please rephrase your prompt"
+    assert response.headers["retry-after"] == "7"
+    assert "x-litellm-call-id" in response.headers
+
+
 @pytest.mark.parametrize("field", ("is_async_call", "original_function", "rules_obj", "start_time"))
 def test_image_generation_never_sends_a_body_field_named_like_a_setup_parameter_to_the_provider(
     monkeypatch: pytest.MonkeyPatch, field: str

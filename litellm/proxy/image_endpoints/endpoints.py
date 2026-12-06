@@ -12,6 +12,7 @@ from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import UNSAFE_PROXY_RESPONSE_HEADERS
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -20,6 +21,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     log_llm_api_exception,
+    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     response_cost_with_failed_attempts,
 )
@@ -33,6 +35,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     failed_call_headers,
     openai_error_param,
     openai_error_type,
+    relayed_provider_specific_fields,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
@@ -225,13 +228,18 @@ async def image_generation(
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
         )
         log_llm_api_exception(e, litellm_call_id)
         failure_headers: Final = failed_call_headers(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
+        if replacement is not None:
+            hook_headers: Final = {
+                k: v for k, v in (replacement.headers or {}).items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+            }
+            raise proxy_exception_from_http_exception(replacement, {**hook_headers, **failure_headers})
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(e)),
@@ -249,6 +257,7 @@ async def image_generation(
                 headers=failure_headers,
                 openai_code=getattr(e, "code", None),
                 code=error_status_code(e, 500),
+                provider_specific_fields=relayed_provider_specific_fields(e),
             )
 
 
