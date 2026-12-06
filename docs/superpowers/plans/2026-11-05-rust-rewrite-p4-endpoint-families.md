@@ -1228,3 +1228,19 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 123、125 补行）
 
 **核对范围**：本节九行与设计 §8.18.5.5"客户端帧与 helper 请求体白名单"条（① ② ③ 与 ruling 125 句）。**正向**：前置规则、OpenAI 白名单、`response.create` 上限、GA turn detection、模型改写、Gemini 白名单、Gemini 上限、helper 白名单、密钥寿命各一行。**反向**：改动文件（`app/session/{realtime,engine,helpers,mod}.rs`、`app/inference/{gemini_native,media_gate,mod}.rs`、`infra-providers-openai/src/realtime.rs` 与上述测试）都追溯到上表。`infra-providers-google/src/live.rs` 未改：`pin_model` 已把 `setup.model` 固定为 deployment 模型，其余字段由 app 层白名单把关。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 132，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 ruling 132 ①：`sessionResumption.handle` 保持拒绝 | `session::realtime::LIVE_RESUMPTION`（未改）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：参数 `realtime_transcription_models` 与写入校验（名称、有价） | `domain::router::policy::{DeploymentParams.realtime_transcription_models, DeploymentParams::validate, check_transcription_models, PolicyError::{TranscriptionModelName, TranscriptionModelUnpriced}}`、`app::admin::models::check_deployment`；测试 `domain::router::p4_params::realtime_transcription_models_must_be_named_and_priced`、`app::admin::models_admin::realtime_transcription_model_without_price_is_validation_error` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：未声明或未指名的转写模型拒帧并写明字段 | `session::realtime::{transcription_refusal, TRANSCRIPTION_MODEL_REFUSED}`、`SessionOverrides.transcription_models`；测试 `app::session::realtime::a_transcription_model_the_deployment_does_not_declare_is_refused` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：已声明模型缺目录条目时会话打开即拒绝 | `session::engine::{SessionPipeline::open, TRANSCRIPTION_UNPRICED}`；测试 `app::session::realtime::a_declared_transcription_model_without_a_price_refuses_the_session` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：窗口上界加最贵转写上界，转写 usage 按指名模型计价 | `domain::session::turn_bound::transcription_bound`、`session::engine::{dearest_transcription, bound_turn, item_on, with_transcription, window_item}`、`SessionEndpoint::transcription_model`；测试 `app::session::realtime::a_conversation_window_bills_its_transcription_under_the_declared_model` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ③：`transcription_sessions` 缺寿命填最长通话 | `session::helpers::{fill_expiry, constrain}`；测试 `api_http::realtime_routes::a_transcription_session_without_a_lifetime_lives_the_longest_call` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ④：Gemini `thinkingConfig` 需显式预算且与输出上限之和不超 deployment 上限 | `session::realtime::{thinking_refusal, LIVE_THINKING, THINKING_REFUSED}`；测试 `app::session::realtime::gemini_live_thinking_goes_only_within_the_output_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 132 补行）
+
+**核对范围**：本节七行与设计 §8.18.5.5"转写模型、续接句柄、密钥寿命与 Gemini 思考"条的 ① 至 ④。**正向**：① 一行，② 四行（参数与校验、拒帧、打开时缺价、上界与计价），③ 一行，④ 一行。**反向**：改动文件（`domain/src/router/policy.rs`、`domain/src/session/turn_bound.rs`、`app/src/admin/models.rs`、`app/src/session/{realtime,engine,helpers,mod}.rs` 与上述测试）都追溯到上表。**不匹配清单**：无。
