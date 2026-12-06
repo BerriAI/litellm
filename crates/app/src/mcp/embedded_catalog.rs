@@ -5,11 +5,10 @@
 
 use std::sync::OnceLock;
 
-use litellm_domain::authz::{Action, AdminResource};
+use litellm_domain::admin::{VisibleScope, visible_scope};
+use litellm_domain::authz::AdminResource;
 use litellm_ports::tenancy::Actor;
 use serde::{Deserialize, Serialize};
-
-use crate::platform::allowed;
 
 const MCP_SERVERS: &str = include_str!("embedded_catalog/mcp_servers.json");
 const OPENAPI_SPECS: &str = include_str!("embedded_catalog/openapi_specs.json");
@@ -85,11 +84,18 @@ fn specs() -> Result<&'static [OpenapiCatalogEntry], CatalogReadError> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EmbeddedCatalogs;
 
+/// `platform_viewer`, `org_admin` and above (§8.10.23, ruling 137): the catalog is global data, so
+/// a reader is whoever reads `mcp-catalog` across the platform or in some organization of its
+/// visible scope (the SSOT); a team or project role, or reading only its own objects, is refused.
 fn permit(actor: &Actor) -> Result<(), CatalogReadError> {
-    if allowed(actor, Action::Read(AdminResource::McpCatalog), None) {
-        Ok(())
-    } else {
-        Err(CatalogReadError::Forbidden)
+    match visible_scope(&actor.subject, AdminResource::McpCatalog) {
+        VisibleScope::Platform | VisibleScope::Orgs(_) => Ok(()),
+        VisibleScope::Scoped { orgs, .. } if !orgs.is_empty() => Ok(()),
+        VisibleScope::Scoped { .. }
+        | VisibleScope::Teams(_)
+        | VisibleScope::Projects(_)
+        | VisibleScope::Own { .. }
+        | VisibleScope::Nothing => Err(CatalogReadError::Forbidden),
     }
 }
 

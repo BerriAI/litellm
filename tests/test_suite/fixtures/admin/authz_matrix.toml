@@ -1043,11 +1043,13 @@ rows = [
   ["billing_admin", "platform", "McpUserCredentials", "read", "deny"],
 
   # platform-only management resources (platform Target in every use case): MCP stdio specs (design
-  # 8.10.7 mcp_stdio:manage), the embedded MCP catalog (8.10.23), the tool registry (8.11.5; an
-  # org_admin reaches a tool of its own server through McpServers), provider specs, cache and job
-  # runs (8.11 platform-wide). platform_admin writes, platform_viewer reads, nobody else. MCP
-  # settings (8.10.23, ruling 137): the platform document takes the platform Target, an
-  # organization's override that organization's Target, so its org_admin reads and writes it
+  # 8.10.7 mcp_stdio:manage), the tool registry (8.11.5; an org_admin reaches a tool of its own
+  # server through McpServers), provider specs, cache and job runs (8.11 platform-wide).
+  # platform_admin writes, platform_viewer reads, nobody else. MCP settings (8.10.23, ruling 137):
+  # the platform document takes the platform Target, an organization's override that
+  # organization's Target, so its org_admin reads and writes it. The embedded MCP catalog
+  # (8.10.23 platform_viewer/org_admin and above, ruling 137) is read by whoever visible_scope
+  # gives the platform or an organization; nobody writes it
   ["platform_admin", "platform", "McpStdioSpecs", "write", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "read", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "write", "deny"],
@@ -1076,8 +1078,11 @@ rows = [
   ["platform_viewer", "platform", "McpCatalog", "read", "allow"],
   ["platform_viewer", "platform", "McpCatalog", "write", "deny"],
   ["org_admin", "platform", "McpCatalog", "read", "deny"],
-  ["org_admin", "own_org", "McpCatalog", "read", "deny"],
+  ["org_admin", "own_org", "McpCatalog", "read", "allow"],
+  ["org_admin", "own_org", "McpCatalog", "write", "deny"],
+  ["org_admin", "other_org", "McpCatalog", "read", "deny"],
   ["team_admin", "own_team", "McpCatalog", "read", "deny"],
+  ["project_admin", "own_project", "McpCatalog", "read", "deny"],
   ["member", "own_object", "McpCatalog", "read", "deny"],
   ["viewer", "own_team", "McpCatalog", "read", "deny"],
   ["billing_admin", "platform", "McpCatalog", "read", "deny"],

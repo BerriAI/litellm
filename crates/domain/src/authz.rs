@@ -885,6 +885,9 @@ fn org_admin_allows(action: &Action) -> bool {
                         | AdminResource::RequestLogs
                         | AdminResource::Organizations
                         | AdminResource::GatedConfigs
+                        // The built-in MCP catalog is read-only and global; an org admin reads it
+                        // through the visible scope (§8.10.23, ruling 137), never writes it.
+                        | AdminResource::McpCatalog
                 )
         }
         Action::Write(AdminResource::McpUserCredentials) => false,

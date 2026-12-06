@@ -1607,6 +1607,49 @@ async fn catalogs_are_read_only_and_embedded() {
     );
 }
 
+#[tokio::test]
+async fn catalogs_are_read_by_platform_viewers_and_org_admins_and_refused_to_team_roles() {
+    let (proxies, edge) = edge(&[]);
+    let app = mcp_me::catalog_router(MasterOnly(proxies), Arc::new(EmbeddedCatalogs), edge);
+    let org = OrgId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let status_of = |path: &'static str, actor: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "GET",
+                path,
+                &actor,
+                Some(UserId::new(Ulid::new())),
+                &[],
+                None,
+            )
+            .await
+            .0
+        }
+    };
+    for path in [
+        "/admin/v1/mcp-catalog/discover",
+        "/admin/v1/mcp-catalog/openapi",
+    ] {
+        for reader in ["platform-viewer".to_owned(), format!("org:{org}")] {
+            assert_eq!(status_of(path, reader.clone()).await, StatusCode::OK, "{reader} {path}");
+        }
+        for refused in [
+            format!("team-admin:{team}"),
+            format!("member-team:{team}"),
+            format!("member:{org}"),
+        ] {
+            assert_eq!(
+                status_of(path, refused.clone()).await,
+                StatusCode::FORBIDDEN,
+                "{refused} {path}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- public registry
 
 #[derive(Clone)]

@@ -1060,6 +1060,24 @@ fn mcp_settings_override_is_read_and_written_by_its_own_org_admin_only() {
 }
 
 #[test]
+fn mcp_catalog_is_read_by_an_org_admin_in_its_own_organization_only() {
+    for at in [At::OwnOrg, At::OwnTeam] {
+        assert_eq!(
+            roles_at(Action::Read(R::McpCatalog), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer, Who::OrgAdmin],
+            "{at:?}"
+        );
+    }
+    for at in [At::Platform, At::OtherOrg] {
+        assert_eq!(
+            roles_at(Action::Read(R::McpCatalog), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer],
+            "{at:?}"
+        );
+    }
+}
+
+#[test]
 fn openapi_spec_manage_follows_server_ownership() {
     let w = Action::Write(R::McpOpenapiSpecs);
     assert_eq!(roles_at(w, At::Platform), vec![Who::PlatformAdmin]);
