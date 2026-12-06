@@ -781,19 +781,21 @@ fn variants_are_enumerated(e: &AppError) {
             | RouterError::QueueFull { .. }
             | RouterError::InvalidPriority => {}
         },
-        AppError::Upstream(u) => match u.class {
-            UpstreamErrorClass::RateLimited
-            | UpstreamErrorClass::Auth
-            | UpstreamErrorClass::PaymentRequired
-            | UpstreamErrorClass::NotFound
-            | UpstreamErrorClass::Timeout
-            | UpstreamErrorClass::ContextWindow
-            | UpstreamErrorClass::ContentPolicy
-            | UpstreamErrorClass::BadRequest
-            | UpstreamErrorClass::Server
-            | UpstreamErrorClass::Overloaded
-            | UpstreamErrorClass::Connection => {}
-        },
+        AppError::Upstream(u) | AppError::UpstreamFallbacksSkipped { error: u, .. } => {
+            match u.class {
+                UpstreamErrorClass::RateLimited
+                | UpstreamErrorClass::Auth
+                | UpstreamErrorClass::PaymentRequired
+                | UpstreamErrorClass::NotFound
+                | UpstreamErrorClass::Timeout
+                | UpstreamErrorClass::ContextWindow
+                | UpstreamErrorClass::ContentPolicy
+                | UpstreamErrorClass::BadRequest
+                | UpstreamErrorClass::Server
+                | UpstreamErrorClass::Overloaded
+                | UpstreamErrorClass::Connection => {}
+            }
+        }
         AppError::Plugin(p) => match p {
             PluginRejection::Rejected { .. } | PluginRejection::RequiresReauthorization { .. } => {}
         },

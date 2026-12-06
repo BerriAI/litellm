@@ -17,6 +17,7 @@ use litellm_domain::ids::ResponseId;
 use litellm_domain::responses::ResponseProtocol;
 use litellm_domain::responses::background::Loss;
 use litellm_domain::state::response::ResponseState;
+use litellm_infra_postgres::pool_auth::PgCredential;
 use litellm_infra_postgres::responses::PgCancelSubscription;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisEventWake, RedisMode};
 use litellm_ports::responses::{ResponseRecord, ResponseRepo};
@@ -693,9 +694,10 @@ async fn a_cancel_announced_on_pg_stops_the_execution_of_another_instance() {
         let registry = BackgroundRegistry::new(4);
         let registration = registry.reserve(id).unwrap();
         let url = SecretValue::new(w.rig.stack.fx.h.db.url());
-        let subscription = PgCancelSubscription::connect(&url, "t9_cancel_listener")
-            .await
-            .unwrap();
+        let subscription =
+            PgCancelSubscription::connect(&url, &PgCredential::Url, "t9_cancel_listener")
+                .await
+                .unwrap();
         let shutdown = CancellationToken::new();
         let listener = {
             let registry = Arc::clone(&registry);

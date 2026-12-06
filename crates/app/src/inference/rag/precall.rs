@@ -286,7 +286,7 @@ impl<A: ApiAuthentication + 'static> VectorStorePreCall<A> {
     }
 
     /// The state the earlier searches of this request carried, the latest one.
-    fn carried(call: &AttachedCall<'_>) -> Option<&PreCallState> {
+    fn carried<'a>(call: &AttachedCall<'a>) -> Option<&'a PreCallState> {
         call.carried
             .iter()
             .rev()

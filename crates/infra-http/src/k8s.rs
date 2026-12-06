@@ -16,7 +16,7 @@ use blake2::{Blake2b, Digest};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::proto::rr::Name;
+use hickory_resolver::proto::rr::Name as DnsName;
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::net::is_never_reachable;
 use litellm_domain::router::policy::K8sEndpoint;
@@ -105,12 +105,12 @@ fn resolver_config(parsed: &resolv_conf::Config) -> io::Result<ResolverConfig> {
     // A host name the system accepts may still not be a valid DNS name: then there is no domain.
     let domain = parsed
         .get_system_domain()
-        .and_then(|domain| Name::from_str(&domain).ok());
+        .and_then(|domain| DnsName::from_str(&domain).ok());
     let search = parsed
         .get_last_search_or_domain()
         .filter(|domain| domain.as_str() != "--")
-        .map(|domain| Name::from_str_relaxed(domain).map_err(io::Error::other))
-        .collect::<io::Result<Vec<Name>>>()?;
+        .map(|domain| DnsName::from_str_relaxed(domain).map_err(io::Error::other))
+        .collect::<io::Result<Vec<DnsName>>>()?;
     Ok(ResolverConfig::from_parts(domain, search, name_servers))
 }
 
