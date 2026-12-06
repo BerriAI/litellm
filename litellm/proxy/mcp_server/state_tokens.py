@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+from dataclasses import dataclass
 from enum import Enum
 from typing import Final
 
@@ -24,6 +25,12 @@ class StateTokenError(str, Enum):
     INVALID = "Invalid pagination state; start a fresh listing"
     EXPIRED = "Pagination state expired; start a fresh listing"
     TOO_LARGE = "Pagination state exceeds the supported size"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedState:
+    expires_at: int
+    value: JsonValue
 
 
 class _Envelope(BaseModel):
@@ -51,7 +58,7 @@ def _cipher(purpose: str) -> Result[AESGCM, StateTokenError]:
 def seal_state(value: JsonValue, *, purpose: str, expires_at: int, now: int) -> Result[str, StateTokenError]:
     cipher: Final = _cipher(purpose)
     if isinstance(cipher, Error):
-        return cipher
+        return Error(cipher.error)
     if expires_at <= now:
         return Error(StateTokenError.EXPIRED)
     plaintext: Final = _Envelope(expires_at=expires_at, value=value).model_dump_json().encode("utf-8")
@@ -63,10 +70,10 @@ def seal_state(value: JsonValue, *, purpose: str, expires_at: int, now: int) -> 
     return Error(StateTokenError.TOO_LARGE) if len(token) > _MAX_TOKEN_LENGTH else Ok(token)
 
 
-def open_state(token: str, *, purpose: str, now: int) -> Result[JsonValue, StateTokenError]:
+def open_sealed_state(token: str, *, purpose: str) -> Result[OpenedState, StateTokenError]:
     cipher: Final = _cipher(purpose)
     if isinstance(cipher, Error):
-        return cipher
+        return Error(cipher.error)
     if len(token) > _MAX_TOKEN_LENGTH:
         return Error(StateTokenError.TOO_LARGE)
     if not token.startswith(_PREFIX):
@@ -82,6 +89,13 @@ def open_state(token: str, *, purpose: str, now: int) -> Result[JsonValue, State
         envelope: Final = _Envelope.model_validate_json(plaintext)
     except (binascii.Error, ValueError, InvalidTag, ValidationError):
         return Error(StateTokenError.INVALID)
-    if envelope.expires_at <= now:
+    return Ok(OpenedState(expires_at=envelope.expires_at, value=envelope.value))
+
+
+def open_state(token: str, *, purpose: str, now: int) -> Result[JsonValue, StateTokenError]:
+    opened: Final = open_sealed_state(token, purpose=purpose)
+    if isinstance(opened, Error):
+        return Error(opened.error)
+    if opened.ok.expires_at <= now:
         return Error(StateTokenError.EXPIRED)
-    return Ok(envelope.value)
+    return Ok(opened.ok.value)
