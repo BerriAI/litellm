@@ -180,9 +180,8 @@ class PassthroughEndpointRouter:
     def select_watsonx_deployment(
         self, request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str
     ) -> WatsonxPassThroughSelection:
-        llm_router: Final = self.llm_router_getter()
         return select_watsonx_pass_through_deployment(
-            llm_router.registry().deployments() if llm_router is not None else None,
+            self.llm_router_getter(),
             request_body,
             query_params,
             endpoint,

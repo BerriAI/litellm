@@ -2947,7 +2947,7 @@ def get_model_from_request(
     if route.startswith("/watsonx/"):
         return watsonx_pass_through_model_group(
             select_watsonx_pass_through_deployment(
-                llm_router.registry().deployments() if llm_router else None,
+                llm_router,
                 request_data,
                 request_query_params or {},
                 route.removeprefix("/watsonx/"),

@@ -16,6 +16,8 @@ from fastapi import HTTPException, Request, Response
 
 import litellm
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment
 from litellm.types.utils import CredentialItem
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     watsonx_proxy_route,
@@ -654,6 +656,27 @@ async def test_watsonx_route_refuses_a_request_no_flagged_deployment_matches(mon
     assert (refused.value.code, refused.value.type, refused.value.param) == ("400", "bad_request_error", None)
     assert refused.value.message.startswith("No watsonx deployment with use_in_pass_through matches this request")
     assert named in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_follows_deployments_added_and_removed_after_a_request(monkeypatch):
+    llm_router: Final = litellm.Router(model_list=[_flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a")])
+    project_b: Final = _generation(project_id="project-b")
+
+    with pytest.raises(ProxyException) as before_add:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+    project_b_deployment: Final = {
+        **_flagged("wx-project-b", _US_SOUTH, "key-b", project_id="project-b"),
+        "model_info": {"id": "wx-b"},
+    }
+    _ = llm_router.apply(ChangeSet(upsert=[Deployment(**project_b_deployment)]))
+    target, _, iam_apikey = await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+    _ = llm_router.apply(ChangeSet(delete=["wx-b"]))
+    with pytest.raises(ProxyException) as after_delete:
+        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body=project_b)
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/text/generation", "key-b")
+    assert before_add.value.code == after_delete.value.code == "400"
 
 
 @pytest.mark.asyncio

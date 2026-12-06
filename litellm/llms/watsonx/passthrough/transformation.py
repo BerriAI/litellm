@@ -6,6 +6,7 @@ from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import unquote
+from weakref import WeakKeyDictionary
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -18,6 +19,8 @@ from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:
     from httpx import URL
+
+    from litellm.router import Router
 
 
 EffectiveParams: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -77,6 +80,8 @@ _EXACT_MODEL: Final = 0
 _WILDCARD_MODEL: Final = 1
 _WILDCARDS: Final = PatternMatchRouter()
 _DEPLOYMENT_CALL: Final = re.compile(r"^ml/v\d+/deployments/([^/]+)(?:/|$)")
+_PassThroughCandidates: TypeAlias = tuple[tuple[DeploymentTypedDict, str], ...]
+_CANDIDATES_BY_ROUTER: Final["WeakKeyDictionary[Router, tuple[int, _PassThroughCandidates]]"] = WeakKeyDictionary()
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAX_PATH_DECODES: Final = 8
 _MODEL_FIELDS: Final = ("model_id", "model", "base_model_id")
@@ -135,6 +140,24 @@ def _model_match(model_name: str, upstream_model: str, model_id: str | None) -> 
 
 def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
     return bool((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"))
+
+
+def _pass_through_candidates(llm_router: "Router | None") -> _PassThroughCandidates:
+    if llm_router is None:
+        return ()
+    registry: Final = llm_router.registry()
+    version: Final = registry.version
+    cached: Final = _CANDIDATES_BY_ROUTER.get(llm_router)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    candidates: Final = tuple(
+        (deployment, upstream_model)
+        for deployment in registry.deployments() or ()
+        if (upstream_model := _pass_through_upstream_model(deployment["litellm_params"])) is not None
+        and not _is_team_deployment(deployment)
+    )
+    _CANDIDATES_BY_ROUTER[llm_router] = (version, candidates)
+    return candidates
 
 
 def _ranked_match(
@@ -233,7 +256,7 @@ def _selector(
 
 
 def select_watsonx_pass_through_deployment(
-    deployments: Iterable[DeploymentTypedDict] | None,
+    llm_router: "Router | None",
     request_body: Mapping[str, object],
     query_params: Mapping[str, object],
     endpoint: str,
@@ -245,12 +268,7 @@ def select_watsonx_pass_through_deployment(
     selector: Final = _selector(request_body, query_params, decoded_path)
     if isinstance(selector, MalformedWatsonxPassThroughRequest):
         return selector
-    usable: Final = tuple(
-        (deployment, upstream_model)
-        for deployment in deployments or ()
-        if (upstream_model := _pass_through_upstream_model(deployment["litellm_params"])) is not None
-        and not _is_team_deployment(deployment)
-    )
+    usable: Final = _pass_through_candidates(llm_router)
     if not usable:
         return NoWatsonxPassThroughDeployment(selector=selector)
     ranked: Final = tuple(
