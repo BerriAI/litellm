@@ -1,3 +1,5 @@
+import { budgetWindowFields } from "@/components/key_team_helpers/budgetWindowFields";
+import { BudgetWindowsEditor } from "@/components/key_team_helpers/BudgetWindowsEditor";
 import type { TFunction } from "i18next";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -67,6 +69,7 @@ const userEditShape = (t: TFunction) => ({
   user_role: z.string().nullish(),
   models: z.array(z.string()),
   budget_duration: z.string().nullish(),
+  budget_limits: budgetWindowFields.optional(),
   rollover_max_budget: z.union([z.string(), z.number()]).nullish(),
   metadata: z.string().nullish(),
   tpm_limit: rateLimitField(t),
@@ -123,6 +126,7 @@ const toFormValues = (
     models: userData.user_info?.models || [],
     max_budget: isUnlimited ? "" : maxBudget,
     budget_duration: userData.user_info?.budget_duration,
+    ...(!isBulkEdit && { budget_limits: userData.user_info?.budget_limits ?? [] }),
     rollover_max_budget: userData.user_info?.rollover_max_budget,
     metadata: userData.user_info?.metadata ? JSON.stringify(userData.user_info.metadata, null, 2) : undefined,
     ...(canEditPermissions ? buildPermissionFieldValues(objectPermission) : {}),
@@ -201,7 +205,13 @@ export function UserEditView({
       return;
     }
 
-    const { tpm_limit: tpmLimitInput, rpm_limit: rpmLimitInput, rollover_max_budget, ...formValues } = values;
+    const {
+      tpm_limit: tpmLimitInput,
+      rpm_limit: rpmLimitInput,
+      budget_limits,
+      rollover_max_budget,
+      ...formValues
+    } = values;
     const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
@@ -210,6 +220,7 @@ export function UserEditView({
       ...formValues,
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
+      ...(form.getFieldState("budget_limits").isDirty && { budget_limits }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
       ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
       ...(form.getFieldState("rollover_max_budget").isDirty && { rollover_max_budget: rolloverCap }),
@@ -400,6 +411,12 @@ export function UserEditView({
                 )}
               </FormField>
             </>
+          )}
+
+          {!isBulkEdit && (
+            <FormField control={form.control} name="budget_limits" label={t("createKey.budgetWindows.label")}>
+              {({ value, onChange }) => <BudgetWindowsEditor value={value ?? []} onChange={onChange} validateWindows />}
+            </FormField>
           )}
 
           {/* Bulk edit forwards a fixed field list and has no single stored budget to

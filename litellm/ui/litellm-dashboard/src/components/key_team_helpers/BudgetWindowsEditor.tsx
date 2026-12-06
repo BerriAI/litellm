@@ -34,15 +34,21 @@ export const BUDGET_WINDOW_OPTIONS: readonly { value: string; labelKey: ParseKey
 ];
 
 interface BudgetWindowsEditorProps {
+  validateWindows?: boolean;
   value: BudgetWindowEntry[];
   onChange: (v: BudgetWindowEntry[]) => void;
 }
 
-export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProps) {
+export function BudgetWindowsEditor({ value, onChange, validateWindows }: BudgetWindowsEditorProps) {
   const { t } = useTranslation();
   const windowItems = BUDGET_WINDOW_OPTIONS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
+  const availableDuration = (duration: string) => !value.some((entry) => entry.budget_duration === duration);
+  const newDuration =
+    !validateWindows || availableDuration("24h")
+      ? "24h"
+      : windowItems.find((item) => availableDuration(item.value))?.value;
   const addWindow = () => {
-    onChange([...value, { budget_duration: "24h", max_budget: null }]);
+    if (newDuration) onChange([...value, { budget_duration: newDuration, max_budget: null }]);
   };
 
   const removeWindow = (idx: number) => {
@@ -71,7 +77,13 @@ export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProp
                 </SelectTrigger>
                 <SelectContent>
                   {windowItems.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
+                    <SelectItem
+                      key={option.value}
+                      value={option.value}
+                      disabled={
+                        validateWindows && option.value !== window.budget_duration && !availableDuration(option.value)
+                      }
+                    >
                       {option.label}
                     </SelectItem>
                   ))}
@@ -82,6 +94,7 @@ export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProp
                   <InputGroupText>$</InputGroupText>
                 </InputGroupAddon>
                 <InputGroupInput
+                  required={validateWindows}
                   type="number"
                   step={0.01}
                   min={0}
@@ -115,6 +128,7 @@ export function BudgetWindowsEditor({ value, onChange }: BudgetWindowsEditorProp
       <Button
         variant="outline"
         size="sm"
+        disabled={!newDuration}
         onClick={(e) => {
           e.preventDefault();
           addWindow();

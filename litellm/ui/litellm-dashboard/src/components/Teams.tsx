@@ -1,3 +1,5 @@
+import { budgetWindowFields } from "@/components/key_team_helpers/budgetWindowFields";
+import { BudgetWindowsEditor } from "@/components/key_team_helpers/BudgetWindowsEditor";
 import { LensCreateField } from "@/components/lens/LensControls";
 import { lensCreationMetadata, readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
 import { PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
@@ -85,6 +87,7 @@ const buildTeamCreateFieldsSchema = (t: TFunction) =>
     team_alias: z.string().min(1, t("teams.page.create.errors.teamNameRequired")),
     organization_id: z.string().nullish(),
     models: z.array(z.string()).optional(),
+    budget_limits: budgetWindowFields.optional(),
     max_budget: numericInputSchema,
     budget_duration: z.string().nullish(),
     tpm_limit: numericInputSchema,
@@ -865,6 +868,12 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                       />
                     )}
                   </FormField>
+                  <FormField control={form.control} name="budget_limits" label={t("createKey.budgetWindows.label")}>
+                    {({ value, onChange }) => (
+                      <BudgetWindowsEditor value={value ?? []} onChange={onChange} validateWindows />
+                    )}
+                  </FormField>
+
                   <ModelMaxBudgetField
                     key={`model-max-budget-${routerSettingsKey}`}
                     premiumUser={premiumUser}

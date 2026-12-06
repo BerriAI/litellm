@@ -47,6 +47,25 @@ const renderForm = (isEmbedded: boolean, onUserCreated = vi.fn()) => {
   return onUserCreated;
 };
 
+it("creates an internal user with independent daily and hourly budget windows", async () => {
+  renderForm(true);
+  fireEvent.click(screen.getByRole("button", { name: /add budget window/i }));
+  fireEvent.change(screen.getByPlaceholderText("Max Budget"), { target: { value: "0" } });
+  fireEvent.click(screen.getByRole("button", { name: /add budget window/i }));
+  fireEvent.change(screen.getAllByPlaceholderText("Max Budget")[1], { target: { value: "2" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create User" }));
+  await waitFor(() =>
+    expect(createUser).toHaveBeenCalledWith(
+      expect.objectContaining({
+        budget_limits: [
+          { budget_duration: "24h", max_budget: 0 },
+          { budget_duration: "1h", max_budget: 2 },
+        ],
+      }),
+    ),
+  );
+});
+
 describe("custom User ID invitation", () => {
   it.each([true, false])("sends the custom ID from the form (embedded=%s)", async (embedded) => {
     const user = userEvent.setup();
