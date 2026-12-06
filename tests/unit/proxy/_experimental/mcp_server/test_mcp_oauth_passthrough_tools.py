@@ -5,6 +5,7 @@ from litellm.proxy._experimental.mcp_server import operations as mcp_operations
 import asyncio
 import logging
 import sys
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
