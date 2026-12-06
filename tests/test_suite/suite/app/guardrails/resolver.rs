@@ -866,6 +866,82 @@ async fn unlicensed_opt_out_and_dynamic_params_are_ignored_with_an_alert_not_rej
     .await;
 }
 
+/// Design A.3.13.5 `disable_global_guardrails` / `opted_out_global_guardrails` and §8.17.4
+/// `guardrail_opt_out`: under the license, a key or team opt-out removes the default-on global
+/// guardrail it names (an enforced one survives), and every use writes an audit row.
+#[tokio::test]
+async fn licensed_opt_out_removes_the_default_on_guardrail_keeps_the_enforced_one_and_audits_each_use()
+ {
+    bounded(async {
+        let mut w = GuardrailWorld::new("gr_resolver_opt_out_licensed").await;
+        w.kit.grant(&["guardrail_opt_out"]).await;
+        let mut default_on = spec(&w, "default-on", true);
+        default_on.default_on = true;
+        let default_on = insert(&w, default_on).await;
+        let mut enforced = spec(&w, "enforced", false);
+        enforced.enforced = true;
+        let enforced = insert(&w, enforced).await;
+        GuardrailFixture::consent(&w.pool, w.a.org, enforced, &["content"])
+            .await
+            .unwrap();
+        w.publish().await;
+
+        let ctx = w.a.ctx();
+        let target = default_on.to_string();
+        let uses = |pool: sqlx::PgPool, target: String| async move {
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_id = $1"#,
+                target
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = uses(w.pool.clone(), target.clone()).await;
+        for (round, opts) in [
+            ResolveOptions {
+                disable_global: false,
+                opted_out: BTreeSet::from([default_on]),
+            },
+            ResolveOptions {
+                disable_global: true,
+                opted_out: BTreeSet::new(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut ask = request(&ctx, &[]);
+            ask.opts = opts;
+            let resolved = w.resolver().resolve(&ask).await.unwrap();
+            assert_eq!(
+                names(&resolved),
+                ["enforced"],
+                "the opt-out removes only the default-on guardrail (round {round})"
+            );
+            assert_eq!(
+                uses(w.pool.clone(), target.clone()).await,
+                before + i64::try_from(round).unwrap() + 1,
+                "each use of the opt-out writes one audit row naming the guardrail"
+            );
+        }
+        assert_eq!(
+            w.kit.counters().skipped_total(FeatureId::GuardrailOptOut),
+            0,
+            "a licensed opt-out is not skipped"
+        );
+        let plain = w.resolver().resolve(&request(&ctx, &[])).await.unwrap();
+        assert_eq!(sorted(names(&plain)), ["default-on", "enforced"]);
+        assert_eq!(
+            uses(w.pool.clone(), target).await,
+            before + 2,
+            "a request without an opt-out writes no opt-out audit row"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
 struct Overridable;
 
 const CONTENT: &[DataCategory] = &[DataCategory::Content];
