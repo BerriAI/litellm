@@ -15588,6 +15588,8 @@
         "exportCapped": "Export limited to the first {{count}} logs.",
         "exportEmpty": "No matching logs to export.",
         "customRange": "Custom Range",
+        "browserLocal": "Browser local",
+        "timeZone": "Time zone",
         "rangeSeparator": "to"
       },
       "timeRange": {
