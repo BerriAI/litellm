@@ -113,12 +113,6 @@ export interface SettingPanel {
   widens?: string;
 }
 
-/** The route the function needs is not in the gateway yet: the page says so and lists it. */
-export interface UnavailablePanel {
-  kind: 'unavailable';
-  routes: readonly string[];
-}
-
 /** A fixed explanation, an `i18n` key. */
 export interface NotePanel {
   kind: 'note';
@@ -171,7 +165,6 @@ export type Panel =
   | ListPanel
   | FormPanel
   | SettingPanel
-  | UnavailablePanel
   | NotePanel
   | UploadPanel
   | IntegrationFormPanel

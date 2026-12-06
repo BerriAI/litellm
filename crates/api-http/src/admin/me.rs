@@ -36,7 +36,8 @@ where
         })
 }
 
-/// `GET /admin/v1/me`: the caller, its grants, permissions and licensed features.
+/// `GET /admin/v1/me`: the caller, its grants, permissions, licensed features and the console page
+/// lists that bind it (session only; never in the public `/ui/v1/config`, user ruling 83).
 pub fn profile_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
 where
     Au: AdminAuthority,
@@ -93,6 +94,10 @@ async fn me<Au: AdminAuthority, P: MeFlows>(
         "roles": profile.roles.iter()
             .map(|grant| json!({"role": grant.role.name(), "scope": scope_json(grant.scope)}))
             .collect::<Vec<_>>(),
+        "navigation": profile.navigation.map(|n| json!({
+            "nav_visibility": n.nav_visibility,
+            "page_access": n.page_access,
+        })),
     })))
 }
 

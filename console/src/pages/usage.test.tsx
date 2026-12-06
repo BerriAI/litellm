@@ -15,8 +15,8 @@ import {
   DEFAULT_SCHEMA,
   DEFAULTS,
   EvaluationSettings,
-  STORAGE_KEY,
   readSettings,
+  storageKey,
 } from './widgets/EvaluationSettings';
 
 beforeEach(async () => {
@@ -400,10 +400,14 @@ describe('usage', () => {
 });
 
 describe('guardrail evaluation settings', () => {
+  const OWNER = 'user-a';
+  const OTHER = 'user-b';
+
   afterEach(() => {
     vi.restoreAllMocks();
     try {
-      window.localStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem(storageKey(OWNER));
+      window.localStorage.removeItem(storageKey(OTHER));
     } catch {
       // A test that made storage throw has restored it above.
     }
@@ -415,7 +419,7 @@ describe('guardrail evaluation settings', () => {
   });
 
   it('pages_usage::evaluation_settings_without_stored_values_show_the_reference_defaults', () => {
-    render(<EvaluationSettings />);
+    render(<EvaluationSettings owner={OWNER} />);
     expect(screen.getByLabelText(say('widgets.evaluation_settings_prompt'))).toHaveValue(DEFAULT_PROMPT);
     expect(screen.getByLabelText(say('widgets.evaluation_settings_schema'))).toHaveValue(DEFAULT_SCHEMA);
     expect(screen.getByLabelText(say('widgets.evaluation_settings_model'))).toHaveValue('');
@@ -424,21 +428,35 @@ describe('guardrail evaluation settings', () => {
   it('pages_usage::evaluation_settings_saved_are_read_back_and_never_reach_the_gateway', async () => {
     const calls = spy();
     const user = userEvent.setup();
-    render(<EvaluationSettings />);
+    render(<EvaluationSettings owner={OWNER} />);
     const model = screen.getByLabelText(say('widgets.evaluation_settings_model'));
     await user.type(model, 'judge-group');
     await user.click(screen.getByRole('button', { name: say('actions.save') }));
     expect(screen.getByRole('status')).toHaveTextContent(say('widgets.evaluation_settings_saved'));
-    expect(readSettings()).toEqual({ prompt: DEFAULT_PROMPT, schema: DEFAULT_SCHEMA, model: 'judge-group' });
+    expect(readSettings(OWNER)).toEqual({ prompt: DEFAULT_PROMPT, schema: DEFAULT_SCHEMA, model: 'judge-group' });
     cleanup();
-    render(<EvaluationSettings />);
+    render(<EvaluationSettings owner={OWNER} />);
     expect(screen.getByLabelText(say('widgets.evaluation_settings_model'))).toHaveValue('judge-group');
     expect(calls).toEqual([]);
   });
 
+  it('pages_usage::evaluation_settings_saved_by_one_user_are_not_read_by_another_user_of_the_browser', async () => {
+    const user = userEvent.setup();
+    render(<EvaluationSettings owner={OWNER} />);
+    await user.type(screen.getByLabelText(say('widgets.evaluation_settings_model')), 'judge-group');
+    await user.click(screen.getByRole('button', { name: say('actions.save') }));
+    expect(window.localStorage.getItem(storageKey(OWNER))).not.toBeNull();
+    cleanup();
+    expect(readSettings(OTHER)).toEqual(DEFAULTS);
+    render(<EvaluationSettings owner={OTHER} />);
+    expect(screen.getByLabelText(say('widgets.evaluation_settings_model'))).toHaveValue('');
+    expect(window.localStorage.getItem(storageKey(OTHER))).toBeNull();
+    expect(readSettings(OWNER).model).toBe('judge-group');
+  });
+
   it('pages_usage::evaluation_settings_reset_prompt_restores_the_default_prompt', async () => {
     const user = userEvent.setup();
-    render(<EvaluationSettings />);
+    render(<EvaluationSettings owner={OWNER} />);
     const prompt = screen.getByLabelText(say('widgets.evaluation_settings_prompt'));
     await user.clear(prompt);
     await user.type(prompt, 'short');
@@ -447,12 +465,12 @@ describe('guardrail evaluation settings', () => {
   });
 
   it('pages_usage::evaluation_settings_stored_malformed_fall_back_to_defaults_field_by_field', () => {
-    window.localStorage.setItem(STORAGE_KEY, 'not json');
-    expect(readSettings()).toEqual(DEFAULTS);
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([1, 2]));
-    expect(readSettings()).toEqual(DEFAULTS);
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ prompt: 7, schema: 'kept', model: null }));
-    expect(readSettings()).toEqual({ prompt: DEFAULT_PROMPT, schema: 'kept', model: '' });
+    window.localStorage.setItem(storageKey(OWNER), 'not json');
+    expect(readSettings(OWNER)).toEqual(DEFAULTS);
+    window.localStorage.setItem(storageKey(OWNER), JSON.stringify([1, 2]));
+    expect(readSettings(OWNER)).toEqual(DEFAULTS);
+    window.localStorage.setItem(storageKey(OWNER), JSON.stringify({ prompt: 7, schema: 'kept', model: null }));
+    expect(readSettings(OWNER)).toEqual({ prompt: DEFAULT_PROMPT, schema: 'kept', model: '' });
   });
 
   it('pages_usage::evaluation_settings_with_storage_refused_show_defaults_and_say_the_save_was_refused', async () => {
@@ -463,7 +481,7 @@ describe('guardrail evaluation settings', () => {
       throw new Error('storage disabled');
     });
     const user = userEvent.setup();
-    render(<EvaluationSettings />);
+    render(<EvaluationSettings owner={OWNER} />);
     expect(screen.getByLabelText(say('widgets.evaluation_settings_prompt'))).toHaveValue(DEFAULT_PROMPT);
     await user.click(screen.getByRole('button', { name: say('actions.save') }));
     expect(screen.getByRole('alert')).toHaveTextContent(say('widgets.evaluation_settings_refused'));

@@ -57,6 +57,12 @@ async fn ui_settings_theme_and_banner_read_back_what_was_written_and_refuse_bad_
     let mut language = value.clone();
     language["default_language"] = json!("tlh");
     assert!(refused(put(&language).send(&rig.app).await.status()));
+    let mut theme = value.clone();
+    theme["theme"] = json!("ocean");
+    assert!(
+        refused(put(&theme).send(&rig.app).await.status()),
+        "a theme outside light and dark is refused, not mapped"
+    );
     let after = body_json(admin.get("/admin/v1/ui-settings").send(&rig.app).await).await;
     assert_eq!(after["value"], value, "a refused write stores nothing");
     assert_eq!(after["version"], 1);

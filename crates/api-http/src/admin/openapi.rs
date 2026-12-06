@@ -203,6 +203,12 @@ pub struct MeReply {
     pub teams: Vec<String>,
     #[schema(value_type = Vec<Object>)]
     pub roles: Vec<serde_json::Value>,
+    /// The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation
+    /// lists) and `page_access` (pages the console opens); an empty list sets no limit, both are
+    /// empty for a holder of `ui_settings:write`; null when they could not be read (the console
+    /// then opens no page).
+    #[schema(value_type = Option<Object>)]
+    pub navigation: Option<serde_json::Value>,
 }
 
 /// `{"id"}`: the row that a create made.

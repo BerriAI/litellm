@@ -442,6 +442,7 @@ pub(crate) async fn build(
         Arc::new(MeService::new(
             PgTenancyRepo::new(parts.pools),
             Arc::clone(&license_api),
+            PgSettingsRepo::new(parts.pools),
         )),
         edge.clone(),
     );

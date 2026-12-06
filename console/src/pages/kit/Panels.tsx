@@ -926,21 +926,6 @@ export function PanelView({ panel }: { panel: Panel }) {
       return <ReportView panel={panel} />;
     case 'widget':
       return <WidgetView panel={panel} />;
-    case 'unavailable':
-      return (
-        <div role="status" data-unavailable="true">
-          <p>{t('kit.unavailable')}</p>
-          <ul>
-            {panel.routes.map((route) => (
-              <li key={route}>
-                <code>
-                  <Text>{route}</Text>
-                </code>
-              </li>
-            ))}
-          </ul>
-        </div>
-      );
   }
 }
 

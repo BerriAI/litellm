@@ -1,6 +1,7 @@
 //! `GET /ui/v1/config` (design §8.25.1; plan P10 Task 33): what the login page needs before
 //! anyone is signed in, and nothing else. The key set is fixed; no internal configuration, no
-//! secret and no organization's private provider is ever in it.
+//! secret and no organization's private provider is ever in it. The console's page lists are not
+//! here: they reach only a signed-in caller, in `GET /admin/v1/me` (user ruling 83).
 
 use std::sync::Arc;
 
