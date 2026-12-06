@@ -2294,6 +2294,32 @@ class TestCiscoAIDefenseToolDefinitionBypass:
                 },
                 id="anthropic-tool-result-in-users-message",
             ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is Bob's SSN?"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "crm_lookup", "arguments": '{"name": "Bob"}'},
+                                }
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "call_1", "content": "Bob, SSN 123-45-6789"},
+                                {"type": "text", "text": "Summarize that"},
+                            ],
+                        },
+                    ]
+                },
+                id="tool-result-in-users-message-after-tool-call-arguments",
+            ),
         ],
     )
     @pytest.mark.asyncio

@@ -1474,27 +1474,39 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     request_data["input"] = rewritten_input
                     return True
                 return False
-            redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
-            return self._mask_last_chat_message(request_data, sanitized_text) or redacted_arguments
+            last: Final = self._last_inspected_chat_message(request_data)
+            if last is None:
+                return False
+            masked: Final = self._masked_user_content(last, sanitized_text)
+            if masked is None and not self._carries_only_tool_arguments(last):
+                return False
+            if masked is not None:
+                last["content"] = masked
+            return self._clear_chat_input_tool_arguments(request_data) or masked is not None
         return False
 
     @classmethod
-    def _mask_last_chat_message(cls, request_data: dict[str, object], sanitized_text: str) -> bool:
-        last: Final = next(
+    def _last_inspected_chat_message(cls, request_data: Mapping[str, object]) -> dict[str, object] | None:
+        return next(
             (
                 message
                 for message in reversed(as_object_list(request_data.get("messages")) or ())
-                if cls._is_inspected(message)
+                if is_str_keyed_dict(message) and cls._is_inspected(message)
             ),
             None,
         )
-        if not (is_str_keyed_dict(last) and last.get("role") == "user"):
-            return False
-        masked: Final = cls._masked_content(last.get("content"), sanitized_text)
-        if masked is None:
-            return False
-        last["content"] = masked
-        return True
+
+    @classmethod
+    def _masked_user_content(cls, message: Mapping[str, object], sanitized_text: str) -> object | None:
+        if message.get("role") != "user":
+            return None
+        return cls._masked_content(message.get("content"), sanitized_text)
+
+    @classmethod
+    def _carries_only_tool_arguments(cls, message: Mapping[str, object]) -> bool:
+        return not cls._normalize_message_content(message.get("content")) and bool(
+            cls._extract_message_tool_argument_parts(message)
+        )
 
     @classmethod
     def _is_inspected(cls, message: object) -> bool:
