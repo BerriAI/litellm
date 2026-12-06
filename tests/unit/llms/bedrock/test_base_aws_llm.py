@@ -4454,6 +4454,32 @@ def test_a_chat_call_is_priced_for_its_aws_host_region_only_when_it_overrides_aw
     )
 
 
+@pytest.mark.parametrize("route", ["converse", "invoke"])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_model_path_region(
+    route: str, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    respx_mock.post(re.compile(rf"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn[^/]+/{route}")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/{route}/eu-west-2/amazon.nova-pro-v1:0",
+        model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="test-access-key-id",
+        aws_secret_access_key="host-secret",
+        client=HTTPHandler(),
+    )
+    price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_endpoint(
     respx_mock: respx.Router,

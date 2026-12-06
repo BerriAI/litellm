@@ -33,6 +33,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.aws_partition import (
     contains_bedrock_arn,
     get_aws_dns_suffix,
+    get_bedrock_arn_region,
     get_bedrock_host_region,
 )
 from litellm.litellm_core_utils.dd_tracing import tracer
@@ -742,6 +743,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from litellm.llms.bedrock.common_utils import split_bedrock_region_path
 
         return split_bedrock_region_path(model)[0]
+
+    @staticmethod
+    def _get_unpinned_model_id_region(optional_params: Mapping[str, object]) -> str | None:
+        model_id: Final = optional_params.get("model_id")
+        if optional_params.get("aws_region_name") is not None or not isinstance(model_id, str):
+            return None
+        return get_bedrock_arn_region(model_id)
 
     def _get_aws_region_name(
         self,

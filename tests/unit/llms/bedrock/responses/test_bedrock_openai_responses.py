@@ -149,6 +149,23 @@ class TestSigV4Fallback:
         assert "Credential=AKIAIOSFODNN7EXAMPLE" in headers["Authorization"]
 
 
+class TestStoredResponseSigning:
+    def test_a_stored_response_call_signs_for_its_aws_host_region_over_aws_region_name(self, monkeypatch):
+        monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+        headers = _cfg().sign_stored_response_request(
+            "GET",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses/resp_1",
+            {},
+            GenericLiteLLMParams(
+                aws_region_name="us-west-2",
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="stored-secret",
+            ),
+        )
+
+        assert "/us-east-1/bedrock/aws4_request" in str(headers["Authorization"])
+
+
 class TestErrorClass:
     """Bedrock's request id must survive; the OpenAI base builds a blank response."""
 

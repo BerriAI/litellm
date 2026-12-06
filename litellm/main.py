@@ -86,7 +86,7 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     calculate_request_duration,
     get_audio_file_for_health_check,
 )
-from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
+from litellm.litellm_core_utils.aws_partition import get_bedrock_arn_region, get_bedrock_host_region
 from litellm.litellm_core_utils.bridged_audio_output import (
     AudioOnlyModel,
     AudioRequested,
@@ -176,6 +176,7 @@ from litellm.llms.bedrock.common_utils import (
     deployment_model_info,
     for_bedrock_json_tool_retry,
     is_bedrock_service_tier_rejection,
+    split_bedrock_region_path,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -4753,25 +4754,45 @@ def _native_output_attempt_timeout(
 
 
 _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "chat_completions"})
+_MODEL_ID_REGION_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "invoke"})
 
 
-def _bedrock_host_price_region(
+def _bedrock_served_endpoint(
     route: BedrockRoute, api_base: str | None, optional_params: Mapping[str, object]
 ) -> str | None:
-    caller_region: Final = optional_params.get("aws_region_name")
-    if route == "claude_platform" or not isinstance(caller_region, str):
-        return None
     configured_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
     runtime_endpoint: Final = (configured_endpoint if isinstance(configured_endpoint, str) else None) or get_secret_str(
         "AWS_BEDROCK_RUNTIME_ENDPOINT"
     )
-    served_endpoint: Final = (
-        runtime_endpoint or api_base
-        if route in _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES
-        else api_base or runtime_endpoint
-    )
-    host_region: Final = get_bedrock_host_region(served_endpoint)
-    return None if host_region == caller_region else host_region
+    if route in _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES:
+        return runtime_endpoint or api_base
+    return api_base or runtime_endpoint
+
+
+def _bedrock_model_id_price_region(
+    route: BedrockRoute, model: str, optional_params: Mapping[str, object]
+) -> str | None:
+    model_id: Final = optional_params.get("model_id")
+    if route not in _MODEL_ID_REGION_BEDROCK_ROUTES or not isinstance(model_id, str):
+        return None
+    path_region, _ = split_bedrock_region_path(model)
+    arn_region: Final = get_bedrock_arn_region(model_id)
+    return None if path_region is None or arn_region in (None, path_region) else arn_region
+
+
+def _bedrock_host_price_region(
+    route: BedrockRoute, model: str, api_base: str | None, optional_params: Mapping[str, object]
+) -> str | None:
+    if route == "claude_platform":
+        return None
+    served_endpoint: Final = _bedrock_served_endpoint(route, api_base, optional_params)
+    caller_region: Final = optional_params.get("aws_region_name")
+    if isinstance(caller_region, str):
+        host_region: Final = get_bedrock_host_region(served_endpoint)
+        return None if host_region == caller_region else host_region
+    if served_endpoint is not None:
+        return None
+    return _bedrock_model_id_price_region(route, model, optional_params)
 
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4852,7 +4873,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         else None
     )
     bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
-    host_price_region: Final = _bedrock_host_price_region(bedrock_route, api_base, ctx.optional_params)
+    host_price_region: Final = _bedrock_host_price_region(bedrock_route, model, api_base, ctx.optional_params)
     if host_price_region is not None:
         set_hidden_param(model_response, "region_name", host_price_region)
 
