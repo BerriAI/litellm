@@ -93,6 +93,7 @@ from litellm.constants import (
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
     LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     LITELLM_SETTINGS_SAFE_DB_OVERRIDES,
     LITELLM_UI_ALLOW_HEADERS,
     LITELLM_UI_SESSION_DURATION,
@@ -101,7 +102,7 @@ from litellm.constants import (
     SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost_calculator import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_fallback_errors_from_headers,
@@ -409,6 +410,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
+from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
 from litellm.integrations.otel.runtime import background_job_span, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
@@ -733,6 +735,8 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
+    db_write_never_sent,
+    db_write_refused,
 )
 from litellm.proxy.db.gateway_request_tracking import (
     GatewayRequestAccumulator,
@@ -816,6 +820,7 @@ from litellm.proxy.management_endpoints.auto_router_endpoints import (
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     router as budget_management_router,
 )
+from litellm.proxy.management_endpoints.budget_scope_endpoints import router as budget_scope_router
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     router as cache_settings_router,
 )
@@ -1105,6 +1110,9 @@ from litellm.proxy.ui_crud_endpoints.reference_rates_endpoints import (
 )
 from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
+)
+from litellm.proxy.ui_crud_endpoints.wrapped_endpoints import (
+    router as wrapped_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     PrismaClient,
@@ -1739,6 +1747,11 @@ async def _install_rust_spend_log_writer(resources: AsyncExitStack, database: da
         resources.push_async_callback(uninstall_rust_spend_log_writer, database.prisma)
 
 
+def _bind_lens_callback_loop(resources: AsyncExitStack, loop: asyncio.AbstractEventLoop) -> None:
+    app.state.lens_callback_loop = loop
+    resources.callback(delattr, app.state, "lens_callback_loop")
+
+
 def _forget_prisma_client() -> None:
     global prisma_client  # noqa: PLW0603  # routes still read this global until they move to DatabaseDep
     prisma_client = None  # rebind-ok: a closed client must not survive into the next lifespan entry
@@ -1802,6 +1815,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     init_verbose_loggers()
 
     running_loop: Final = asyncio.get_running_loop()
+    _bind_lens_callback_loop(resources, running_loop)
     if isinstance(running_loop, asyncio.BaseEventLoop) and running_loop.get_debug():
         log_slow_gc_passes(threshold_seconds=running_loop.slow_callback_duration, log=verbose_proxy_logger.warning)
 
@@ -1876,6 +1890,13 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
             if decoded_worker_config is not None:
                 await initialize_from_worker_config(decoded_worker_config)
+
+    if LensController.is_lens_setup():
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
+            global_mcp_server_manager,
+        )
+
+        resources.enter_context(global_mcp_server_manager.lens_server())
 
     settings: Final = general_settings_view()
     enforce_fips_mode(settings)
@@ -2122,7 +2143,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         await install_background_interaction_settlement(
             prisma_client, router=lambda: llm_router, spend_logs_kept=lambda: disable_spend_logs is False
         )
-        from litellm.llms.fal_ai.cost_calculator import fal_ai_queue_base
+        from litellm.cost.image.providers.fal_ai import fal_ai_queue_base
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
             fal_ai_passthrough_poll_headers,
             openai_passthrough_base_url,
@@ -4089,7 +4110,7 @@ async def accounting_window_keys(
             **({"reset_at": counter.reset_at.isoformat()} if counter.reset_at is not None else {}),
         }
         for counter in customer_counters
-        if counter.window_start is not None
+        if counter.window_start is not None and counter.entity_type != "scope"
     )
 
 
@@ -5514,6 +5535,52 @@ def resolve_classifier_plugin(
     return resolved
 
 
+def _exception_reason(error: Exception) -> str:
+    message: Final = str(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def _db_write_not_applied(error: Exception) -> bool:
+    return db_write_never_sent(error) or db_write_refused(error)
+
+
+def _db_failure_status(error: Exception) -> int:
+    return 503 if PrismaDBExceptionHandler.is_database_outage_in_chain(error) else 500
+
+
+def _logged_db_failure(log_message: str, detail: str, error: Exception) -> HTTPException:
+    verbose_proxy_logger.exception("%s: %s", log_message, detail)
+    return HTTPException(status_code=_db_failure_status(error), detail=detail)
+
+
+def _reload_not_saved_detail(job: str, error: Exception, workers_outcome: str) -> str:
+    return (
+        f"The {job} reload was not saved to the database ({_exception_reason(error)}). "
+        f"{workers_outcome} Trying again is safe."
+    )
+
+
+def _beta_reload_not_saved_detail(error: Exception) -> str:
+    return _reload_not_saved_detail(
+        "anthropic beta headers",
+        error,
+        "The proxy worker that handled this request reloaded its beta headers configuration, and other workers and "
+        "pods keep their current one.",
+    )
+
+
+def _schedule_write_failure(job: str, action: Literal["schedule", "cancel"], error: Exception) -> HTTPException:
+    outcome: Final = "saved" if action == "schedule" else "cancelled"
+    detail: Final = (
+        f"The {job} reload schedule was not {outcome} ({_exception_reason(error)}). "
+        "Nothing changed, and trying again is safe."
+        if _db_write_not_applied(error)
+        else f"Could not confirm that the {job} reload schedule was {outcome} ({_exception_reason(error)}). "
+        "The change may still apply if the database write completes, and trying again is safe."
+    )
+    return _logged_db_failure(f"Failed to {action} {job} reload", detail, error)
+
+
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
     """
     Translate stored web search interception settings into handler kwargs.
@@ -5694,12 +5761,12 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
     return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
 
 
-def _reject_required_customer_headers_update(fields: Iterable[str]) -> None:
-    if REQUIRED_CUSTOMER_HEADERS_SETTING in fields:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "general_settings.required_customer_headers can only be set in the YAML config file."},
-        )
+def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
+    for name in fields:
+        if name in (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns"):
+            raise HTTPException(
+                status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
+            )
 
 
 def _bind_general_settings_store(settings: SettingsStore) -> None:
@@ -5873,6 +5940,7 @@ class ProxyConfig:
     """
 
     def __init__(self) -> None:
+        self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.config: Mapping[str, object] = MappingProxyType({})
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -5924,6 +5992,12 @@ class ProxyConfig:
         yaml_settings: Final = as_str_mapping(config.get("general_settings"))
         if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
             REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+        self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
+            (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
+        )
+
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
@@ -6135,7 +6209,7 @@ class ProxyConfig:
     def reject_config_owned_writes(self, *, section_name: str, changed_keys: Mapping[str, JsonValue]) -> None:
         """Refuse a write to a setting the config file owns, rather than storing a value that never applies."""
         if section_name == "general_settings":
-            _reject_required_customer_headers_update(changed_keys)
+            _reject_yaml_only_general_settings_update(changed_keys)
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is None:
             return
@@ -7557,6 +7631,7 @@ class ProxyConfig:
                     fallback_budget_check=RouterFallbackBudgetCheck(
                         is_enforced=router_fallback_budget_check.is_enforced,
                         team_member_model_budget_limiter=model_max_budget_limiter,
+                        scope_model_budget_limiter=model_max_budget_limiter,
                     ),
                     fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                         limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -8072,6 +8147,7 @@ class ProxyConfig:
                                 fallback_budget_check=RouterFallbackBudgetCheck(
                                     is_enforced=router_fallback_budget_check.is_enforced,
                                     team_member_model_budget_limiter=model_max_budget_limiter,
+                                    scope_model_budget_limiter=model_max_budget_limiter,
                                 ),
                                 fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                                     limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -10219,9 +10295,17 @@ def _restamp_streaming_chunk_model(
     model_mismatch_logged: bool,
     fallback_was_attempted: bool = False,
     fallback_model_from_metadata: str | None = None,
+    response_model_settings: Mapping[str, object] | None = None,
 ) -> tuple[object, bool]:
-    if should_return_raw_model_name(request_data):
-        return chunk, model_mismatch_logged
+    if should_return_raw_model_name(request_data, response_model_settings):
+        strips_recorded_prefix: Final = (
+            response_model_settings is not None and response_model_settings.get("return_raw_model_name") is True
+        )
+        return (
+            _without_recorded_model_prefix(chunk, request_data.get("litellm_logging_obj"))
+            if strips_recorded_prefix
+            else chunk
+        ), model_mismatch_logged
 
     target_model: Final = fallback_model_from_metadata if fallback_was_attempted else requested_model_from_client
     # Always return the client-requested model name (not provider-prefixed internal identifiers)
@@ -10292,6 +10376,25 @@ def _restamp_streaming_chunk_model(
         )
 
     return restamped_chunk, model_mismatch_logged
+
+
+def _without_recorded_model_prefix(chunk: object, logging_obj: object) -> object:
+    if not isinstance(chunk, BaseModel):
+        return chunk
+    nested_response: Final = _nested_response_of(chunk)
+    model_carrier: Final = chunk if nested_response is None else nested_response
+    prefix: Final = get_hidden_params_dict(model_carrier).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    model: Final = getattr(model_carrier, "model", None)
+    if not isinstance(prefix, str) or not isinstance(model, str) or not model.startswith(prefix):
+        return chunk
+    served_model: Final = model.removeprefix(prefix)
+    if not served_model:
+        return chunk
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.client_facing_stream_model = served_model
+    if nested_response is None:
+        return chunk.model_copy(update={"model": served_model})
+    return _restamp_nested_response_model(chunk, served_model)
 
 
 def _nested_response_of(chunk: BaseModel) -> object:
@@ -10801,7 +10904,8 @@ async def async_data_generator(
         model_mismatch_logged = False
         fallback_metadata_event_sent = False
         include_fallback_errors: Final = _should_include_fallback_errors(request_data)
-        return_raw_model_name: Final = should_return_raw_model_name(request_data)
+        response_model_settings: Final = current_general_settings()
+        return_raw_model_name: Final = should_return_raw_model_name(request_data, response_model_settings)
         # Use a running string instead of list + join to avoid O(n^2) overhead.
         # Previously "".join(str_so_far_parts) was called every chunk, re-joining
         # the entire accumulated response. String += is O(n) amortized total.
@@ -10892,6 +10996,7 @@ async def async_data_generator(
                 model_mismatch_logged=model_mismatch_logged,
                 fallback_was_attempted=fallback_was_attempted,
                 fallback_model_from_metadata=fallback_model_from_metadata,
+                response_model_settings=response_model_settings,
             )
 
             if strip_stream_usage and is_injected_stream_usage_artifact(chunk):
@@ -16460,9 +16565,14 @@ async def token_counter(
                     request=counted_request,
                     call_endpoint=call_endpoint,
                     request_litellm_params=MappingProxyType(
-                        {}
-                        if counted_request.additional_drop_params is None
-                        else {"additional_drop_params": counted_request.additional_drop_params}
+                        {
+                            name: value
+                            for name, value in (
+                                ("drop_params", counted_request.drop_params),
+                                ("additional_drop_params", counted_request.additional_drop_params),
+                            )
+                            if value is not None
+                        }
                     ),
                     litellm_call_id=call_id,
                     caller=user_api_key_dict,
@@ -21360,7 +21470,7 @@ async def update_config(
             await request.json()
         )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
-        _reject_required_customer_headers_update(raw_general_settings or ())
+        _reject_yaml_only_general_settings_update(raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
         if isinstance(raw_router_settings, dict):
             supported_router_settings: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS | (
@@ -21592,6 +21702,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
         "always_include_stream_usage": "Boolean",
+        "return_raw_model_name": "Boolean",
         "forward_client_headers_to_llm_api": "Boolean",
         "customer_budget_response_headers": "Boolean",
         "mcp_required_fields": "List",
@@ -21682,7 +21793,7 @@ async def update_config_general_settings(
             detail={"error": CommonProxyErrors.not_allowed_access.value},
         )
 
-    _reject_required_customer_headers_update((data.field_name,))
+    _reject_yaml_only_general_settings_update((data.field_name,))
     requested_value: Final = _requested_field_value(data)
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _persist_general_settings_ui_litellm_field(data.field_name, requested_value, user_api_key_dict)
@@ -22847,9 +22958,25 @@ async def reload_model_cost_map(
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
-        proxy_config.model_cost_map_applied_revision = await record_manual_reload(
-            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
-        )
+        try:
+            proxy_config.model_cost_map_applied_revision = await record_manual_reload(
+                prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
+            )
+        except Exception as e:
+            reload_detail: Final = (
+                _reload_not_saved_detail(
+                    "model cost map",
+                    e,
+                    "The proxy worker that handled this request now serves the new pricing data, and other workers "
+                    "and pods keep their current pricing data until a reload is saved.",
+                )
+                if _db_write_not_applied(e)
+                else "Could not confirm that the model cost map reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request now serves the new "
+                "pricing data. Other workers and pods switch to it only if the database write still completes, "
+                "otherwise they keep their current pricing data until the next successful reload."
+            )
+            raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
         verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
 
@@ -22863,8 +22990,10 @@ async def reload_model_cost_map(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload model cost map: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload model cost map: {e}")
+        verbose_proxy_logger.exception("Failed to reload model cost map: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload model cost map: {_exception_reason(e)}"
+        )
 
 
 @router.post(
@@ -22908,12 +23037,10 @@ async def schedule_model_cost_map_reload(
             "interval_hours": hours,
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule model cost map reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule model cost map reload: {e}",
-        )
+        raise _schedule_write_failure("model cost map", "schedule", e) from e
 
 
 @router.delete(
@@ -22951,9 +23078,10 @@ async def cancel_model_cost_map_reload(
             "status": "success",
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel model cost map reload: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to cancel model cost map reload: {e}")
+        raise _schedule_write_failure("model cost map", "cancel", e) from e
 
 
 @router.get(
@@ -22991,10 +23119,10 @@ async def get_model_cost_map_reload_status(
         schedule: Final = await read_reload_schedule(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME)
         return {**reload_schedule_status(schedule), **provenance}
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get model cost map reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get model cost map reload status: {_exception_reason(e)}",
         )
 
 
@@ -23090,23 +23218,41 @@ async def reload_anthropic_beta_headers(
         last_anthropic_beta_headers_reload = current_time.isoformat()
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
-        existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
-            where={"param_name": "anthropic_beta_headers_reload_config"}
+        try:
+            existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
+                where={"param_name": "anthropic_beta_headers_reload_config"}
+            )
+        except Exception as e:
+            raise _logged_db_failure(
+                "Failed to reload anthropic beta headers", _beta_reload_not_saved_detail(e), e
+            ) from e
+        existing_beta_interval: Final = (
+            existing_beta_config.param_value.get("interval_hours")
+            if existing_beta_config and existing_beta_config.param_value
+            else None
         )
-        existing_beta_interval = None
-        if existing_beta_config and existing_beta_config.param_value:
-            existing_beta_interval = existing_beta_config.param_value.get("interval_hours")
-
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "anthropic_beta_headers_reload_config"},
-            data={
-                "create": {
-                    "param_name": "anthropic_beta_headers_reload_config",
-                    "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+        try:
+            await ConfigRepository(prisma_client).table.upsert(
+                where={"param_name": "anthropic_beta_headers_reload_config"},
+                data={
+                    "create": {
+                        "param_name": "anthropic_beta_headers_reload_config",
+                        "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+                    },
+                    "update": {
+                        "param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})
+                    },
                 },
-                "update": {"param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})},
-            },
-        )
+            )
+        except Exception as e:
+            beta_detail: Final = (
+                _beta_reload_not_saved_detail(e)
+                if _db_write_not_applied(e)
+                else "Could not confirm that the anthropic beta headers reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request reloaded its beta headers "
+                "configuration, and other workers and pods may keep their current one."
+            )
+            raise _logged_db_failure("Failed to reload anthropic beta headers", beta_detail, e) from e
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
         provider_count: Final = sum(1 for k in new_config if k not in ["provider_aliases", "description"])
@@ -23120,9 +23266,13 @@ async def reload_anthropic_beta_headers(
             "providers_count": provider_count,
             "timestamp": current_time.isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload anthropic beta headers: {e}")
+        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload anthropic beta headers: {_exception_reason(e)}"
+        )
 
 
 @router.post(
@@ -23177,12 +23327,10 @@ async def schedule_anthropic_beta_headers_reload(
             "interval_hours": hours,
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "schedule", e) from e
 
 
 @router.delete(
@@ -23222,12 +23370,10 @@ async def cancel_anthropic_beta_headers_reload(
             "status": "success",
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to cancel anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "cancel", e) from e
 
 
 @router.get(
@@ -23317,10 +23463,10 @@ async def get_anthropic_beta_headers_reload_status(
             "next_run": next_run,
         }
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get anthropic beta headers reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get anthropic beta headers reload status: {_exception_reason(e)}",
         )
 
 
@@ -23454,15 +23600,18 @@ app.include_router(ui_crud_endpoints_router)
 app.include_router(moyai_router)
 app.include_router(user_banner_endpoints_router)
 app.include_router(latest_release_endpoints_router)
+app.include_router(wrapped_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
 app.include_router(team_callback_router)
 app.include_router(budget_management_router)
+app.include_router(budget_scope_router)
 app.include_router(model_management_router)
 app.include_router(model_access_group_management_router)
 app.include_router(auto_router_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
 app.include_router(memory_router)
+app.include_router(lens_privacy_router)
 app.include_router(lens_router)
 app.include_router(lens_pages_router)
 app.include_router(plugin_router)

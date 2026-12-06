@@ -500,6 +500,16 @@ async def _session_cookie_user_id(request: Request) -> str | None:
     return await get_authenticated_browser_user_id(request)
 
 
+async def _connected_moyai_url() -> str | None:
+    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to."""
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
+        get_ui_settings_cached,
+    )
+
+    moyai_url: Final = (await get_ui_settings_cached()).get("moyai_url")
+    return moyai_url if isinstance(moyai_url, str) and moyai_url else None
+
+
 def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
     """Send an unauthenticated browser through litellm login before the interactive bridge authorize
     can capture its identity. The bridge oauth_delegate flow seals the SSO user into the gateway code,
@@ -2473,6 +2483,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(
             request=request,
