@@ -183,6 +183,11 @@ impl Gateway {
         self.server.port()
     }
 
+    /// The database the gateway process writes.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Waits until the gateway's `/v1/models` lists every group.
     async fn wait_until_served(&self, groups: &[Group]) {
         let deadline = Instant::now() + Duration::from_secs(30);
