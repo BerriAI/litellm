@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -110,6 +111,134 @@ def test_customer_registered_prices_keep_precedence_when_catalog_prices_move(
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == (7.0, 3.0)
     assert "cache_read_input_token_cost" not in litellm.model_cost[scheduled_backend]
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        pytest.param({}, (4.0, 6.0), id="catalog-only"),
+        pytest.param({"input_cost_per_token": 7.0}, (7.0, 6.0), id="registered-input"),
+        pytest.param({"output_cost_per_token": 8.0}, (4.0, 8.0), id="registered-output"),
+    ],
+)
+def test_catalog_schedule_tiers_keep_registered_flat_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    registration: Mapping[str, float],
+    expected: tuple[float, float],
+) -> None:
+    model: Final = "scheduled-catalog-tiers"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "tiered_pricing": [
+                            {"range": [0, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 6.0}
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    if registration:
+        litellm.register_model({model: dict(registration)})
+    before: Final = litellm.cost_per_token(model, 1, 1, custom_llm_provider="openai")
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    after: Final = litellm.cost_per_token(model, 1, 1, custom_llm_provider="openai")
+
+    assert before == (registration.get("input_cost_per_token", 1.0), registration.get("output_cost_per_token", 2.0))
+    assert after == expected
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        pytest.param({"input_cost_per_token": 7.0}, (7.0, 6.0), id="registered-input"),
+        pytest.param({"output_cost_per_token": 8.0}, (4.0, 8.0), id="registered-output"),
+        pytest.param(
+            {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
+            (11.0, 6.0),
+            id="registered-priority",
+        ),
+    ],
+)
+def test_catalog_schedule_can_remove_a_priority_rate_with_a_registered_flat_rate(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    registration: Mapping[str, float],
+    expected: tuple[float, float],
+) -> None:
+    model: Final = "scheduled-priority-expiry"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "input_cost_per_token_priority": 9.0,
+                "output_cost_per_token": 2.0,
+                "output_cost_per_token_priority": 10.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "input_cost_per_token": 4.0,
+                        "output_cost_per_token": 6.0,
+                        "input_cost_per_token_priority": None,
+                        "output_cost_per_token_priority": None,
+                    },
+                ],
+            },
+        },
+    )
+    litellm.register_model({model: dict(registration)}, persist_across_reloads=False)
+    price: Final = partial(litellm.cost_per_token, model, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    before: Final = price()
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    assert before == (registration.get("input_cost_per_token_priority", 9.0), 10.0)
+    assert price() == expected
+
+
+@pytest.mark.parametrize("service_tier", ["priority", "flex"])
+def test_flat_rate_registered_after_catalog_variant_starts_takes_precedence(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, service_tier: str
+) -> None:
+    model: Final = "scheduled-variant-registration"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        f"input_cost_per_token_{service_tier}": 4.0,
+                        f"output_cost_per_token_{service_tier}": 6.0,
+                    },
+                ],
+            },
+        },
+    )
+    price: Final = partial(litellm.cost_per_token, model, 1, 1, custom_llm_provider="openai", service_tier=service_tier)
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    before: Final = price()
+    litellm.register_model({model: {"input_cost_per_token": 7.0}}, persist_across_reloads=False)
+
+    assert (before, price()) == ((4.0, 6.0), (7.0, 6.0))
 
 
 def test_schedule_checked_pricing_caches_keep_lru_attributes(scheduled_backend: str, schedule_epoch: Mock) -> None:

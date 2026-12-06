@@ -45,7 +45,8 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
         return {}
     schedule: Final = cast(list[object], raw_schedule)  # cast-ok: list checked above, items are inspected below
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
-    protected: Final = _METADATA if _SCHEDULED_PRICING in registered else _METADATA | registered
+    protected: Final = registered if _SCHEDULED_PRICING not in registered else frozenset[str]()
+    kept: Final = _METADATA | protected
     entries: Final = (
         cast(Mapping[object, object], entry)  # cast-ok: isinstance checks the mapping and keys and values stay objects
         for entry in schedule
@@ -57,11 +58,21 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
         key=lambda pair: pair[0],
     )
     prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
-    return {
-        key: value
-        for key, value in prices.items()
-        if isinstance(key, str) and key not in protected and (key in row if value is None else row.get(key) != value)
-    }
+    scheduled_prices: Final = {key: value for key, value in prices.items() if isinstance(key, str) and key not in kept}
+    if not protected or not scheduled_prices:
+        return {key: value for key, value in scheduled_prices.items() if _differs(row, key, value)}
+
+    from litellm.utils import without_overridden_price_variants
+
+    overrides: Final = {key: row.get(key) for key in protected}
+    compatible_prices: Final = without_overridden_price_variants(scheduled_prices, overrides)
+    # A masked variant may already be live if the flat rate was registered after the switch.
+    changes: Final = ((key, compatible_prices.get(key)) for key in scheduled_prices)
+    return {key: value for key, value in changes if _differs(row, key, value)}
+
+
+def _differs(row: Mapping[str, object], key: str, value: object) -> bool:
+    return key in row if value is None else row.get(key) != value
 
 
 class ScheduledPrices:
