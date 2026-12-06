@@ -2188,6 +2188,110 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
 
 
 @pytest.mark.asyncio
+async def test_get_team_db_check_recovers_from_concurrent_unique_violation_race(monkeypatch: pytest.MonkeyPatch):
+    """Concurrent first JWT requests for a new team_id must all succeed when one creates the row
+    and the losers hit UniqueViolationError wrapped by handle_exception_on_proxy."""
+    from prisma.errors import UniqueViolationError
+
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    team_id: Final = "raced-jwt-team"
+    created: Final[list[bool]] = [False]
+    reader_calls: Final = AsyncMock(return_value=None)
+    writer_calls: Final = AsyncMock(side_effect=lambda tid: _team_json(team_id=tid) if created[0] else None)
+    _install_store(monkeypatch, RustTeamRepository, reader_calls, writer_calls)
+
+    async def racing_new_team(**kwargs: object) -> dict[str, object]:
+        await asyncio.sleep(0)
+        if not created[0]:
+            created[0] = True
+            return {"team_id": team_id}
+        try:
+            raise UniqueViolationError(
+                {"code": "P2002", "message": "Unique constraint failed on the fields: (`team_id`)"}
+            )
+        except Exception as err:
+            raise handle_exception_on_proxy(err)
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", side_effect=racing_new_team):
+        results: Final = await asyncio.gather(
+            *(_get_team_db_check(team_id=team_id, prisma_client=MagicMock(), team_id_upsert=True) for _ in range(8))
+        )
+
+    assert len(results) == 8
+    assert all(team is not None and team.team_id == team_id for team in results)
+    assert writer_calls.await_count == 7
+
+
+@pytest.mark.asyncio
+async def test_get_team_db_check_recovers_from_new_team_400_already_exists(monkeypatch: pytest.MonkeyPatch):
+    """When a concurrent creator inserts the team between _get_team_db_check's read and new_team's
+    existence check, new_team raises a 400 ProxyException and _get_team_db_check re-reads from writer."""
+    from fastapi import HTTPException
+
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    team_id: Final = "already-exists-jwt-team"
+    reader_calls: Final = AsyncMock(return_value=None)
+    writer_calls: Final = AsyncMock(return_value=_team_json(team_id=team_id))
+    _install_store(monkeypatch, RustTeamRepository, reader_calls, writer_calls)
+
+    async def already_exists_new_team(**kwargs: object) -> dict[str, object]:
+        try:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"Team id = {team_id} already exists. Please use a different team id."},
+            )
+        except Exception as err:
+            raise handle_exception_on_proxy(err)
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", side_effect=already_exists_new_team):
+        team: Final = await _get_team_db_check(team_id=team_id, prisma_client=MagicMock(), team_id_upsert=True)
+
+    assert team is not None and team.team_id == team_id
+    assert writer_calls.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_team_db_check_reraises_non_conflict_errors_and_missing_row_on_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Unrelated errors from new_team (like 403 license limit) and unique violations where the team
+    row is still absent must propagate instead of returning None."""
+    from fastapi import HTTPException
+    from prisma.errors import UniqueViolationError
+
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    team_id: Final = "error-jwt-team"
+    reader_calls: Final = AsyncMock(return_value=None)
+    writer_calls: Final = AsyncMock(return_value=None)
+    _install_store(monkeypatch, RustTeamRepository, reader_calls, writer_calls)
+
+    async def forbidden_new_team(**kwargs: object) -> dict[str, object]:
+        try:
+            raise HTTPException(status_code=403, detail="License is over limit.")
+        except Exception as err:
+            raise handle_exception_on_proxy(err)
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", side_effect=forbidden_new_team):
+        with pytest.raises(ProxyException):
+            await _get_team_db_check(team_id=team_id, prisma_client=MagicMock(), team_id_upsert=True)
+    assert writer_calls.await_count == 0
+
+    async def unrelated_unique_violation(**kwargs: object) -> dict[str, object]:
+        try:
+            raise UniqueViolationError({"code": "P2002", "message": "Unique constraint failed on another column"})
+        except Exception as err:
+            raise handle_exception_on_proxy(err)
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", side_effect=unrelated_unique_violation):
+        with pytest.raises(ProxyException):
+            await _get_team_db_check(team_id=team_id, prisma_client=MagicMock(), team_id_upsert=True)
+    assert writer_calls.await_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_writer", [False, True], ids=["reader", "writer"])
 async def test_a_team_read_that_loses_its_connection_is_retried_once_on_the_same_database(
     monkeypatch: pytest.MonkeyPatch, use_writer: bool
@@ -5752,7 +5856,8 @@ async def test_team_max_budget_check_dispatches_team_alert_from_the_shared_spend
 @pytest.mark.parametrize("send_percentage_alerts", [False, True])
 @pytest.mark.asyncio
 async def test_team_max_budget_check_still_rejects_over_budget_after_dispatching_the_alert(
-    send_percentage_alerts: bool, monkeypatch: pytest.MonkeyPatch,
+    send_percentage_alerts: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     team_object: Final = LiteLLM_TeamTable(
         team_id="team-1",

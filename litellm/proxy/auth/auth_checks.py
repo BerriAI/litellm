@@ -3766,28 +3766,61 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
+def _is_team_already_exists_error(exc: BaseException, team_id: str) -> bool:
+    from litellm.repositories.base_repository import is_unique_violation
+
+    duplicate_marker: Final = f"Team id = {team_id} already exists"
+    candidates: Final = tuple(candidate for candidate in (exc, exc.__cause__, exc.__context__) if candidate is not None)
+    for candidate in candidates:
+        if is_unique_violation(candidate):
+            return True
+        if (
+            isinstance(candidate, HTTPException)
+            and candidate.status_code == status.HTTP_400_BAD_REQUEST
+            and duplicate_marker in str(candidate.detail)
+        ):
+            return True
+        if (
+            isinstance(candidate, ProxyException)
+            and str(candidate.code) == str(status.HTTP_400_BAD_REQUEST)
+            and duplicate_marker in str(candidate.message)
+        ):
+            return True
+    return False
+
+
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
+    response: Final = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
     )
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import new_team
+    if response is not None or not team_id_upsert:
+        return response
 
-        new_team_data: Final = NewTeamRequest(team_id=team_id)
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    new_team_data: Final = NewTeamRequest(team_id=team_id)
+    mock_request: Final = Request(scope={"type": "http"})
+    system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
+    try:
         created_team_dict: Final = await new_team(
             data=new_team_data,
             http_request=mock_request,
             user_api_key_dict=system_admin_user,
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+    except Exception as exc:
+        if not _is_team_already_exists_error(exc, team_id):
+            raise
+        recovered: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
+        )
+        if recovered is None:
+            raise
+        return recovered
+    return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
 
 
 async def _get_team_object_from_user_api_key_cache(
