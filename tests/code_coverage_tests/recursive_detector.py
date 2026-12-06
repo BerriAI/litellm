@@ -89,6 +89,7 @@ IGNORE_FUNCTIONS = [
     "_gemini_wire_value",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns the subtree as plain JSON at the cap.
     "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
     "_redacted_client_field",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by returning REDACTED for anything nested past the cap.
+    "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
 ]
 
 

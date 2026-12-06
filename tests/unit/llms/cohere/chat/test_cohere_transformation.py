@@ -1182,8 +1182,14 @@ def _place_schema(place: Mapping[str, object]) -> Mapping[str, object]:
     return {**_object_schema({"place": place}), "$defs": {"Place": CITY_PARAMETERS}}
 
 
+def _nested_list(levels: int) -> object:
+    return [_nested_list(levels - 1)] if levels else "x"
+
+
 MINIMUM_SCHEMA: Final = _object_schema({"days": {"type": "integer", "minimum": 1}})
 CITY_ONLY: Final = {"city": {"type": "string"}}
+PLACE_DEFS: Final = {"$defs": {"Place": CITY_PARAMETERS}}
+REF_SHAPED_VALUE: Final = {"$ref": "#/$defs/Place"}
 
 STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
     pytest.param({"type": "object", "properties": {}, "required": []}, id="no-arguments"),
@@ -1243,6 +1249,22 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
         _object_schema({"place": {**CITY_PARAMETERS, "definitions": {"Place": CITY_PARAMETERS}}}),
         id="nested-definitions",
     ),
+    pytest.param(_object_schema({"zone": {"type": "string", "pattern": "a\\\\$"}}), id="end-anchor-after-a-backslash"),
+    pytest.param(
+        {**_object_schema({"place": {"$ref": "#/$defs/Place"}, "kind": {"const": REF_SHAPED_VALUE}}), **PLACE_DEFS},
+        id="ref-beside-a-ref-shaped-const",
+    ),
+    pytest.param(
+        {
+            **_object_schema({"place": {"$ref": "#/$defs/Place"}, "kind": {"enum": [{"value": REF_SHAPED_VALUE}]}}),
+            **PLACE_DEFS,
+        },
+        id="ref-beside-a-ref-shaped-value-nested-in-enum",
+    ),
+    pytest.param(
+        {**_object_schema({"place": {"$ref": "#/$defs/Place"}, "kind": {"default": _nested_list(65)}}), **PLACE_DEFS},
+        id="ref-beside-a-value-nested-too-deep-to-check",
+    ),
 ]
 
 
@@ -1282,6 +1304,10 @@ def test_cohere_v2_strict_tool_schema_cohere_refuses_drops_strict_with_drop_para
         pytest.param(_object_schema({"zone": {"type": "string", "not": {"const": "UTC"}}}), id="not"),
         pytest.param(_object_schema({"zone": {"type": "string", "pattern": "[A-Z]+"}}), id="unanchored-pattern"),
         pytest.param(_object_schema({"price": {"type": "string", "pattern": "\\$[0-9]+"}}), id="escaped-dollar"),
+        pytest.param(
+            _object_schema({"price": {"type": "string", "pattern": "[0-9]+\\\\\\$"}}),
+            id="escaped-dollar-after-a-backslash",
+        ),
         pytest.param(_object_schema({"place": _object_schema({"zone": {"type": "string"}})}), id="nested-object"),
         pytest.param(
             _object_schema(CITY_ONLY, additionalProperties={"type": "integer", "minimum": 1}),
