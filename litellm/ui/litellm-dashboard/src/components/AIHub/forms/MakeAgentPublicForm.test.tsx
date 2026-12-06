@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { toast } from "@/lib/toast";
 import MakeAgentPublicForm from "./MakeAgentPublicForm";
 import { AgentHubData } from "@/components/AIHub/AgentHubTableColumns";
 
@@ -164,26 +165,42 @@ describe("MakeAgentPublicForm", () => {
     expect(checkboxes[2]).not.toBeChecked();
   });
 
-  it("should show error when no agents selected", async () => {
+  it("makes the last public agent private when it is unchecked", async () => {
+    mockMakeAgentsPublicCall.mockResolvedValueOnce({});
     render(<MakeAgentPublicForm {...mockProps} />);
 
-    // Deselect all agents first
-    const checkboxes = screen.getAllByRole("checkbox");
     await act(async () => {
-      fireEvent.click(checkboxes[0]); // Click select all to select all
+      fireEvent.click(screen.getAllByRole("checkbox")[2]);
     });
     await act(async () => {
-      fireEvent.click(checkboxes[0]); // Click select all again to deselect all
+      fireEvent.click(screen.getByRole("button", { name: "Next" }));
     });
 
-    // Try to go to next step
+    expect(await screen.findByText("Confirm Making Agents Public")).toBeInTheDocument();
+    expect(
+      screen.getByText("No agents will be public. Every agent will be removed from the public model hub."),
+    ).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Make All Private" }));
+    });
+
+    await waitFor(() => expect(mockMakeAgentsPublicCall).toHaveBeenCalledWith("test-token", []));
+    expect(toast.success).toHaveBeenCalledWith("All agents are now private");
+    expect(mockProps.onSuccess).toHaveBeenCalled();
+  });
+
+  it("keeps Next disabled when no agent is public and none is selected", async () => {
+    const noPublicAgents = mockProps.agentHubData.map((agent) => ({ ...agent, is_public: false }));
+    render(<MakeAgentPublicForm {...mockProps} agentHubData={noPublicAgents} />);
+
     const nextButton = screen.getByRole("button", { name: "Next" });
+    expect(nextButton).toBeDisabled();
     await act(async () => {
       fireEvent.click(nextButton);
     });
 
-    // Should stay on same step
     expect(screen.getByText("Select Agents to Make Public")).toBeInTheDocument();
+    expect(mockMakeAgentsPublicCall).not.toHaveBeenCalled();
   });
 
   it("should display empty state when no agents are available", () => {

@@ -8448,6 +8448,7 @@
       },
       "selectAtLeastOne": "Please select at least one agent to make public",
       "success": "Successfully made {{total}} agent(s) public!",
+      "allPrivate": "All agents are now private",
       "failed": "Failed to make agents public. Please try again.",
       "step1Title": "Select Agents to Make Public",
       "selectAll": "Select All",
@@ -8459,12 +8460,14 @@
       "step2Title": "Confirm Making Agents Public",
       "warning": "<strong>Warning:</strong> Once you make these agents public, anyone who can go to the <code>/ui/model_hub_table</code> will be able to know they exist on the proxy.",
       "toBeMadePublic": "Agents to be made public:",
+      "noneSelected": "No agents will be public. Every agent will be removed from the public model hub.",
       "total_one": "Total: <strong>{{count}}</strong> agent will be made public",
       "total_other": "Total: <strong>{{count}}</strong> agents will be made public",
       "cancel": "Cancel",
       "previous": "Previous",
       "next": "Next",
-      "makePublic": "Make Public"
+      "makePublic": "Make Public",
+      "makeAllPrivate": "Make All Private"
     },
     "makeModelPublic": {
       "title": "Make Models Public",
@@ -8474,6 +8477,7 @@
       },
       "selectAtLeastOne": "Please select at least one model to make public",
       "success": "Successfully made {{total}} model group(s) public!",
+      "allPrivate": "All model groups are now private",
       "failed": "Failed to make model groups public. Please try again.",
       "step1Title": "Select Models to Make Public",
       "selectAll": "Select All",
@@ -8484,12 +8488,14 @@
       "step2Title": "Confirm Making Models Public",
       "warning": "<strong>Warning:</strong> Once you make these models public, anyone who can go to the <code>/ui/model_hub_table</code> will be able to know they exist on the proxy.",
       "toBeMadePublic": "Models to be made public:",
+      "noneSelected": "No models will be public. Every model will be removed from the public model hub.",
       "total_one": "Total: <strong>{{count}}</strong> model will be made public",
       "total_other": "Total: <strong>{{count}}</strong> models will be made public",
       "cancel": "Cancel",
       "previous": "Previous",
       "next": "Next",
-      "makePublic": "Make Public"
+      "makePublic": "Make Public",
+      "makeAllPrivate": "Make All Private"
     }
   },
   "publicModelHub": {
