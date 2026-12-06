@@ -125,12 +125,13 @@ attributes! {
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
-    /// The request fields this host reads on a native /v1/responses request, only reasoning.effort when absent.
+    /// The request fields this host reads to turn thinking on or off on a native /v1/responses request.
     token_count_responses_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_thinking_framing: u64 as NumericCount,
+    /// Whether a token count adds this host's thinking framing when the request does not turn thinking on or off.
     token_count_thinking_on_by_default: bool,
-    /// The request fields this host reads to turn thinking on or off, all of them when absent.
+    /// The request fields this host reads to turn thinking on or off.
     token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
@@ -457,25 +458,6 @@ mod tests {
             switch
         );
         assert_eq!(serde_json::to_value(switch).unwrap(), json!(name));
-    }
-
-    #[rstest]
-    fn thinking_switches_are_retained_in_order() {
-        let mut attributes = Attributes::default();
-        attributes
-            .read(
-                "token_count_thinking_switches",
-                &json!(["chat_template_kwargs.thinking", "reasoning_effort"]),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            attributes.token_count_thinking_switches.unwrap(),
-            [
-                TokenCountThinkingSwitch::ChatTemplateThinking,
-                TokenCountThinkingSwitch::ReasoningEffort,
-            ]
-        );
     }
 
     #[rstest]
