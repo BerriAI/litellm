@@ -11513,9 +11513,11 @@ export interface paths {
          *           caller without the query parameter. Requires `background_health_checks: true`,
          *           plus either `model_list_healthy_only` or `enable_health_check_routing` to keep
          *           deployment health state cached; without health state the listing is returned
-         *           unfiltered (fail open). Ignored when `litellm_model_id` is passed, since that
-         *           is a direct lookup of one deployment rather than a listing. Hiding is
-         *           presentation-only: a hidden model can still be called directly.
+         *           unfiltered (fail open). With `general_settings.model_metadata_healthy_only: true`
+         *           it also hides each unhealthy deployment of a model that still has a healthy one.
+         *           Ignored when `litellm_model_id` is passed, since that is a direct lookup of one
+         *           deployment rather than a listing. Hiding is presentation-only: a hidden model can
+         *           still be called directly.
          *
          *     Each model in the list response includes `model_info.access_via_team_ids` and
          *     `model_info.direct_access` when the proxy database is connected.
@@ -11779,6 +11781,9 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - With `general_settings.model_metadata_healthy_only: true` and `background_health_checks: true`, a group's metadata
+         *       is merged from only the deployments that passed their last background health check. A group whose deployments
+         *       are all unhealthy, or that has no health state yet, keeps every deployment.
          *
          *
          *
@@ -23633,9 +23638,11 @@ export interface paths {
          *           caller without the query parameter. Requires `background_health_checks: true`,
          *           plus either `model_list_healthy_only` or `enable_health_check_routing` to keep
          *           deployment health state cached; without health state the listing is returned
-         *           unfiltered (fail open). Ignored when `litellm_model_id` is passed, since that
-         *           is a direct lookup of one deployment rather than a listing. Hiding is
-         *           presentation-only: a hidden model can still be called directly.
+         *           unfiltered (fail open). With `general_settings.model_metadata_healthy_only: true`
+         *           it also hides each unhealthy deployment of a model that still has a healthy one.
+         *           Ignored when `litellm_model_id` is passed, since that is a direct lookup of one
+         *           deployment rather than a listing. Hiding is presentation-only: a hidden model can
+         *           still be called directly.
          *
          *     Each model in the list response includes `model_info.access_via_team_ids` and
          *     `model_info.direct_access` when the proxy database is connected.
@@ -33890,6 +33897,11 @@ export interface components {
              * @description When true, `/models`, `/v1/models/{id}` and `/model/info` hide models whose backing deployments are all unhealthy, for every caller, without needing `healthy_only=true` per request. Requires `background_health_checks: true`, and keeps deployment health state cached without turning on `enable_health_check_routing`, so routing is unaffected. With no health state nothing is hidden. Hiding is presentation-only, a hidden model can still be called.
              */
             model_list_healthy_only?: boolean | null;
+            /**
+             * Model Metadata Healthy Only
+             * @description When true, `/model_group/info` merges a model group's metadata (context window, providers, capabilities) from only the deployments that passed their last background health check, and the `/model/info` health filter also hides each unhealthy deployment of a model that still has a healthy one. A group whose deployments are all unhealthy keeps every deployment. Requires `background_health_checks: true` and keeps deployment health state cached without turning on `enable_health_check_routing`. Use `background_health_check_model_groups` to limit it to some groups.
+             */
+            model_metadata_healthy_only?: boolean | null;
             /**
              * Otel
              * @description [BETA] OpenTelemetry support - this might change, use with caution.

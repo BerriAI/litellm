@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.routing_common_utils import team_may_use_deploym
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.redis.stores.router_usage import RouterUsage, UsageCounter
 from litellm.router_python_host import python_host
+from litellm.router_utils.health_state_cache import without_unhealthy_deployments
 from litellm.router_utils.model_group_pricing import deployment_pricing
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import build_io_token_rate_limit_headers
 from litellm.router_utils.router_callbacks.track_deployment_metrics import find_deployment_metadata
@@ -310,10 +311,16 @@ class HostModelInfo:
         return [{**DeploymentTypedDict(**m), "model_name": model_name} for m in matches]  # pyright: ignore[reportCallIssue]  # a stored entry
 
     def _core_get_model_group_info(
-        self, model_group: str, *, include_hidden: bool = False, team_id: str | None = None
+        self,
+        model_group: str,
+        *,
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        unhealthy_deployment_ids: frozenset[str] = frozenset(),
     ) -> ModelGroupInfo | None:
         """
-        For a given model group name, return the combined model info
+        For a given model group name, return the combined model info, merged from only the deployments
+        not in ``unhealthy_deployment_ids`` unless that would leave none
 
         Returns:
         - ModelGroupInfo if able to construct a model group
@@ -336,15 +343,23 @@ class HostModelInfo:
                 model_group=_router_model_group,
                 user_facing_model_group_name=model_group,
                 team_id=team_id,
+                unhealthy_deployment_ids=unhealthy_deployment_ids,
             )
 
         ## Check if actual model
         return self._set_model_group_info(
-            model_group=model_group, user_facing_model_group_name=model_group, team_id=team_id
+            model_group=model_group,
+            user_facing_model_group_name=model_group,
+            team_id=team_id,
+            unhealthy_deployment_ids=unhealthy_deployment_ids,
         )
 
     def _set_model_group_info(
-        self, model_group: str, user_facing_model_group_name: str, team_id: str | None = None
+        self,
+        model_group: str,
+        user_facing_model_group_name: str,
+        team_id: str | None = None,
+        unhealthy_deployment_ids: frozenset[str] = frozenset(),
     ) -> ModelGroupInfo | None:
         """
         For a given model group name, return the combined model info
@@ -361,7 +376,9 @@ class HostModelInfo:
         serves_team_deployments: Final = team_id is not None and bool(
             self._team_deployments_named(team_id, model_group)
         )
-        model_list: Final = self._core_get_model_list_of_routed_group(model_group, team_id)
+        model_list: Final = without_unhealthy_deployments(
+            self._core_get_model_list_of_routed_group(model_group, team_id), unhealthy_deployment_ids
+        )
         description: Final[str | None] = next(
             (d for d in (_configured_model_info(m).get("description") for m in model_list) if isinstance(d, str)),
             None,

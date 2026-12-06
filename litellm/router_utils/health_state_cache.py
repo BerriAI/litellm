@@ -6,12 +6,13 @@ and exposes it for router candidate filtering.
 """
 
 import time
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.redis.stores.deployment_health import DeploymentHealthStates, DeploymentHealthStore
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     Span = _Span
 else:
     Span = Any
+
+_Deployment = TypeVar("_Deployment", bound=Mapping[str, object])
 
 
 class DeploymentHealthCache:
@@ -118,6 +121,22 @@ def health_states_of(states: DeploymentHealthStates | None) -> Mapping[str, Depl
         model_id: {"is_healthy": state["is_healthy"], "timestamp": float(state["timestamp"])}
         for model_id, state in (states or {}).items()
     }
+
+
+def is_unhealthy_deployment(deployment: Mapping[str, object], unhealthy_ids: frozenset[str]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    return model_info is not None and model_info.get("id") in unhealthy_ids
+
+
+def without_unhealthy_deployments(
+    deployments: Sequence[_Deployment], unhealthy_ids: frozenset[str]
+) -> Sequence[_Deployment]:
+    """The deployments not in ``unhealthy_ids``, or all of them when none would be left, so health
+    state can narrow a model group but never empty it."""
+    healthy: Final = tuple(
+        deployment for deployment in deployments if not is_unhealthy_deployment(deployment, unhealthy_ids)
+    )
+    return healthy or deployments
 
 
 def _unexpired(states: DeploymentHealthStates, cutoff: float) -> DeploymentHealthStates:

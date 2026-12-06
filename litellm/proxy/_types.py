@@ -2955,6 +2955,17 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "hidden model can still be called."
         ),
     )
+    model_metadata_healthy_only: bool | None = Field(
+        None,
+        description=(
+            "When true, `/model_group/info` merges a model group's metadata (context window, providers, "
+            "capabilities) from only the deployments that passed their last background health check, and the "
+            "`/model/info` health filter also hides each unhealthy deployment of a model that still has a healthy "
+            "one. A group whose deployments are all unhealthy keeps every deployment. Requires "
+            "`background_health_checks: true` and keeps deployment health state cached without turning on "
+            "`enable_health_check_routing`. Use `background_health_check_model_groups` to limit it to some groups."
+        ),
+    )
     return_wildcard_routes: bool | None = Field(
         None,
         description=(

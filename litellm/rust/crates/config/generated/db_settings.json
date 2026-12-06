@@ -486,6 +486,7 @@
       "meter_webrtc_calls",
       "missing_session_id",
       "model_list_healthy_only",
+      "model_metadata_healthy_only",
       "otel",
       "pass_through_endpoints",
       "pass_through_request_timeout",

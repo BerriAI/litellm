@@ -3,17 +3,21 @@ Tests for the opt-in health filter on the model listing endpoints: the
 per-request `healthy_only` query parameter and the proxy-wide
 `general_settings.model_list_healthy_only` setting, across GET /v1/models
 (`model_list`), GET /v1/models/{id} (`model_info`) and GET /v1/model/info
-(`model_info_v1`).
+(`model_info_v1`), plus `general_settings.model_metadata_healthy_only`, which
+narrows GET /model_group/info and the /v1/model/info filter to single deployments.
 """
 
 import json
+import time
 from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 
+from litellm import Router
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.healthy_model_filter import without_unhealthy_deployment_rows
 
 HEALTHY_ONLY_SETTING = {"model_list_healthy_only": True}
 
@@ -327,3 +331,126 @@ async def test_model_info_v1_litellm_model_id_lookup_ignores_health_filter(patch
         litellm_model_id="unhealthy-id",
     )
     assert [m["model_name"] for m in json.loads(response.body)["data"]] == ["claude-sonnet"]
+
+
+METADATA_HEALTHY_ONLY_SETTING = {"model_metadata_healthy_only": True}
+
+
+def _local_deployment(deployment_id: str, model: str, max_input_tokens: int) -> dict[str, object]:
+    return {
+        "model_name": "active_model",
+        "litellm_params": {"model": model, "api_key": "sk-fake", "api_base": f"http://{deployment_id}:8000/v1"},
+        "model_info": {"id": deployment_id, "max_input_tokens": max_input_tokens, "max_output_tokens": 32768},
+    }
+
+
+def _unhealthy(*deployment_ids: str) -> dict[str, dict[str, object]]:
+    return {i: {"is_healthy": False, "timestamp": time.time(), "reason": "probe failed"} for i in deployment_ids}
+
+
+@pytest.fixture
+def shared_gpu_router(monkeypatch) -> Router:
+    """Two mutually exclusive local backends published under one model name, as in the issue."""
+    router = Router(
+        model_list=[
+            _local_deployment("llama-cpp", "openai/local-llama", 262144),
+            _local_deployment("vllm", "hosted_vllm/local-qwen", 524288),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.registry().all())
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", METADATA_HEALTHY_ONLY_SETTING)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    return router
+
+
+async def _active_model_group(router: Router, *unhealthy_ids: str) -> dict[str, object]:
+    router.health().health_checks.set_deployment_health_states(_unhealthy(*unhealthy_ids))  # pyright: ignore[reportArgumentType]  # health states
+    response = await proxy_server.model_group_info(user_api_key_dict=_admin_key(), model_group="active_model")
+    [row] = response["data"]
+    return row.model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unhealthy_id", "providers", "max_input_tokens"),
+    [("vllm", ["openai"], 262144), ("llama-cpp", ["hosted_vllm"], 524288)],
+)
+async def test_model_group_info_describes_only_the_healthy_deployment(
+    shared_gpu_router, unhealthy_id, providers, max_input_tokens
+):
+    row = await _active_model_group(shared_gpu_router, unhealthy_id)
+
+    assert (row["providers"], row["max_input_tokens"]) == (providers, max_input_tokens), row
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_follows_the_backend_that_is_up_after_a_swap(shared_gpu_router):
+    before_swap = await _active_model_group(shared_gpu_router, "vllm")
+    shared_gpu_router.health().health_checks.set_deployment_health_states(
+        {"vllm": {"is_healthy": True, "timestamp": time.time(), "reason": ""}}
+    )
+    after_swap = await _active_model_group(shared_gpu_router, "llama-cpp")
+
+    assert (before_swap["max_input_tokens"], after_swap["max_input_tokens"]) == (262144, 524288)
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_merges_every_deployment_without_the_setting(shared_gpu_router, monkeypatch):
+    monkeypatch.setattr(proxy_server, "general_settings", {"model_list_healthy_only": True})
+
+    row = await _active_model_group(shared_gpu_router, "vllm")
+
+    assert (sorted(row["providers"]), row["max_input_tokens"]) == (["hosted_vllm", "openai"], 524288), row
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_keeps_every_deployment_when_none_is_healthy(shared_gpu_router):
+    row = await _active_model_group(shared_gpu_router, "vllm", "llama-cpp")
+
+    assert (sorted(row["providers"]), row["max_input_tokens"]) == (["hosted_vllm", "openai"], 524288), row
+
+
+async def _model_info_v1_ids(healthy_only: bool) -> list[str]:
+    response = await proxy_server.model_info_v1(
+        user_api_key_dict=_admin_key(), litellm_model_id=None, healthy_only=healthy_only
+    )
+    return [m["model_info"]["id"] for m in json.loads(response.body)["data"]]
+
+
+@pytest.mark.asyncio
+async def test_model_info_v1_healthy_only_hides_the_unhealthy_deployment_of_a_served_model(shared_gpu_router):
+    shared_gpu_router.health().health_checks.set_deployment_health_states(_unhealthy("vllm"))  # pyright: ignore[reportArgumentType]  # health states
+
+    assert await _model_info_v1_ids(healthy_only=True) == ["llama-cpp"]
+
+
+@pytest.mark.asyncio
+async def test_model_info_v1_keeps_unhealthy_deployments_without_healthy_only(shared_gpu_router):
+    shared_gpu_router.health().health_checks.set_deployment_health_states(_unhealthy("vllm"))  # pyright: ignore[reportArgumentType]  # health states
+
+    assert await _model_info_v1_ids(healthy_only=False) == ["llama-cpp", "vllm"]
+
+
+@pytest.mark.asyncio
+async def test_model_info_v1_by_id_lookup_still_serves_the_unhealthy_deployment(shared_gpu_router):
+    shared_gpu_router.health().health_checks.set_deployment_health_states(_unhealthy("vllm"))  # pyright: ignore[reportArgumentType]  # health states
+
+    response = await proxy_server.model_info_v1(
+        user_api_key_dict=_admin_key(), litellm_model_id="vllm", healthy_only=True
+    )
+
+    assert [m["model_info"]["id"] for m in json.loads(response.body)["data"]] == ["vllm"]
+
+
+def test_unhealthy_deployment_rows_are_dropped_only_where_their_model_keeps_a_healthy_one():
+    rows = (
+        {"model_name": "active_model", "model_info": {"id": "llama-cpp"}},
+        {"model_name": "active_model", "model_info": {"id": "vllm"}},
+        {"model_name": "solo", "model_info": {"id": "solo-down"}},
+    )
+
+    kept = without_unhealthy_deployment_rows(rows, frozenset({"vllm", "solo-down"}))
+
+    assert kept == (rows[0], rows[2])

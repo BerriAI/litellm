@@ -611,7 +611,10 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
-    is_healthy_only_listing_default,
+    get_unhealthy_deployment_ids,
+    is_healthy_only_enabled,
+    keeps_deployment_health_cached,
+    without_unhealthy_deployment_rows,
 )
 from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
@@ -989,6 +992,7 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.router import router_arguments
 from litellm.router_config import build_router_config
+from litellm.router_utils.health_state_cache import without_unhealthy_deployments
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -4733,8 +4737,9 @@ def _write_health_state_to_router_cache(
     Write deployment health states to the router's health state cache
     for health-check-driven routing. No-op if the feature is disabled.
 
-    `model_list_healthy_only` reads the same cache to hide unhealthy models from
-    the listing endpoints, so it also keeps the cache populated. That is a pure
+    `model_list_healthy_only` and `model_metadata_healthy_only` read the same cache
+    to hide unhealthy models and deployments from the listing endpoints, so either
+    one also keeps the cache populated. That is a pure
     write: every routing-time reader is itself gated on
     `enable_health_check_routing`, and the cooldown/failure bookkeeping below
     stays behind that flag, so routing is untouched when only the listing filter
@@ -4749,7 +4754,7 @@ def _write_health_state_to_router_cache(
             return
         router_settings: Final = llm_router.settings()
         health_check_routing_enabled: Final = router_settings.enable_health_check_routing
-        if not health_check_routing_enabled and not is_healthy_only_listing_default(general_settings):
+        if not health_check_routing_enabled and not keeps_deployment_health_cached(general_settings_view()):
             return
 
         # When health_check_ignore_transient_errors is set, treat 429/408
@@ -19454,9 +19459,11 @@ async def model_info_v1(
           caller without the query parameter. Requires `background_health_checks: true`,
           plus either `model_list_healthy_only` or `enable_health_check_routing` to keep
           deployment health state cached; without health state the listing is returned
-          unfiltered (fail open). Ignored when `litellm_model_id` is passed, since that
-          is a direct lookup of one deployment rather than a listing. Hiding is
-          presentation-only: a hidden model can still be called directly.
+          unfiltered (fail open). With `general_settings.model_metadata_healthy_only: true`
+          it also hides each unhealthy deployment of a model that still has a healthy one.
+          Ignored when `litellm_model_id` is passed, since that is a direct lookup of one
+          deployment rather than a listing. Hiding is presentation-only: a hidden model can
+          still be called directly.
 
     Each model in the list response includes `model_info.access_via_team_ids` and
     `model_info.direct_access` when the proxy database is connected.
@@ -19654,9 +19661,18 @@ async def model_info_v1(
         general_settings=general_settings,
         llm_router=llm_router,
     )
-    servable_rows: Final = discoverable_rows(
-        (model for model in all_models if model.get("model_name") not in hidden_names),
-        user_api_key_dict,
+    settings: Final = general_settings_view()
+    unhealthy_deployment_ids: Final = (
+        await get_unhealthy_deployment_ids(settings, llm_router)
+        if is_healthy_only_enabled(healthy_only, settings)
+        else frozenset[str]()
+    )
+    servable_rows: Final = without_unhealthy_deployment_rows(
+        discoverable_rows(
+            (model for model in all_models if model.get("model_name") not in hidden_names),
+            user_api_key_dict,
+        ),
+        unhealthy_deployment_ids,
     )
     listed_names: Final = tuple(
         dict.fromkeys(name for model in servable_rows if isinstance(name := model.get("model_name"), str))
@@ -19719,7 +19735,11 @@ async def model_deprecations(
 
 
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    unhealthy_deployment_ids: frozenset[str] = frozenset(),
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -19740,7 +19760,7 @@ def get_model_group_info(
             llm_router=llm_router,
             native_background_mode=native_background_mode,
         )
-        _model_group_info = registry.group(model, team_id=team_id)
+        _model_group_info = registry.group(model, team_id=team_id, unhealthy_deployment_ids=unhealthy_deployment_ids)
 
         if _model_group_info is not None:
             model_groups.append(
@@ -19749,10 +19769,13 @@ def get_model_group_info(
                         **_model_group_info.model_dump(),
                         "supports_background_chat": supports_background_chat,
                         **model_group_custom_fields(
-                            registry.deployments(
-                                resolve_model_group_alias(registry.aliases(), model) or model,
-                                source="routed_group",
-                                team_id=team_id,
+                            without_unhealthy_deployments(
+                                registry.deployments(
+                                    resolve_model_group_alias(registry.aliases(), model) or model,
+                                    source="routed_group",
+                                    team_id=team_id,
+                                ),
+                                unhealthy_deployment_ids,
                             )
                         ),
                     }
@@ -19792,6 +19815,9 @@ async def model_group_info(
 
     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+    - With `general_settings.model_metadata_healthy_only: true` and `background_health_checks: true`, a group's metadata
+      is merged from only the deployments that passed their last background health check. A group whose deployments
+      are all unhealthy, or that has no health state yet, keeps every deployment.
 
 
 
@@ -20043,6 +20069,7 @@ async def model_group_info(
                     all_models_str=lookup_ids,
                     model_group=None,
                     team_id=user_api_key_dict.team_id,
+                    unhealthy_deployment_ids=await get_unhealthy_deployment_ids(general_settings_view(), llm_router),
                 ),
                 strict=True,
             )

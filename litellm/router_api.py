@@ -538,7 +538,12 @@ class _RegistryHost(Protocol):
     def _core_get_search_tool_support(self, model_name: str, team_id: str | None = None) -> tuple[bool | None, ...]: ...
 
     def _core_get_model_group_info(
-        self, model_group: str, *, include_hidden: bool = False, team_id: str | None = None
+        self,
+        model_group: str,
+        *,
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        unhealthy_deployment_ids: frozenset[str] = frozenset(),
     ) -> "ModelGroupInfo | None": ...
 
     def _core_cached_model_group_info(self, model_group: str) -> "ModelGroupInfo | None": ...
@@ -1179,7 +1184,18 @@ class RouterRegistry:
         self,
         name: str,
         *,
-        field: Literal["info", "cached_info"] = "info",
+        field: Literal["info"] = "info",
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        unhealthy_deployment_ids: frozenset[str] = frozenset(),
+    ) -> "ModelGroupInfo | None": ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
+        field: Literal["cached_info"],
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> "ModelGroupInfo | None": ...
@@ -1251,11 +1267,13 @@ class RouterRegistry:
         field: GroupField = "info",
         include_hidden: bool = False,
         team_id: str | None = None,
+        unhealthy_deployment_ids: frozenset[str] = frozenset(),
     ) -> "ModelGroupInfo | DeploymentModelListingInfo | tuple[int | None, ...] | tuple[object, ...] | str | None":
         """
         What the router knows about a model group. ``field``:
 
-        - ``info``: the group's merged model info (was ``get_model_group_info``)
+        - ``info``: the group's merged model info (was ``get_model_group_info``), merged from only the
+          deployments not in ``unhealthy_deployment_ids`` unless that would leave none
         - ``cached_info``: (was ``cached_model_group_info``)
         - ``display_name`` / ``mode`` / ``token_limits`` / ``listing_info``: configured values
           (were ``get_configured_display_name``, ``get_configured_mode``,
@@ -1267,7 +1285,12 @@ class RouterRegistry:
         """
         r: Final = self._router
         if field == "info":
-            return r._core_get_model_group_info(name, include_hidden=include_hidden, team_id=team_id)
+            return r._core_get_model_group_info(
+                name,
+                include_hidden=include_hidden,
+                team_id=team_id,
+                unhealthy_deployment_ids=unhealthy_deployment_ids,
+            )
         if field == "cached_info":
             return r._core_cached_model_group_info(name)
         if field == "display_name":

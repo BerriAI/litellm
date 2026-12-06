@@ -1896,7 +1896,7 @@ def model_group_info_router(monkeypatch):
     router.get_model_access_groups.return_value = {}
     router.get_model_list.return_value = []
 
-    def model_group_info(*, llm_router, all_models_str, model_group, team_id=None):
+    def model_group_info(*, llm_router, all_models_str, model_group, team_id=None, unhealthy_deployment_ids=frozenset()):
         return [ModelGroupInfoProxy(model_group=name, providers=[]) for name in all_models_str]
 
     async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
