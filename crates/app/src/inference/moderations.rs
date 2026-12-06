@@ -120,6 +120,14 @@ impl CallEndpoint for ModerationsEndpoint {
     no_output_cap!(Request);
     never_streams!(Request);
 
+    fn unknown_keys(req: &Request) -> Vec<String> {
+        super::extra_gate::top_level(&req.extra)
+    }
+
+    fn top_extra(req: &mut Request) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &Request) -> &str {
         req.model.as_deref().unwrap_or(DEFAULT_MODERATION_MODEL)
     }

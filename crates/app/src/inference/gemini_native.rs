@@ -52,6 +52,23 @@ const TOOL_FIELDS: [&str; 10] = [
     "google_maps",
 ];
 
+/// `generationConfig` keys besides the typed ones that change nothing the bound reads: penalties,
+/// log probabilities, a JSON schema for the answer and the media resolution.
+const GENERATION_CONFIG_FIELDS: [&str; 12] = [
+    "presencePenalty",
+    "presence_penalty",
+    "frequencyPenalty",
+    "frequency_penalty",
+    "responseLogprobs",
+    "response_logprobs",
+    "logprobs",
+    "responseJsonSchema",
+    "response_json_schema",
+    "mediaResolution",
+    "media_resolution",
+    "enableEnhancedCivicAnswers",
+];
+
 pub struct GenerateContentEndpoint;
 
 fn candidates(resp: &Response) -> &[Candidate] {
@@ -93,7 +110,35 @@ pub(crate) fn reject_foreign_pointers(request: &gc::Request) -> Result<(), Strin
     let whole = serde_json::to_value(request).map_err(|_| unreadable())?;
     pointer_free(&whole)?;
     reject_content_pointers(contents_of(request))?;
+    reject_unknown_generation_config(request.generation_config.as_ref())?;
     reject_tool_pointers(request.tools.as_deref().unwrap_or_default())
+}
+
+/// Refuses a `generationConfig` key the type does not name and [`GENERATION_CONFIG_FIELDS`]
+/// does not list, and any key `thinkingConfig` does not name (user ruling 122): an output
+/// modality or a speech or image configuration changes what is billed beyond what the bound
+/// reads.
+fn reject_unknown_generation_config(config: Option<&GenerationConfig>) -> Result<(), String> {
+    let Some(config) = config else {
+        return Ok(());
+    };
+    if let Some(key) = config
+        .extra
+        .keys()
+        .find(|key| !GENERATION_CONFIG_FIELDS.contains(&key.as_str()))
+    {
+        return Err(format!("the request field `generationConfig.{key}` is not accepted"));
+    }
+    if let Some(key) = config
+        .thinking_config
+        .as_ref()
+        .and_then(|thinking| thinking.extra.keys().next())
+    {
+        return Err(format!(
+            "the request field `generationConfig.thinkingConfig.{key}` is not accepted"
+        ));
+    }
+    Ok(())
 }
 
 fn reject_content_pointers<'a>(contents: impl Iterator<Item = &'a Content>) -> Result<(), String> {
@@ -101,13 +146,14 @@ fn reject_content_pointers<'a>(contents: impl Iterator<Item = &'a Content>) -> R
     let value = serde_json::to_value(&contents).map_err(|_| unreadable())?;
     pointer_free(&value)?;
     let unknown_content = contents.iter().any(|content| {
+        let parts = || content.parts.iter().flatten();
         !content.extra.is_empty()
-            || content
-                .parts
-                .iter()
-                .flatten()
+            || parts()
                 .filter_map(|part| part.inline_data.as_ref())
                 .any(|blob| !blob.extra.is_empty())
+            || parts()
+                .filter_map(|part| part.function_call.as_ref())
+                .any(|call| !call.extra.is_empty())
     });
     if unknown_content {
         return Err("the request has a field that is not accepted".to_owned());
@@ -265,6 +311,12 @@ impl CallEndpoint for GenerateContentEndpoint {
     const PROTOCOL: Protocol = Protocol::GenerateContent;
     const DONE: Option<&'static [u8]> = None;
     const STRICT_BODY: bool = true;
+
+    /// None: `check` refuses every key the request, its contents, parts, tools and generation
+    /// config do not name or list (`reject_foreign_pointers`).
+    fn unknown_keys(_: &Invocation) -> Vec<String> {
+        Vec::new()
+    }
 
     fn model(req: &Invocation) -> &str {
         &req.model

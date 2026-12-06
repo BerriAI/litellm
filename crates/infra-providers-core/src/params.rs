@@ -219,6 +219,29 @@ param_target!(
     cap [],
 );
 
+/// The keys nested in a Messages request that Anthropic documents and `messages::Request` does
+/// not name (user ruling 122): text block citations, the configuration of the server tools and
+/// the tool options, and the thinking display. Every adapter that speaks the Messages wire to an
+/// Anthropic model takes these and no other nested key.
+pub const MESSAGES_NESTED_EXTRA: &[&str] = &[
+    "messages.content.citations",
+    "tools.allowed_callers",
+    "tools.allowed_domains",
+    "tools.blocked_domains",
+    "tools.citations",
+    "tools.defer_loading",
+    "tools.display_height_px",
+    "tools.display_number",
+    "tools.display_width_px",
+    "tools.enable_zoom",
+    "tools.input_examples",
+    "tools.max_content_tokens",
+    "tools.max_uses",
+    "tools.strict",
+    "tools.user_location",
+    "thinking.display",
+];
+
 /// The static parameter facts of one protocol, for the validator.
 pub(crate) struct ParamShape {
     pub(crate) known: &'static [&'static str],

@@ -149,6 +149,18 @@ impl ServiceImpl for FalAiImages {
         SpecService::ImagesGenerate
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[
+            "seed",
+            "enable_safety_checker",
+            "num_inference_steps",
+            "guidance_scale",
+            "safety_tolerance",
+            "enhance_prompt",
+            "raw",
+        ]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

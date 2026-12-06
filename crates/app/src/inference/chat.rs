@@ -31,6 +31,14 @@ impl CallEndpoint for ChatEndpoint {
     const PROTOCOL: Protocol = Protocol::Chat;
     const DONE: Option<&'static [u8]> = Some(sse::DONE);
 
+    fn unknown_keys(req: &chat::Request) -> Vec<String> {
+        super::extra_gate::chat_keys(req)
+    }
+
+    fn top_extra(req: &mut chat::Request) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &chat::Request) -> &str {
         &req.model
     }

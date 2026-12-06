@@ -59,6 +59,10 @@ impl ServiceImpl for TopazVariations {
         SpecService::ImagesVariation
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[OUTPUT_FORMAT]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

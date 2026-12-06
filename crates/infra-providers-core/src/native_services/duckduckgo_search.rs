@@ -35,6 +35,10 @@ impl ServiceImpl for DuckDuckGoSearch {
         SpecService::Search
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &SWITCHES
+    }
+
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {
         let request: search::Request =
             serde_json::from_value(request).map_err(|_| unsupported())?;

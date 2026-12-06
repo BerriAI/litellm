@@ -210,6 +210,37 @@ impl GeminiGenerateProvider for StubGemini {
     }
 }
 
+/// User ruling 122: an unlisted `generationConfig` key, any unknown `thinkingConfig` key and an
+/// unknown `functionCall` key are refused before anything is admitted or sent.
+#[tokio::test]
+async fn generate_content_unknown_generation_config_key_is_refused() {
+    bounded(async {
+        let mut rig = Rig::open("gc_unknown_config", Setup::default()).await;
+        gemini_group(&mut rig, "gem").await;
+        let refused = [
+            json!({ "generationConfig": { "responseModalities": ["AUDIO"] } }),
+            json!({ "generationConfig": { "speechConfig": { "voiceConfig": {} } } }),
+            json!({ "generationConfig": { "thinkingConfig": { "thinkingBudget": 8, "x": 1 } } }),
+            json!({ "contents": [{ "role": "model", "parts": [
+                { "functionCall": { "name": "f", "args": {}, "x": 1 } }] }] }),
+        ];
+        for extra in refused {
+            let mut body = generate("gem");
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let error = run(&rig, body).await.unwrap_err();
+            assert!(invalid(&error), "{extra}: {error:?}");
+        }
+        assert_eq!(rig.stub_gemini.calls(), 0, "nothing reached the upstream");
+        let mut listed = generate("gem");
+        listed["generationConfig"] = json!({ "presencePenalty": 0.5 });
+        run(&rig, listed).await.unwrap();
+        rig.close().await;
+    })
+    .await;
+}
+
 fn contents(text: &str) -> Value {
     json!([{ "role": "user", "parts": [{ "text": text }] }])
 }

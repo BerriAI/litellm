@@ -18,8 +18,7 @@
           {"label": "poor", "description": null},
           {"label": "fair", "description": null},
           {"label": "good", "description": null}
-        ],
-        "extra": {}
+        ]
       }
     ]
   }

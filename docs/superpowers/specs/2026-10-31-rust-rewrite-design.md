@@ -798,6 +798,12 @@ pub trait CostBoundProvider: Provider {
 
 **`Capabilities` 与 `Provider::proven_zero_statuses`**：适配器还声明提交点前"可证明零计费"的 HTTP 状态集（§8.7.1 `ProvenZero`），集合外的状态不能证明零（E-T21-1 M1、E-T10-1 ②）。
 
+**[协调方按推荐裁定 2026-12-06：ruling 122] 未知客户端字段在派发前统一拒绝（allowlist，失败关闭）**：每个协议类型把它不认识的客户端键放进 flatten 的 `extra`（顶层与 messages、parts、tools、tool_choice、配置等嵌套位置）。规则：
+- **唯一闸门在 app**：`CallEndpoint::unknown_keys`（必须实现）把冻结请求里所有 `extra` 键列成去掉下标的点路径（`top_k`、`messages.content.cache_control`、`tools.max_uses`），`attempt::prepare` 在原生服务该协议的 deployment 上调用 `Provider::accepted_extra(protocol, d)`，不在其中的键以 400 `invalid_request` 拒绝并指名该字段（`app::inference::extra_gate`），不发出任何上游请求；`drop` 策略下顶层键改为从请求中去掉，嵌套键在任何策略下都拒绝。键取自冻结请求（客户端的键），网关自加的缓存标记与续写 prefill 不受检。经桥接的 attempt 由桥接器的 `rec.unknown` 判定（已有）。`check` 已拒绝全部未知键的端点（generateContent、interactions、decisions、extraction）返回空集。
+- **`accepted_extra` 来源（规格白名单，即 ruling 27/29 的参数引擎）**：默认是 deployment 的参数矩阵（`Capabilities.params.supported`），不含任何嵌套键；compat 引擎用规格表（矩阵 + 新增 `[params.<protocol>] nested = [...]`，加载时校验首段必须是请求类型字段、其余为普通名，`SpecError::InvalidNestedKey`）、chat 另含内容模式处理的 `messages.cache_control` 与 `messages.content.cache_control`；声明服务（images、audio、rerank、moderations、ocr）取原生实现读取的键（`ServiceImpl::accepted_extra`），走 OpenAI 线格式的服务不接受任何键（OCR 计价用的两个 annotation format 例外）；Anthropic、Bedrock 与 Vertex 的 Claude Messages 另含 Anthropic 文档化的嵌套键（`params::MESSAGES_NESTED_EXTRA`：text block `citations`、server tool 与 tool 选项、`thinking.display`）；OpenAI 规格 responses 只列内置工具的设置键，指向需网关账号去取或查的对象（vector store id、container、image mask、远程 MCP server 及其凭证）不列，故这些工具被拒。Messages `count_tokens` 用 Messages 的同一名单。搜索工具由 `SearchProvider::accepted_search_extra` 声明（原生搜索的命名名单），`search::caller` 在调用前拒绝其余键，不触发 fallback。
+- **身份透传点逐个修复**：`mistral_moderations` 从类型化请求重建 body 并拒绝 `extra`；原生 A2A agent 的 JSON-RPC params 按方法白名单（message/send、message/stream 读入协议类型，message、parts、file、configuration 的未知键以 -32602 拒绝），push notification 配置只发往 card 声明 `capabilities.pushNotifications` 的 agent；extraction 字段、图片、options 与 SystemOne question 的未知键在解析时拒绝（`forbid_unknown`）；OpenAI vector store create、文件挂载与 search 拒绝非空 `extra`；Gemini generateContent 另拒绝 `generationConfig`（名单外）、`thinkingConfig` 与 `functionCall` 的未知键；UI 插件代理只转发 `accept`、`accept-language`、`content-type`、`if-none-match`（取代 18 项剔除表，配置的 custom key header 仍不转发）。
+- realtime 与 Gemini Live 的客户端帧见 ruling 123（另一 lane）。用例 `app::inference::extra_gate::*`、`infra_providers::extra_allowlist::*`、`app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent`、`app::inference::search_call::search_unknown_field_is_refused_at_the_gateway`、`infra_providers::openai_resources::vector_store_create_attach_search_with_unknown_field_are_refused`、`domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers`。
+
 ### 7.3 Provider 覆盖策略
 
 #### 7.3.1 盘点口径
@@ -5677,6 +5683,8 @@ pipeline 执行器：
 
 #### 8.23.3 decisions / extraction / systemone
 
+**[协调方按推荐裁定 2026-12-06：ruling 122]** 取代下文"格式未定义的键保留给 provider"：extraction 的字段、图片对象、`options` 与 SystemOne question 中格式未定义的键在解析时拒绝（`forbid_unknown`，`<path>: is not a known field`），不再发给 provider；extraction 请求侧的 `extra` 字段随之删除。响应侧保留未知键不变。规则总述见 §7.2 ruling 122 条。**[协调方按推荐裁定 2026-12-06：ruling 136]** 同理删除 `SystemOneQuestion` 与 `IrQuestion` 四个变体的 `extra`（请求侧恒为空：OpenAI 格式从不填，SystemOne 解析已拒绝），`systemone::question_json` 不再合并它，app 的 `question_extra` 引用检查随之删除；golden `systemone_to_ir_*` 去掉 `extra` 列，noul 用例去掉 `x_hint`。响应侧的 `extra`（`IrAnswer`、`BoxGeometry`、`IrUsage`、`IrResponse`，及 SystemOne/OpenAI 答案解析）保留：它们承载 provider 返回的未知键，原样回给客户端。
+
 **旧系统行为（已核实）**：这三者都是**推理端点族**，不是平台资源。
 - 路由（`P/decisions_endpoints/endpoints.py`）：
   - `POST /v1/systemone`、`/systemone`（:207/216）；
@@ -5943,6 +5951,8 @@ code interpreter：
 ---
 
 #### 8.23.7 A2A 协议与 agent registry
+
+**[协调方按推荐裁定 2026-12-06：ruling 122]** 原生 A2A agent 不再收到客户端 params 原文：`message/send`、`message/stream` 的 params 读入 `a2a::MessageSendParams`，顶层、message、parts、file 与 configuration 中的未知键以 -32602 拒绝；其余方法只接受各自的键（`tasks/get`：`id`、`historyLength`、`metadata` 等，见 `agents::call::method_params`）；push notification 配置（四个 `pushNotificationConfig` 方法与 `configuration.pushNotificationConfig`）只发往管理员存储的 card 声明 `capabilities.pushNotifications: true` 的 agent，否则 -32602；回调 URL 规则（https、非内网字面量）不变。均在调用前判定，不计费、不发送。**[协调方按推荐裁定 2026-12-06：ruling 136]** 客户端按 A2A 0.3 的形状发送 params（PascalCase 方法名只是别名，见 `rpc::from_wire`）；A2A 1.0 形状的 params（例如没有 `kind` 的 part）读不进 0.3 协议类型，以 -32602 拒绝（失败关闭），不做形状转换后转发。
 
 **旧系统行为（已核实）**
 - 路由：
@@ -6515,6 +6525,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（已决定�
 ---
 
 #### 8.23.21 UI 插件系统
+
+**[协调方按推荐裁定 2026-12-06：ruling 122]** 代理的请求头由剔除表改为白名单：只转发 `accept`、`accept-language`、`content-type`、`if-none-match`，配置的 `custom_key_headers` 即使同名也不转发；网关自加的 `x-litellm-user-id`、`x-litellm-user-role` 与插件 bearer 不变。**[协调方按推荐裁定 2026-12-06：ruling 136]** 保持这四个头的固定白名单，不提供按插件声明的额外转发头（不加字段、不改 DDL）。
 
 **旧系统行为（已核实，P0-R R1-c）**（`P/plugin_routes.py`）
 - 配置：`general_settings.plugins: [{name, url, display_name, plugin_key}]`，只在内存中（`_plugin_registry`，:132），没有表；每次加载配置整体替换，不是合并（:194-204）。

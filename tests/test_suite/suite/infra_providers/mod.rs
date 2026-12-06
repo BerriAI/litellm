@@ -17,6 +17,7 @@ mod core;
 mod decisions_a;
 mod decisions_b;
 mod decisions_hosted_providers;
+mod extra_allowlist;
 mod google;
 mod manus;
 mod manus_files;

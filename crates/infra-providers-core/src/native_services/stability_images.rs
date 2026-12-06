@@ -118,6 +118,10 @@ impl ServiceImpl for StabilityImages {
         SpecService::ImagesGenerate
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &["negative_prompt", "seed", "style_preset", "aspect_ratio"]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

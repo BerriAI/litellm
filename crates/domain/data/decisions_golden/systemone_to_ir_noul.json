@@ -6,8 +6,7 @@
       "urgent": {
         "type": "noul",
         "instructions": "Is it urgent?",
-        "criteria": {"true": "outage", "false": null},
-        "x_hint": 1
+        "criteria": {"true": "outage", "false": null}
       }
     }
   },
@@ -19,8 +18,7 @@
         "kind": "predicate",
         "name": "urgent",
         "instructions": "Is it urgent?",
-        "criteria": [[true, "outage"], [false, null]],
-        "extra": {"x_hint": 1}
+        "criteria": [[true, "outage"], [false, null]]
       }
     ]
   }

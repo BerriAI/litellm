@@ -1302,3 +1302,27 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.4.3 规则 4：`clamps` 不得指向上限参数 | 输出上限字段与 `n`、`top_logprobs`、`max_tool_calls`、`best_of`、`logprobs`、`dimensions` 上的钳制在加载期以 `SpecError::ClampOnLimit` 拒绝；采样参数仍可钳制；内置 spec 无此类钳制 | Task 11 补丁：`crates/infra-providers-core/src/params.rs`（`ParamShape::is_limit`、`LIMIT_PARAMS`）、`validate.rs`、`spec.rs`；用例 `infra_providers::spec::a_clamp_on_a_limit_parameter_is_refused_at_spec_load`；`cap_config_that_removes_or_raises_it_is_rejected` 改为期待拒绝，`apply_never_drops_or_raises_the_cap` 改名 `apply_never_drops_lowers_or_raises_the_cap` |
 
 **双向审查结论**：核对范围为设计 §7.5.3 B8 表 `thinkingBudget` 行与 §7.4.3 规则 4 的 ruling 125 回写，以及 lane caps-refuse 的 bridge 与 providers 两个提交。正向，两处回写各有实现与用例行，B1/B6 档位预算保留的理由单列一行；反向，两个提交的每处改动都追溯到上表，`api-http/src/error.rs` 是新错误变体的必需映射。不匹配项：裁定原文写"chat→Messages"，但 chat 请求没有客户端写明的 `thinking.budget_tokens`（未知键由 `rec.unknown` 处理），客户端写明的预算只来自 B8，处理为在 B8→messages 拒绝、档位预算保留并在设计回写中写明。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane extra-allowlist，ruling 122）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+| 设计条目 | 计划任务 / 交付 | 测试 |
+|---|---|---|
+| §7.2 ruling 122：app 唯一闸门（`unknown_keys`、`attempt::prepare` → `extra_gate::screen`，drop 只去顶层键） | `crates/app/src/inference/{extra_gate,attempt,mod}.rs` 与每个 `CallEndpoint` 实现 | `app::inference::extra_gate::*` |
+| §7.2 ruling 122：`Provider::accepted_extra` 来源（矩阵、规格 `nested`、chat 缓存标记、`ServiceImpl::accepted_extra`、`MESSAGES_NESTED_EXTRA`） | `ports/src/provider.rs`、`infra-providers-core/src/{spec,validate,services,adapter,params}.rs`、Anthropic、Bedrock、Vertex、azure_ai 适配器、`openai.toml` | `infra_providers::extra_allowlist::*` |
+| §7.2 ruling 122：规格 `nested` 加载校验 | `validate::nested_key_ok`、`SpecError::InvalidNestedKey` | `infra_providers::extra_allowlist::a_nested_key_below_a_field_the_type_does_not_name_fails_validation` |
+| §7.2 ruling 122：Messages count_tokens 同名单 | `inference::count_tokens::ask` | 不在本 lane 新增用例（由闸门单元用例覆盖路径名单） |
+| §7.2 ruling 122：Gemini generateContent 的 generationConfig/thinkingConfig/functionCall | `inference::gemini_native::reject_unknown_generation_config` | `app::inference::gemini_native::generate_content_unknown_generation_config_key_is_refused` |
+| §7.2 / V11 身份透传：mistral moderations | `native_services/mistral_moderations.rs` | `infra_providers::extra_allowlist::mistral_moderations_unknown_field_is_refused_and_the_body_is_built_from_typed_fields` |
+| §8.23.7 ruling 122：A2A params 白名单与 push 配置 | `agents/call.rs::{screened_params, method_params, pushes}` | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.3 ruling 122：extraction / SystemOne 嵌套键 | `domain/src/decisions/{extraction,systemone}.rs`、`app/src/platform/decisions/mod.rs` | `domain::decisions`（extraction 解析用例）、`app::platform::decisions::fields_that_name_a_resource_do_not_go_upstream` |
+| §7.2 ruling 122：搜索键 | `ports/src/search.rs::accepted_search_extra`、`search/caller.rs::serve` | `app::inference::search_call::search_unknown_field_is_refused_at_the_gateway` |
+| §7.2 ruling 122：OpenAI vector store | `infra-providers-openai/src/vector_stores.rs::no_extra` | `infra_providers::openai_resources::vector_store_create_attach_search_with_unknown_field_are_refused` |
+| §8.23.21 ruling 122：UI 插件请求头白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED` | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| §8.23.3 ruling 136：删除 `SystemOneQuestion` / `IrQuestion` 请求侧 `extra` 与 app `question_extra` 检查 | `domain/src/decisions/{ir,systemone,openai}.rs`、`app/src/platform/decisions/mod.rs`、golden `systemone_to_ir_*` | `domain::decisions::systemone_to_ir_golden_per_question_kind`、`domain::decisions::systemone_question_unknown_key_is_refused_and_the_body_names_only_format_keys` |
+| §8.23.7 ruling 136：A2A 1.0 形状 params 拒绝 | `agents/call.rs::screened_params`（已有） | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.21 ruling 136：保持四头固定白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED`（已有） | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| ruling 123（realtime / Gemini Live 帧，V13–V15） | 不在计划内：lane realtime-frames | — |
+
+**双向审查结论**：正向——ruling 122 写回的每一条（§7.2 四项、§8.23.3、§8.23.7、§8.23.21）各有一行；反向——每个交付都回指 ruling 122 或 Appendix B 的 V 编号，无超范围项。不匹配清单：无。

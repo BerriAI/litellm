@@ -81,6 +81,14 @@ pub trait ServiceImpl: Send + Sync {
         false
     }
 
+    /// The request keys outside the protocol type's own fields this implementation reads (user
+    /// ruling 122); the gateway refuses every other one before dispatch. An entry that ends in
+    /// `*` takes every key that starts with what precedes it (the bracketed fields of a form).
+    /// The implementation still checks each value it takes.
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn billed_queries(&self, requested: u64, _response: &search::Response) -> u64 {
         requested
     }
@@ -736,6 +744,22 @@ impl CompatAdapter {
             "compat_service_has_no_implementation"
         );
         refusal(UpstreamErrorClass::Server)
+    }
+
+    /// The request keys outside the protocol type's fields a declared service takes (user ruling
+    /// 122): the ones its native implementation reads; on the OpenAI wire none, but for the OCR
+    /// annotation formats the call is priced by. A service whose native is not compiled in takes
+    /// none (its call is refused anyway).
+    pub(crate) fn service_accepted_extra(
+        &self,
+        service: SpecService,
+    ) -> std::collections::BTreeSet<String> {
+        let names: &[&str] = match self.native(service) {
+            Ok(Some(native)) => native.accepted_extra(),
+            Ok(None) if service == SpecService::Ocr => &ANNOTATION_FIELDS,
+            Ok(None) | Err(_) => &[],
+        };
+        names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     pub(crate) fn native(
@@ -2669,6 +2693,10 @@ fn query_pairs(body: &ServiceBody) -> Result<Vec<(String, String)>, UpstreamErro
 impl SearchProvider for CompatAdapter {
     fn default_base_url(&self) -> Option<url::Url> {
         self.spec().deployment_base_url(None).ok()
+    }
+
+    fn accepted_search_extra(&self) -> std::collections::BTreeSet<String> {
+        self.service_accepted_extra(SpecService::Search)
     }
 
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {

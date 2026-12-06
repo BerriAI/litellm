@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::{
-    DecisionsError, as_array, as_bool, as_object, as_str, extras, invalid, join, merged,
+    DecisionsError, as_array, as_bool, as_object, as_str, forbid_unknown, invalid, join, merged,
     opt_string, optional, required,
 };
 
@@ -51,7 +51,7 @@ persisted_names!(FieldKind, name, {
     Forecast => "forecast",
 });
 
-/// One field to extract. Keys the format does not define are kept, so a provider gets them.
+/// One field to extract. A key the format does not define is refused (user ruling 122).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractionField {
     pub kind: FieldKind,
@@ -67,7 +67,6 @@ pub struct ExtractionField {
     pub null_threshold: Option<Value>,
     pub horizon: Option<Value>,
     pub interval: Option<String>,
-    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +75,6 @@ pub enum ExtractionImage {
     Base64 {
         content_type: String,
         base64: String,
-        extra: Map<String, Value>,
     },
 }
 
@@ -84,7 +82,6 @@ pub enum ExtractionImage {
 pub struct ExtractionOptions {
     pub include_quantiles: Option<bool>,
     pub return_state_text: Option<bool>,
-    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +165,7 @@ fn typed<T>(
 
 fn parse_field(value: &Value, path: &str) -> Result<ExtractionField, DecisionsError> {
     let map = as_object(value, path)?;
+    forbid_unknown(map, &FIELD_KEYS, path)?;
     let kind_path = join(path, "type");
     let kind_text = as_str(required(map, "type", path)?, &kind_path)?;
     let kind = kind_text.parse::<FieldKind>().map_err(|_| {
@@ -203,26 +201,25 @@ fn parse_field(value: &Value, path: &str) -> Result<ExtractionField, DecisionsEr
         interval: typed(map, "interval", path, |value, path| {
             one_of(value, &INTERVALS, path)
         })?,
-        extra: extras(
-            map,
-            &[
-                "type",
-                "instructions",
-                "unit",
-                "integer",
-                "decimals",
-                "items",
-                "min",
-                "max",
-                "step",
-                "scale",
-                "null_threshold",
-                "horizon",
-                "interval",
-            ],
-        ),
     })
 }
+
+/// The keys a field may carry; any other is refused (user ruling 122).
+const FIELD_KEYS: [&str; 13] = [
+    "type",
+    "instructions",
+    "unit",
+    "integer",
+    "decimals",
+    "items",
+    "min",
+    "max",
+    "step",
+    "scale",
+    "null_threshold",
+    "horizon",
+    "interval",
+];
 
 fn parse_fields(
     map: &Map<String, Value>,
@@ -259,15 +256,18 @@ fn parse_image(value: &Value, path: &str) -> Result<ExtractionImage, DecisionsEr
             path,
             "must be a data URL, remote URLs are not accepted",
         )),
-        Value::Object(map) => Ok(ExtractionImage::Base64 {
-            content_type: as_str(
-                required(map, "content_type", path)?,
-                &join(path, "content_type"),
-            )?
-            .to_owned(),
-            base64: as_str(required(map, "base64", path)?, &join(path, "base64"))?.to_owned(),
-            extra: extras(map, &["content_type", "base64"]),
-        }),
+        Value::Object(map) => {
+            forbid_unknown(map, &["content_type", "base64"], path)?;
+            Ok(ExtractionImage::Base64 {
+                content_type: as_str(
+                    required(map, "content_type", path)?,
+                    &join(path, "content_type"),
+                )?
+                .to_owned(),
+                base64: as_str(required(map, "base64", path)?, &join(path, "base64"))?
+                    .to_owned(),
+            })
+        }
         _ => Err(invalid(path, "must be a data URL or an object")),
     }
 }
@@ -289,10 +289,10 @@ fn parse_images(map: &Map<String, Value>) -> Result<Vec<ExtractionImage>, Decisi
 
 fn parse_options(value: &Value) -> Result<ExtractionOptions, DecisionsError> {
     let map = as_object(value, "options")?;
+    forbid_unknown(map, &["include_quantiles", "return_state_text"], "options")?;
     Ok(ExtractionOptions {
         include_quantiles: typed(map, "include_quantiles", "options", as_bool)?,
         return_state_text: typed(map, "return_state_text", "options", as_bool)?,
-        extra: extras(map, &["include_quantiles", "return_state_text"]),
     })
 }
 
@@ -338,7 +338,7 @@ fn present(pairs: Vec<(&'static str, Option<Value>)>) -> Vec<(&'static str, Valu
 
 fn field_json(field: &ExtractionField) -> Value {
     Value::Object(merged(
-        &field.extra,
+        &Map::new(),
         present(vec![
             ("type", Some(Value::String(field.kind.name().to_owned()))),
             (
@@ -366,9 +366,8 @@ fn image_json(image: &ExtractionImage) -> Value {
         ExtractionImage::Base64 {
             content_type,
             base64,
-            extra,
         } => Value::Object(merged(
-            extra,
+            &Map::new(),
             vec![
                 ("content_type", Value::String(content_type.clone())),
                 ("base64", Value::String(base64.clone())),
@@ -379,7 +378,7 @@ fn image_json(image: &ExtractionImage) -> Value {
 
 fn options_json(options: &ExtractionOptions) -> Value {
     Value::Object(merged(
-        &options.extra,
+        &Map::new(),
         present(vec![
             (
                 "include_quantiles",

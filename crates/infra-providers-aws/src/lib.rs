@@ -50,6 +50,7 @@ use litellm_infra_cloud_auth::aws::AwsAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
 pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
+use litellm_infra_providers_core::params::MESSAGES_NESTED_EXTRA;
 use litellm_infra_providers_core::vector_search::ports_of;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::Outcome;
@@ -413,6 +414,25 @@ impl Provider for BedrockAdapter {
             count_tokens_native: claude,
             assistant_prefill: claude,
         }
+    }
+
+    /// Responses takes what its spec lists; Messages to a Claude model also takes the nested keys
+    /// Anthropic documents, and an image edit its `mask_prompt` (user ruling 122).
+    fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        if protocol == Protocol::Responses {
+            return self.responses.accepted_extra(protocol, d);
+        }
+        let mut accepted = self.capabilities(d).params.supported;
+        match protocol {
+            Protocol::Messages => {
+                accepted.extend(MESSAGES_NESTED_EXTRA.iter().map(|name| (*name).to_owned()));
+            }
+            Protocol::ImageEdit => {
+                accepted.insert(images::MASK_PROMPT.to_owned());
+            }
+            _ => {}
+        }
+        accepted
     }
 
     fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {

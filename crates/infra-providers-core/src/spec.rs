@@ -804,6 +804,11 @@ pub struct ParamTable {
     /// Parameters beyond the request type that the upstream documents (not listed in `supported`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, ExtraParam>,
+    /// Keys nested below a field of the request type that the upstream documents but the type
+    /// does not name, as dotted paths without indices (`tools.search_context_size`). The gateway
+    /// refuses every other nested key a client sends (user ruling 122).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested: BTreeSet<String>,
     /// The values a parameter may take, as the JSON the client sends: `name` for the whole value,
     /// `name.member` for a member of an object value. Any other value is refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1495,6 +1500,38 @@ impl ValidatedSpec {
     }
 }
 
+impl ValidatedSpec {
+    /// The keys outside the request type's fields a `protocol` request may carry on `d` (user
+    /// ruling 122): the protocol's parameter matrix for the deployment's model, the nested keys
+    /// its table declares, and on chat the `cache_control` markers of messages and their parts,
+    /// which the table's `content` mode keeps or strips (`params::apply_content`). Nothing for a
+    /// protocol the spec does not serve.
+    pub fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        let Some(spec_protocol) = SpecProtocol::of(protocol) else {
+            return BTreeSet::new();
+        };
+        let model = model_of(d);
+        if !self.endpoints_for(&model).contains(protocol) {
+            return BTreeSet::new();
+        }
+        let flags = self.flags_of(d.flags);
+        let mut accepted = self
+            .param_matrix(spec_protocol, &model, &d.row.params, flags)
+            .supported;
+        if let Some(table) = self.spec.params.table(spec_protocol) {
+            accepted.extend(table.nested.iter().cloned());
+        }
+        if spec_protocol == SpecProtocol::Chat {
+            accepted.extend(CHAT_CACHE_MARKERS.iter().map(|path| (*path).to_owned()));
+        }
+        accepted
+    }
+}
+
+/// The chat `cache_control` markers outside the typed fields, which `params::apply_content`
+/// strips unless the spec's content mode preserves them.
+const CHAT_CACHE_MARKERS: [&str; 2] = ["messages.cache_control", "messages.content.cache_control"];
+
 /// The upstream model of a deployment, with a wildcard group's capture substituted (§8.4.2.2).
 pub(crate) fn model_of<'a>(d: &DeploymentView<'a>) -> Cow<'a, str> {
     match d.captured_model {
@@ -1552,6 +1589,13 @@ pub enum SpecError {
     UnknownParam {
         protocol: SpecProtocol,
         name: String,
+    },
+    #[error(
+        "{protocol} nested key `{path}` is not a dotted path of plain names below a field of the request type"
+    )]
+    InvalidNestedKey {
+        protocol: SpecProtocol,
+        path: String,
     },
     #[error("`{name}` is a {protocol} field the gateway always forwards, not a parameter")]
     NotAParameter {

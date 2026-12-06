@@ -423,6 +423,14 @@ impl CallEndpoint for TranscriptionEndpoint {
 
     no_output_cap!(Staged<TranscriptionRequest>);
 
+    fn unknown_keys(req: &Staged<TranscriptionRequest>) -> Vec<String> {
+        super::extra_gate::top_level(&req.fields.extra)
+    }
+
+    fn top_extra(req: &mut Staged<TranscriptionRequest>) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.fields.extra)
+    }
+
     fn model(req: &Staged<TranscriptionRequest>) -> &str {
         &req.fields.model
     }
@@ -573,6 +581,14 @@ impl CallEndpoint for TranslationEndpoint {
 
     no_output_cap!(Staged<TranslationRequest>);
     never_streams!(Staged<TranslationRequest>);
+
+    fn unknown_keys(req: &Staged<TranslationRequest>) -> Vec<String> {
+        super::extra_gate::top_level(&req.fields.extra)
+    }
+
+    fn top_extra(req: &mut Staged<TranslationRequest>) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.fields.extra)
+    }
 
     fn model(req: &Staged<TranslationRequest>) -> &str {
         &req.fields.model
@@ -751,6 +767,14 @@ impl CallEndpoint for SpeechEndpoint {
     const STRICT_BODY: bool = true;
 
     no_output_cap!(SpeechRequest);
+
+    fn unknown_keys(req: &SpeechRequest) -> Vec<String> {
+        super::extra_gate::top_level(&req.extra)
+    }
+
+    fn top_extra(req: &mut SpeechRequest) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
 
     fn model(req: &SpeechRequest) -> &str {
         &req.model

@@ -16,6 +16,7 @@ mod continuity;
 pub mod controls;
 pub mod count_tokens;
 mod embeddings;
+pub mod extra_gate;
 mod fanout;
 mod gemini_native;
 mod hedge;
@@ -474,6 +475,18 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// Why the request may not be served, judged before anything is spent on it.
     fn check(_req: &Self::Req, _cfg: &InferenceConfig) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Every client key of the request its protocol type does not name, top level and nested, as
+    /// a dotted path without indices (user ruling 122, [`extra_gate`]). An attempt on a deployment
+    /// that serves the protocol natively refuses each one its adapter does not take. An endpoint
+    /// whose `check` already refuses every such key names none.
+    fn unknown_keys(req: &Self::Req) -> Vec<String>;
+
+    /// The top-level map of the keys the request type does not name, from which the `drop`
+    /// policy leaves a key out; `None` for a request without one, whose key is then refused.
+    fn top_extra(_req: &mut Self::Req) -> Option<&mut litellm_protocol::Extra> {
+        None
     }
 
     /// The most inputs of a request one call to a deployment takes.

@@ -968,6 +968,8 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
         let w = world("a2a_push").await;
         let mut priced = w.spec_of("planner");
         priced.price = Some(flat("0.5"));
+        // User ruling 122: push configuration reaches only an agent whose card declares it.
+        priced.card["capabilities"] = json!({"pushNotifications": true});
         w.add(priced).await;
         let set = |url: &str| {
             rpc(
@@ -1008,6 +1010,57 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
             "tasks/pushNotificationConfig/set"
         );
         assert!(w.settled().is_empty(), "a forwarded method is not billed");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a2a_message_send_unknown_param_or_push_config_is_refused_unsent() {
+    bounded(async {
+        let w = world("a2a_unknown_params").await;
+        let mut priced = w.spec_of("planner");
+        priced.price = Some(flat("0.5"));
+        w.add(priced).await;
+        let part = json!({"kind": "text", "text": "hi"});
+        let refused = [
+            rpc(
+                "message/send",
+                json!({"message": {"role": "user", "messageId": "m1", "parts": [part]}, "__unknown__": 1}),
+            ),
+            rpc(
+                "message/send",
+                json!({"message": {"role": "user", "messageId": "m1", "parts": [part], "__unknown__": 1}}),
+            ),
+            rpc(
+                "message/send",
+                json!({"message": {"role": "user", "messageId": "m1",
+                    "parts": [{"kind": "text", "text": "hi", "__unknown__": 1}]}}),
+            ),
+            rpc(
+                "message/send",
+                json!({"message": {"role": "user", "messageId": "m1", "parts": [part]},
+                    "configuration": {"pushNotificationConfig": {"url": "https://hooks.example.com/x"}}}),
+            ),
+            rpc(
+                "tasks/pushNotificationConfig/set",
+                json!({"taskId": "t1", "pushNotificationConfig": {"url": "https://hooks.example.com/x"}}),
+            ),
+            rpc("tasks/get", json!({"id": "t1", "__unknown__": 1})),
+        ];
+        for body in refused {
+            let (status, value) = json_body(w.call("planner", &body, &[]).await.unwrap());
+            assert_eq!(
+                (status, value["error"]["code"].clone()),
+                (400, json!(-32602)),
+                "{body}"
+            );
+        }
+        assert!(
+            w.server.requests().is_empty(),
+            "no refused params reached the agent"
+        );
+        assert!(w.settled().is_empty(), "a refused message is not billed");
         w.close().await;
     })
     .await;

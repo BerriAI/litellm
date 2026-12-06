@@ -29,6 +29,10 @@ impl ServiceImpl for DeepseekSearch {
         SpecService::Search
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[ORI_QUESTION, NEED_CONTENT]
+    }
+
     fn request(&self, request: Value) -> Result<Value, UpstreamError> {
         let request: search::Request =
             serde_json::from_value(request).map_err(|_| unsupported())?;

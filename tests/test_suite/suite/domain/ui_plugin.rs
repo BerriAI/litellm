@@ -109,7 +109,29 @@ fn the_request_strip_list_covers_every_gateway_credential_header_and_the_mcp_rou
         "x-plugin-trace",
     ]);
     let kept = strip_request_headers(&sent, &["x-deployment-key".to_owned()]);
-    assert_eq!(names(&kept), ["accept", "x-plugin-trace"]);
+    assert_eq!(
+        names(&kept),
+        ["accept"],
+        "user ruling 122: a header outside the allowlist (x-plugin-trace) stays at the gateway"
+    );
+}
+
+#[test]
+fn ui_plugin_proxy_forwards_only_allowlisted_headers() {
+    let sent = pairs(&[
+        "Accept-Language",
+        "Content-Type",
+        "If-None-Match",
+        "x-forwarded-for",
+        "origin",
+        "referer",
+    ]);
+    assert_eq!(
+        names(&strip_request_headers(&sent, &[])),
+        ["Accept-Language", "Content-Type", "If-None-Match"]
+    );
+    let named_key = strip_request_headers(&pairs(&["accept"]), &["accept".to_owned()]);
+    assert!(names(&named_key).is_empty(), "a configured key header never goes on");
 }
 
 #[test]

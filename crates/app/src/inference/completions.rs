@@ -189,6 +189,14 @@ impl CallEndpoint for CompletionsEndpoint {
         b7::merge_fan_out(numbered).ok().map(|(merged, _)| merged)
     }
 
+    fn unknown_keys(req: &completions::Request) -> Vec<String> {
+        super::extra_gate::completions_keys(req)
+    }
+
+    fn top_extra(req: &mut completions::Request) -> Option<&mut Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &completions::Request) -> &str {
         &req.model
     }

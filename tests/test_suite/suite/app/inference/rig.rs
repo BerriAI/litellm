@@ -2058,6 +2058,23 @@ impl litellm_ports::provider::Provider for StubChat {
         [422].into_iter().collect()
     }
 
+    /// Like a compat chat spec (user ruling 122): its matrix, and the client's `cache_control`
+    /// markers on messages and their parts.
+    fn accepted_extra(
+        &self,
+        protocol: litellm_ports::provider::Protocol,
+        d: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut accepted = self.capabilities(d).params.supported;
+        if protocol == litellm_ports::provider::Protocol::Chat {
+            accepted.extend(
+                ["messages.cache_control", "messages.content.cache_control"]
+                    .map(str::to_owned),
+            );
+        }
+        accepted
+    }
+
     fn capabilities(
         &self,
         _: &litellm_ports::provider::DeploymentView<'_>,

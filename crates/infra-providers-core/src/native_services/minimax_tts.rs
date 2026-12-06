@@ -93,6 +93,10 @@ impl ServiceImpl for MinimaxTts {
         SpecService::AudioSpeech
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &["vol", "pitch", "sample_rate", "bitrate", "channel"]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

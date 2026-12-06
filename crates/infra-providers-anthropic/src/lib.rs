@@ -36,6 +36,7 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, UrlPolicy};
 use litellm_infra_providers_core::error::ErrorRule;
+use litellm_infra_providers_core::params::MESSAGES_NESTED_EXTRA;
 use litellm_infra_providers_core::send::{Outbound, Sender};
 use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::clock::Clock;
@@ -60,6 +61,13 @@ pub const PARAM_ANTHROPIC_VERSION: &str = "anthropic_version";
 /// The first dated `anthropic-version` that removed `temperature`, `top_p` and `top_k`.
 const FIRST_VERSION_WITHOUT_SAMPLING: &str = "2026-10-21";
 const SAMPLING_PARAMS: [&str; 3] = ["temperature", "top_p", "top_k"];
+/// The nested chat keys a chat call to Anthropic takes: the tool marker the conversion turns into
+/// a Messages `cache_control`, and the message and part markers it leaves out.
+const CHAT_NESTED_EXTRA: [&str; 3] = [
+    "tools.cache_control",
+    "messages.cache_control",
+    "messages.content.cache_control",
+];
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Deployment parameter: the output cap a Chat call without one is sent.
@@ -398,6 +406,22 @@ impl Provider for AnthropicAdapter {
             count_tokens_native: true,
             assistant_prefill: true,
         }
+    }
+
+    /// Messages takes the nested keys Anthropic documents beyond `messages::Request` and no
+    /// top-level one; chat takes the parameters of its matrix and the `cache_control` markers the
+    /// conversion reads (tools) or leaves out (messages and their parts) (user ruling 122).
+    fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        let names: &[&str] = match protocol {
+            Protocol::Messages => MESSAGES_NESTED_EXTRA,
+            Protocol::Chat => &CHAT_NESTED_EXTRA,
+            _ => return BTreeSet::new(),
+        };
+        let mut accepted: BTreeSet<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        if protocol == Protocol::Chat {
+            accepted.extend(chat::matrix().supported);
+        }
+        accepted
     }
 
     fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {
