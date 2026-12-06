@@ -1652,3 +1652,17 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.26 生成产物 | `console/openapi/admin.json` 与客户端 ops 由生成命令重建，不手改 | Task 32 补丁（已在合并中重新生成） |
 
 **双向审查结论**：核对范围为设计 §8.23.26 `search-tools` 行的 ruling 86 段与提交 29eb3fe3445。正向，ruling 86 的路由、可见范围、字段收窄、拒绝角色与写操作归属各有一行；反向，该提交的每处改动都追溯到上表，无超范围项。不匹配项：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：I2 / ruling 71、ruling 121，unpriced-families lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.23.7 I2 价格判定：`price::rate` 唯一判定，`cost_per_query` 或两侧 token 单价，其余为 `PriceGap` | `domain::platform::agent::price::{AgentRate, PriceGap, rate, cost, upper_bound}`（`cost` 去掉恒 `None` 的自定义参数，删除 `is_token_priced`、`side`）；测试 `domain::agent::a_price_that_leaves_a_metered_unit_unrated_is_a_gap_and_a_free_agent_states_zero` | 已实现，待编译验证 |
+| §8.23.7 I2 调用拒绝：`message/send`、`message/stream` 在护栏、prepare、上游之前以 `PRICE_MISSING` 拒绝，所有 backend；桥接 503 价格检查并入 | `app::agents::call::agent_rate`、`Ledger.rate`；测试 `app::agents::call::an_agent_without_a_full_price_is_refused_price_missing_without_a_budget_and_nothing_is_sent`、`app::agents::bridges::a_bridged_agent_that_cannot_be_called_is_refused_before_anything_is_admitted` | 已实现，待编译验证 |
+| §8.23.7 I2 管理面：非 `model_group` 的 create/update 无完整价格 422 `price` | `api-http::admin::agents::spec_of`、`price_unstated`；测试 `http_identity::admin_agents::a_create_or_update_without_a_full_price_is_refused_422_naming_price_and_free_states_zero`；样例与测试请求体写明 `cost_per_query: "0"` | 已实现，待编译验证 |
+| §8.23.6 ruling 121 DDL：`sandbox_profiles` 两价格列 NOT NULL 无缺省，删除 `price_unstated` 与 WARN | `scripts/schema.sql`；`infra-postgres::sandbox_profiles::ProfileDbRow`；`ports::platform::StoredSandboxProfile`；`api-http::admin::sandbox::SandboxProfileView`；测试 `app::sandbox::profiles::a_profile_row_without_a_price_is_refused_by_the_database`，直接写表的测试插入写明价格 | 已实现，待编译验证；`.sqlx`、openapi、schema.d.ts、client 待重新生成 |
+| §9 `infra-postgres::schema::apply_schema`（re-audit I6）：参数改为 `&'static str` | `crates/infra-postgres/src/schema.rs` | 已实现，待编译验证 |
+
+### 双向审查结论（I2、ruling 121、I6 补行）
+
+**核对范围**：本节五行与设计 §8.23.7 I2 条、§8.23.6 ruling 121 条。**正向**：价格判定、调用拒绝、管理面、DDL、`apply_schema` 各一行。**反向**：提交 918329cb012、d355c3b2057、614a47c2520 的改动都追溯到上表。**不匹配清单**：无。

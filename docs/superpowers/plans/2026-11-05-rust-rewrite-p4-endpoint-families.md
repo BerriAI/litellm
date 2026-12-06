@@ -1210,3 +1210,15 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 114 补行）
 
 **核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 119，unpriced-families lane，re-audit I3）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 ruling 119 解析器：`Cursor` 只认领 `/v0/` 下的 GET（免费），写操作不认领 | `domain::passthrough::usage::unit::Cursor::applies`、`CURSOR_READS`（取代按方法匹配的 `CURSOR_OPERATIONS`）；测试 `domain::passthrough::usage::usage_parser_cursor_meters_reads_as_free_and_does_not_claim_writes` | 已实现，待编译验证 |
+| §8.18.9 ruling 119 拒绝：Cursor 写操作在读模型、取凭证、准入、上游之前以 `PRICE_REQUIRED` 拒绝；ruling 114 非计量写检查前移（ruling 118 价格存在性优先） | `app::passthrough::provider::metered_or_refused`（从 `priced_model` 拆出，`provider_target` 中先于 `request_model`）；测试 `app::passthrough::provider::a_cursor_write_is_refused_price_required_and_nothing_is_sent` | 已实现，待编译验证 |
+| §8.18.9 现状记录：Cursor GET 不点名模型，目前在 `provider_target` 以 400 拒绝 | 无改动（不在 ruling 119 内，设计已登记） | 已回写 |
+
+### 双向审查结论（ruling 119 补行）
+
+**核对范围**：本节三行与设计 §8.18.9 ruling 119 条。**正向**：解析器、拒绝、现状记录各一行。**反向**：改动文件（`domain/passthrough/usage/unit.rs`、`app/passthrough/provider.rs`、上述两个测试文件）都追溯到上表。**不匹配清单**：无。
