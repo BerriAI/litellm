@@ -75,6 +75,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             "documents",
             "top_n",
             "return_documents",
+            "instruction",
         ]
 
     def map_cohere_rerank_params(
@@ -105,6 +106,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
 
         if return_documents is not None:
             params["return_documents"] = return_documents
+
+        if instruction is not None:
+            params["task"] = instruction
 
         # Fireworks AI doesn't support these params
         if rank_fields is not None:
@@ -183,6 +187,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
 
         if "return_documents" in optional_rerank_params and optional_rerank_params["return_documents"] is not None:
             request_data["return_documents"] = optional_rerank_params["return_documents"]
+
+        if optional_rerank_params.get("task") is not None:
+            request_data["task"] = optional_rerank_params["task"]
 
         return request_data
 

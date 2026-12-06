@@ -4,11 +4,15 @@ Tests for Fireworks AI rerank transformation functionality.
 
 import json
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
+
+import litellm
 
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
 from litellm.types.rerank import RerankResponse
@@ -317,7 +321,8 @@ class TestFireworksAIRerankTransform:
         assert "documents" in supported_params
         assert "top_n" in supported_params
         assert "return_documents" in supported_params
-        assert len(supported_params) == 4
+        assert "instruction" in supported_params
+        assert len(supported_params) == 5
 
     def test_validate_environment_missing_api_key(self):
         """Test that validate_environment raises error when API key is missing."""
@@ -407,3 +412,26 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
         _transform({"data": [{"index": {"leaked": "document text"}, "relevance_score": 0.5}]})
 
     assert "document text" not in str(exc_info.value)
+
+
+def test_rerank_sends_the_instruction_as_the_fireworks_task(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.fireworks.ai/inference/v1/rerank").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "fireworks/qwen3-reranker-8b",
+                "data": [{"index": 0, "relevance_score": 0.9}],
+                "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            },
+        )
+    )
+    task: Final = "Given a web search query, retrieve relevant passages that answer the query"
+
+    litellm.rerank(
+        model="fireworks_ai/fireworks/qwen3-reranker-8b", query="q", documents=["d"], instruction=task, api_key="test-key"
+    )
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert sent["task"] == task
+    assert "instruction" not in sent
