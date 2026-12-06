@@ -3,6 +3,7 @@ import json
 import selectors
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -764,6 +765,33 @@ def test_a_key_for_another_server_or_a_redirected_environment_never_goes_to_open
     assert _keys(router, _listed(2)) == {}
     monkeypatch.setattr(litellm, "api_base", None)
     assert _keys(router, _listed(2)) == {"catalog-model-1": "key-through-the-gateway"}
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+def test_the_routers_default_params_override_the_deployments_like_they_do_on_the_call() -> None:
+    def keys_with(defaults: Mapping[str, str | bool]) -> Mapping[str, str]:
+        router: Final = litellm.Router(
+            model_list=[{"model_name": "gpt-5.5", "litellm_params": {"model": "openai/gpt-5.5", "api_key": "key-own"}}],
+            default_litellm_params=defaults,
+        )
+        return _keys(router, [("gpt-5.5", "gpt-5.5")])
+
+    assert keys_with({"api_base": "https://llm-gateway.internal.example/v1"}) == {}
+    assert keys_with({"use_litellm_proxy": True}) == {}
+    assert keys_with({"model": "anthropic/claude-sonnet-4-5"}) == {"gpt-5.5": "key-own"}
+    assert keys_with({"api_key": "key-router-default"}) == {"gpt-5.5": "key-router-default"}
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+def test_a_listing_never_logs_in_to_a_provider_that_authenticates_on_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    router: Final = _router_with({"model": "github_copilot/gpt-5.5"}, {"model": "chatgpt/gpt-5.5"})
+
+    assert _keys(router, _listed(2)) == {}
+    assert list(tmp_path.iterdir()) == []
 
 
 def _fedramp_key(account: str, name: str) -> str:

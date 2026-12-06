@@ -31,7 +31,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory has untyped optional parameters
@@ -43,6 +43,7 @@ from litellm.proxy.common_utils.codex_model_catalog import (
     bundled_codex_models,
     codex_base_instructions,
 )
+from litellm.router_api import RoutingContext
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -440,7 +441,7 @@ def _call_provider(params: Mapping[str, object]) -> str | None:
     if not isinstance(model, str):
         return None
     try:
-        return get_llm_provider(model=model, custom_llm_provider=custom if isinstance(custom, str) else None)[1]
+        return resolve_model_and_provider_for_metadata(model, custom if isinstance(custom, str) else None)[1]
     except BadRequestError:
         return None
 
@@ -451,8 +452,9 @@ def _resolved_key(api_key: object) -> str | None:
     return None if api_key.startswith("oidc/") else api_key
 
 
-def _deployment_openai_key(deployment: DeploymentTypedDict) -> str | None:
-    params: Final = MappingProxyType[str, object](deployment["litellm_params"])
+def _deployment_openai_key(deployment: DeploymentTypedDict, defaults: Mapping[str, object]) -> str | None:
+    own: Final = MappingProxyType[str, object](deployment["litellm_params"])
+    params: Final = MappingProxyType({**own, **defaults, "model": own.get("model")})
     credential_name: Final = params.get("litellm_credential_name")
     credential: Final[Mapping[str, object]] = (
         CredentialAccessor.get_credential_values(credential_name)
@@ -470,8 +472,8 @@ def _deployment_openai_key(deployment: DeploymentTypedDict) -> str | None:
     return None if key is None or key.startswith(_FEDRAMP_KEY_PREFIXES) else key
 
 
-def _openai_keys(deployments: Iterable[DeploymentTypedDict]) -> tuple[str, ...]:
-    keys: Final = tuple(map(_deployment_openai_key, deployments))
+def _openai_keys(deployments: Iterable[DeploymentTypedDict], defaults: Mapping[str, object]) -> tuple[str, ...]:
+    keys: Final = tuple(_deployment_openai_key(deployment, defaults) for deployment in deployments)
     sent: Final = tuple(filter(None, keys))
     return sent if len(sent) == len(keys) else ()
 
@@ -480,8 +482,9 @@ def codex_catalog_openai_keys(
     llm_router: Router | None, entries: Sequence[tuple[str, str]], team_id: str | None
 ) -> Mapping[str, str]:
     """The listed ids whose every deployment sends OpenAI a key, each with its first deployment's key, read the way
-    the call path reads them: through an alias or a wildcard route, then the key. One deployment sending elsewhere
-    keeps its id off OpenAI's entries, since a request to the id can route to it.
+    the call path reads them: through an alias or a wildcard route, then the key, with the router's
+    `default_litellm_params` over the deployment's own. One deployment sending elsewhere keeps its id off OpenAI's
+    entries, since a request to the id can route to it.
 
     A deployment whose requests go anywhere but api.openai.com (its or its credential's `api_base` or `base_url`,
     the global ones the OpenAI handler falls back to, a LiteLLM proxy in between) sends none, and neither does a
@@ -489,8 +492,9 @@ def codex_catalog_openai_keys(
     if llm_router is None:
         return _NO_KEYS
     registry: Final = llm_router.registry()
+    defaults: Final = RoutingContext(llm_router).default_litellm_params()
     keys_by_id: Final = (
-        (public_id, _openai_keys(registry.deployments(lookup_id, source="group", team_id=team_id) or ()))
+        (public_id, _openai_keys(registry.deployments(lookup_id, source="group", team_id=team_id) or (), defaults))
         for public_id, lookup_id in entries
     )
     return MappingProxyType({public_id: keys[0] for public_id, keys in keys_by_id if keys})
