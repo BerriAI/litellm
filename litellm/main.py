@@ -167,6 +167,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     BaseUrlRoutingHint,
+    CostPerToken,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
     ModelResponseStream,
@@ -1373,6 +1374,25 @@ def register_custom_pricing_for_request(
         warning_display_name=shared_key,
         custom_llm_provider=custom_llm_provider,
     )
+
+
+def _scheduled_sdk_token_cost(model: str, provider: str, kwargs: dict) -> CostPerToken | None:
+    if _get_router_deployment_id(kwargs) is not None:
+        return None
+    input_rate: Final = kwargs.get("input_cost_per_token")
+    output_rate: Final = kwargs.get("output_cost_per_token")
+    if input_rate is None or output_rate is None:
+        return None
+    model_info: Final = get_model_info(model=model, custom_llm_provider=provider)
+    if not any(tier.get("_registered_output_by_tier") for tier in model_info.get("tiered_pricing") or []):
+        return None
+    # The SDK request's own prices take precedence over shared registered tier rates.
+    cost: CostPerToken = {"input_cost_per_token": input_rate, "output_cost_per_token": output_rate}
+    if (cache_read := kwargs.get("cache_read_input_token_cost")) is not None:
+        cost["cache_read_input_token_cost"] = cache_read
+    if (cache_creation := kwargs.get("cache_creation_input_token_cost")) is not None:
+        cost["cache_creation_input_token_cost"] = cache_creation
+    return cost
 
 
 def _dispatch_metadata(ctx: CompletionDispatchContext) -> Mapping[str, object] | None:
@@ -5933,6 +5953,7 @@ def completion(
                 kwargs=kwargs,
                 model_info=model_info,
             )
+            logging.custom_cost_per_token = _scheduled_sdk_token_cost(model, custom_llm_provider, kwargs)
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict = {}
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:

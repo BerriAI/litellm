@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 import math
 import time
@@ -19,7 +18,11 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.llm_cost_calc.utils import (
+    get_service_tier_cost_key,
+    parse_off_peak_rate,
+    registered_scheduled_tier_output_rate,
+)
 from litellm.proxy._types import (
     Litellm_EntityType,
     LiteLLM_TeamMembership,
@@ -1459,6 +1462,13 @@ def _max_cost_for_cost_info(
         return None
 
     output_multiplier: Final = _get_output_multiplier(request_body=request_body)
+    requested_tier: Final = request_body.get("service_tier")
+    service_tier: Final = requested_tier if isinstance(requested_tier, str) else None
+    reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
+    window_rates: Final = _registered_window_reasoning(model_info.get("off_peak_pricing"))
+    window_reasoning: Final = (
+        parse_off_peak_rate(window_rates.get(reasoning_key.removeprefix("output_cost_per_reasoning_token_"))) or 0.0
+    )
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if isinstance(tiered_pricing, list) and tiered_pricing:
         tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
@@ -1473,14 +1483,20 @@ def _max_cost_for_cost_info(
                 if "output_cost_per_reasoning_token" in tier or "output_cost_per_token" in tier
                 else _to_float(model_info.get("output_cost_per_reasoning_token")) or 0.0
             )
-            service_output: Final = max(
-                tier_rate(tier, f"{rate}{suffix}")
-                for rate, suffix in itertools.product(
-                    ("output_cost_per_token", "output_cost_per_reasoning_token"), SERVICE_TIER_COST_KEY_SUFFIXES
-                )
+            service_output: Final = registered_scheduled_tier_output_rate(
+                tier, get_service_tier_cost_key("output_cost_per_token", service_tier)
             )
+            service_reasoning: Final = registered_scheduled_tier_output_rate(tier, reasoning_key)
             return (estimated_input_tokens * tier_rate(tier, "input_cost_per_token")) + (
-                output_tokens * output_multiplier * max(tier_output, tier_reasoning, service_output)
+                output_tokens
+                * output_multiplier
+                * max(
+                    tier_output,
+                    tier_reasoning,
+                    service_output or 0.0,
+                    service_reasoning or 0.0,
+                    window_reasoning,
+                )
             )
 
     input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))
@@ -1495,13 +1511,18 @@ def _max_cost_for_cost_info(
     # The reasoning-token share is unknown before the request runs, so reserve every
     # output token at the higher of the standard and reasoning rates to avoid
     # under-reserving reasoning-heavy requests.
-    output_rate = max(output_cost_per_token or 0.0, output_cost_per_reasoning_token or 0.0)
+    output_rate = max(output_cost_per_token or 0.0, output_cost_per_reasoning_token or 0.0, window_reasoning)
     if output_cost_per_token is not None or output_cost_per_reasoning_token is not None:
         cost += output_tokens * output_multiplier * output_rate
     elif output_tokens > 0:
         return None
 
     return cost
+
+
+def _registered_window_reasoning(off_peak: object) -> Mapping[str, object]:
+    exact_rates: Final = off_peak.get("_registered_reasoning_by_tier") if isinstance(off_peak, Mapping) else None
+    return exact_rates if isinstance(exact_rates, Mapping) else MappingProxyType({})
 
 
 def _estimate_image_generation_cost(
@@ -1569,47 +1590,43 @@ def _get_model_cost_infos(
         base: Final = _get_model_cost_info(model=model, llm_router=llm_router)
         if base is None:
             return []
-        tiered_tables: Final = _get_deployment_tiered_pricing_tables(model=model, llm_router=llm_router)
+        deployment_prices: Final = _get_deployment_pricing_overrides(model=model, llm_router=llm_router)
     except Exception:
         verbose_proxy_logger.debug(
             "Unable to load model cost info for budget reservation",
             exc_info=True,
         )
         return []
-    if not tiered_tables:
-        return [base]
-    return [base, *({**base, "tiered_pricing": table} for table in tiered_tables)]
+    return [base, *({**base, **prices} for prices in deployment_prices)]
 
 
-def _deployment_tiered_pricing_table(
+def _deployment_pricing_overrides(
     deployment: DeploymentTypedDict,
     llm_router: Router,
-) -> Sequence[Mapping[str, object]] | None:
+) -> Mapping[str, object]:
     model_id: Final = _get_value(_get_value(deployment, "model_info"), "id")
     backend_model: Final = _get_value(_get_value(deployment, "litellm_params"), "model")
     if not isinstance(model_id, str) or not isinstance(backend_model, str):
-        return None
+        return {}
     deployment_model_info: Final = llm_router.cached_deployment_model_info(model_id, backend_model)
     if deployment_model_info is None:
-        return None
+        return {}
     tiered_pricing: Final = deployment_model_info.get("tiered_pricing")
-    if isinstance(tiered_pricing, list) and tiered_pricing:
-        return tiered_pricing
-    return None
+    off_peak: Final = deployment_model_info.get("off_peak_pricing")
+    return {
+        **({"tiered_pricing": tiered_pricing} if tiered_pricing else {}),
+        **({"off_peak_pricing": off_peak} if _registered_window_reasoning(off_peak) else {}),
+    }
 
 
-def _get_deployment_tiered_pricing_tables(
+def _get_deployment_pricing_overrides(
     model: str,
     llm_router: Router | None,
-) -> Sequence[Sequence[Mapping[str, object]]]:
+) -> Sequence[Mapping[str, object]]:
     if llm_router is None:
         return []
     deployments: Final = llm_router.get_model_list(model_name=model) or []
-    return [
-        table
-        for deployment in deployments
-        if (table := _deployment_tiered_pricing_table(deployment, llm_router)) is not None
-    ]
+    return [prices for deployment in deployments if (prices := _deployment_pricing_overrides(deployment, llm_router))]
 
 
 def _get_request_models(

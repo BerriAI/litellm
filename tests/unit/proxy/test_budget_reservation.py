@@ -1345,7 +1345,7 @@ def test_reservation_uses_most_expensive_deployment_in_group():
             return_value={"max_output_tokens": 200000},
         ),
         patch(
-            "litellm.proxy.spend_tracking.budget_reservation._get_deployment_tiered_pricing_tables",
+            "litellm.proxy.spend_tracking.budget_reservation._get_deployment_pricing_overrides",
             return_value=[cheap, expensive],
         ),
         patch(

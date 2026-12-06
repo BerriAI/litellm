@@ -367,19 +367,29 @@ def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
     return tier
 
 
-def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage, service_tier: str | None) -> float | None:
+def _get_tiered_reasoning_rate(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None, completion_base_cost: float
+) -> float | None:
     tier: Final = _select_priced_tier(model_info=model_info, usage=usage)
     if tier is None:
         return None
     reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
     output_key: Final = get_service_tier_cost_key("output_cost_per_token", service_tier)
-    if reasoning_key != "output_cost_per_reasoning_token" and tier.get(reasoning_key) is not None:
-        return tier_rate(tier, reasoning_key)
-    if output_key != "output_cost_per_token" and tier.get(output_key) is not None:
-        return tier_rate(tier, output_key)
+    exact_reasoning: Final = registered_scheduled_tier_output_rate(tier, reasoning_key)
+    if exact_reasoning is not None:
+        return exact_reasoning
+    if registered_scheduled_tier_output_rate(tier, output_key) is not None:
+        return completion_base_cost
     if "output_cost_per_reasoning_token" not in tier and "output_cost_per_token" not in tier:
         return None
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
+
+
+def registered_scheduled_tier_output_rate(tier: Mapping[str, object], cost_key: str) -> float | None:
+    rates: Final = tier.get("_registered_output_by_tier")
+    if not isinstance(rates, dict) or rates.get(cost_key) is None:
+        return None
+    return tier_rate(rates, cost_key)
 
 
 def _get_tiered_base_costs(
@@ -400,14 +410,17 @@ def _get_tiered_base_costs(
         return None
 
     cache_creation_cost: Final = tier_rate(tier, "cache_creation_input_token_cost", "input_cost_per_token")
-    completion_cost: Final = (
-        tier_rate(tier, get_service_tier_cost_key("output_cost_per_token", service_tier), "output_cost_per_token")
+    standard_output: Final = (
+        tier_rate(tier, "output_cost_per_token")
         if "output_cost_per_token" in tier
         else get_cost_per_unit(model_info, "output_cost_per_token") or 0.0
     )
+    exact_output: Final = registered_scheduled_tier_output_rate(
+        tier, get_service_tier_cost_key("output_cost_per_token", service_tier)
+    )
     return (
         tier_rate(tier, "input_cost_per_token"),
-        completion_cost,
+        standard_output if exact_output is None else exact_output,
         cache_creation_cost,
         tier_rate(tier, "cache_creation_input_token_cost_above_1hr")
         if "cache_creation_input_token_cost_above_1hr" in tier
@@ -1393,7 +1406,7 @@ def _resolve_billed_reasoning_rate(
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate
     tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(
-        model_info=model_info, usage=usage, service_tier=service_tier
+        model_info=model_info, usage=usage, service_tier=service_tier, completion_base_cost=completion_base_cost
     )
     if tiered_reasoning_rate is not None:
         return tiered_reasoning_rate

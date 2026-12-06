@@ -3463,8 +3463,14 @@ def _rate_table_with_flat_prices(
     try:
         if name == "tiered_pricing":
             tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
+            base_rates: Final = {rate: price for rate, price in tier_rates.items() if rate in overridden_fields}
+            exact_output: Final = {rate: price for rate, price in tier_rates.items() if rate not in overridden_fields}
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **tier_rates}
+                {
+                    **_without_overridden_rates(tier, overridden_fields),
+                    **base_rates,
+                    **({"_registered_output_by_tier": exact_output} if exact_output else {}),
+                }
                 for tier in _RATE_TIERS.validate_python(table)
             ]
         if name == "off_peak_pricing":
