@@ -15,7 +15,7 @@ from litellm.types.token_count import (
     TokenCountThinkingSwitch,
     TokenCountTokenizer,
 )
-from litellm.types.utils import TokenCountResponse
+from litellm.types.utils import LlmProviders, TokenCountResponse
 
 CANNOT_COUNT_MODEL_STATUSES: Final = frozenset({400, 404})
 REGION_DENIED_STATUSES: Final = frozenset({401, 403})
@@ -294,6 +294,8 @@ def _count_provider(value: object) -> TokenCountProvider | None:
             return "bedrock"
         case "bedrock_mantle":
             return "bedrock_mantle"
+        case "xai":
+            return "xai"
         case _:
             return None
 
@@ -306,7 +308,8 @@ def _count_model(value: Mapping[str, object], configured: bool) -> TokenCountMod
         else TokenCountModel(
             model=model,
             region=_non_blank(value.get("region")),
-            litellm_provider=_count_provider(value.get("litellm_provider")),
+            litellm_provider=_count_provider(value.get("litellm_provider"))
+            or ("xai" if model.startswith(f"{LlmProviders.XAI.value}/") else None),
             configured=configured,
         )
     )

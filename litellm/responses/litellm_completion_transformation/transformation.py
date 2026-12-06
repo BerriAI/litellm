@@ -73,9 +73,11 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    GEMINI_ONLY_MEDIA_KEYS,
     invalid_type_message,
     is_present_non_string,
     is_unhashable_value_behind,
+    message_without_gemini_slices,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     EMPTY_TEXT_PLACEHOLDER,
@@ -109,13 +111,18 @@ from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
+    target_reads_gemini_slices,
 )
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
     StoredTurns,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils, held_by_a_provider
-from litellm.types.llms.anthropic import AnthropicToolSearchToolRegex, claude_hosted_web_tool_call
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
+    AnthropicToolSearchToolRegex,
+    claude_hosted_web_tool_call,
+)
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
 from litellm.types.llms.openai import (
@@ -308,6 +315,12 @@ class _ResponsesFilePart(ChatCompletionFileObject, total=False):
     cache_control: ReadOnly[object]
 
 
+class _ResponsesFile(S3MediaFileObjectFile, total=False):
+    document_metadata: ReadOnly[Mapping[str, object]]
+    spreadsheet_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
+
+
 class _ResponsesImagePart(ChatCompletionImageObject, total=False):
     cache_control: ReadOnly[object]
 
@@ -344,9 +357,11 @@ def _valid_content_type(content_type: str) -> ValidChatCompletionMessageContentT
 
 _AUDIO_PART_ADAPTER: Final = TypeAdapter(ChatCompletionAudioObject)
 _IMAGE_URL_ADAPTER: Final = TypeAdapter(S3MediaImageUrlObject)
-_FILE_ADAPTER: Final = TypeAdapter(S3MediaFileObjectFile)
+_FILE_ADAPTER: Final = TypeAdapter(_ResponsesFile)
+_RESPONSES_FILE_KEYS: Final = ("file_data", "filename", "detail")
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
+_SlicedMediaT = TypeVar("_SlicedMediaT", bound=Mapping[str, object])
 _InputItemT = TypeVar("_InputItemT")
 _CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
@@ -380,6 +395,40 @@ def _validate_responses_media(adapter: TypeAdapter[_MediaT], value: object) -> _
         ) from exc
 
 
+def _slice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key in GEMINI_ONLY_MEDIA_KEYS}
+
+
+def _non_slice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in GEMINI_ONLY_MEDIA_KEYS}
+
+
+def _nested_or_beside(fields: Mapping[str, object], item: Mapping[str, object], key: str) -> object:
+    nested: Final = fields.get(key)
+    return item.get(key) if nested is None or nested == {} else nested
+
+
+def _validate_responses_media_keeping_slices(
+    adapter: TypeAdapter[_SlicedMediaT], fields: Mapping[str, object]
+) -> _SlicedMediaT:
+    media: Final = _validate_responses_media(adapter, _non_slice_fields(fields))
+    return cast(  # cast-ok: the chat route that reads a slice checks its shape and drops it under drop_params
+        _SlicedMediaT, {**media, **_slice_fields(fields)}
+    )
+
+
+def _responses_audio_part(item: Mapping[str, object]) -> ChatCompletionAudioObject:
+    audio: Final = as_str_mapping(item.get("input_audio"))
+    if audio is None:
+        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+    part: Final = _validate_responses_media_keeping_slices(
+        _AUDIO_PART_ADAPTER, {**item, "input_audio": _non_slice_fields(audio)}
+    )
+    return cast(  # cast-ok: the chat route that reads a slice checks its shape and drops it under drop_params
+        ChatCompletionAudioObject, {**part, "input_audio": {**part["input_audio"], **_slice_fields(audio)}}
+    )
+
+
 def _s3_bucket_owner_field(url: object, bucket_owner: object) -> Mapping[str, object]:
     is_s3_url: Final = isinstance(url, str) and is_s3_uri(url)
     return {"bucket_owner": bucket_owner} if is_s3_url and bucket_owner is not None else {}
@@ -397,15 +446,17 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
         or item.get("content_type")
     )
     detail: Final = fields.get("detail") or item.get("detail")
-    video_metadata: Final = fields.get("video_metadata") or item.get("video_metadata")
+    video_metadata: Final = _nested_or_beside(fields, item, "video_metadata")
+    audio_metadata: Final = _nested_or_beside(fields, item, "audio_metadata")
     url: Final = (fields.get("url") if isinstance(source, Mapping) else source) or ""
-    image_url: Final = _validate_responses_media(
+    image_url: Final = _validate_responses_media_keeping_slices(
         _IMAGE_URL_ADAPTER,
         {
             "url": url,
             "detail": detail if isinstance(detail, str) else "auto",
             **({"format": media_format} if media_format is not None else {}),
             **({"video_metadata": video_metadata} if video_metadata is not None else {}),
+            **({"audio_metadata": audio_metadata} if audio_metadata is not None else {}),
             **_s3_bucket_owner_field(url, fields.get("bucket_owner", item.get("bucket_owner"))),
         },
     )
@@ -421,10 +472,11 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     fields: Final = {**nested, **{key: value for key, value in item.items() if key != "file" and value is not None}}
     file_id: Final = fields.get("file_id") or fields.get("file_url")
     media_format: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
-    file: Final = _validate_responses_media(
+    file: Final = _validate_responses_media_keeping_slices(
         _FILE_ADAPTER,
         {
-            **{key: fields[key] for key in ("file_data", "filename", "detail", "video_metadata") if fields.get(key)},
+            **{key: fields[key] for key in _RESPONSES_FILE_KEYS if fields.get(key)},
+            **{key: value for key, value in _slice_fields(fields).items() if value is not None},
             **({"file_id": file_id} if file_id else {}),
             **({"format": media_format} if media_format is not None else {}),
             **_s3_bucket_owner_field(file_id or fields.get("file_data"), fields.get("bucket_owner")),
@@ -444,7 +496,7 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         image_url: Final = image["image_url"]
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
-        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+        return _responses_audio_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -1220,6 +1272,10 @@ def _message_fields(message: object) -> Mapping[str, object] | None:
     return _STR_KEY_DICT_ADAPTER.validate_python(message) if isinstance(message, dict) else None
 
 
+def _history_for_slices(history: Sequence[SessionMessage], reads_gemini_slices: bool) -> Sequence[SessionMessage]:
+    return history if reads_gemini_slices else tuple(map(message_without_gemini_slices, history))
+
+
 def _without_tool_block_marks(message: _MessageT) -> _MessageT:
     fields: Final = _message_fields(message)
     if fields is None:
@@ -1636,7 +1692,7 @@ class LiteLLMCompletionResponsesConfig:
         response_format = None
         text_param: Final = responses_api_request.get("text")
         if text_param:
-            response_format = LiteLLMCompletionResponsesConfig._transform_text_format_to_response_format(text_param)
+            response_format = LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(text_param)
 
         reasoning: Final = LiteLLMCompletionResponsesConfig._transform_reasoning_for_chat_completion(
             reasoning_param=responses_api_request.get("reasoning"),
@@ -1703,8 +1759,9 @@ class LiteLLMCompletionResponsesConfig:
         )
         if malformed_field_error is not None:
             raise malformed_field_error
+        reads_gemini_slices: Final = target_reads_gemini_slices(model, custom_llm_provider, request_kwargs)
         bridged_messages: Final = [
-            *converted_messages,
+            *(converted_messages if reads_gemini_slices else map(message_without_gemini_slices, converted_messages)),
             *empty_user_turn_for_model_turn_end(
                 input[-1] if isinstance(input, list) and input else None,
                 converted_messages,
@@ -1972,7 +2029,10 @@ class LiteLLMCompletionResponsesConfig:
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
-        session_history: Final = chat_completion_session.get("messages") or []
+        session_history: Final = _history_for_slices(
+            chat_completion_session.get("messages") or [],
+            target_reads_gemini_slices(model, provider, request_kwargs),
+        )
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
@@ -2261,9 +2321,15 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way and are placed ahead of any thinking blocks the target message
-        already carries, because Anthropic and Bedrock verify signatures against
-        the original block order.
+        same way, but each assistant message keeps only the newest one, including
+        a reasoning message that hosted search text was merged onto. A reasoning item does not
+        record where each block sat between the turn's server tool steps and
+        text, and Claude rejects a latest assistant message whose thinking
+        blocks sit side by side when it wrote them apart. A message carrying
+        Claude's own server tool calls (a tool search) keeps every block when it
+        has at most one more block than tool steps, since the Anthropic prompt
+        factory puts each one back ahead of its tool step and any extra ones
+        side by side before the text.
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
@@ -2301,6 +2367,14 @@ class LiteLLMCompletionResponsesConfig:
                 return msg.get("tool_calls")
             return getattr(msg, "tool_calls", None)
 
+        def _server_tool_steps(msg: object) -> int:
+            if not isinstance(_content(msg), (str, type(None))):
+                return 0
+            return sum(
+                str(message_field(tool_call, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
+                for tool_call in parts_of(_tool_calls(msg))
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -2311,7 +2385,10 @@ class LiteLLMCompletionResponsesConfig:
             ],
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
-            pending_blocks: Final = tuple(block for _, blocks in pending_items for block in blocks or ())
+            pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
+            own_blocks: Final = _thinking_blocks(msg) or ()
+            blocks: Final = pending_blocks + own_blocks
+            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2319,14 +2396,26 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["reasoning_content"] = combined  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
-            if pending_blocks:
-                replayed: Final = list(pending_blocks + (_thinking_blocks(msg) or ()))
+            if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
+                replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "thinking_blocks", replayed)  # noqa: B010  # attribute name is fixed, not dynamic
 
-        _standalone: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message
+        def _standalone(
+            pending_items: Sequence[
+                tuple[
+                    str | None,
+                    tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
+                ]
+            ],
+        ) -> ChatCompletionResponseMessage:
+            pending_texts: Final = tuple(text for text, _ in pending_items if text)
+            pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
+            return LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                "\n".join(pending_texts) or None, pending_blocks[-1:]
+            )
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
             AllMessageValues
@@ -2351,18 +2440,19 @@ class LiteLLMCompletionResponsesConfig:
                 pending.append((_reasoning_text(msg), _thinking_blocks(msg)))
                 continue
 
-            if pending and _role(msg) == "assistant":
+            if _role(msg) == "assistant":
                 _apply_pending(msg, pending)
                 pending = []
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
-                merged.extend([_standalone(text, blocks) for text, blocks in pending])
+                merged.append(_standalone(pending))
                 pending = []
 
             merged.append(msg)
 
-        merged.extend([_standalone(text, blocks) for text, blocks in pending])
+        if pending:
+            merged.append(_standalone(pending))
 
         return merged
 
@@ -3256,7 +3346,7 @@ class LiteLLMCompletionResponsesConfig:
         if part_type == "input_file":
             return dict(_responses_file_part(fields))
         if part_type == "input_audio":
-            return dict(_validate_responses_media(_AUDIO_PART_ADAPTER, fields))
+            return dict(_responses_audio_part(fields))
         if part_type == "refusal":
             refusal: Final = fields.get("refusal")
             return dict(OpenAIChatCompletionTextObject(type="text", text=refusal)) if isinstance(refusal, str) else None
@@ -4598,7 +4688,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_chat_completion_usage_to_responses_usage = transform_chat_completion_usage_to_responses_usage
 
     @staticmethod
-    def _transform_text_format_to_response_format(
+    def transform_text_format_to_response_format(
         text_param: object,
     ) -> dict[str, object] | None:
         """
