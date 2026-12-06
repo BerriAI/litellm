@@ -119,7 +119,6 @@ pub fn endpoint_json(row: &EndpointRow) -> Value {
         "methods": d.methods.iter().map(|m| m.name()).collect::<Vec<_>>(),
         "include_subpath": d.include_subpath,
         "allowed_headers": d.allowed_headers,
-        "price_unstated": row.price_unstated,
         "version": row.version,
     })
 }
@@ -133,9 +132,8 @@ fn field(path: &str, reason: &str) -> AdminFailure {
     }
 }
 
-/// The refusal of an endpoint written without a price (ruling 107): a create that omits
-/// `cost_per_request`, and a patch that leaves it out while the stored price was never stated. A
-/// free endpoint states 0.
+/// The refusal of a create that does not state `cost_per_request` (rulings 107, 113): a free
+/// endpoint states 0.
 pub fn cost_unstated() -> AdminFailure {
     field(
         "cost_per_request",
@@ -420,9 +418,6 @@ where
         let current = self.load_for_write(actor, id).await?;
         if current.version != expected_version {
             return Err(AdminFailure::VersionConflict);
-        }
-        if current.price_unstated && patch.cost_per_request.is_none() {
-            return Err(cost_unstated());
         }
         let draft = patch.apply(current.draft);
         self.check(&draft).await?;

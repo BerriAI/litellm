@@ -1187,7 +1187,7 @@ async fn usage_parser_without_positive_max_cost_is_refused_on_create_and_patch()
 
 /// Ruling 107: `cost_per_request` is stated on create. Without it the create is refused on that
 /// field and nothing is written; an explicit 0 is a free endpoint, also for `auth = none`, and is
-/// shown as a stated price.
+/// stored as 0.
 #[tokio::test]
 async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free() {
     let rig = AdminRig::new("pt_price_required").await;
@@ -1215,7 +1215,6 @@ async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_fr
     let (status, free) = post(&rig, &admin, uri, "p3", &free_body).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(free["cost_per_request"], "0");
-    assert_eq!(free["price_unstated"], false);
 
     let mut open = endpoint(None, "/public/free", UPSTREAM);
     open["auth"] = json!("none");
@@ -1228,57 +1227,3 @@ async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_fr
     assert_eq!(status, StatusCode::CREATED);
 }
 
-/// Ruling 107: a stored endpoint whose price was never stated (a NULL `cost_per_request`) reads as
-/// 0 with `price_unstated`, a patch that does not state the price is refused on that field, and a
-/// patch that states one, even 0, clears the flag.
-#[tokio::test]
-async fn stored_endpoint_without_a_price_reads_unstated_until_a_patch_states_one() {
-    let rig = AdminRig::new("pt_price_unstated").await;
-    let admin = platform(&rig).await;
-    let uri = "/admin/v1/passthrough-endpoints";
-    let legacy_body = endpoint(None, "/vendor/legacy", UPSTREAM);
-    let (status, made) = post(&rig, &admin, uri, "u1", &legacy_body).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let id = made["id"].as_str().unwrap().to_owned();
-    sqlx::query!(
-        "UPDATE passthrough_endpoints SET cost_per_request = NULL WHERE id = $1",
-        to_uuid(id.parse::<Ulid>().unwrap())
-    )
-    .execute(&rig.base.pool)
-    .await
-    .unwrap();
-    let endpoint_uri = format!("{uri}/{id}");
-
-    let (status, legacy, _) = get(&rig, &admin, &endpoint_uri).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(legacy["cost_per_request"], "0");
-    assert_eq!(legacy["price_unstated"], true);
-    let (status, listed, _) = get(&rig, &admin, uri).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(listed["items"][0]["price_unstated"], true);
-
-    let (status, refused) = patch(
-        &rig,
-        &admin,
-        &endpoint_uri,
-        Some("\"1\""),
-        &json!({"allow_streaming": true}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(field_path(&refused), "cost_per_request");
-
-    let (status, repriced) = patch(
-        &rig,
-        &admin,
-        &endpoint_uri,
-        Some("\"1\""),
-        &json!({"cost_per_request": "0"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(repriced["price_unstated"], false);
-    let (_, now, _) = get(&rig, &admin, &endpoint_uri).await;
-    assert_eq!(now["price_unstated"], false);
-    assert_eq!(now["cost_per_request"], "0");
-}

@@ -1493,13 +1493,13 @@ CREATE TABLE batch_input_lines (
 );
 
 -- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点。
--- cost_per_request 无默认值（ruling 107）：管理 API 创建时必填，免费端点显式写 0；NULL 只出现在未写价格的存量行，读作 0 并标 price_unstated
+-- cost_per_request NOT NULL 且无默认值（ruling 107、113）：未写价格的行无法存入，免费端点显式写 0
 CREATE TABLE passthrough_endpoints (
   id uuid PRIMARY KEY, org_id uuid REFERENCES organizations (id),
   path text NOT NULL CHECK (path ~ '^/[^\s]*$'), target text NOT NULL CHECK (target <> ''),
   inject_credential_id uuid REFERENCES credentials (id),
   auth text NOT NULL DEFAULT 'required' CHECK (auth IN ('required','none')),
-  cost_per_request numeric CHECK (cost_per_request >= 0), max_cost_per_request numeric CHECK (max_cost_per_request >= 0),
+  cost_per_request numeric NOT NULL CHECK (cost_per_request >= 0), max_cost_per_request numeric CHECK (max_cost_per_request >= 0),
   usage_parser jsonb, body_limit_bytes bigint CHECK (body_limit_bytes > 0), allow_streaming boolean NOT NULL DEFAULT false,
   methods text[] NOT NULL DEFAULT '{GET,POST,PUT,DELETE,PATCH}' CHECK (cardinality(methods) >= 1 AND methods <@ ARRAY['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS']::text[]),
   include_subpath boolean NOT NULL DEFAULT false, allowed_headers text[] NOT NULL DEFAULT '{}',

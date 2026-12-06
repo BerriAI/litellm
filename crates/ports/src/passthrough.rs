@@ -81,9 +81,6 @@ pub struct EndpointRow {
     pub id: PassthroughEndpointId,
     pub version: u64,
     pub draft: EndpointDraft,
-    /// The stored row states no `cost_per_request`: it was written before the price was required
-    /// (ruling 107), so `draft.cost_per_request` reads 0 and the endpoint must be repriced.
-    pub price_unstated: bool,
 }
 
 pub trait PassthroughRepo: Send + Sync {

@@ -1170,15 +1170,14 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由在请求推导不出上界时仍以 `max_cost_per_request_missing` 只在硬预算下拒绝，不在 ruling 106 范围内，见 lane 报告 DESIGN-GAP。
 
-## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 107，passthrough-pricing lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 107 与 ruling 113，passthrough-pricing lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|
-| §8.18.9 配置定义的 passthrough ruling 107 创建必填：缺失或 null 时 422（字段 `cost_per_request`），显式 0 免费，`auth = none` 仍须写 0 | `api-http::admin::passthrough::PassthroughCreateBody::draft`（utoipa `required`）、`app::admin::passthrough::cost_unstated`；控制台创建表单 `cost_per_request` 必填；测试 `http_identity::admin_passthrough::endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free` | 已实现，待编译验证 |
-| §9 `passthrough_endpoints` 行 ruling 107 DDL：`cost_per_request` 去掉 `DEFAULT 0` 与 `NOT NULL` | `scripts/schema.sql`（DDL 先行）；`infra_postgres::p4_schema` 可空性表；`.sqlx` 由 slot 重新生成 | 已实现，待编译验证 |
-| §8.18.9 ruling 107 存量行：NULL 读作 0 并标 `price_unstated`，每次读取 WARN `passthrough_endpoint_price_unstated`，管理视图字段，无启动扫描 | `infra_postgres::passthrough::stated_cost`（`live`、管理 `get`/`list` 共用），`EndpointRow.price_unstated`，`endpoint_json`/`EndpointView.price_unstated`，控制台列；测试 `http_identity::admin_passthrough::stored_endpoint_without_a_price_reads_unstated_until_a_patch_states_one` | 已实现，待编译验证 |
-| §8.18.9 ruling 107 错误路径：未写价格的存量行 PATCH 不写价格时 422，写价格（含 0）后标记消失 | `PassthroughAdmin::update`；同上测试 | 已实现，待编译验证 |
+| §8.18.9 配置定义的 passthrough ruling 107 创建必填：缺失或 null 时 422（字段 `cost_per_request`），不写行，显式 0 免费，`auth = none` 仍须写 0 | `api-http::admin::passthrough::PassthroughCreateBody::draft`（utoipa `required`）、`app::admin::passthrough::cost_unstated`；控制台创建表单 `cost_per_request` 必填；测试 `http_identity::admin_passthrough::endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free` | 已实现，待编译验证 |
+| §9 `passthrough_endpoints` 行 ruling 107/113 DDL：`cost_per_request` `NOT NULL` 且去掉 `DEFAULT 0` | `scripts/schema.sql`（DDL 先行）；测试 `infra_postgres::p4_schema::passthrough_auth_none_is_global_and_credentialless`（未写价格的插入 NOT NULL 违例）；直接写表的测试插入（`server::p4_wiring`、`e2e::drills::rolling`、`infra_postgres::p4_schema`）写明 `cost_per_request`；`.sqlx` 由 slot 重新生成 | 已实现，待编译验证 |
+| §8.18.9 ruling 113 存量：不设 `price_unstated`、读取 WARN、视图字段与 PATCH 守卫（ruling 107 存量条作废） | 无对应代码（有意不实现） | 已回写 |
 
-### 双向审查结论（ruling 107 补行）
+### 双向审查结论（ruling 107、113 补行）
 
-**核对范围**：本节四行与设计 §8.18.9 ruling 107 条、§9 表 `passthrough_endpoints` 行。**正向**：创建必填、DDL、存量标记、PATCH 错误路径各一行与用例。**反向**：改动文件（`scripts/schema.sql`、`ports/passthrough.rs`、`infra-postgres/{passthrough,admin_passthrough}.rs`、`app/admin/passthrough.rs`、`api-http/admin/passthrough.rs`、控制台 `models.ts` 与 `en.json`）都追溯到上表。**不匹配清单**：ruling 107 写"去掉 DEFAULT 0"，本 lane 同时去掉 `NOT NULL`，否则"未写价格"无法表示、`price_unstated` 无从产生；此前代码写入的隐式 0 无法与显式 0 区分，见 lane 报告 DESIGN-GAP。
+**核对范围**：本节三行与设计 §8.18.9 ruling 107 条（含 ruling 113 修订）、§9 表 `passthrough_endpoints` 行。**正向**：创建必填、DDL 与"不实现存量标记"各一行。**反向**：改动文件（`scripts/schema.sql`、`app/admin/passthrough.rs`、`api-http/admin/passthrough.rs`、控制台 `models.ts`、上述测试）都追溯到上表。**不匹配清单**：无。

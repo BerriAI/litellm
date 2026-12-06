@@ -202,7 +202,7 @@ export const modelSpecs: Readonly<Record<string, PageSpec>> = {
     ],
     passthrough_endpoints: [
       list(PASSTHROUGH, {
-        columns: ['id', 'path', 'target', 'auth', 'cost_per_request', 'max_cost_per_request', 'price_unstated', 'methods', 'org_id', 'version'],
+        columns: ['id', 'path', 'target', 'auth', 'cost_per_request', 'max_cost_per_request', 'methods', 'org_id', 'version'],
         create: {
           method: 'POST',
           path: PASSTHROUGH,

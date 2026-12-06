@@ -69,9 +69,6 @@ pub struct EndpointView {
     pub methods: Vec<String>,
     pub include_subpath: bool,
     pub allowed_headers: Vec<String>,
-    /// The stored endpoint states no price (written before it was required, ruling 107): it bills 0
-    /// and must be repriced; a patch of it states `cost_per_request`.
-    pub price_unstated: bool,
     pub version: u64,
 }
 
