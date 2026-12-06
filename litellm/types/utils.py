@@ -2232,6 +2232,8 @@ class UnreportedUsage(Usage):
 
 
 class StreamingChoices(OpenAIObject):
+    model_config = ConfigDict(defer_build=False)
+
     if TYPE_CHECKING:
         finish_reason: str | None
         index: int
@@ -2298,6 +2300,8 @@ class StreamingChatCompletionChunk(OpenAIChatCompletionChunk):
 
 
 class ModelResponseBase(OpenAIObject):
+    model_config = ConfigDict(defer_build=False)
+
     id: str
     """A unique identifier for the completion."""
 
@@ -2650,6 +2654,8 @@ class EmbeddingResponse(OpenAIObject):
 
 
 class Logprobs(OpenAIObject):
+    model_config = ConfigDict(defer_build=False)
+
     text_offset: list[int] | None
     token_logprobs: list[float | None] | None
     tokens: list[str] | None
@@ -2657,6 +2663,8 @@ class Logprobs(OpenAIObject):
 
 
 class TextChoices(OpenAIObject):
+    model_config = ConfigDict(defer_build=False)
+
     def __init__(self, finish_reason=None, index=0, text=None, logprobs=None, **params) -> None:
         super().__init__(**params)
         if finish_reason:
@@ -2727,6 +2735,8 @@ class TextCompletionResponse(OpenAIObject):
     usage: Usage | None
     _response_ms: int | None = None
     _hidden_params: HiddenParams
+
+    model_config = ConfigDict(defer_build=False)
 
     @property
     def hidden_params(self) -> HiddenParams:
