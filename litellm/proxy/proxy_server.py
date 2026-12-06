@@ -778,6 +778,10 @@ from litellm.proxy.health_check import (
     public_wildcard_children,
     split_by_model_ids,
 )
+from litellm.proxy.health_check_utils.background_health_check_schedule import (
+    BackgroundHealthCheckSchedule,
+    merge_endpoints,
+)
 from litellm.proxy.health_endpoints._health_endpoints import router as health_router
 from litellm.proxy.health_endpoints.deployment_warning_endpoints import router as deployment_warning_router
 from litellm.proxy.hooks.model_max_budget_limiter import (  # noqa: F401, RUF100  # legacy module exports
@@ -4636,6 +4640,7 @@ async def _window_gated_health_check_db_save(
     save: Callable[[], Awaitable[bool]],
     pod_lock_manager: PodLockManager | None,
     lock_ttl: int | None,
+    job_name: str = BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME,
 ) -> None:
     """
     Persist at most once per window fleet-wide. A completed save keeps the lock as the
@@ -4648,7 +4653,7 @@ async def _window_gated_health_check_db_save(
         await save()
         return
     acquired: Final = await pod_lock_manager.acquire_lock(
-        cronjob_id=BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME,
+        cronjob_id=job_name,
         ttl=lock_ttl,
         allow_reentrant=False,
     )
@@ -4658,13 +4663,13 @@ async def _window_gated_health_check_db_save(
     try:
         persisted: Final = await save()
     except BaseException:
-        await pod_lock_manager.release_lock(cronjob_id=BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME)
+        await pod_lock_manager.release_lock(cronjob_id=job_name)
         raise
     if not persisted:
         verbose_proxy_logger.warning(
             "background_health_check_db_save_incomplete released the window lock so another pod can retry"
         )
-        await pod_lock_manager.release_lock(cronjob_id=BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME)
+        await pod_lock_manager.release_lock(cronjob_id=job_name)
 
 
 def _schedule_background_health_check_db_save(
@@ -4675,8 +4680,13 @@ def _schedule_background_health_check_db_save(
     unhealthy_endpoints: list,
     pod_lock_manager: PodLockManager | None = None,
     lock_ttl: int | None = None,
+    scope: str | None = None,
 ) -> None:
-    """Fire-and-forget: persist health check results to DB if prisma is available."""
+    """Fire-and-forget: persist health check results to DB if prisma is available.
+
+    A tick that probes only some deployments gates its save on its own ``scope``, so it neither
+    blocks nor is blocked by the save of a tick that probed a different subset.
+    """
     if prisma_client is None:
         return
     import time as time_module
@@ -4697,7 +4707,12 @@ def _schedule_background_health_check_db_save(
         checked_by=checked_by,
     )
     save_job: Final = traced_background_job("health_check_db_save", _window_gated_health_check_db_save)
-    asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl))
+    job_name: Final = (
+        BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME
+        if scope is None
+        else f"{BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME}:{scope}"
+    )
+    asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl, job_name))
 
 
 def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]) -> int:
@@ -4835,6 +4850,22 @@ def _public_wildcard_children(
     return children, deployment_ids(children)
 
 
+def _publish_background_health_check_results(
+    enabled_ids: frozenset[str],
+    probed_ids: frozenset[str],
+    healthy: Sequence[object],
+    unhealthy: Sequence[object],
+) -> None:
+    """Replace the probed deployments' results in ``health_check_results``, keeping the last result of the others."""
+    keep_ids: Final = enabled_ids - probed_ids
+    merged_healthy: Final = merge_endpoints(health_check_results.get("healthy_endpoints"), healthy, keep_ids)
+    merged_unhealthy: Final = merge_endpoints(health_check_results.get("unhealthy_endpoints"), unhealthy, keep_ids)
+    health_check_results["healthy_endpoints"] = list(merged_healthy)
+    health_check_results["unhealthy_endpoints"] = list(merged_unhealthy)
+    health_check_results["healthy_count"] = len(merged_healthy)
+    health_check_results["unhealthy_count"] = len(merged_unhealthy)
+
+
 async def _run_background_health_check():
     """
     Periodically run health checks in the background on the endpoints.
@@ -4882,6 +4913,7 @@ async def _run_background_health_check():
         )
         verbose_proxy_logger.info("Initialized shared health check manager")
 
+    schedule: Final = BackgroundHealthCheckSchedule()
     while True:
         background_health_check_cycle_seq += 1
         cycle_id = f"bg-{background_health_check_cycle_seq}"
@@ -4914,15 +4946,23 @@ async def _run_background_health_check():
                 sorted(scoped_model_groups),
             )
         model_count_enabled = len(_llm_model_list)
-        expected_peak_in_flight = model_count_enabled
-        if isinstance(health_check_concurrency, int) and health_check_concurrency > 0 and model_count_enabled > 0:
-            expected_peak_in_flight = min(model_count_enabled, health_check_concurrency)
+        due = schedule.due(_llm_model_list, health_check_interval)
+        probe_list = list(due.deployments)
+        enabled_ids = deployment_ids(_llm_model_list)
+        if _llm_model_list and not probe_list:
+            _publish_background_health_check_results(enabled_ids, frozenset(), (), ())
+            await asyncio.sleep(schedule.seconds_until_next_due(_llm_model_list, health_check_interval))
+            continue
+        expected_peak_in_flight = len(probe_list)
+        if isinstance(health_check_concurrency, int) and health_check_concurrency > 0 and probe_list:
+            expected_peak_in_flight = min(len(probe_list), health_check_concurrency)
 
         verbose_proxy_logger.debug(
-            "background_health_check_cycle_start cycle_id=%s model_count_total=%d model_count_enabled=%d interval_seconds=%s max_concurrency=%s expected_peak_in_flight=%d shared=%s thread_count=%d rss_mb=%s",
+            "background_health_check_cycle_start cycle_id=%s model_count_total=%d model_count_enabled=%d model_count_due=%d interval_seconds=%s max_concurrency=%s expected_peak_in_flight=%d shared=%s thread_count=%d rss_mb=%s",
             cycle_id,
             model_count_total,
             model_count_enabled,
+            len(probe_list),
             health_check_interval,
             health_check_concurrency,
             expected_peak_in_flight,
@@ -4948,8 +4988,8 @@ async def _run_background_health_check():
                     healthy_endpoints,
                     unhealthy_endpoints,
                     _exceptions_by_model_id,
-                ) = await shared_health_manager.perform_shared_health_check(
-                    model_list=_llm_model_list,
+                ) = await shared_health_manager.scoped(due.scope, due.window_seconds).perform_shared_health_check(
+                    model_list=probe_list,
                     details=details_bool,
                     max_concurrency=health_check_concurrency,
                     router=llm_router,
@@ -4965,7 +5005,7 @@ async def _run_background_health_check():
                     unhealthy_endpoints,
                     _exceptions_by_model_id,
                 ) = await _run_direct_health_check_with_instrumentation(
-                    _llm_model_list,
+                    probe_list,
                     details_bool,
                     health_check_concurrency,
                     instrumentation_context,
@@ -4976,7 +5016,7 @@ async def _run_background_health_check():
                 unhealthy_endpoints,
                 _exceptions_by_model_id,
             ) = await _run_direct_health_check_with_instrumentation(
-                _llm_model_list,
+                probe_list,
                 details_bool,
                 health_check_concurrency,
                 instrumentation_context,
@@ -4985,47 +5025,47 @@ async def _run_background_health_check():
         routing_healthy, child_healthy = split_by_model_ids(healthy_endpoints, wildcard_child_ids)
         routing_unhealthy, child_unhealthy = split_by_model_ids(unhealthy_endpoints, wildcard_child_ids)
 
-        # Update the global variable with the health check results
-        health_check_results["healthy_endpoints"] = list(routing_healthy)
-        health_check_results["unhealthy_endpoints"] = list(routing_unhealthy)
-        health_check_results["healthy_count"] = len(routing_healthy)
-        health_check_results["unhealthy_count"] = len(routing_unhealthy)
+        _publish_background_health_check_results(
+            enabled_ids, deployment_ids(probe_list), routing_healthy, routing_unhealthy
+        )
         cycle_duration_ms = (time.monotonic() - cycle_start_time) * 1000
         verbose_proxy_logger.debug(
-            "background_health_check_cycle_complete cycle_id=%s model_count_enabled=%d healthy_count=%d unhealthy_count=%d child_count=%d duration_ms=%.2f interval_seconds=%s thread_count=%d rss_mb=%s",
+            "background_health_check_cycle_complete cycle_id=%s model_count_due=%d healthy_count=%d unhealthy_count=%d child_count=%d duration_ms=%.2f interval_seconds=%s thread_count=%d rss_mb=%s",
             cycle_id,
-            model_count_enabled,
+            len(probe_list),
             len(routing_healthy),
             len(routing_unhealthy),
             len(child_healthy) + len(child_unhealthy),
             cycle_duration_ms,
-            health_check_interval,
+            due.window_seconds,
             threading.active_count(),
             _rss_mb_for_log(),
         )
-        if cycle_duration_ms > (health_check_interval * 1000):
+        if cycle_duration_ms > (due.window_seconds * 1000):
             verbose_proxy_logger.warning(
                 "background_health_check_cycle_duration_exceeded_interval cycle_id=%s duration_ms=%.2f interval_seconds=%s",
                 cycle_id,
                 cycle_duration_ms,
-                health_check_interval,
+                due.window_seconds,
             )
 
         # Save background health checks to database (non-blocking)
         _schedule_background_health_check_db_save(
             prisma_client,
             shared_health_manager,
-            _llm_model_list,
+            probe_list,
             healthy_endpoints,
             unhealthy_endpoints,
             pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
-            lock_ttl=health_check_interval,
+            lock_ttl=due.window_seconds,
+            scope=due.scope,
         )
 
         # Write health state to router cache for health-check-driven routing
         _write_health_state_to_router_cache(list(routing_healthy), list(routing_unhealthy), _exceptions_by_model_id)
 
-        await asyncio.sleep(health_check_interval)
+        schedule.record_checked(probe_list, _llm_model_list, health_check_interval)
+        await asyncio.sleep(schedule.seconds_until_next_due(_llm_model_list, health_check_interval))
 
 
 class StreamingCallbackError(Exception):
