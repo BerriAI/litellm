@@ -1083,6 +1083,12 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _thought_signature_model(model: str | None, base_model: object) -> str | None:
+    if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
+        return model
+    return base_model
+
+
 def gemini_convert_messages_with_history(
     messages: list[AllMessageValues],
     model: str | None = None,
@@ -1123,6 +1129,7 @@ def gemini_convert_messages_with_history(
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
 
     try:
         while msg_i < len(messages):
@@ -1328,7 +1335,7 @@ def gemini_convert_messages_with_history(
                 ):  # support assistant tool invoke conversion
                     gemini_tool_call_parts = convert_to_gemini_tool_call_invoke(
                         assistant_msg,
-                        model=model,
+                        model=signature_model,
                         forward_function_call_id=forward_function_call_id,
                         custom_llm_provider=custom_llm_provider,
                         drop_params=drop_params,

@@ -825,7 +825,7 @@ _THOUGHT_SIGNATURE_CALL_TYPES: Final = frozenset(
 )
 _MESSAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _OPAQUE_VALUE: Final = TypeAdapter(object)
-_TOOL_CALL_SEQUENCE: Final = TypeAdapter(list[object] | tuple[object, ...])
+_OBJECT_SEQUENCE: Final = TypeAdapter(list[object] | tuple[object, ...])
 
 
 class _ToolCallIdRef(BaseModel):
@@ -869,7 +869,7 @@ def _unsigned_tool_call(call: object, separator: str) -> object:
 
 def _unsigned_tool_calls(value: object, separator: str) -> object:
     try:
-        calls: Final = _TOOL_CALL_SEQUENCE.validate_python(value, strict=True)
+        calls: Final = _OBJECT_SEQUENCE.validate_python(value, strict=True)
     except ValidationError:
         return value
     return [_unsigned_tool_call(call, separator) for call in calls]
@@ -912,6 +912,10 @@ def _keeps_thought_signatures(model: str, provider: str | None, base_model: obje
     return uses_vertex_gemini_api(model.removeprefix(f"{provider}/"), {"base_model": base_model})
 
 
+def _deployment_base_model(base_model: object, model_info: object) -> object:
+    return base_model or (_fields(model_info) or {}).get("base_model")
+
+
 def messages_without_foreign_thought_signatures(
     call_type: str,
     model: object,
@@ -928,7 +932,7 @@ def messages_without_foreign_thought_signatures(
     if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES or not isinstance(model, str):
         return None
     try:
-        message_list: Final = _TOOL_LIST.validate_python(messages, strict=True)
+        message_list: Final = _OBJECT_SEQUENCE.validate_python(messages, strict=True)
     except ValidationError:
         return None
     signed: Final = any(
@@ -1882,7 +1886,10 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
-                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                base_model=_deployment_base_model(
+                    _OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                    _OPAQUE_VALUE.validate_python(kwargs.get("model_info")),
+                ),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2167,7 +2174,10 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
-                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                base_model=_deployment_base_model(
+                    _OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                    _OPAQUE_VALUE.validate_python(kwargs.get("model_info")),
+                ),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages

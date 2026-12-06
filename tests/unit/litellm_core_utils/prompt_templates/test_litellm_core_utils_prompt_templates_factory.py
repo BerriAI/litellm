@@ -6976,8 +6976,8 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     ],
 )
 def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
-    model, base_model
-):
+    model: str, base_model: str | None
+) -> None:
     assert (
         messages_without_foreign_thought_signatures(
             "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
@@ -6994,8 +6994,8 @@ def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_witho
         ("litellm_proxy/g38flash", None),
     ],
 )
-def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model, base_model):
-    stripped = messages_without_foreign_thought_signatures(
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
         "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
     )
 
@@ -7003,11 +7003,21 @@ def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model
     assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
 
 
-def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple():
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
     user, assistant, tool = _signed_tool_turn("call_1")
-    messages = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
 
-    stripped = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
 
     assert stripped is not None
     assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
