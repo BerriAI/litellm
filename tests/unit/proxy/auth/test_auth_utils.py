@@ -34,6 +34,7 @@ from litellm.proxy.auth.auth_utils import (
     is_authentication_failure,
     is_request_body_safe,
     log_once_if_budget_reservation_disabled,
+    pre_db_read_auth_checks,
     refusals_fail_authentication,
     warn_once_if_custom_auth_skips_common_checks,
 )
@@ -174,6 +175,125 @@ def _azure_entra_router(configurable_clientside_auth_params: tuple[str, ...] = (
                 },
             }
         ]
+    )
+
+
+def _claude_on_google_cloud_router(configurable_clientside_auth_params: tuple[str, ...] = ()) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "claude-gcp",
+                "litellm_params": {
+                    "model": "anthropic_google_cloud/claude-opus-5-5",
+                    "workspace_id": "wrkspc_admin",
+                    "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
+                },
+            },
+            {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-6.2", "api_key": "admin-key"}},
+            {"model_name": "gpt-retry", "litellm_params": {"model": "openai/gpt-6.2", "api_key": "admin-key"}},
+            {"model_name": "gpt-long", "litellm_params": {"model": "openai/gpt-6.2", "api_key": "admin-key"}},
+        ],
+        fallbacks=[{"gpt-retry": ["claude-gcp"]}],
+        context_window_fallbacks=[{"gpt-long": ["claude-gcp"]}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields"),
+    [
+        ("claude-gcp", {"vertex_project": "caller-project"}),
+        ("claude-gcp", {"extra_body": {"vertex_project": "caller-project"}}),
+        ("anthropic_google_cloud/claude-opus-5-5", {"vertex_project": "caller-project"}),
+        ("gpt", {"fallbacks": ["claude-gcp"], "vertex_project": "caller-project"}),
+        ("gpt", {"fallbacks": [{"model": "claude-gcp", "vertex_project": "caller-project"}]}),
+        ("gpt,claude-gcp", {"vertex_project": "caller-project"}),
+        ("gpt-retry", {"vertex_project": "caller-project"}),
+        ("gpt-long", {"vertex_project": "caller-project"}),
+        ("my-alias", {"vertex_project": "caller-project"}),
+    ],
+    ids=[
+        "body",
+        "extra_body",
+        "direct-model",
+        "fallback-group",
+        "fallback-target",
+        "comma-batch",
+        "router-fallback",
+        "router-context-window-fallback",
+        "name-only-an-alias-can-resolve",
+    ],
+)
+def test_a_caller_cannot_pick_the_google_project_a_claude_on_google_cloud_group_bills(
+    model: str, request_fields: dict[str, object]
+) -> None:
+    with pytest.raises(ValueError, match="vertex_project is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, **request_fields},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(),
+            model=model,
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_caller_cannot_pick_the_google_project_through_a_generate_content_path() -> None:
+    with pytest.raises(ValueError, match="vertex_project is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "vertex_project": "caller-project"},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(),
+            model="",
+            route="/v1beta/models/claude-gcp:generateContent",
+        )
+
+
+@pytest.mark.parametrize(
+    ("model", "configurable_clientside_auth_params"),
+    [("gpt", ()), ("", ()), ("my-alias", ("vertex_project",))],
+    ids=["group-without-claude-on-google-cloud", "no-model", "every-claude-on-google-cloud-deployment-opted-in"],
+)
+def test_a_caller_project_is_left_alone_when_no_claude_on_google_cloud_deployment_refuses_it(
+    model: str, configurable_clientside_auth_params: tuple[str, ...]
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": model, "vertex_project": "caller-project"},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(configurable_clientside_auth_params),
+            model=model,
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("model", (5, {"name": "claude-gcp"}), ids=["int", "object"])
+async def test_a_non_string_model_with_a_caller_project_is_left_to_model_validation(model: object) -> None:
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+    with (
+        patch("litellm.proxy.proxy_server.llm_router", _claude_on_google_cloud_router()),
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+    ):
+        assert (
+            await pre_db_read_auth_checks(
+                request=request,
+                request_data={"model": model, "vertex_project": "caller-project"},
+                route="/v1/chat/completions",
+            )
+            is None
+        )
+
+
+def test_a_claude_on_google_cloud_deployment_can_opt_in_to_a_caller_chosen_project() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "claude-gcp", "vertex_project": "caller-project"},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(configurable_clientside_auth_params=("vertex_project",)),
+            model="claude-gcp",
+            route="/v1/chat/completions",
+        )
+        is True
     )
 
 

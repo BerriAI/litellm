@@ -589,6 +589,17 @@ describe("provider_info_helpers", () => {
       expect(result).not.toContain("bedrock-converse-model");
     });
 
+    it("should keep Anthropic and Anthropic on Google Cloud models in separate lists", () => {
+      const modelMap = {
+        "claude-opus-5-5": { litellm_provider: "anthropic" },
+        "anthropic_google_cloud/claude-opus-5-5": { litellm_provider: "anthropic_google_cloud" },
+      };
+      expect(getProviderModels("Anthropic" as Providers, modelMap)).toEqual(["claude-opus-5-5"]);
+      expect(getProviderModels("ANTHROPIC_GOOGLE_CLOUD" as Providers, modelMap)).toEqual([
+        "anthropic_google_cloud/claude-opus-5-5",
+      ]);
+    });
+
     it("should include fireworks_ai-embedding-models when called with 'FireworksAI' provider key", () => {
       const modelMap = {
         "fireworks-base": { litellm_provider: "fireworks_ai" },

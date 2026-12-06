@@ -735,6 +735,7 @@ coralbricks_models: Set[str] = set()
 perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 reducto_models: Set = set()
 bedrock_mantle_models: Set = set()
+anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
 
 def is_bedrock_pricing_only_model(key: str) -> bool:
@@ -1055,6 +1056,8 @@ def _populate_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, obje
             reducto_models.add(key)
         elif value.get("litellm_provider") == "bedrock_mantle":
             bedrock_mantle_models.add(key)
+        elif value.get("litellm_provider") == "anthropic_google_cloud":
+            anthropic_google_cloud_models.add(key)
 
 
 def add_known_models(model_cost_map: Optional[Dict] = None):
@@ -1189,6 +1192,7 @@ model_list = list(
     | docker_model_runner_models
     | reducto_models
     | bedrock_mantle_models
+    | anthropic_google_cloud_models
     | coralbricks_models
     | perplexity_orchestrator_models
     | set(clarifai_models)
@@ -1318,6 +1322,7 @@ def _build_models_by_provider() -> dict:
         "perplexity_orchestrator": perplexity_orchestrator_models,
         "reducto": reducto_models,
         "bedrock_mantle": bedrock_mantle_models,
+        "anthropic_google_cloud": anthropic_google_cloud_models,
     }
 
 
@@ -1680,6 +1685,12 @@ if TYPE_CHECKING:
     from .llms.anthropic.chat.transformation import AnthropicConfig as AnthropicConfig
     from .llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig as BedrockClaudePlatformConfig,
+    )
+    from .llms.anthropic_google_cloud.chat.transformation import (
+        AnthropicGoogleCloudConfig as AnthropicGoogleCloudConfig,
+    )
+    from .llms.anthropic_google_cloud.messages.transformation import (
+        AnthropicGoogleCloudMessagesConfig as AnthropicGoogleCloudMessagesConfig,
     )
     from .llms.bedrock.claude_platform.messages_transformation import (
         BedrockClaudePlatformMessagesConfig as BedrockClaudePlatformMessagesConfig,

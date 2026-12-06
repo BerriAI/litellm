@@ -21,7 +21,11 @@ import litellm
 
 
 def cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None = None, model_info: "ModelInfo | None" = None
+    model: str,
+    usage: "Usage",
+    service_tier: str | None = None,
+    model_info: "ModelInfo | None" = None,
+    custom_llm_provider: str = "anthropic",
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -32,6 +36,7 @@ def cost_per_token(
         - service_tier: the service tier the request was served at (e.g. "priority"),
           read from the Anthropic response usage and used to select tier-specific pricing
         - model_info: effective deployment prices, when they override public rates
+        - custom_llm_provider: the first-party Claude API provider whose cost map rows price the call
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -39,7 +44,7 @@ def cost_per_token(
     prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
-        custom_llm_provider="anthropic",
+        custom_llm_provider=custom_llm_provider,
         service_tier=service_tier,
         model_info=model_info,
     )
@@ -49,7 +54,7 @@ def cost_per_token(
         effective_info: Final = (
             model_info
             if model_info is not None
-            else litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+            else litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
         )
         geo_multiplier: Final = get_provider_specific_geo_multiplier(model_info=effective_info, usage=usage)
         speed_multiplier: Final = get_provider_specific_speed_multiplier(model_info=effective_info, usage=usage)

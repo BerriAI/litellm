@@ -374,6 +374,7 @@ _AWS_PROVIDERS: Final = frozenset(
 _VERTEX_PROVIDERS: Final = frozenset(
     provider.value for provider in LlmProviders if provider.value.startswith("vertex_ai")
 )
+_GOOGLE_CREDENTIAL_PROVIDERS: Final = _VERTEX_PROVIDERS | {LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value}
 
 PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
@@ -385,9 +386,9 @@ PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = Mapping
         "aws_session_name": _AWS_PROVIDERS,
         "aws_session_token": _AWS_PROVIDERS,
         "aws_web_identity_token": _AWS_PROVIDERS,
-        "vertex_credentials": _VERTEX_PROVIDERS,
+        "vertex_credentials": _GOOGLE_CREDENTIAL_PROVIDERS,
         "vertex_location": _VERTEX_PROVIDERS,
-        "vertex_project": _VERTEX_PROVIDERS,
+        "vertex_project": _GOOGLE_CREDENTIAL_PROVIDERS,
     }
 )
 
@@ -490,10 +491,11 @@ def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mappin
     expected: Final = sorted(
         {provider for param in mismatched for provider in PROVIDER_SCOPED_CREDENTIAL_PARAMS[param]}
     )
+    family_prefix: Final = min(expected, key=lambda provider: (len(provider), provider))
     warning: Final = (
         f"Deployment '{model_name}' sets {mismatched} but 'model={model}' resolves to provider "
         f"'{resolved_provider}', which ignores them. Those params are read by {expected}, so this is "
-        f"usually a missing route prefix (e.g. '{expected[0]}/{model}'); as written the request goes to "
+        f"usually a missing route prefix (e.g. '{family_prefix}/{model}'); as written the request goes to "
         f"'{resolved_provider}' and will fail on that provider's credentials."
     )
     verbose_router_logger.warning(warning)

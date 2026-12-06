@@ -533,7 +533,8 @@ BEDROCK_ROUTES: Final = MappingProxyType(
 BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts an async job instead of a chat call"})
 
 API_BASE_CHAT_PROVIDERS: Final = (
-    "ai21", "ai21_chat", "aiml", "aiohttp_openai", "amazon_nova", "anthropic", "anthropic_text", "apertis",
+    "ai21", "ai21_chat", "aiml", "aiohttp_openai", "amazon_nova", "anthropic", "anthropic_google_cloud",
+    "anthropic_text", "apertis",
     "assemblyai", "azure_ai", "baseten", "cerebras", "charity_engine", "chutes", "cloudflare", "codestral", "cognition",
     "cohere", "cohere_chat", "cometapi", "compactifai", "coralbricks", "cortecs", "custom", "custom_openai",
     "darkbloom", "dashscope", "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek",

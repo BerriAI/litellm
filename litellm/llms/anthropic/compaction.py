@@ -14,16 +14,24 @@ _OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _HEADERS: Final = TypeAdapter(dict[str, str])
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _CONFLICTS: Final = ("context_management", "response_format", "stop", "stop_sequences", "tool_choice")
+_GOOGLE_CLOUD: Final = "anthropic_google_cloud"
 
 
 def supports_native_compaction(params: Mapping[str, object]) -> bool:
+    provider: Final = params.get("custom_llm_provider")
+    model: Final = str(params.get("model", ""))
+    if provider == _GOOGLE_CLOUD or (provider is None and model.startswith(f"{_GOOGLE_CLOUD}/")):
+        return _flagged_for_compaction(model.removeprefix(f"{_GOOGLE_CLOUD}/"), _GOOGLE_CLOUD)
+    if provider not in (None, "anthropic", "openai"):
+        return False
+    return _flagged_for_compaction(model.removeprefix("openai/").removeprefix("anthropic/"), "anthropic")
+
+
+def _flagged_for_compaction(model: str, provider: str) -> bool:
     from litellm.utils import get_model_info
 
-    if params.get("custom_llm_provider") not in (None, "anthropic", "openai"):
-        return False
-    model: Final = str(params.get("model", "")).removeprefix("openai/").removeprefix("anthropic/")
     try:
-        return get_model_info(model=model, custom_llm_provider="anthropic").get("supports_anthropic_compaction") is True
+        return get_model_info(model=model, custom_llm_provider=provider).get("supports_anthropic_compaction") is True
     except Exception:
         return False
 

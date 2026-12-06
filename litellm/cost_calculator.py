@@ -122,6 +122,7 @@ from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router_utils.deployment_pricing import base_model_for_pricing
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import DecisionsResponse, DecisionsUsage, OpenAIDecisionResponse, OpenAIDecisionUsage
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
 from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
@@ -875,8 +876,10 @@ def cost_per_token(
                 service_tier=service_tier,
                 vertex_location=vertex_location,
             )
-    elif custom_llm_provider == "anthropic":
-        return anthropic_cost_per_token(model=model, usage=usage_block, service_tier=service_tier)
+    elif custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
+        return anthropic_cost_per_token(
+            model=model, usage=usage_block, service_tier=service_tier, custom_llm_provider=custom_llm_provider
+        )
     elif custom_llm_provider == "bedrock":
         resolved_bedrock_info: Final = bedrock_model_info or _bedrock_pricing_info(model, None, "bedrock", False)
         if resolved_bedrock_info is not None:

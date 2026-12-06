@@ -28,6 +28,7 @@ from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
 )
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -238,7 +239,7 @@ def _cost_of_usage(
 ) -> float | None:
     """What ``usage`` costs on ``model``, or ``None`` when the model has no pricing."""
     try:
-        if model.provider == "anthropic":
+        if model.provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             from litellm.llms.anthropic.cost_calculation import cost_per_token
 
             prompt_cost, completion_cost = cost_per_token(
@@ -246,6 +247,7 @@ def _cost_of_usage(
                 usage=usage,
                 service_tier=basis.service_tier,
                 model_info=model_info,
+                custom_llm_provider=model.provider,
             )
         else:
             prompt_cost, completion_cost = generic_cost_per_token(

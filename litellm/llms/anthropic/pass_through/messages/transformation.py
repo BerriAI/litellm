@@ -16,6 +16,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AnthropicMessagesRequest,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -101,7 +102,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             "tool_choice",
             "thinking",
             "context_management",
-            *(("compaction",) if self._resolved_provider == "anthropic" else ()),
+            *(("compaction",) if self._resolved_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS else ()),
             "output_format",
             "inference_geo",
             "speed",

@@ -760,6 +760,28 @@ class TestWarnOnProviderCredentialMismatch:
         assert "vertex_ai/claude-sonnet-5" in warning
         assert "bedrock" not in warning
 
+    def test_silent_when_claude_on_google_cloud_reads_the_google_credentials(self):
+        assert (
+            warn_on_provider_credential_mismatch(
+                model_name="claude-gcp",
+                litellm_params={
+                    "model": "anthropic_google_cloud/claude-haiku-5-5",
+                    "vertex_credentials": "/path/to/service-account.json",
+                    "vertex_project": "my-project",
+                },
+            )
+            is None
+        )
+
+    def test_vertex_location_still_warns_on_claude_on_google_cloud(self):
+        warning = warn_on_provider_credential_mismatch(
+            model_name="claude-gcp",
+            litellm_params={"model": "anthropic_google_cloud/claude-haiku-5-5", "vertex_location": "us-east5"},
+        )
+
+        assert warning is not None
+        assert "vertex_location" in warning
+
     def test_silent_for_a_model_litellm_cannot_classify(self):
         """An unresolvable model must not warn and must not raise: this runs on
         the router startup path, so a wrong guess would spam every boot."""

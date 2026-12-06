@@ -4,7 +4,7 @@ import re
 import sys
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
@@ -46,10 +46,11 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
     Deployment,
+    DeploymentTypedDict,
     server_owned_wif_fields_present,
 )
 from litellm.types.router import reject_server_owned_wif_params as _reject_server_owned_wif_params
-from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
+from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, oauth_token_exchange_litellm_params
 from litellm.types.videos.main import DecodedVideoId
 
 
@@ -585,6 +586,7 @@ def _check_banned_params(
     route_owned_params: frozenset[str] = frozenset(),
     rejects_secret_references: bool = True,
     banned_params: tuple[str, ...] = _BANNED_REQUEST_BODY_PARAMS,
+    claude_on_google_cloud_route_models: tuple[str, ...] | None = None,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -601,12 +603,34 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    proxy_wide_opt_in: Final = general_settings.get("allow_client_side_credentials") is True
+    _reject_params_without_clientside_opt_in(
+        body, proxy_wide_opt_in, llm_router, model, banned_params, route_owned_params
+    )
+    if claude_on_google_cloud_route_models is None or not any(
+        param in body for param in _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS
+    ):
+        return
+    for group in _claude_on_google_cloud_groups(body, model, claude_on_google_cloud_route_models, llm_router):
+        _reject_params_without_clientside_opt_in(
+            body, proxy_wide_opt_in, llm_router, group, _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS, frozenset()
+        )
+
+
+def _reject_params_without_clientside_opt_in(
+    body: Mapping[str, object],
+    proxy_wide_opt_in: bool,
+    llm_router: Router | None,
+    model: str,
+    banned_params: tuple[str, ...],
+    route_owned_params: frozenset[str],
+) -> None:
     for param in banned_params:
         if param not in body:
             continue
         if param in route_owned_params:
             continue
-        if general_settings.get("allow_client_side_credentials") is True:
+        if proxy_wide_opt_in:
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
             return
@@ -723,27 +747,44 @@ def fallback_target_model_name(target: object) -> str | None:
     return None
 
 
-def _direct_fallback_model_names(model: str, llm_router: Router) -> frozenset[str]:
+_GENERAL_FALLBACKS: Final = ("general",)
+
+
+def _direct_fallback_model_names(
+    model: str, llm_router: Router, fallback_types: tuple[str, ...] = _GENERAL_FALLBACKS
+) -> frozenset[str]:
     from litellm.proxy.auth.model_checks import get_all_fallbacks
 
-    return frozenset(
-        name for target in get_all_fallbacks(model, llm_router) if (name := fallback_target_model_name(target))
+    targets: Final = chain.from_iterable(
+        get_all_fallbacks(model, llm_router, fallback_type) for fallback_type in fallback_types
     )
+    return frozenset(name for target in targets if (name := fallback_target_model_name(target)))
 
 
 def _fallback_hop(
-    frontier_and_reached: tuple[frozenset[str], frozenset[str]], llm_router: Router
+    frontier_and_reached: tuple[frozenset[str], frozenset[str]],
+    llm_router: Router,
+    fallback_types: tuple[str, ...] = _GENERAL_FALLBACKS,
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     next_hop: Final = (
-        frozenset(chain.from_iterable(_direct_fallback_model_names(model, llm_router) for model in frontier)) - reached
+        frozenset(
+            chain.from_iterable(_direct_fallback_model_names(model, llm_router, fallback_types) for model in frontier)
+        )
+        - reached
     )
     return next_hop, reached | next_hop
 
 
-def router_fallback_model_names(model: str, llm_router: Router) -> frozenset[str]:
+def router_fallback_model_names(
+    model: str, llm_router: Router, fallback_types: tuple[str, ...] = _GENERAL_FALLBACKS
+) -> frozenset[str]:
     """The groups a failure on `model` can reach through the router's fallbacks, chained and generic (`*`) ones."""
-    hops: Final = accumulate(repeat(llm_router), _fallback_hop, initial=(frozenset({model}), frozenset({model})))
+    hops: Final = accumulate(
+        repeat(llm_router),
+        partial(_fallback_hop, fallback_types=fallback_types),
+        initial=(frozenset({model}), frozenset({model})),
+    )
     _, reached = next(hop for hop in hops if not hop[0])
     return reached - {model}
 
@@ -808,6 +849,9 @@ def is_request_body_safe(
     if "model_list" in request_body:
         raise ValueError("Rejected Request: model_list is not allowed in the request body.")
     manages_deployments: Final = route_manages_deployments(route)
+    claude_on_google_cloud_route_models: Final = (
+        _model_names(_model_from_route_path(route)) if route is not None else ()
+    )
     _check_banned_params(
         request_body,
         general_settings,
@@ -816,6 +860,7 @@ def is_request_body_safe(
         manages_deployments=manages_deployments,
         mcp_server_fields_allowed=route_manages_mcp_servers(route),
         route_owned_params=_entra_params_owned_by_route(route),
+        claude_on_google_cloud_route_models=claude_on_google_cloud_route_models,
     )
     for nested_key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(nested_key))
@@ -827,6 +872,7 @@ def is_request_body_safe(
                 model,
                 manages_deployments=manages_deployments,
                 banned_params=_BANNED_EXTRA_BODY_PARAMS if nested_key == "extra_body" else _BANNED_REQUEST_BODY_PARAMS,
+                claude_on_google_cloud_route_models=claude_on_google_cloud_route_models,
             )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
@@ -852,7 +898,14 @@ def is_request_body_safe(
             )
     for target in iter_request_fallback_targets(request_body):
         if isinstance(target, dict):
-            _check_banned_params(target, general_settings, llm_router, model, manages_deployments=manages_deployments)
+            _check_banned_params(
+                target,
+                general_settings,
+                llm_router,
+                model,
+                manages_deployments=manages_deployments,
+                claude_on_google_cloud_route_models=claude_on_google_cloud_route_models,
+            )
             _check_banned_params(
                 _fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
                 general_settings,
@@ -888,6 +941,73 @@ def is_request_body_safe(
     ):
         _reject_user_config_secret_references(user_config_params)
     return True
+
+
+_CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS: Final[tuple[str, ...]] = ("vertex_project",)
+
+
+def _is_claude_on_google_cloud(litellm_params: Mapping[str, object]) -> bool:
+    return litellm_params.get("custom_llm_provider") == LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value or str(
+        litellm_params.get("model", "")
+    ).startswith(f"{LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value}/")
+
+
+_EVERY_ROUTER_FALLBACK_TYPE: Final = ("general", "context_window", "content_policy")
+
+
+def _model_names(model: object) -> tuple[str, ...]:
+    if not isinstance(model, str):
+        return ()
+    return tuple(name.strip() for name in model.split(",") if name.strip())
+
+
+def _model_from_route_path(route: str) -> str | None:
+    azure_deployment: Final = re.match(r"/openai/deployments/([^/]+)", route)
+    if azure_deployment:
+        return azure_deployment.group(1)
+    if route.lower().startswith("/vertex"):
+        vertex_model: Final = re.search(r"/models/([^:]+)", route)
+        return vertex_model.group(1) if vertex_model else None
+    google_model: Final = re.search(r"/(?:v1beta|beta)/models/(.+):[A-Za-z]+$", route) or re.search(
+        r"^/models/(.+):[A-Za-z]+$", route
+    )
+    return google_model.group(1) if google_model else None
+
+
+def _refuses_caller_project(deployment: DeploymentTypedDict, project: object) -> bool:
+    litellm_params: Final = deployment["litellm_params"]
+    return _is_claude_on_google_cloud(litellm_params) and not _is_param_allowed(
+        param="vertex_project",
+        request_body_value=project,
+        configurable_clientside_auth_params=litellm_params.get("configurable_clientside_auth_params"),
+    )
+
+
+def _may_reach_claude_on_google_cloud(model: str, project: object, llm_router: Router) -> bool:
+    if _is_claude_on_google_cloud({"model": model}):
+        return True
+    deployments: Final = llm_router.get_model_list(model_name=model) or ()
+    if deployments:
+        return any(_is_claude_on_google_cloud(deployment["litellm_params"]) for deployment in deployments)
+    return any(_refuses_caller_project(deployment, project) for deployment in llm_router.get_model_list() or ())
+
+
+def _claude_on_google_cloud_groups(
+    body: Mapping[str, object], model: str, route_models: tuple[str, ...], llm_router: Router | None
+) -> tuple[str, ...]:
+    fallback_models: Final = chain.from_iterable(
+        _model_names(fallback_target_model_name(target)) for target in iter_request_fallback_targets(body)
+    )
+    requested: Final = tuple(
+        dict.fromkeys((*_model_names(model), *_model_names(body.get("model")), *route_models, *fallback_models))
+    )
+    if llm_router is None:
+        return tuple(name for name in requested if _is_claude_on_google_cloud({"model": name}))
+    reachable: Final = frozenset(requested).union(
+        *(router_fallback_model_names(name, llm_router, _EVERY_ROUTER_FALLBACK_TYPE) for name in requested)
+    )
+    project: Final = body.get("vertex_project")
+    return tuple(sorted(name for name in reachable if _may_reach_claude_on_google_cloud(name, project, llm_router)))
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:
@@ -969,11 +1089,12 @@ async def pre_db_read_auth_checks(
     await check_if_request_size_is_safe(request=request)
 
     # Check 2. Request body is safe
+    body_model: Final[object] = request_data.get("model")
     is_request_body_safe(
         request_body=request_data,
         general_settings=general_settings,
         llm_router=llm_router,
-        model=request_data.get("model", ""),  # [TODO] use model passed in url as well (azure openai routes)
+        model=body_model if isinstance(body_model, str) else "",
         route=route,
     )
 
