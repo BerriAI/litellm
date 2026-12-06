@@ -1161,3 +1161,17 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 103 的 statusline 与 release-check，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M8（T11）：ruling 103 只有 A.3.9 拆行一行（P7），Codex statusline 与 release-check 两部分没有行。设计 §8.27.3 本 lane 补写"版本"条。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.27.1 Codex Stop hook（[协调方按推荐裁定 2026-12-06：ruling 103]）：hook 输入取 Python 参考形状；成功只输出 `{"systemMessage":...}`，任何失败什么都不输出，退出码恒为 0 | Task 23（`statusline`）；用例 `cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down` | 已实现 |
+| §8.27.3 版本（ruling 103）：provider 不设版本文件；`xtask release-check versions --tag` 断言 tag 为 `v<workspace 版本>` | Task 42b；`xtask/src/release_check.rs` 的 `check_release_tag`；用例 `xtask::release_check::versions::the_release_tag_must_be_v_followed_by_the_workspace_version` | 已实现 |
+| §8.27.3 验收（ruling 103）：testcontainers 变体与 `client::terraform::acceptance_against_a_containerized_gateway` 删除 | Task 31；provider 验收由 `client::terraform::acceptance_against_a_real_gateway`（live 欠账）承担 | 已实现 |
+
+### 双向审查结论（ruling 103 补行）
+
+**核对范围**：设计 §8.27.1 Codex Stop hook 条与 §8.27.3 验收、版本两条中 ruling 103 段；本计划 Task 23、31、42b。**正向**：三部分各一行。**反向**：三行都回指上述段落。**不匹配清单**：无。

@@ -1971,3 +1971,15 @@
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付；§8.17、§8.18、§8.19 只有上述子节由本计划车道交付，其余子节仍归原阶段。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 96，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M7（T11）：ruling 96 只出现在页面规格行，没有对照表行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.25.2 `/moyai` 与 `telemetry` 页行、附录 A.3.11 moyai 与 telemetry 行（[用户裁定 2026-12-06：ruling 96]）：静态不适用提示，只显示固定文案、不调用任何 API，导航仍隐藏；`pages.json` 功能键 `not_applicable_notice`，`api` 为空 | console `src/pages/registry.tsx` 的 `FlagPage`；vitest 用例 `moyai::not_applicable_notice`（`console/src/pages/top.test.tsx`，断言除 `/ui/v1/config` 与 `/admin/v1/me` 外无请求）、`telemetry::not_applicable_notice`（`console/src/pages/platform.test.tsx`），由 `console::pages_top`、`console::pages_platform` 的 vitest 套件运行（live 欠账见 `docs/parity/live_debts.toml`） | 已实现 |
+
+### 双向审查结论（ruling 96 补行）
+
+**核对范围**：设计 §8.25.2 两行与附录 A.3.11 两行中 ruling 96 段；本计划控制台页面任务。**正向**：一行覆盖四处同文的裁定段。**反向**：回指上述四处。**不匹配清单**：无。

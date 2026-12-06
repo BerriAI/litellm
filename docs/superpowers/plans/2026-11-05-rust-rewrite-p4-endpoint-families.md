@@ -1210,3 +1210,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 114 补行）
 
 **核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 76 seed 与 check-config 半，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M3（T11）：上文 ruling 78 与 ruling 101 补行只登记了管理 API 的 422 一半，seed 文件与启动校验一半没有行。代码与用例已在树中，本节只补行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.3 D 表 video 行（[用户裁定 2026-12-06：ruling 76]）：seed 文件中未声明 `failed_job_billing` 的视频类 deployment 由 `check-config --seed` 以退出码 2 拒绝 | Task 19（`failed_job_billing`）；用例 `server::seed::check_config_refuses_seed_video_deployment_without_failed_job_billing` | 已实现，待 RC 运行 |
+| §8.18.3 D 表 video 行（ruling 76）：启动时在 `bootstrap_config` 步骤以退出码 2 拒绝同样的 seed；seed 判定用内嵌目录 | Task 19；用例 `server::seed::seed_video_deployment_without_failed_job_billing_refuses_to_start`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused` | 已实现，待 RC 运行 |
+
+### 双向审查结论（ruling 76 seed 补行）
+
+**核对范围**：设计 §8.18.3 D 表 video 行 ruling 76 段中"seed 文件由 `check-config --seed` 以退出码 2 拒绝，启动时在 `bootstrap_config` 步骤以退出码 2 拒绝"一句；本计划 Task 19。**正向**：check-config 与启动两条各有一行与用例。**反向**：两行都回指该句，无新增任务。**不匹配清单**：无。

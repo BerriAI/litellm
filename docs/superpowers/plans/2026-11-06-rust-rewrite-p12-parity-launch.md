@@ -1275,3 +1275,24 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
 
 结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
+
+## 设计 ↔ 计划对照表补行（ruling 105，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M11（T11）：ruling 105 只在 Task 37b 的步骤里出现，没有对照表行。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 RDS IAM 回写（[协调方按推荐裁定 2026-12-06：ruling 105]）①：不改 parity 门禁，裁定 91 的不适用行保持双标记 | 文档约束，无代码 | 42g |
+| §8.13 ruling 105 ②：测试库保持 `trust`，错误令牌被拒由真实 RDS 的 live 用例覆盖 | live 欠账（route-dispositions lane 登记的 RDS id） | 37b |
+| §8.13 ruling 105 ③：最后一个 `PgPools` 句柄被丢弃时令牌刷新任务停止 | 用例 `infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh` | 37b |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 ruling 105 ②③ |
+| 42g | §8.13 ruling 105 ① |
+
+### 双向审查结论（ruling 105 补行）
+
+**核对范围**：设计 §8.13 ruling 105 条的三点；本计划 Task 37b、42g。**正向**：三点各一行。**反向**：两个任务都回指该条。**不匹配清单**：无。
