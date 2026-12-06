@@ -1,5 +1,7 @@
 {
   "clientConfiguration": {
+    "desktopFixedHint": "For a fixed list, choose only gateway routes backed by Anthropic models. One incompatible route can prevent Claude Desktop from applying the entire file.",
+    "desktopDiscoveryHint": "Claude Desktop selects compatible models from this list.",
     "claudeFixedHint": "Replace any existing availableModels and modelPicker entries with the copied values. Remove any previous CLAUDE_CODE_MAX_CONTEXT_TOKENS override before applying this file. A shared reported limit sets the context override for custom IDs. modelSettings sets compaction preferences where supported (Claude Code 2.1.288+). Check /context for the effective window.",
     "claudeDiscoveryHint": "Remove prior availableModels, modelPicker and CLAUDE_CODE_MAX_CONTEXT_TOKENS entries to restore gateway discovery.",
     "modelSelection": "Model selection",
@@ -30,7 +32,7 @@
     "codex": "Merge config.toml into ~/.codex/config.toml. Set LITELLM_API_KEY to a virtual key for this scope.",
     "codexDesktop": "Merge config.toml into ~/.codex/config.toml. Set LITELLM_API_KEY in ~/.codex/.env and restart the app.",
     "claudeCode": "Merge settings.json into ~/.claude/settings.json. Set ANTHROPIC_AUTH_TOKEN to a virtual key for this scope before starting Claude Code. Unset any existing ANTHROPIC_API_KEY in that session. Before merging, remove only the autoCompactWindow values you previously copied from this page under modelSettings. Keep your other per-model settings.",
-    "claudeDesktop": "Save the file and open Developer > Configure Third-Party Inference > Import configuration. Enter a virtual key for this scope and apply your changes. Claude Desktop selects compatible models from this list.",
+    "claudeDesktop": "Save the file and open Developer > Configure Third-Party Inference > Import configuration. Enter a virtual key for this scope and apply your changes.",
     "catalogHint": "This snapshot targets Codex 0.166.0. Remove any model_catalog_json setting to enable live discovery. Use live discovery for other Codex versions. To use the snapshot, save it and set model_catalog_json to its absolute path at the top of config.toml.",
     "client": "Client"
   },

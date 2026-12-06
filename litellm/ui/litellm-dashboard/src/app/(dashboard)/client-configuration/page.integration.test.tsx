@@ -110,6 +110,7 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
   });
   expect(screen.getByText("code-model")).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Gateway models" })).toBeInTheDocument();
+  expect(screen.getByText(/Claude Desktop selects compatible models/)).toBeInTheDocument();
   await user.click(screen.getByRole("combobox", { name: "Team or individual" }));
   expect(await screen.findByRole("option", { name: /Beta/ })).toBeInTheDocument();
   expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
@@ -244,6 +245,9 @@ it("copies a curated catalog and exact Claude pickers and clears selected models
       };
       expect(JSON.parse(config)).toMatchObject(expectedSettings);
     } else {
+      expect(
+        screen.getByText(/one incompatible route can prevent Claude Desktop from applying the entire file/i),
+      ).toBeInTheDocument();
       expect(JSON.parse(config).models).toMatchObject({
         discoveryEnabled: false,
         list: [{ name: one.slug, supports1m: true }, two.slug],

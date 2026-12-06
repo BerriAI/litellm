@@ -48,6 +48,8 @@ function SetupFiles({
         {t(`clientConfiguration.${client}`)}{" "}
         {client === "claudeCode" &&
           t(fixed ? "clientConfiguration.claudeFixedHint" : "clientConfiguration.claudeDiscoveryHint")}
+        {client === "claudeDesktop" &&
+          t(fixed ? "clientConfiguration.desktopFixedHint" : "clientConfiguration.desktopDiscoveryHint")}
       </p>
       <div className="flex items-center gap-2">
         <FileCode2 size={16} />

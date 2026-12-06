@@ -1,5 +1,7 @@
 {
   "clientConfiguration": {
+    "desktopFixedHint": "使用固定列表时，请仅选择由 Anthropic 模型提供服务的网关路由。即使只有一条路由不兼容，也可能导致 Claude Desktop 无法应用整个文件。",
+    "desktopDiscoveryHint": "Claude Desktop 会从此列表中选择兼容的模型。",
     "claudeFixedHint": "请用复制的值替换已有的 availableModels 和 modelPicker 条目。应用此文件前，请移除原有的 CLAUDE_CODE_MAX_CONTEXT_TOKENS 覆盖值。如果所选模型的上限相同，将为自定义 ID 设置该上下文上限。modelSettings 会为支持的模型设置压缩偏好（Claude Code 2.1.288 或更新版本）。请使用 /context 查看实际上下文窗口。",
     "claudeDiscoveryHint": "请移除原有的 availableModels、modelPicker 和 CLAUDE_CODE_MAX_CONTEXT_TOKENS 条目以恢复网关发现。",
     "modelSelection": "模型选择",
@@ -30,7 +32,7 @@
     "codex": "将 config.toml 合并到 ~/.codex/config.toml，并将 LITELLM_API_KEY 设置为此范围的虚拟密钥。",
     "codexDesktop": "将 config.toml 合并到 ~/.codex/config.toml，在 ~/.codex/.env 中设置 LITELLM_API_KEY 并重启应用。",
     "claudeCode": "将 settings.json 合并到 ~/.claude/settings.json。在启动 Claude Code 前，将 ANTHROPIC_AUTH_TOKEN 设置为此范围的虚拟密钥。 在当前会话中取消设置已有的 ANTHROPIC_API_KEY。 合并前，请仅移除之前从此页面复制到 modelSettings 下的 autoCompactWindow 值，保留其他模型设置。",
-    "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。 Claude Desktop 会从此列表中选择兼容的模型。",
+    "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。",
     "catalogHint": "此快照适用于 Codex 0.166.0。请移除已有的 model_catalog_json 设置以启用实时发现。其他版本请使用实时发现。如需使用快照，请保存文件，并在 config.toml 顶部将 model_catalog_json 设为其绝对路径。",
     "client": "客户端"
   },
