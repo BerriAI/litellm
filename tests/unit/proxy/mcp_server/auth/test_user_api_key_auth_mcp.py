@@ -12003,6 +12003,117 @@ async def test_personal_key_mcp_servers_are_the_union_of_its_owner_team_grants(
     assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
 
 
+async def _cache_user_mcp_permission(
+    monkeypatch: pytest.MonkeyPatch, user_id: str, permission: LiteLLM_ObjectPermissionTable
+) -> None:
+    from litellm.proxy import proxy_server
+
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.user_object_permission(user_id), value=permission.object_permission_id)
+    await cache.async_set_cache(key=AuthObject.object_permission(permission.object_permission_id), value=permission)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "key_servers", "expected_servers"),
+    [
+        (None, None, {"personal-server"}),
+        ("team-1", None, {"personal-server", "shared-server"}),
+        ("team-1", ["team-server"], set()),
+        ("team-1", ["shared-server"], {"shared-server"}),
+    ],
+)
+async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    key_servers: list[str] | None,
+    expected_servers: set[str],
+) -> None:
+    import litellm
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = MCPServerManager()
+    manager.registry = {
+        server_id: MCPServer(server_id=server_id, name=server_id, transport="http")
+        for server_id in ("personal-server", "team-server", "shared-server", "ungranted-server")
+    }
+    user_servers: Final = ["personal-server", "shared-server"] if team_id else ["personal-server"]
+    key_permission: Final = (
+        LiteLLM_ObjectPermissionTable(object_permission_id="key-permission", mcp_servers=key_servers)
+        if key_servers is not None
+        else None
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key="virtual-key-fixture",
+        user_id="dev-alice",
+        team_id=team_id,
+        object_permission_id=key_permission.object_permission_id if key_permission else None,
+        object_permission=key_permission,
+    )
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    await _cache_user_mcp_permission(
+        monkeypatch,
+        "dev-alice",
+        LiteLLM_ObjectPermissionTable(object_permission_id="user-permission", mcp_servers=user_servers),
+    )
+    team_permission: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="team-permission",
+        mcp_servers=["team-server", "shared-server"],
+    )
+    monkeypatch.setattr(
+        auth_checks,
+        "get_team_object",
+        AsyncMock(return_value=LiteLLM_TeamTable(team_id="team-1", object_permission=team_permission)),
+    )
+
+    assert set(await manager.get_allowed_mcp_servers(auth)) == expected_servers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("personal_key_owner_teams", "expected_servers"),
+    [((), {"srv-c"}), (("team-a",), {"srv-c"})],
+    indirect=["personal_key_owner_teams"],
+)
+async def test_team_inheriting_personal_key_can_use_direct_user_grants(
+    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth, expected_servers: set[str]
+) -> None:
+    user_permission: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="user-permission",
+        mcp_servers=["srv-c"],
+        mcp_tool_permissions={"srv-c": ["read"]},
+    )
+    await _cache_user_mcp_permission(monkeypatch, "alice", user_permission)
+    assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
+    assert await MCPRequestHandler.get_allowed_tools_for_server("srv-c", personal_key_owner_teams) == ["read"]
+    assert await MCPRequestHandler.get_allowed_tools_for_server("srv-b", personal_key_owner_teams) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a",)], indirect=True)
+async def test_personal_tools_are_not_hidden_by_a_team_grant_for_the_same_server(
+    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth
+) -> None:
+    permission: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="user-permission",
+        mcp_servers=["srv-a"],
+        mcp_tool_permissions={"srv-a": ["add", "subtract"]},
+    )
+    await _cache_user_mcp_permission(monkeypatch, "alice", permission)
+
+    assert await MCPRequestHandler.get_allowed_tools_for_server("srv-a", personal_key_owner_teams) == [
+        "add",
+        "subtract",
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
 async def test_personal_key_mcp_listing_applies_agent_caller_ceiling(

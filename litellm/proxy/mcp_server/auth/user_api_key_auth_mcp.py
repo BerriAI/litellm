@@ -2056,18 +2056,21 @@ class MCPRequestHandler:
         *,
         keyless_source: bool = False,
         require_readable_team_policy: bool = False,
+        personal_source: bool = False,
     ) -> MCPServerAccess:
         """
         Get list of allowed MCP servers for the given user/key based on permissions.
 
-        Permission hierarchy (all rules are intersections):
+        Permission hierarchy:
         1. Get allowed servers from key permissions
         2. Get allowed servers from team permissions (key inherits from team, or
            intersection; or inherits nothing when require_key_mcp_access_defined
            is enabled, making the team a ceiling rather than a default)
-        3. Get allowed servers from end_user permissions (intersected if set)
-        4. Get allowed servers from agent permissions (intersected if set)
-        5. Get allowed servers from org permissions — org acts as a ceiling: if the org
+        3. Add direct user grants for a virtual key without an MCP scope; otherwise
+           the user's entitlement caps what the key reaches.
+        4. Get allowed servers from end_user permissions (intersected if set)
+        5. Get allowed servers from agent permissions (intersected if set)
+        6. Get allowed servers from org permissions — org acts as a ceiling: if the org
            has an explicit MCP server list, the combined key/team/end_user/agent result is
            capped to that list.  If the org has no list, no extra restriction is applied.
 
@@ -2091,7 +2094,9 @@ class MCPRequestHandler:
             # matters: the no_mcp_servers opt-out below reads the caller's own object_permission, so above
             # this branch a user's own opt-out would wrongly zero their TEAMS' grants too (each source is
             # independent; an opt-out silences only its own source, inside the recursive call).
-            multi_source_access: Final = await MCPRequestHandler._multi_source_server_access(user_api_key_auth)
+            multi_source_access: Final = (
+                None if personal_source else await MCPRequestHandler._multi_source_server_access(user_api_key_auth)
+            )
             if multi_source_access is not None:
                 return await MCPRequestHandler._apply_agent_caller_ceiling_to_multi_source_server_access(
                     multi_source_access,
@@ -2124,10 +2129,8 @@ class MCPRequestHandler:
             team_set: Final = set(allowed_mcp_servers_for_team)
             grants_set: Final = set(key_access_group_grants)
 
-            # A DECLARED toolset restricts even when it resolves to no servers: the org
-            # ceiling below may only cap it, never substitute the org's full server list.
-            has_lower_level_mcp_restrictions = bool(key_set or team_set or grants_set) or (
-                await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
+            require_key_access: Final = (
+                general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
             )
 
             # 1. Key/team ceiling. An empty set means "this level does not restrict".
@@ -2146,17 +2149,26 @@ class MCPRequestHandler:
                 # so require_key_mcp_access_defined can only ever zero a real key's inherited team grants.
                 # ``keyless_source`` marks one grant source of an admitted subject, which has no key
                 # to declare access on, so the flag must not zero its team grants.
-                require_key_access: Final = (
-                    general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
-                )
-                base = team_set if not require_key_access else set()
+                base = team_set if not require_key_access else set[str]()
             else:
                 base = key_set & team_set  # both restrict → intersect
 
-            # 2. Add the key's access-group grants on top. These are additive:
-            # attaching a group to the key grants its servers regardless of the
-            # team ceiling.
-            allowed_mcp_servers: list[str] = list(base | grants_set)
+            personal_grants: Final[frozenset[str]] = (
+                await MCPRequestHandler._unscoped_key_personal_server_grants(user_api_key_auth)
+                if not (keyless_source or key_set or grants_set) and not require_key_access
+                else frozenset()
+            )
+            if personal_source and not personal_grants:
+                return MCPServerAccess(server_ids=(), scope="scoped")
+            direct_grants: Final = () if require_readable_team_policy else personal_grants
+            allowed_mcp_servers: list[str] = list(base.union(grants_set, direct_grants))
+            # A declared toolset restricts even when it resolves to no servers.
+            has_key_or_team_grants: Final = bool(key_set or team_set or grants_set)
+            has_lower_level_mcp_restrictions = (
+                has_key_or_team_grants
+                or bool(direct_grants)
+                or await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
+            )
 
             #########################################################
             # Check end_user permissions if end_user_id is set
@@ -2853,28 +2865,30 @@ class MCPRequestHandler:
 
     @staticmethod
     async def resolve_personal_key_team_servers(auth: UserAPIKeyAuth) -> MCPServerAccess:
-        """Union of what the owner's teams grant the personal key, each answered by the canonical
-        resolver. Unscoped only when some team leaves the key unscoped, as a team key of it would be."""
+        """Union of the key's personal grant source and the grants from its owner's teams."""
         grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
-        server_ids: Final = tuple(dict.fromkeys(chain.from_iterable(access.server_ids for _source, access in grants)))
+        personal: Final = await MCPRequestHandler.get_mcp_server_access(auth, personal_source=True)
+        server_ids: Final = tuple(
+            dict.fromkeys(chain.from_iterable((*tuple(access.server_ids for _, access in grants), personal.server_ids)))
+        )
         unscoped: Final = any(access.scope == "unscoped" for _source, access in grants)
         return MCPServerAccess(server_ids=server_ids, scope="unscoped" if unscoped else "scoped")
 
     @staticmethod
     async def resolve_personal_key_team_tools(server_id: str, auth: UserAPIKeyAuth) -> tuple[str, ...] | None:
-        """Effective tool allowlist on ``server_id`` for a personal key: the union over the owner's teams
-        that grant the server, where a granting team without a tool rule allows every tool. A server no
-        team grants is reachable only through an open channel (allow_all_keys, the owner's BYOM, the
-        admin-view role) and
-        then carries the key's OWN tool rules, never a team's; otherwise nothing is allowed. Each team
-        resolves through the raising ``_single_credential_tools`` so one team's fault reaches the
+        """Union of the personal and team sources granting this server.
+
+        An open server with no grant source uses the key's own tool rules. Each source
+        resolves through the raising ``_single_credential_tools`` so a source's fault reaches the
         caller's fail-closed handler instead of becoming an allow-all ``None`` in the union."""
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
 
         grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
-        granting: Final = tuple(source for source, access in grants if server_id in access.server_ids)
+        personal: Final = await MCPRequestHandler.get_mcp_server_access(auth, personal_source=True)
+        team_sources: Final = tuple(source for source, access in grants if server_id in access.server_ids)
+        granting: Final = (*team_sources, auth) if server_id in personal.server_ids else team_sources
         if not granting:
             reachable: Final = server_id in await global_mcp_server_manager.operator_open_server_ids(
                 auth
@@ -4211,6 +4225,32 @@ class MCPRequestHandler:
         except Exception as e:  # noqa: BLE001  # any resolution fault is an unresolved ceiling, never "no ceiling"
             verbose_logger.warning("Failed to get allowed MCP servers for user: %s", e)
             return None
+
+    @staticmethod
+    async def _unscoped_key_personal_server_grants(auth: UserAPIKeyAuth | None) -> frozenset[str]:
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        if auth is None or not auth.api_key or not auth.user_id:
+            return frozenset()
+        if auth.mcp_toolset_id is not None or auth.mcp_explicit_grants_only:
+            return frozenset()
+        key_permission: Final = await MCPRequestHandler._key_object_permission_hydrated(auth)
+        if key_permission is None and auth.object_permission_id:
+            return frozenset()
+        if key_permission is not None and any(
+            (
+                key_permission.mcp_servers,
+                key_permission.mcp_access_groups,
+                key_permission.mcp_tool_permissions,
+                key_permission.mcp_toolsets,
+            )
+        ):
+            return frozenset()
+        user_permission: Final = await MCPRequestHandler._get_user_object_permission(auth)
+        servers: Final = user_permission.mcp_servers if user_permission is not None else None
+        if not servers or SpecialMCPServerNames.no_mcp_servers.value in servers:
+            return frozenset()
+        return frozenset(global_mcp_server_manager.expand_permission_list(servers))
 
     @staticmethod
     async def _apply_user_server_ceiling(
