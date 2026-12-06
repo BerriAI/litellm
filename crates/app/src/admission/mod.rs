@@ -47,8 +47,8 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
-    evidence_basis,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
+    UsageOrigin, evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
@@ -884,6 +884,10 @@ pub struct Ticket {
     /// settlement and the abandonment write them together with the call's own items.
     recorded: BTreeMap<OperationId, SettleItem>,
     dispatched: BTreeSet<OperationId>,
+    /// The operations reserved at zero: a placeholder bound admitted for a reason other than a
+    /// missing price, with no hard budget (§8.4.2.3). Their settlement never lands at the
+    /// reservation (user ruling 2026-12-06, see [`Ticket::fail_closed`]).
+    zero_reserved: BTreeSet<OperationId>,
     lease: Option<Lease>,
     keeper: Option<LeaseKeeperHandle>,
     renewal: Option<DropGuard>,
@@ -934,7 +938,33 @@ impl Ticket {
     /// Records how the dispatched attached operation of `item` ends (§8.18.8); a later record for
     /// the same operation replaces the earlier one.
     pub fn record(&mut self, item: SettleItem) {
+        let item = self.fail_closed(item);
         self.recorded.insert(item.op, item);
+    }
+
+    /// User ruling 2026-12-06: an operation reserved at zero whose settlement would be at its
+    /// reservation (a reported meter with no price, or usage that could not all be read) would be
+    /// billed 0. It is settled on the `Unknown` basis instead: a metered operation becomes
+    /// uncertain and waits for a manual resolution at a verified amount, never settled at 0.
+    fn fail_closed(&self, mut item: SettleItem) -> SettleItem {
+        let at_reservation = !item.cost.is_complete() || item.settle_at_reservation.is_some();
+        let priced = matches!(
+            item.event,
+            BillingEvent::Settle { basis } if basis != SettlementBasis::ProvenZero
+                && basis != SettlementBasis::Unknown
+        );
+        if at_reservation && priced && self.zero_reserved.contains(&item.op) {
+            tracing::error!(
+                event = "settlement_unpriced_on_zero_reservation",
+                operation = %item.op,
+                price_missing = item.cost.price_missing.len(),
+            );
+            item.event = BillingEvent::Settle {
+                basis: SettlementBasis::Unknown,
+            };
+            item.settle_at_reservation = None;
+        }
+        item
     }
 
     /// The priced cost of the attached operation of `key` whose settlement is already recorded.
@@ -964,6 +994,7 @@ impl Ticket {
         items
             .iter()
             .cloned()
+            .map(|item| self.fail_closed(item))
             .chain(
                 self.recorded
                     .values()
@@ -1568,8 +1599,21 @@ where
         ops: Vec<AdmittedOp>,
         admit_effects: Vec<AdmitEffectResult>,
     ) -> Ticket {
+        let zero_keys: BTreeSet<OperationKey> = pending
+            .batch
+            .iter()
+            .flat_map(|batch| &batch.ops)
+            .filter(|spec| spec.bound.amount == Money::ZERO)
+            .map(|spec| spec.key)
+            .collect();
+        let zero_reserved = ops
+            .iter()
+            .filter(|op| zero_keys.contains(&op.key))
+            .map(|op| op.id)
+            .collect();
         let (cleanup, renewal) = pending.armed.hand_over();
         Ticket {
+            zero_reserved,
             token: pending.token,
             shape: pending.shape,
             headers: pending.headers,
@@ -1643,6 +1687,10 @@ where
                 ),
             }));
         };
+        let items: Vec<SettleItem> = items
+            .into_iter()
+            .map(|item| prev.fail_closed(item))
+            .collect();
         let release = prev.unsettled_reserved(&items);
         let settlement = SettlementBatch {
             lease: prev.lease,

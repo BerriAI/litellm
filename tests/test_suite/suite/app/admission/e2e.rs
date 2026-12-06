@@ -2215,6 +2215,53 @@ async fn a_missing_price_is_refused_under_no_soft_or_hard_budget() {
     }
 }
 
+/// User ruling 2026-12-06: a call admitted on a zero reservation for a reason other than a missing
+/// price (no hard budget) that then reports a meter with no price, or usage that could not all be
+/// read, is never settled at that zero reservation: it becomes uncertain and waits for a manual
+/// resolution. A fully priced report on a zero reservation still settles at its cost (here 0).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_zero_reservation_never_settles_an_unpriced_meter_at_zero() {
+    bounded(async {
+        let s = Stack::open("adm_zero_reserved_unpriced", Setup::default()).await;
+        let p = s.principal().await;
+        for (case, unpriced, unreadable, expected) in [
+            ("unpriced meter", true, false, "uncertain"),
+            ("unreadable usage", false, true, "uncertain"),
+            ("fully priced", false, false, "settled"),
+        ] {
+            let mut plan = s.plan(None);
+            plan.unboundable = Some(Unboundable {
+                unit: "output_text",
+                reason: "output_cap_not_enforced",
+            });
+            plan.ops[0].bound.amount = Money::ZERO;
+            let key = plan.ops[0].key;
+            let mut ticket = s
+                .service
+                .admit(&p, AdmissionShape::CALL, plan)
+                .await
+                .unwrap();
+            s.service.dispatch(&mut ticket, &[key]).await.unwrap();
+            let op = ticket.operation(&key).unwrap();
+            let mut item = s.item(op, "0");
+            if unpriced {
+                item.cost
+                    .price_missing
+                    .insert(litellm_domain::cost::meter::Meter::TEXT_INPUT);
+            }
+            if unreadable {
+                item.settle_at_reservation =
+                    Some(litellm_ports::billing::ReservationReason::UnreadableUsage);
+            }
+            s.service.settle(ticket, vec![item], 0).await.unwrap();
+            assert_eq!(s.state(op).await, expected, "{case}");
+        }
+        s.close().await;
+    })
+    .await;
+}
+
 /// E-T11-1: once the lease keeper reports the lease lost, a reserved attached operation of the
 /// request is never dispatched (fail closed, no dispatch transaction).
 #[tokio::test]

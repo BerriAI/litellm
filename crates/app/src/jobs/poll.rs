@@ -784,6 +784,18 @@ impl AsyncJobPoller {
             }
             None => {}
         }
+        // User ruling 2026-12-06: a job reserved at zero (admitted on a placeholder bound for a
+        // reason other than a missing price) whose settlement would be at its reservation would be
+        // billed 0. It is left unsettled, as a job whose price version cannot be had is, never
+        // settled at 0.
+        let at_reservation = !item.cost.is_complete() || item.settle_at_reservation.is_some();
+        if at_reservation && claim.facts.reserved == Money::ZERO {
+            tracing::error!(event = "job_unpriced_on_zero_reservation", job = %claim.row.job,
+                operation = %claim.row.operation);
+            return Err(BillingError::InvalidBatch(
+                "a job reserved at zero cannot settle at its reservation",
+            ));
+        }
         Ok(item)
     }
 
