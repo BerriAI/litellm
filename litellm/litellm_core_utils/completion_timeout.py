@@ -86,6 +86,10 @@ class CompletionTimeout:
                 assert_never(stream_kind)
 
     @staticmethod
+    def is_blank(timeout: object) -> bool:
+        return isinstance(timeout, str) and timeout.strip() == ""
+
+    @staticmethod
     def as_limit(timeout: object) -> float | httpx.Timeout:
         if isinstance(timeout, (httpx.Timeout, SDKTimeout)):
             return CompletionTimeout.normalize(timeout)

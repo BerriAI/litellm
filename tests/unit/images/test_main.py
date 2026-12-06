@@ -19,7 +19,9 @@ from typing_extensions import ReadOnly
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
+from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
 from litellm.types.utils import CallTypes, StandardLoggingPayload
 import os
 
@@ -980,3 +982,118 @@ async def test_azure_image_generation_sends_the_request_when_the_token_provider_
             )
 
     assert provider_post.call_args.kwargs["json"] == expected_body
+
+
+_GEMINI_IMAGE: Final = {
+    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]
+}
+_PNG: Final = b"\x89PNG\r\n\x1a\nfake"
+_GEMINI_MODEL: Final = "gemini/gemini-3.1-flash-image"
+_GEMINI_BASE: Final = "https://example.test/v1beta"
+
+
+def _recording_client(requests: SimpleQueue[httpx.Request]) -> tuple[httpx.Client, HTTPHandler]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.put(request)
+        return httpx.Response(200, json=_GEMINI_IMAGE)
+
+    client: Final = httpx.Client(transport=httpx.MockTransport(respond))
+    return client, HTTPHandler(client=client)
+
+
+def _request_timeout(request: httpx.Request) -> object:
+    timeout: Final = request.extensions["timeout"]
+    assert isinstance(timeout, dict)
+    return timeout["read"]
+
+
+@pytest.mark.parametrize("timeout", ("300", 300, 300.0))
+def test_image_generation_applies_a_string_timeout_as_a_number(timeout: object) -> None:
+    requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    client, handler = _recording_client(requests)
+    with client:
+        response: Final = litellm.image_generation(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            timeout=timeout,
+            client=handler,
+        )
+
+    assert response.data is not None and response.data[0].b64_json == "aW1n"
+    assert _request_timeout(requests.get()) == 300
+
+
+@pytest.mark.parametrize("timeout", ("", "   "))
+def test_image_generation_treats_a_blank_timeout_as_unset(timeout: str) -> None:
+    blank_requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    omitted_requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    blank_client, blank_handler = _recording_client(blank_requests)
+    omitted_client, omitted_handler = _recording_client(omitted_requests)
+    with blank_client, omitted_client:
+        litellm.image_generation(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            timeout=timeout,
+            client=blank_handler,
+        )
+        litellm.image_generation(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            client=omitted_handler,
+        )
+
+    assert _request_timeout(blank_requests.get()) == _request_timeout(omitted_requests.get())
+
+
+@pytest.mark.parametrize("timeout", ("300", 300, 300.0))
+def test_image_edit_applies_a_string_timeout_as_a_number(timeout: object) -> None:
+    requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    client, handler = _recording_client(requests)
+    with client:
+        response: Final = litellm.image_edit(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            image=_PNG,
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            timeout=timeout,
+            client=handler,
+        )
+
+    assert response.data is not None and response.data[0].b64_json == "aW1n"
+    assert _request_timeout(requests.get()) == 300
+
+
+@pytest.mark.parametrize("timeout", ("", "   "))
+def test_image_edit_treats_a_blank_timeout_as_unset(timeout: str) -> None:
+    assert resolve_llm_passthrough_timeout(litellm_params={"timeout": timeout}) == resolve_llm_passthrough_timeout()
+    blank_requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    omitted_requests: Final[SimpleQueue[httpx.Request]] = SimpleQueue()
+    blank_client, blank_handler = _recording_client(blank_requests)
+    omitted_client, omitted_handler = _recording_client(omitted_requests)
+    with blank_client, omitted_client:
+        litellm.image_edit(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            image=_PNG,
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            timeout=timeout,
+            client=blank_handler,
+        )
+        litellm.image_edit(
+            model=_GEMINI_MODEL,
+            prompt="a red dot",
+            image=_PNG,
+            api_key="test-key",
+            api_base=_GEMINI_BASE,
+            client=omitted_handler,
+        )
+
+    assert _request_timeout(blank_requests.get()) == _request_timeout(omitted_requests.get())
