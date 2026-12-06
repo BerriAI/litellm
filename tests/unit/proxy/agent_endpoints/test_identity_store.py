@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -300,6 +301,67 @@ async def test_retired_client_cannot_fall_back_to_ordinary_user_authentication()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["0oa-agent", "wlp-agent"])
+async def test_removed_okta_bindings_keep_both_application_and_workload_identifiers_retired(identifier: str) -> None:
+    from prisma.models import LiteLLM_RetiredAgentIdentity
+
+    from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields
+    from litellm.repositories.table_repositories import RetiredAgentIdentityRepository
+
+    issuer: Final = "https://acme.okta.example/oauth2/aus1"
+    write: Final = managed_write_fields(
+        {
+            "identity": {
+                "provider": "okta",
+                "issuer": issuer,
+                "client_id": "0oa-agent",
+                "workload_principal_id": "wlp-agent",
+            }
+        },
+        None,
+        "admin",
+        {issuer: "acme"},
+    )
+    assert not isinstance(write, AgentIdentityFailure)
+    history: Final = write["retired_identities"]["create"]
+
+    async def retired_identity(*, where: Mapping[str, Mapping[str, str]]) -> LiteLLM_RetiredAgentIdentity | None:
+        key: Final = where["provider_tenant_id_client_id"]
+        entry: Final = next(
+            (
+                entry
+                for entry in history
+                if all(entry[name] == key[name] for name in ("provider", "tenant_id", "client_id"))
+            ),
+            None,
+        )
+        return LiteLLM_RetiredAgentIdentity(binding_id="history", agent_id=None, **entry) if entry is not None else None
+
+    identities: Final = AsyncMock()
+    identities.find_unique.return_value = None
+    retired: Final = AsyncMock()
+    retired.find_unique.side_effect = retired_identity
+    database: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_agentidentity=identities,
+            litellm_retiredagentidentity=retired,
+            litellm_agentstable=AsyncMock(),
+            litellm_verifiedsubject=AsyncMock(),
+        )
+    )
+    store: Final = AgentIdentityStore(
+        AgentsRepository(database),
+        AgentIdentityRepository(database),
+        VerifiedSubjectRepository(database),
+        RetiredAgentIdentityRepository(database),
+    )
+
+    result: Final = await store.okta_agent("acme", identifier, check_retired=True)
+
+    assert result == AgentIdentityFailure(message="This agent identity binding has been retired")
+
+
+@pytest.mark.asyncio
 async def test_missing_revision_cannot_create_entra_authentication_evidence(rust_auth_stores: RustAuthStores) -> None:
     store, _, _, _ = setup_store()
     rust_auth_stores.agent_identity.current.add(("agent-one", "revision-one"))
@@ -469,3 +531,29 @@ async def test_application_and_unregistered_clients_do_not_depend_on_human_subje
     else:
         assert result is None
     humans.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unbound_okta_client_miss_is_negatively_cached_and_evicted_on_bind() -> None:
+    from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache: Final = UserApiKeyCache()
+    store, _, identities, _ = setup_store(cache=cache)
+    identities.find_unique.return_value = None
+
+    first: Final = await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+    second: Final = await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+
+    assert first is None
+    assert second is None
+    assert identities.find_unique.await_count == 1
+
+    # Retired check still queries the DB rather than trusting the negative cache
+    await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=True)
+    assert identities.find_unique.await_count == 2
+
+    # Binding write evicts the negative cache entry so the next lookup sees the new binding
+    await evict_cached_bindings(cache, (("okta", "acme", "0oa-ordinary-user-app"),))
+    await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+    assert identities.find_unique.await_count == 3

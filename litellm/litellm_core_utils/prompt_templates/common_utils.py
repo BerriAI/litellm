@@ -10,11 +10,12 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data as extract_file_data,  # noqa: PLC0414  # public compatibility re-export
@@ -687,6 +688,54 @@ def _typed_message_with_file_parts_as_image_urls(message: AllMessageValues) -> A
 
 def messages_with_file_parts_as_image_urls(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
     return tuple(_typed_message_with_file_parts_as_image_urls(message) for message in messages)
+
+
+GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
+_MessageT = TypeVar("_MessageT")
+
+
+def _media_part_fields(part: object) -> tuple[Mapping[str, object], str, Mapping[str, object] | None] | None:
+    fields: Final = as_str_mapping(part)
+    media_key: Final = None if fields is None else fields.get("type")
+    if fields is None or media_key not in ("file", "image_url", "input_audio", "video_url"):
+        return None
+    return fields, media_key, as_str_mapping(fields.get(media_key))
+
+
+def _part_has_gemini_slices(part: object) -> bool:
+    match _media_part_fields(part):
+        case (fields, _, media):
+            return not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(fields) or not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(media or {})
+        case None:
+            return False
+
+
+def message_has_gemini_slices(message: Mapping[str, object]) -> bool:
+    return any(map(_part_has_gemini_slices, content_parts(message)))
+
+
+def _without_gemini_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in GEMINI_ONLY_MEDIA_KEYS}
+
+
+def _part_without_gemini_slices(part: object) -> object:
+    match _media_part_fields(part):
+        case (fields, media_key, media):
+            return {
+                **_without_gemini_slice_keys(fields),
+                **({} if media is None else {media_key: _without_gemini_slice_keys(media)}),
+            }
+        case None:
+            return part
+
+
+def message_without_gemini_slices(message: _MessageT) -> _MessageT:
+    fields: Final = as_str_mapping(message)
+    if fields is None or not message_has_gemini_slices(fields):
+        return message
+    return cast(  # cast-ok: the same message with Gemini-only slice fields removed from its media parts
+        _MessageT, {**fields, "content": [_part_without_gemini_slices(part) for part in content_parts(fields)]}
+    )
 
 
 def as_openai_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:

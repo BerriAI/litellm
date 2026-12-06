@@ -2,12 +2,13 @@ import copy
 import json
 import os
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
-from itertools import chain
+from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -17,7 +18,8 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.exceptions import MissingMessageRoleError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
@@ -693,3 +695,85 @@ def normalize_reasoning_effort_value(
 
     accepted_tiers: Final = tuple(level for level in supported if level != REASONING_EFFORT_OFF)
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
+
+
+_MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})
+_DROP_MALFORMED_MESSAGES_WARNING: Final = (
+    "Dropping %d message(s) with an unsupported role for model=%s (drop_params=True), the first at %s. The provider "
+    "never sees them, so the reply ignores what they held."
+)
+_Message = TypeVar("_Message")
+
+
+@dataclass(frozen=True, slots=True)
+class _MalformedMessage:
+    param: str
+    message: str
+    droppable: bool = False
+
+
+def _not_an_object(index: int) -> _MalformedMessage:
+    return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+
+
+def message_fields(message: object) -> Mapping[str, object] | None:
+    return as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message)
+
+
+def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
+    match message_fields(message):
+        case None:
+            return _not_an_object(index)
+        case {"role": str() as role} if role in _MESSAGE_ROLES:
+            return None
+        case {"role": str() as role} if role:
+            return _MalformedMessage(
+                f"messages.{index}.role",
+                f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',
+                droppable=True,
+            )
+        case {"role": _}:
+            return _MalformedMessage(
+                f"messages.{index}.role", f"messages.{index}.role: Input should be 'user', 'assistant', 'system'"
+            )
+        case _:
+            return _MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
+
+
+def has_valid_role(message: object) -> bool:
+    return _malformed_message(0, message) is None
+
+
+def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
+    return MissingMessageRoleError(
+        message=error.message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": error.param},
+    )
+
+
+def reject_messages_that_are_not_objects(messages: Sequence[object], model: str) -> None:
+    index: Final = next((index for index, message in enumerate(messages) if message_fields(message) is None), None)
+    if index is not None:
+        raise _rejection(_not_an_object(index), model, None)
+
+
+def messages_with_valid_roles(
+    messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
+) -> Sequence[_Message]:
+    malformed: Final = tuple(starmap(_malformed_message, enumerate(messages)))
+    first_malformed: Final = next((error for error in malformed if error is not None), None)
+    if first_malformed is None:
+        return messages
+    kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
+    drops: Final = drops_unsupported_params(drop_params)
+    first_undroppable: Final = next(
+        (error for error in malformed if error is not None and not (drops and error.droppable)), None
+    )
+    if kept and first_undroppable is None:
+        litellm.verbose_logger.warning(
+            _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
+        )
+        return kept
+    raise _rejection(first_undroppable or first_malformed, model, custom_llm_provider)

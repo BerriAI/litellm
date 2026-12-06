@@ -15553,6 +15553,8 @@
       },
       "toolbar": {
         "customRange": "自定义范围",
+        "browserLocal": "浏览器本地时间",
+        "timeZone": "时区",
         "rangeSeparator": "至",
         "export": "导出",
         "exportCapped": "仅导出前 {{count}} 条日志。",
@@ -16020,6 +16022,10 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
+      "allAITools": "所有 AI 工具",
+      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
+      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
+      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16220,6 +16226,8 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
+        "antigravity": "Google 的智能体开发平台",
+        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17757,6 +17765,51 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
+    },
+    "aiToolBudgets": {
+      "sharedLimit": "共享限额",
+      "remove": "移除",
+      "removeFor": "移除 {{tool}} 共享限额",
+      "title": "各 AI 工具的限额",
+      "column": "AI 工具",
+      "viewDetails": "查看 AI 工具支出和限额",
+      "setLimits": "设置限额",
+      "addLimit": "添加限额",
+      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
+      "description": "为每个工具设置支出限额和可选的重置周期。",
+      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
+      "resetPeriod": "重置周期",
+      "lifetime": "从不",
+      "period1d": "每天",
+      "period7d": "每周",
+      "period30d": "每月",
+      "resetsAt": "重置时间：{{date}}",
+      "teamDefault": "团队默认值",
+      "override": "成员自定义限额",
+      "memberDefaultLimit": "每位成员的默认限额（美元）",
+      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
+      "balance": "{{spend}} / {{limit}}",
+      "withoutLimit": "已支出 {{spend}} · 无限制",
+      "atLimit": "已达限额",
+      "nearLimit": "接近限额",
+      "limit": "限额（美元）",
+      "limitFor": "{{tool}} 的限额（美元）",
+      "unlimited": "无限额",
+      "set": "设置限额",
+      "setFor": "设置 {{tool}} 的限额",
+      "edit": "编辑限额",
+      "editFor": "编辑 {{tool}} 的限额",
+      "cancel": "取消",
+      "save": "保存",
+      "saveFor": "保存 {{tool}} 的限额",
+      "saved": "已保存 AI 工具预算",
+      "saveError": "无法保存 AI 工具预算。请重试。",
+      "moreTools": "无支出或限额的工具",
+      "allToolsUsage": "查看所有 AI 工具的用量",
+      "viewUsage": "查看用量",
+      "clientUsage": "查看 {{tool}} 的用量",
+      "loadError": "无法加载 AI 工具预算。",
+      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {
@@ -22149,6 +22202,9 @@
     "loadMore": "加载更多"
   },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
+    "stalled": "Lens 尚未完成加载。请重新加载后再试。",
+    "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22159,7 +22215,15 @@
     },
     "unavailable": {
       "title": "无法连接到 Lens",
-      "body": "无法验证 Lens 连接。如果已配置 Lens，请检查服务是否正在运行以及网关是否具有连接凭据，然后重试。"
+      "body": "网关无法连接到 Lens。请重新检查连接或重新打开此页面。"
+    },
+    "signedOut": {
+      "title": "登录已过期",
+      "body": "请重新登录网关，然后打开 Lens。"
+    },
+    "forbidden": {
+      "title": "没有 Lens 访问权限",
+      "body": "你的账户无法在此网关上打开 Lens。请联系代理管理员。"
     },
     "retry": "检查连接",
     "docs": "Lens 文档",

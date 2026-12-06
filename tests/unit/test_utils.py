@@ -1268,6 +1268,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
@@ -1722,7 +1723,7 @@ def test_openai_models_in_model_info(monkeypatch):
     violated_models = []
     for model, info in model_map.items():
         if info.get("litellm_provider") == "openai" and info.get("supports_vision") is True:
-            if info.get("supports_pdf_input") is not True:
+            if info.get("mode") != "realtime" and info.get("supports_pdf_input") is not True:
                 violated_models.append(model)
     assert len(violated_models) == 0, f"The following models should support pdf input: {violated_models}"
 
@@ -3656,6 +3657,41 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
     providers, but not for other providers like Bedrock. This caused OpenAI-specific
     params like prompt_cache_key to be passed to Bedrock, resulting in errors.
     """
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "thinking", "kept_thinking_edit"),
+        [
+            pytest.param(
+                "claude-sonnet-4-5",
+                {"type": "enabled", "budget_tokens": 1024},
+                False,
+                id="dropped-thinking-takes-the-edit",
+            ),
+            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"),
+            pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
+        ],
+    )
+    def test_deployment_dropped_thinking_drops_the_clear_thinking_edit(
+        self, model: str, thinking: dict[str, object] | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="anthropic",
+            thinking=thinking,
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=2048,
+            additional_drop_params=["thinking"],
+        )
+
+        assert "thinking" not in result
+        assert result["context_management"] == {
+            "edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]
+        }
 
     def test_additional_drop_params_filters_for_bedrock(self):
         """
@@ -10641,6 +10677,54 @@ def test_get_valid_models_does_not_ask_a_timed_out_hosted_vllm_server_again_on_t
     assert (listings, models_route.call_count) == (([], []), 1)
 
 
+def _oauth_gateway_deployment(client_id: str) -> LiteLLM_Params:
+    return LiteLLM_Params(
+        model="openai/*",
+        api_base="https://gw.test/openai/v1",
+        oauth_client_credentials=True,
+        oauth_token_url="https://idp.test/oauth/token",
+        oauth_client_id=client_id,
+        oauth_client_secret="idp-secret",
+    )
+
+
+@respx.mock
+def test_get_valid_models_does_not_ask_a_timed_out_oauth_token_endpoint_again_on_the_next_listing(
+    reset_mock_cache: None,
+) -> None:
+    token_route: Final = respx.post("https://idp.test/oauth/token").mock(
+        side_effect=httpx.ConnectTimeout("IdP did not answer")
+    )
+    deployment: Final = _oauth_gateway_deployment("idp-hung")
+
+    listings: Final = tuple(
+        get_valid_models(check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment)
+        for _ in range(2)
+    )
+
+    assert (listings, token_route.call_count) == (([], []), 1)
+
+
+@respx.mock
+def test_get_valid_models_lists_an_oauth_gateway_again_right_after_its_token_endpoint_refuses(
+    reset_mock_cache: None,
+) -> None:
+    respx.post("https://idp.test/oauth/token").mock(
+        side_effect=(httpx.Response(503), httpx.Response(200, json={"access_token": "gw-token", "expires_in": 3600}))
+    )
+    respx.get("https://gw.test/openai/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+    deployment: Final = _oauth_gateway_deployment("idp-recovers")
+
+    listings: Final = tuple(
+        get_valid_models(check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment)
+        for _ in range(2)
+    )
+
+    assert listings == ([], ["gemini-4-example"])
+
+
 @respx.mock
 def test_get_valid_models_lists_a_provider_again_right_after_a_fast_failure(reset_mock_cache: None) -> None:
     respx.get("https://openrouter.ai/api/v1/models/user").mock(
@@ -13452,3 +13536,26 @@ def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> 
         litellm.get_model_info.cache_clear()
 
     assert shared_after == shared_before
+
+
+@respx.mock
+def test_get_valid_models_honors_deployment_check_provider_endpoint(
+    monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    import httpx
+
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    route: Final = respx.get("https://gw.test/subpath/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+    deployment: Final = LiteLLM_Params(
+        model="openai/gemini-*",
+        api_base="https://gw.test/subpath/v1",
+        api_key="gw-key",
+        check_provider_endpoint=True,
+    )
+
+    assert get_valid_models(custom_llm_provider="openai", litellm_params=deployment) == ["gemini-4-example"]
+    assert route.called
