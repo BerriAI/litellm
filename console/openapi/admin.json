@@ -34964,6 +34964,13 @@
             ],
             "description": "The credential the auth uses, by reference only: a credential of the server's owner whose\nkind the auth variant takes, which the caller may use. A create or submission sets it, an\nupdate keeps it when absent and removes it with `null`; an import or a draft refuses it."
           },
+          "default_cost_per_query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server's default per-call price as a decimal string, so no precision is lost (Python\n`mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool\nwithout its own row. A create, submission, import or draft save must state it (`\"0\"` for a\nfree server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the\nprice there is."
+          },
           "forward_headers": {
             "type": "array",
             "items": {
@@ -35100,7 +35107,8 @@
           "allow_sampling",
           "allow_elicitation",
           "retry_read_only",
-          "timeout_ms"
+          "timeout_ms",
+          "price_unstated"
         ],
         "properties": {
           "alias": {
@@ -35127,6 +35135,13 @@
               "null"
             ],
             "description": "The id of the credential the auth uses; never its contents."
+          },
+          "default_cost_per_query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server's default per-call price as a decimal string (its `*` price row); `null` when\nthe server states none."
           },
           "forward_headers": {
             "type": "array",
@@ -35176,6 +35191,10 @@
               "string",
               "null"
             ]
+          },
+          "price_unstated": {
+            "type": "boolean",
+            "description": "True for a server stored before every server had to state a default price (user ruling\n2026-12-06, ruling 108): a call of a tool without its own price row is refused with\n`price_missing` until an update or a `*` tool price states one."
           },
           "protocol_version": {
             "type": "string"
@@ -36945,7 +36964,8 @@
         "type": "object",
         "required": [
           "path",
-          "target"
+          "target",
+          "cost_per_request"
         ],
         "properties": {
           "allow_streaming": {
@@ -36979,11 +36999,8 @@
             "minimum": 0
           },
           "cost_per_request": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A decimal string; default `0`."
+            "type": "string",
+            "description": "A decimal string, required; `0` for a free endpoint (ruling 107)."
           },
           "credential_id": {
             "type": [
@@ -42052,6 +42069,13 @@
           "target_id": {
             "type": "string"
           },
+          "target_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A key's name, a team's name or a user's email; on the read of one job only, `null` in a\nlist and when the target is deleted or has none."
+          },
           "target_type": {
             "type": "string",
             "description": "`key`, `team` or `user`."
@@ -42399,6 +42423,13 @@
           },
           "judge_model": {
             "type": "string"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The text of the most recent error attempt: an error code or message the gateway wrote\nitself, never an upstream body. On the read of one job only; `null` in a list and when no\nattempt failed."
           },
           "legs": {
             "type": "array",

@@ -19247,6 +19247,13 @@
             ],
             "description": "The credential the auth uses, by reference only: a credential of the server's owner whose\nkind the auth variant takes, which the caller may use. A create or submission sets it, an\nupdate keeps it when absent and removes it with `null`; an import or a draft refuses it."
           },
+          "default_cost_per_query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server's default per-call price as a decimal string, so no precision is lost (Python\n`mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool\nwithout its own row. A create, submission, import or draft save must state it (`\"0\"` for a\nfree server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the\nprice there is."
+          },
           "forward_headers": {
             "type": "array",
             "items": {

@@ -2996,6 +2996,9 @@ pub struct McpServerBody {
     #[doc = "The credential the auth uses, by reference only: a credential of the server's owner whose\nkind the auth variant takes, which the caller may use. A create or submission sets it, an\nupdate keeps it when absent and removes it with `null`; an import or a draft refuses it."]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
+    #[doc = "The server's default per-call price as a decimal string, so no precision is lost (Python\n`mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool\nwithout its own row. A create, submission, import or draft save must state it (`\"0\"` for a\nfree server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the\nprice there is."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub default_cost_per_query: ::std::option::Option<::std::string::String>,
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub forward_headers: ::std::vec::Vec<::std::string::String>,
     pub name: ::std::string::String,
@@ -3044,6 +3047,9 @@ pub struct McpServerView {
     #[doc = "The id of the credential the auth uses; never its contents."]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
+    #[doc = "The server's default per-call price as a decimal string (its `*` price row); `null` when\nthe server states none."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub default_cost_per_query: ::std::option::Option<::std::string::String>,
     pub forward_headers: ::std::vec::Vec<::std::string::String>,
     #[doc = "The names of the global variables; their values are never shown."]
     pub global_variable_names: ::std::vec::Vec<::std::string::String>,
@@ -3059,6 +3065,8 @@ pub struct McpServerView {
     pub openapi_spec_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub owner_org: ::std::option::Option<::std::string::String>,
+    #[doc = "True for a server stored before every server had to state a default price (user ruling\n2026-12-06, ruling 108): a call of a tool without its own price row is refused with\n`price_missing` until an update or a `*` tool price states one."]
+    pub price_unstated: bool,
     pub protocol_version: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub public_listing: ::std::option::Option<bool>,
@@ -3644,9 +3652,8 @@ pub struct PassthroughCreateBody {
     pub auth: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub body_limit_bytes: ::std::option::Option<i64>,
-    #[doc = "A decimal string; default `0`."]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub cost_per_request: ::std::option::Option<::std::string::String>,
+    #[doc = "A decimal string, required; `0` for a free endpoint (ruling 107)."]
+    pub cost_per_request: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub credential_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -5352,6 +5359,9 @@ pub struct ShadowEvalLegView {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub stopped_at: ::std::option::Option<::std::string::String>,
     pub target_id: ::std::string::String,
+    #[doc = "A key's name, a team's name or a user's email; on the read of one job only, `null` in a\nlist and when the target is deleted or has none."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub target_name: ::std::option::Option<::std::string::String>,
     #[doc = "`key`, `team` or `user`."]
     pub target_type: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -5462,6 +5472,9 @@ pub struct ShadowEvalView {
     pub direction: ::std::string::String,
     pub id: ::std::string::String,
     pub judge_model: ::std::string::String,
+    #[doc = "The text of the most recent error attempt: an error code or message the gateway wrote\nitself, never an upstream body. On the read of one job only; `null` in a list and when no\nattempt failed."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub last_error: ::std::option::Option<::std::string::String>,
     pub legs: ::std::vec::Vec<ShadowEvalLegView>,
     pub models: ::std::vec::Vec<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]

@@ -9199,6 +9199,14 @@ export interface components {
              *     update keeps it when absent and removes it with `null`; an import or a draft refuses it.
              */
             credential_id?: string | null;
+            /**
+             * @description The server's default per-call price as a decimal string, so no precision is lost (Python
+             *     `mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool
+             *     without its own row. A create, submission, import or draft save must state it (`"0"` for a
+             *     free server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the
+             *     price there is.
+             */
+            default_cost_per_query?: string | null;
             forward_headers?: string[];
             name: string;
             network_exposure?: string | null;
@@ -9242,6 +9250,11 @@ export interface components {
             auth: Record<string, never>;
             /** @description The id of the credential the auth uses; never its contents. */
             credential_id?: string | null;
+            /**
+             * @description The server's default per-call price as a decimal string (its `*` price row); `null` when
+             *     the server states none.
+             */
+            default_cost_per_query?: string | null;
             forward_headers: string[];
             /** @description The names of the global variables; their values are never shown. */
             global_variable_names: string[];
@@ -9254,6 +9267,12 @@ export interface components {
             network_exposure: string;
             openapi_spec_id?: string | null;
             owner_org?: string | null;
+            /**
+             * @description True for a server stored before every server had to state a default price (user ruling
+             *     2026-12-06, ruling 108): a call of a tool without its own price row is refused with
+             *     `price_missing` until an update or a `*` tool price states one.
+             */
+            price_unstated: boolean;
             protocol_version: string;
             public_listing?: boolean | null;
             retry_read_only: boolean;
@@ -9715,8 +9734,8 @@ export interface components {
             auth?: string | null;
             /** Format: int64 */
             body_limit_bytes?: number | null;
-            /** @description A decimal string; default `0`. */
-            cost_per_request?: string | null;
+            /** @description A decimal string, required; `0` for a free endpoint (ruling 107). */
+            cost_per_request: string;
             credential_id?: string | null;
             include_subpath?: boolean | null;
             max_cost_per_request?: string | null;
@@ -10967,6 +10986,11 @@ export interface components {
             outcomes: components["schemas"]["ShadowEvalOutcomesView"];
             stopped_at?: string | null;
             target_id: string;
+            /**
+             * @description A key's name, a team's name or a user's email; on the read of one job only, `null` in a
+             *     list and when the target is deleted or has none.
+             */
+            target_name?: string | null;
             /** @description `key`, `team` or `user`. */
             target_type: string;
             verdicts?: components["schemas"]["ShadowEvalSliceView"] | null;
@@ -11086,6 +11110,12 @@ export interface components {
             direction: string;
             id: string;
             judge_model: string;
+            /**
+             * @description The text of the most recent error attempt: an error code or message the gateway wrote
+             *     itself, never an upstream body. On the read of one job only; `null` in a list and when no
+             *     attempt failed.
+             */
+            last_error?: string | null;
             legs: components["schemas"]["ShadowEvalLegView"][];
             models: string[];
             org_id?: string | null;
