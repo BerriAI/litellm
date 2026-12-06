@@ -333,6 +333,32 @@ def test_vertex_gemini_alias_without_gemini_in_name_replays_tool_call_thought_si
     assert _function_call_signatures(request) == (_REPLAYED_SIGNATURE,)
 
 
+@pytest.mark.parametrize(
+    ("deployment_model", "base_model"),
+    [("vertex_ai/1234567890", None), ("vertex_ai/tuned-weather-endpoint", f"vertex_ai/{_BACKEND}")],
+)
+def test_vertex_gemini_endpoint_without_gemini_in_its_model_replays_tool_call_thought_signature(
+    gateway: Gateway, deployment_model: str, base_model: str | None
+) -> None:
+    with (
+        wire_server(lambda _: Reply(body=json.dumps(_candidate(with_signature=False)).encode())) as wire,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(
+            model=deployment_model,
+            base_model=base_model,
+            api_base=f"{wire.url}{_MODEL_PATH}",
+            api_key=None,
+            vertex_project=_PROJECT,
+            vertex_location=_LOCATION,
+            vertex_credentials=_service_account_json(gateway.upstream_url.rstrip("/")),
+        )
+        _tool_turn_call(gateway, model)
+        (request,) = wire.drain()
+
+    assert _function_call_signatures(request) == (_REPLAYED_SIGNATURE,)
+
+
 def test_openai_target_receives_tool_call_ids_without_thought_signature(gateway: Gateway) -> None:
     completion: Final = {
         "id": "chatcmpl-scripted",
