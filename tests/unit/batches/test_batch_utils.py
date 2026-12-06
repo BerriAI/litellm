@@ -1285,6 +1285,29 @@ async def test_handle_completed_batch_orchestration(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_pricing_a_finished_batch_leaves_the_event_loop_free_to_serve_other_requests(monkeypatch):
+    async def fake_fetch(batch, custom_llm_provider, litellm_params=None):
+        return _vertex_jsonl([_success_row(model="gpt-4o", usage=_usage(10, 5))])
+
+    def slow_batch_cost_calculator(**kwargs):
+        time.sleep(1.0)
+        return 2.0, 1.3
+
+    import litellm.cost_calculator as cc
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
+    monkeypatch.setattr(cc, "batch_cost_calculator", slow_batch_cost_calculator)
+
+    pricing: Final = asyncio.create_task(bu.handle_completed_batch(_batch("of"), custom_llm_provider="openai"))
+    started: Final = time.monotonic()
+    await asyncio.sleep(0.05)
+    waited: Final = time.monotonic() - started
+
+    assert waited < 0.5
+    assert (await pricing).cost == 3.3
+
+
+@pytest.mark.asyncio
 async def test_handle_completed_batch_counts_error_file_failures(monkeypatch):
     """Regression test: OpenAI writes per-request failures (e.g. a rejected param)
     to a separate error_file_id, never into the output file - so failed_requests

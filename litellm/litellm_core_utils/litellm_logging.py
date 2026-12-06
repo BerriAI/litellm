@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from httpx import Response
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
@@ -35,9 +35,10 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
-from litellm.batches.batch_utils import batch_cost_is_final, handle_completed_batch
+from litellm.batches.batch_utils import BatchCostUsageResult, batch_cost_is_final, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
@@ -542,7 +543,7 @@ def resolve_vertex_location_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     optional_params: Mapping[str, object] | None,
-    model: str,
+    model: str | None,
 ) -> str | None:
     """
     The Vertex AI location a request was served from, resolved the same way
@@ -567,6 +568,53 @@ def resolve_vertex_location_for_cost(
     return VertexBase.get_vertex_region(configured_location, model)
 
 
+class _FinishedBatchCosts(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: object) -> None: ...
+
+    def flush_cache(self) -> None: ...
+
+
+def _new_finished_batch_costs() -> _FinishedBatchCosts:
+    return InMemoryCache(max_size_in_memory=100, default_ttl=3600)
+
+
+finished_batch_costs: Final = _new_finished_batch_costs()
+_MAX_CACHED_FINISHED_BATCH_ROWS: Final = 1000
+
+
+async def finished_batch_cost(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
+    """A finished batch's output never changes, so each process prices it once instead of downloading the whole
+    output file again on every read. The result keeps every row's usage, so only batches of up to
+    _MAX_CACHED_FINISHED_BATCH_ROWS rows are kept, which holds the cache to about 100 MB per process."""
+    cached: Final = finished_batch_costs.get_cache(key)
+    if isinstance(cached, BatchCostUsageResult):
+        return copy.deepcopy(cached)
+    priced: Final = await price()
+    if priced.successful_requests + priced.failed_requests <= _MAX_CACHED_FINISHED_BATCH_ROWS:
+        finished_batch_costs.set_cache(key, copy.deepcopy(priced))
+    return priced
+
+
+def resolve_vertex_batch_location_for_cost(
+    custom_llm_provider: str | None,
+    litellm_params: Mapping[str, object] | None,
+    model: str | None,
+) -> str | None:
+    """Like resolve_vertex_location_for_cost, but with the batch endpoints' location lookup, which reads only
+    `vertex_location` and skips VERTEX_LOCATION, so a batch is billed in the region it was read from."""
+    if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
+        return None
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    configured: Final = (litellm_params or MappingProxyType({})).get("vertex_location")
+    configured_location: Final = VertexBase.batch_vertex_ai_location(
+        configured if isinstance(configured, str) else None
+    )
+    return VertexBase.get_vertex_region(configured_location, model)
+
+
 def _resolve_mantle_region_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
@@ -581,6 +629,7 @@ def _resolve_mantle_region_for_cost(
 _PER_CALL_LITELLM_PARAM_DICTS: Final = frozenset({"metadata", "litellm_metadata"})
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _CALLBACK_ENTRIES: Final = TypeAdapter(list[object])
+_OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 
 
@@ -3841,21 +3890,39 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
 
             elif should_compute_batch_data:
-                batch_result: Final = await handle_completed_batch(
-                    batch=result,
-                    custom_llm_provider=self.custom_llm_provider,
-                    model_name=self.get_deployment_model_for_cost(),
-                    litellm_params=self.litellm_params,
-                    model_info=self.get_router_deployment_model_info(),
-                    vertex_location=resolve_vertex_location_for_cost(
+                finished_batch: Final = result
+                batch_provider: Final = _OPTIONAL_STR.validate_python(self.custom_llm_provider)
+                deployment_model: Final = self.get_deployment_model_for_cost()
+                batch_vertex_location: Final = resolve_vertex_batch_location_for_cost(
+                    custom_llm_provider=batch_provider,
+                    litellm_params=_LITELLM_PARAMS.validate_python(
+                        self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+                    ),
+                    model=deployment_model,
+                )
+                batch_result: Final = await finished_batch_cost(
+                    key=json.dumps(
+                        (
+                            batch_provider,
+                            finished_batch.id,
+                            finished_batch.output_file_id,
+                            deployment_model,
+                            self.get_router_model_id(),
+                            batch_vertex_location,
+                        )
+                    ),
+                    price=lambda: handle_completed_batch(
+                        batch=finished_batch,
                         custom_llm_provider=self.custom_llm_provider,
-                        litellm_params=_LITELLM_PARAMS.validate_python(
-                            self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
-                        ),
-                        optional_params=None,
-                        model=self.get_deployment_model_for_cost() or self.model,
+                        model_name=deployment_model,
+                        litellm_params=self.litellm_params,
+                        model_info=self.get_router_deployment_model_info(),
+                        vertex_location=batch_vertex_location,
                     ),
                 )
+                models_in_batch: Final = frozenset(batch_result.models)
+                if (batch_provider or "").startswith("vertex_ai") and len(models_in_batch) == 1:
+                    self.model_call_details["model"] = next(iter(models_in_batch))
 
                 set_hidden_param(result, "response_cost", batch_result.cost)
                 set_hidden_param(result, "batch_models", batch_result.models)
