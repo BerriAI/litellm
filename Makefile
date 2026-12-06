@@ -10,7 +10,7 @@
 	lint-ruff-strict lint-gate lint-test-quality lint-openapi-docs \
 	install-dev install-proxy-dev install-test-deps install-hooks \
 	install-helm-unittest check-circular-imports check-import-safety check check-inner pre-commit \
-	lint-install lint-fetch-base bootstrap
+	lint-install lint-fetch-base bootstrap bootstrap-rust-bridge-cache install-test-deps-rust-bridge-cache
 
 # Default target
 help:
@@ -61,6 +61,8 @@ help:
 	@echo "slots (default 2; 0 disables) so parallel sessions don't thrash one machine."
 
 UV := uv
+RUST_BRIDGE_CACHE ?= 0
+RUST_BRIDGE_SYNC_FLAGS = $(if $(filter 1,$(RUST_BRIDGE_CACHE)),--no-install-project --no-install-package litellm-proxy)
 export RUSTUP_TOOLCHAIN ?= $(shell sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' litellm/rust/rust-toolchain.toml)
 export CARGO_NET_RETRY ?= 5
 export CARGO_HTTP_MULTIPLEXING ?= false
@@ -94,7 +96,8 @@ install-dev:
 # Deliberately unqueued: provisioning is I/O bound, so it doesn't need one of the
 # machine-wide slots the CPU-bound gates below share.
 bootstrap:
-	$(UV) sync --inexact --frozen --extra proxy --group proxy-dev --group e2e-dev
+	$(UV) sync --inexact --frozen $(RUST_BRIDGE_SYNC_FLAGS) --extra proxy --group proxy-dev --group e2e-dev
+	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py; fi
 	$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 	cd litellm/ui/litellm-dashboard && ../../scripts/with_dashboard_node.sh npm install --no-audit --no-fund
 	@main_root=$$(git worktree list --porcelain | head -1 | sed 's/^worktree //'); \
@@ -106,7 +109,8 @@ bootstrap:
 	@echo "bootstrap: done"
 
 install-proxy-dev:
-	$(UV) sync --frozen --group proxy-dev --extra proxy
+	$(UV) sync --frozen $(RUST_BRIDGE_SYNC_FLAGS) --group proxy-dev --extra proxy
+	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py; fi
 
 # CI-compatible installations (matches GitHub workflows exactly)
 install-dev-ci:
@@ -116,8 +120,14 @@ install-proxy-dev-ci:
 	$(UV) sync --frozen --group proxy-dev --extra proxy
 
 install-test-deps: install-proxy-dev
-	$(UV) sync --frozen --all-groups --all-extras
+	$(UV) sync --frozen $(RUST_BRIDGE_SYNC_FLAGS) --all-groups --all-extras
 	$(UV_RUN) prisma generate --schema litellm/proxy/schema.prisma
+
+bootstrap-rust-bridge-cache:
+	$(MAKE) RUST_BRIDGE_CACHE=1 bootstrap
+
+install-test-deps-rust-bridge-cache:
+	$(MAKE) RUST_BRIDGE_CACHE=1 install-test-deps
 
 install-helm-unittest:
 	@helm plugin list | grep -qE '^unittest[[:space:]]+0\.8\.2([[:space:]]|$$)' || { \

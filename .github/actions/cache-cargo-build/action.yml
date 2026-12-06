@@ -30,7 +30,7 @@ runs:
       env:
         PROFILE: ${{ inputs.profile }}
       run: |
-        prefix="${RUNNER_OS}-maturin-${PROFILE}"
+        prefix="${RUNNER_OS}-maturin-${PROFILE}-manylinux2014"
         if [ "${PROFILE}" = dev ]; then
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
           prefix="${prefix}-nodebug"

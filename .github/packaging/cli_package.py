@@ -7,15 +7,20 @@ import io
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Final
+from typing import Final, Protocol, cast
 from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
+EDITABLE_MODULE: Final = "_litellm_cli_editable"
+
+
+class Arguments(Protocol):
+    wheels: list[Path]
+    source: Path | None
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
-    module: Final = "_litellm_cli_editable"
     finder: Final = (
         "import importlib.util\nimport sys\n\n"
         "class _Finder:\n"
@@ -28,7 +33,10 @@ def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
         "        return None\n\n"
         "sys.meta_path.insert(0, _Finder())\n"
     )
-    return ((f"{module}.py", finder.encode()), (f"{module}.pth", f"import {module}\n".encode()))
+    return (
+        (f"{EDITABLE_MODULE}.py", finder.encode()),
+        (f"{EDITABLE_MODULE}.pth", f"import {EDITABLE_MODULE}\n".encode()),
+    )
 
 
 def _name(name: str) -> str:
@@ -65,9 +73,21 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
         entries: Final = tuple(
             (_info(info), archive.read(info))
             for info in archive.infolist()
-            if info != records[0] and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            if info != records[0]
+            and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            and (
+                source is None
+                or info.filename not in ("litellm.pth", f"{EDITABLE_MODULE}.py", f"{EDITABLE_MODULE}.pth")
+            )
         )
-    additions: Final = () if source is None else tuple((ZipInfo(name), data) for name, data in editable_support(source))
+    additions: Final = (
+        ()
+        if source is None
+        else (
+            (ZipInfo("litellm.pth"), f"{source.parents[1]}\n".encode()),
+            *tuple((ZipInfo(name), data) for name, data in editable_support(source)),
+        )
+    )
     contents: Final = (*entries, *additions)
     names: Final = tuple(info.filename for info, _ in contents)
     if len(names) != len(frozenset(names)):
@@ -88,6 +108,8 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
 
 if __name__ == "__main__":
     parser: Final = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path)
     parser.add_argument("wheels", nargs="+", type=Path)
-    for wheel in parser.parse_args().wheels:
-        map_wheel(wheel)
+    arguments: Final = cast(Arguments, parser.parse_args())
+    for wheel in arguments.wheels:
+        map_wheel(wheel, source=arguments.source)
