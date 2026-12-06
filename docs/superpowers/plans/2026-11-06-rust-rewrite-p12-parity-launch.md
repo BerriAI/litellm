@@ -1199,3 +1199,47 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] 裁定 91 要求的标记 `[用户裁定 2026-12-06：ruling 91]` ↔ parity 门禁只把 `[设计方决定` 与 `[用户决定` 识别为免 waiver 的标记（`xtask/src/parity/rows.rs` 的 `build_row`）：处理：状态格同时带两者（`[用户裁定 2026-12-06：ruling 91][用户决定]`，与裁定 45 的写法一致），不改门禁代码。
 
 结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表（parity-ledger lane 增补，2026-12-06）
+
+来源：复审 2026-12-06b（`reaudit-2026-12-06b-p7-p12.md`）的 N11、N12 与"附录状态格陈旧"待办。上文各表不变；下表只列本 lane 改动状态格或台账的设计条目。回填规则同 Part F：只为状态格为"已验收"的行写 evidence，每个用例先核对存在并核对其请求本行路由（或格内写明的新路径）或断言本行行为；live 欠账行与"覆盖部分行为"行不改。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| 附录 A.2 g02、g06、g07、g08、g11、g14、g21、g31、g37、g41、g43、g46 中已是"已验收"而台账无 evidence 的 37 行（N11） | 按格内用例绑定 evidence，`[ENT]` 行带 `license_gate = true` | 42b、42c、42d1、42d2 |
+| 附录 A.3.11"健康历史、最新健康状态、部署告警"，A.3.13.5 `include_guardrail_response`、`prompt_id…`，A.3.13.8 `x-litellm-disable-callbacks`（N11） | 按格内用例绑定 evidence | 42e |
+| 附录 A.2 g24 `/login`、`/v2/login`、`/v3/login`、`/scim/v2/placeholders`、`.../merge`、`/sso/debug/login`，g25 `/onboarding/get_token`，g49 `/health/license`（R10） | 核心保留的企业行：授权、community、过期三种条件下同答的用例，`license_gate = true` | 42c、42d2 |
+| 附录 A.1 bigmodel、sambanova、snowflake、wandb 与 A.2 g42 `/get/latest_release_info` 的台账用例名（N12） | 改指重命名后的用例，核对覆盖同一行为 | 42a、42d2 |
+| 附录 A.2 g11 裁定 45 的 8 个云 passthrough 行 | 状态格改"已验收"并绑定 evidence | 42b |
+| 附录 A.2 g14 中"已验收待 Task 41 与 live 证据"且用例在树的 37 行 | Task 41 已合入；状态格改"已验收"并绑定 evidence；无用例的 `/v1/mcp/access_groups`、`POST .../oauth-user-credential` 不改 | 42c |
+| 附录 A.2 g04 `POST /interactions`，g21 policy all-versions 删除与 validate，g39 external-logs，g42 latest-release，g46 `/plugin-proxy/*` | 状态格改"已验收"并绑定 evidence；g04 读取、删除、取消三行与 g25 `/invitation/new` 保持"实现中"，改正陈旧理由 | 42b、42c、42d2 |
+| 附录 A.2 g33 裁定 67 的 25 个 analytics 行 | 状态格改"已验收"并绑定 evidence | 42d1 |
+| 附录 A.3.1 `vector_store_pre_call_hook`、A.3.3 `autorouter_baseline_cache`、A.3.4 redis batch、A.3.5 file、A.3.6 `responses_api_deployment` 与 P9 的 6 个智能路由行、A.3.9 compliance 与 onboarding | 状态格改"已验收"并绑定 evidence | 42e |
+| 附录 A.4.1"版本更新检查、博客 feed" | 状态格改"已验收"并绑定 evidence；其余 A.4、A.4.1 行记 live 欠账，不改 | 42f |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 42a | 附录 A.1 bigmodel、sambanova、snowflake、wandb 的台账用例名（N12） |
+| 42b | 附录 A.2 g02、g04、g06、g07、g08、g11 的上述行 |
+| 42c | 附录 A.2 g14、g21、g24、g25 的上述行 |
+| 42d1 | 附录 A.2 g31、g33、g37 的上述行 |
+| 42d2 | 附录 A.2 g39、g41、g42、g43、g46、g49 的上述行 |
+| 42e | 附录 A.3.1、A.3.3、A.3.4、A.3.5、A.3.6、A.3.9、A.3.11、A.3.13.5、A.3.13.8 的上述行 |
+| 42f | 附录 A.4.1"版本更新检查、博客 feed" |
+
+### 双向审查结论（parity-ledger lane）
+
+**核对范围**：复审 N11 的 43 个 R3 行与 14 个 R10 行，N12 的 5 个用例名，附录中仍为"实现中"或"未开始"的非 A.1、非 §11 行（239 行）逐行核对；`xtask/src/parity/{gate,ledger,rows,ratchet}.rs` 的 R2 至 R11 判据。
+
+**正向（设计 → 计划）**：上表每个设计条目都落在 Part F 的回填任务上，无遗漏。
+
+**反向（计划 → 设计）**：本 lane 只改状态格与 `docs/parity/ledger.toml`，每个 evidence 块都能追溯到上表的一行，无超范围项。
+
+**不匹配清单与处理**：
+- [不匹配] A.2 g14 `/mcp-rest/test/tools/list` 格内用例 ↔ 该用例只请求 `/mcp-rest/test/connection`：处理：格与 evidence 改指 `http_mcp::admin_servers::test_connection_goes_through_url_policy_and_returns_only_sanitized_class`。
+- [不匹配] A.2 g25 `/invitation/new` 格写"生产装配不暴露" ↔ 代码已挂载（`server::p8_wiring::invitation_route_is_exposed_only_with_a_delivery_implementation`）：处理：改正理由，状态保持"实现中"，因格内要求的创建每 actor 限流没有专用用例。
+- [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
+
+结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
