@@ -12,7 +12,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{FailurePolicy, OnFail};
@@ -44,6 +44,7 @@ use crate::guardrails::binder::RefusingModels;
 use crate::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::PipelineServices;
+use crate::platform::reached_orgs;
 use crate::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 
 /// A tool a model is forced to call.
@@ -308,18 +309,6 @@ pub struct PolicyTemplates<M, T> {
     remote: Option<Remote>,
 }
 
-fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect()
-}
-
 /// Whoever may dry-run a policy (`policy:test`) may use the template helpers: a platform admin,
 /// or an org admin of some organization.
 fn may_assist(actor: &Actor) -> bool {
@@ -337,7 +326,10 @@ fn may_assist(actor: &Actor) -> bool {
             Decision::Allow
         )
     };
-    allowed(None) || actor_orgs(actor).into_iter().any(|org| allowed(Some(org)))
+    allowed(None)
+        || reached_orgs(actor, AdminResource::Policies)
+            .into_iter()
+            .any(|org| allowed(Some(org)))
 }
 
 fn failure_error(failure: AssistFailure) -> TemplateError {
@@ -744,9 +736,9 @@ where
 }
 
 /// The organization an assist call is booked to. The caller of an admin route carries no team, so
-/// the call runs as the system team of the one organization the caller has a grant in, or of the
-/// platform for a platform administrator. A caller with grants in several organizations and none
-/// on the platform names none, and no call is made on a guess.
+/// the call runs as the system team of the one organization the caller reads policies in, or of
+/// the platform for a platform administrator. A caller reaching several organizations and not the
+/// platform names none, and no call is made on a guess.
 fn assist_org(actor: &Actor) -> Result<Option<OrgId>, ()> {
     let platform = Target::default();
     if authorize(
@@ -757,10 +749,7 @@ fn assist_org(actor: &Actor) -> Result<Option<OrgId>, ()> {
     {
         return Ok(None);
     }
-    let mut orgs = actor_orgs(actor);
-    orgs.sort();
-    orgs.dedup();
-    match orgs.as_slice() {
+    match reached_orgs(actor, AdminResource::Policies).as_slice() {
         [only] => Ok(Some(*only)),
         _ => Err(()),
     }

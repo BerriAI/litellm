@@ -332,6 +332,42 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
 }
 
 #[tokio::test]
+async fn another_orgs_profile_is_absent_from_the_list_and_404_on_get() {
+    bounded(async {
+        let env = env("sandbox_profile_other_org").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let listed = |profiles: Vec<litellm_ports::platform::StoredSandboxProfile>| {
+            profiles
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            listed(env.svc.list(&env.admin_a).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        assert!(
+            env.svc.list(&env.admin_b).await.unwrap().is_empty(),
+            "org B lists neither org A's profile nor a global profile not granted to it"
+        );
+        for id in [parent, mine] {
+            assert_eq!(
+                env.svc.get(&env.admin_b, id).await.unwrap_err(),
+                SandboxError::NotFound
+            );
+        }
+        assert_eq!(
+            listed(env.svc.list(&env.platform).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes() {
     bounded(async {
         let env = env("sandbox_derive_service").await;

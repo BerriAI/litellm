@@ -70,17 +70,17 @@ pub fn acting_user(actor: &Actor) -> Option<UserId> {
     }
 }
 
-/// The organizations `actor` holds an organization role in.
-pub(crate) fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect()
+/// The organizations of the visible scope of `resource` (`admin_reach`) for a caller that is not
+/// a platform reader: the organizations whose rows `actor` may read. Empty for a platform reader,
+/// who needs no organization list, and for a caller with no such reach.
+pub(crate) fn reached_orgs(
+    actor: &Actor,
+    resource: litellm_domain::authz::AdminResource,
+) -> Vec<OrgId> {
+    match admin_reach(actor, resource) {
+        Some(litellm_ports::platform::AdminReach::Orgs(orgs)) => orgs,
+        Some(litellm_ports::platform::AdminReach::All) | None => Vec::new(),
+    }
 }
 
 /// The part of the visible scope of `resource` that a platform repository can honour: every row

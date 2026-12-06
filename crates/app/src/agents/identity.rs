@@ -257,7 +257,7 @@ fn may_write(actor: &Actor, owner: Option<OrgId>) -> bool {
 
 /// Whether `actor` may read the agent of `row`, judged against the agent itself: its
 /// organization and, for a stored definition, its team and user, the target `AgentSpec::target`
-/// gives the agent registry (§8.23.7.1), so the reader of a team's or a user's definition reads its
+/// gives the agent registry (§8.23.7.1). The reader of a team's or a user's definition reads its
 /// identity status as it reads the definition.
 fn readable(actor: &Actor, row: &ManagedAgentRow) -> bool {
     let target = Target {

@@ -542,6 +542,51 @@ async fn a_tool_of_another_org_or_an_ungranted_global_tool_is_not_found() {
 }
 
 #[tokio::test]
+async fn an_org_admin_list_and_read_agree_on_granted_global_tools() {
+    bounded(async {
+        let env = env("search_list_get_agree").await;
+        let private = env.private_a("web").await;
+        let granted = env.global("shared").await;
+        let ungranted = env.global("hidden").await;
+        env.svc
+            .grant(&env.platform, granted.id, Grantee::Org(env.org_a()))
+            .await
+            .unwrap();
+        for (who, reader, expected) in [
+            ("admin_a", &env.admin_a, vec![private.id, granted.id]),
+            ("admin_b", &env.admin_b, Vec::new()),
+            (
+                "platform",
+                &env.platform,
+                vec![private.id, granted.id, ungranted.id],
+            ),
+        ] {
+            let mut listed: Vec<_> = env
+                .svc
+                .list(reader)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|tool| tool.id)
+                .collect();
+            listed.sort();
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(listed, expected, "{who}");
+            for id in [private.id, granted.id, ungranted.id] {
+                let read = env.svc.get(reader, id).await;
+                assert_eq!(read.is_ok(), listed.contains(&id), "{who}: {id}");
+                if !listed.contains(&id) {
+                    assert_eq!(read.unwrap_err(), SearchToolError::NotFound, "{who}: {id}");
+                }
+            }
+        }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_callers_allowance_decides_which_tools_resolve_and_list() {
     bounded(async {
         let env = env("search_allowance").await;
