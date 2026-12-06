@@ -1110,6 +1110,7 @@ def test_cohere_v2_strict_on_only_some_tools_with_a_schema_cohere_refuses_is_a_4
         )
 
     assert error.value.status_code == 400
+    assert "a tool without strict is held to it too" in str(error.value)
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
@@ -1190,6 +1191,18 @@ MINIMUM_SCHEMA: Final = _object_schema({"days": {"type": "integer", "minimum": 1
 CITY_ONLY: Final = {"city": {"type": "string"}}
 PLACE_DEFS: Final = {"$defs": {"Place": CITY_PARAMETERS}}
 REF_SHAPED_VALUE: Final = {"$ref": "#/$defs/Place"}
+REMOTE_REGION: Final = {"$ref": "https://example.com/region.json"}
+# Cohere /v2/chat answered 400 "unknown field" for each of these under strict_tools on 2026-12-06 (direct calls)
+COHERE_STRICT_REFUSED_ANNOTATIONS: Final = {
+    "example": "UTC",
+    "examples": ["UTC"],
+    "deprecated": False,
+    "readOnly": False,
+    "writeOnly": False,
+    "nullable": True,
+    "$comment": "time zone",
+    "x-source": "tz",
+}
 
 STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
     pytest.param({"type": "object", "properties": {}, "required": []}, id="no-arguments"),
@@ -1222,6 +1235,7 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
         id="nested-defs-shadowing-a-top-level-one",
     ),
     pytest.param(_place_schema({"$ref": "#/$defs/Region"}), id="ref-to-a-missing-definition"),
+    pytest.param(_place_schema({"$ref": "#/definitions/Place"}), id="ref-to-definitions-when-only-defs-has-it"),
     pytest.param(
         {**_object_schema({"place": {"$ref": "#/$defs/Place"}}), "$defs": {"Place": 1}},
         id="ref-to-a-definition-that-is-not-a-schema",
@@ -1260,6 +1274,24 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
             **PLACE_DEFS,
         },
         id="ref-beside-a-ref-shaped-value-nested-in-enum",
+    ),
+    pytest.param(
+        {
+            **_object_schema({"place": {"$ref": "#/$defs/Place"}}, additionalProperties={"example": REF_SHAPED_VALUE}),
+            **PLACE_DEFS,
+        },
+        id="ref-beside-a-ref-shaped-openapi-example",
+    ),
+    pytest.param(
+        {
+            **_object_schema({"place": {"$ref": "#/$defs/Place"}}, additionalProperties={"x-source": REF_SHAPED_VALUE}),
+            **PLACE_DEFS,
+        },
+        id="ref-beside-a-ref-shaped-extension-value",
+    ),
+    *(
+        pytest.param(_object_schema({"zone": {"type": "string", keyword: value}}), id=f"{keyword}-annotation")
+        for keyword, value in COHERE_STRICT_REFUSED_ANNOTATIONS.items()
     ),
     pytest.param(
         {**_object_schema({"place": {"$ref": "#/$defs/Place"}, "kind": {"default": _nested_list(65)}}), **PLACE_DEFS},
@@ -1322,11 +1354,16 @@ def test_cohere_v2_strict_tool_schema_cohere_refuses_drops_strict_with_drop_para
             _object_schema({"link": {**_object_schema({"href": {"type": "string"}}), "default": {"$ref": "#/x"}}}),
             id="ref-in-default",
         ),
+        pytest.param(
+            _object_schema(CITY_ONLY, additionalProperties={"type": "string", "example": {"$ref": "#/x"}}),
+            id="ref-in-openapi-example",
+        ),
+        pytest.param(
+            _object_schema(CITY_ONLY, additionalProperties={"type": "string", "x-link": {"$ref": "#/x"}}),
+            id="ref-in-extension-key",
+        ),
         pytest.param(_object_schema({"kind": {"type": "string", "enum": ["$ref"]}}), id="ref-in-enum"),
         pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
-        pytest.param(
-            _place_schema({"$ref": "https://example.com/schemas/Place"}), id="remote-ref-ending-in-a-definition-name"
-        ),
     ],
 )
 def test_cohere_v2_strict_tool_schema_cohere_accepts_keeps_strict_tools(
@@ -1373,6 +1410,21 @@ def test_cohere_v2_strict_tool_schema_cohere_accepts_keeps_strict_tools(
             _object_schema(CITY_ONLY, definitions={"Place": CITY_PARAMETERS}),
             _object_schema(CITY_ONLY),
             id="unused-definitions",
+        ),
+        pytest.param(
+            {**_object_schema({"place": {"$ref": "#/$defs/Place"}, "region": REMOTE_REGION}), **PLACE_DEFS},
+            _object_schema({"place": CITY_PARAMETERS, "region": REMOTE_REGION}),
+            id="local-ref-beside-a-remote-ref",
+        ),
+        pytest.param(
+            _object_schema({"region": REMOTE_REGION}, definitions={"Place": CITY_PARAMETERS}),
+            _object_schema({"region": REMOTE_REGION}),
+            id="remote-ref-beside-definitions",
+        ),
+        pytest.param(
+            _place_schema({"$ref": "https://example.com/schemas/Place"}),
+            _object_schema({"place": {"$ref": "https://example.com/schemas/Place"}}),
+            id="remote-ref-ending-in-a-definition-name",
         ),
     ],
 )
