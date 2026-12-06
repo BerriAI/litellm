@@ -282,7 +282,7 @@ mod client {
 mod versions {
     use ::xtask::release_check::{
         ArtifactVersions, ClientMajor, api_path_major, chart_app_version, check_client_major,
-        check_versions, collect_versions, extension_version, workspace_version,
+        check_release_tag, check_versions, collect_versions, extension_version, workspace_version,
     };
     use litellm_test_suite::workspace_root;
 
@@ -325,6 +325,25 @@ mod versions {
         let mut malformed = agreeing();
         malformed.workspace = "one".to_owned();
         assert!(check_versions(&malformed).is_err());
+    }
+
+    /// The provider version has no file in the tree: goreleaser derives it from the release tag,
+    /// so the tag must be `v` followed by the workspace version (ruling 103).
+    #[test]
+    fn the_release_tag_must_be_v_followed_by_the_workspace_version() {
+        check_release_tag("v1.0.0", "1.0.0").unwrap();
+        check_release_tag("v1.0.0-rc.1", "1.0.0-rc.1").unwrap();
+        for (tag, why) in [
+            ("v1.0.1", "disagrees"),
+            ("v1.0.0-rc.1", "disagrees"),
+            ("1.0.0", "does not start with `v`"),
+            ("release-1.0.0", "does not start with `v`"),
+            ("vlatest", "not a release version"),
+            ("v", "not a release version"),
+        ] {
+            let err = check_release_tag(tag, "1.0.0").unwrap_err().to_string();
+            assert!(err.contains(why), "{tag}: {err}");
+        }
     }
 
     #[test]
