@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use litellm_domain::credential::{WorkloadIdentityPayload, WorkloadProvider};
 use litellm_util::secret::SecretValue;
 use tokio::io::AsyncReadExt;
 use url::Url;
@@ -36,7 +37,81 @@ pub enum FederationTarget {
     },
 }
 
+/// Why a workload identity credential is not served to a deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FederationRefusal {
+    /// The credential or the deployment is an organization's: the identity JWT is the gateway
+    /// host's own, which an organization never borrows.
+    OrganizationOwned,
+    /// The credential lacks an id the provider it federates with requires.
+    Incomplete,
+    /// The deployment's provider is not the one the credential federates with.
+    OtherProvider,
+}
+
+impl FederationRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::OrganizationOwned => {
+                "an organization's deployment cannot use the gateway host's workload identity"
+            }
+            Self::Incomplete => "a workload identity credential names an incomplete federation",
+            Self::OtherProvider => "the credential kind is not served by this provider",
+        }
+    }
+}
+
+/// The federation and identity token file of a workload identity credential, for a deployment of
+/// `deployment_provider`. `organization_owned` is whether the credential or the deployment is an
+/// organization's; only a gateway-wide credential of a gateway-wide deployment is served, and
+/// only to the provider the credential federates with.
+pub fn federation_for(
+    payload: WorkloadIdentityPayload,
+    organization_owned: bool,
+    deployment_provider: &str,
+) -> Result<(FederationTarget, PathBuf), FederationRefusal> {
+    if organization_owned {
+        return Err(FederationRefusal::OrganizationOwned);
+    }
+    let token_file = PathBuf::from(payload.token_file);
+    let target = match payload.provider {
+        WorkloadProvider::Anthropic => FederationTarget::Anthropic {
+            federation_rule_id: payload
+                .federation_rule_id
+                .ok_or(FederationRefusal::Incomplete)?,
+            organization_id: payload
+                .organization_id
+                .ok_or(FederationRefusal::Incomplete)?,
+            service_account_id: payload
+                .service_account_id
+                .ok_or(FederationRefusal::Incomplete)?,
+            workspace_id: payload.workspace_id,
+        },
+        WorkloadProvider::Openai => FederationTarget::Openai {
+            identity_provider_id: payload
+                .identity_provider_id
+                .ok_or(FederationRefusal::Incomplete)?,
+            service_account_id: payload
+                .service_account_id
+                .ok_or(FederationRefusal::Incomplete)?,
+        },
+    };
+    if target.provider() != deployment_provider {
+        return Err(FederationRefusal::OtherProvider);
+    }
+    Ok((target, token_file))
+}
+
 impl FederationTarget {
+    /// The id of the provider the federation's token is for (the Anthropic and OpenAI adapters'
+    /// `PROVIDER_ID` and `OPENAI_ID`; this crate depends on neither, a test pins them together).
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Self::Anthropic { .. } => "anthropic",
+            Self::Openai { .. } => "openai",
+        }
+    }
+
     fn endpoint(&self) -> &'static str {
         match self {
             Self::Anthropic { .. } => ANTHROPIC_FEDERATION_ENDPOINT,

@@ -15,10 +15,7 @@ use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::{
-    CredentialKind, CredentialPayload, DatabricksOauthPayload, WorkloadIdentityPayload,
-    WorkloadProvider,
-};
+use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
@@ -26,15 +23,13 @@ use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
-use litellm_infra_cloud_auth::workload_identity::FederationTarget;
+use litellm_infra_cloud_auth::workload_identity::federation_for;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
-use litellm_infra_providers_anthropic::{
-    AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID, SkillsDeps,
-};
+use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
 use litellm_infra_providers_azure_ai::ad_scope;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
@@ -49,7 +44,7 @@ use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::ragflow;
 use litellm_infra_providers_native::rest::RestDeps;
-use litellm_infra_providers_openai::{BuildError, OPENAI_ID, OpenAiDeps, azure};
+use litellm_infra_providers_openai::{BuildError, OpenAiDeps, azure};
 use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
@@ -762,39 +757,14 @@ impl TokenSource for IbmIamSource {
 
 /// Workload identity federation (design §7.3.5, E-P5T14-6): the gateway host's identity JWT,
 /// read from the credential's `token_file`, is exchanged at the provider's fixed endpoint for an
-/// access token sent as a bearer. Only the provider the credential federates with is served
-/// (Anthropic or OpenAI). The JWT is the host's identity, so only a gateway-wide credential of a
-/// gateway-wide deployment uses it: an organization never borrows it.
+/// access token sent as a bearer. Which credential is served to which deployment is
+/// `federation_for`: only the provider the credential federates with (Anthropic or OpenAI), and
+/// only a gateway-wide credential of a gateway-wide deployment, as the JWT is the host's identity
+/// that an organization never borrows.
 struct WorkloadIdentitySource {
     store: Arc<StoredCredentials>,
     identities: CloudIdentities,
     egress: TokenEgress,
-}
-
-/// The federation a workload identity credential names, for the provider it federates with.
-fn federation_target(
-    payload: WorkloadIdentityPayload,
-) -> Option<(&'static str, FederationTarget, std::path::PathBuf)> {
-    let token_file = std::path::PathBuf::from(payload.token_file);
-    let (provider, target) = match payload.provider {
-        WorkloadProvider::Anthropic => (
-            ANTHROPIC_ID,
-            FederationTarget::Anthropic {
-                federation_rule_id: payload.federation_rule_id?,
-                organization_id: payload.organization_id?,
-                service_account_id: payload.service_account_id?,
-                workspace_id: payload.workspace_id,
-            },
-        ),
-        WorkloadProvider::Openai => (
-            OPENAI_ID,
-            FederationTarget::Openai {
-                identity_provider_id: payload.identity_provider_id?,
-                service_account_id: payload.service_account_id?,
-            },
-        ),
-    };
-    Some((provider, target, token_file))
 }
 
 impl TokenSource for WorkloadIdentitySource {
@@ -804,26 +774,17 @@ impl TokenSource for WorkloadIdentitySource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if row.owner_org.is_some() || d.owner_org.is_some() {
-                tracing::error!(credential = %row.id, "an organization's deployment cannot use the gateway host's workload identity");
-                return Err(TokenSourceError(
-                    "an organization's deployment cannot use the gateway host's workload identity",
-                ));
-            }
             let CredentialPayload::WorkloadIdentity(payload) =
                 self.store.open(row).await.map_err(failed)?
             else {
                 return Err(refused(row));
             };
-            let Some((provider, target, token_file)) = federation_target(payload) else {
-                tracing::error!(credential = %row.id, "a workload identity credential names an incomplete federation");
-                return Err(TokenSourceError(
-                    "a workload identity credential names an incomplete federation",
-                ));
-            };
-            if d.provider != provider {
-                return Err(refused(row));
-            }
+            let organization_owned = row.owner_org.is_some() || d.owner_org.is_some();
+            let (target, token_file) = federation_for(payload, organization_owned, &d.provider)
+                .map_err(|refusal| {
+                    tracing::error!(credential = %row.id, reason = refusal.reason(), "a workload identity credential is refused");
+                    TokenSourceError(refusal.reason())
+                })?;
             let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
                 tracing::error!(credential = %row.id, %error, "a workload identity access token cannot be obtained");
                 TokenSourceError("a workload identity access token cannot be obtained")
