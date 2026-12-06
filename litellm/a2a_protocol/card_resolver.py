@@ -70,6 +70,11 @@ def _discovery_status_code(failures: tuple[tuple[str, Exception], ...]) -> int:
     return statuses[0] if statuses else 404
 
 
+def no_card_served(error: A2AAgentCardDiscoveryError) -> bool:
+    """True only when every probed path answered HTTP 404, not when one timed out or was refused."""
+    return all(isinstance(failure, _HasStatusCode) and failure.status_code == 404 for _, failure in error.failures)
+
+
 def is_localhost_or_internal_url(url: str | None) -> bool:
     """
     Check if a URL is a localhost or internal URL.
