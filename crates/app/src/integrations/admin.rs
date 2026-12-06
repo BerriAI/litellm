@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::admin::visible_scope;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, DenyReason, Role, RoleScope, Target, authorize,
 };
@@ -401,20 +402,10 @@ fn manageable(actor: &Actor, target: &Target) -> Result<(), AdminError> {
     writable(actor, target)
 }
 
+/// The rows of the caller's visible scope (the single rule of `visible_scope`, which `readable`
+/// agrees with), so a page holds every row the caller may read and no other.
 fn visibility(actor: &Actor) -> Visibility {
-    actor
-        .subject
-        .grants
-        .iter()
-        .fold(Visibility::default(), |mut visible, grant| {
-            match grant.scope {
-                RoleScope::Platform => visible.platform = true,
-                RoleScope::Org(org) => visible.orgs.push(org),
-                RoleScope::Team(team) => visible.teams.push(team),
-                RoleScope::Project(_) => {}
-            }
-            visible
-        })
+    Visibility::of(visible_scope(&actor.subject, AdminResource::Integrations))
 }
 
 fn config_actor(actor: &Actor, scope: &IntegrationScope) -> Result<ConfigActor, AdminError> {
@@ -656,10 +647,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
             .flatten();
         let items = rows
             .into_iter()
-            .filter(|rec| {
-                rec.kind != IntegrationKind::Internal
-                    && readable(actor, &target_of(&rec.scope)).is_ok()
-            })
+            .filter(|rec| readable(actor, &target_of(&rec.scope)).is_ok())
             .collect();
         Ok(Page { items, next })
     }

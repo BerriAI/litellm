@@ -11,8 +11,7 @@ pub use litellm_ports::guardrail::{
 use litellm_ports::integration::Visibility;
 
 use super::admin::{
-    Actor, GuardrailAdminError, Page, invalid, page_limit, readable, store_failure, target_of,
-    visibility,
+    Actor, GuardrailAdminError, Page, invalid, page_limit, store_failure, visibility,
 };
 
 pub const MAX_WINDOW_DAYS: i64 = 366;
@@ -44,17 +43,9 @@ impl<S: GuardrailUsageRepo> GuardrailUsage<S> {
         Self { store }
     }
 
+    /// The caller's visible scope; a caller that reads no guardrail usage is refused.
     fn reach(&self, actor: &Actor) -> Result<Visibility, GuardrailAdminError> {
-        let granted = visibility(actor);
-        let reach = Visibility {
-            platform: granted.platform && readable(actor, &target_of(None)).is_ok(),
-            orgs: granted
-                .orgs
-                .into_iter()
-                .filter(|org| readable(actor, &target_of(Some(*org))).is_ok())
-                .collect(),
-            teams: Vec::new(),
-        };
+        let reach = visibility(actor);
         if reach.platform || !reach.orgs.is_empty() {
             Ok(reach)
         } else {

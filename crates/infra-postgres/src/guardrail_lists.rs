@@ -142,7 +142,7 @@ impl PgContentFilterLists {
         Ok(sqlx::query_as!(
             ListRecord,
             "SELECT id, owner_org, kind, name, content, sha256 FROM content_filter_lists \
-             WHERE ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
+             WHERE ($1::boolean OR owner_org = ANY($2)) \
                AND ($3::uuid IS NULL OR id > $3) ORDER BY id LIMIT $4",
             visible.platform,
             &orgs_of(visible),

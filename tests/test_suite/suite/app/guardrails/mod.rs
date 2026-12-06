@@ -1,3 +1,4 @@
+mod admin_lists;
 mod apply;
 mod billing;
 pub(in crate::app) mod binder;
