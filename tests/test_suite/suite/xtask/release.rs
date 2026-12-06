@@ -912,7 +912,7 @@ fn live_debt_without_an_owner_or_a_reason_is_refused() {
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 89);
+    assert_eq!(debts.len(), 208);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts
@@ -951,8 +951,12 @@ fn assert_names_a_test_of_the_suite(root: &Path, id: &str) {
         .find(|path| path.is_file())
         .unwrap_or_else(|| panic!("{id}: no module file under {}", suite.display()));
     let source = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let macro_case = lines
+        .windows(2)
+        .any(|pair| pair[0].ends_with("!(") && pair[1] == format!("{name},"));
     assert!(
-        source.contains(&format!("fn {name}(")),
+        source.contains(&format!("fn {name}(")) || macro_case,
         "{id} names no test of {}",
         file.display()
     );
