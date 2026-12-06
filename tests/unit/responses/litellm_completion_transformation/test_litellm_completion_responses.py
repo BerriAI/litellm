@@ -7752,12 +7752,13 @@ def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_t
     ][0] == ["a"]
 
 
-def _call_turn(*call_ids: str | None, content: str | None = None) -> dict[str, object]:
+def _call_turn(*call_ids: str | None, content: str | None = None, arguments: str = "{}") -> dict[str, object]:
     return {
         "role": "assistant",
         "content": content,
         "tool_calls": [
-            {"id": call_id, "type": "function", "function": {"name": "shell", "arguments": "{}"}} for call_id in call_ids
+            {"id": call_id, "type": "function", "function": {"name": "shell", "arguments": arguments}}
+            for call_id in call_ids
         ],
     }
 
@@ -7792,6 +7793,22 @@ _STALE_OUTPUT: Final = {"role": "tool", "tool_call_id": "stale", "content": "out
             True,
             id="repeats_a_call_after_a_user_turn",
         ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "a", "content": "output of a"}, {"role": "user", "content": "again"}),
+            _call_turn("a"),
+            True,
+            id="repeats_an_answered_call_after_a_user_turn",
+        ),
+        pytest.param(
+            (_STALE_OUTPUT,), _call_turn("a", arguments='{"path": "src"}'), True, id="reuses_the_id_for_another_call"
+        ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "a", "content": "output of a"},),
+            _call_turn("a", arguments='{"path": "src"}'),
+            True,
+            id="reuses_an_answered_id_for_another_call",
+        ),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a", arguments="{ }"), False, id="repeats_the_call_reformatted"),
     ),
 )
 def test_only_an_assistant_turn_that_repeats_tool_calls_still_waiting_for_their_output_is_dropped(
@@ -7862,6 +7879,131 @@ def test_a_resent_output_replayed_from_the_stored_history_reaches_the_model_as_u
         ("assistant", "Already listed."),
         ("user", "and now?"),
     ]
+
+
+def test_a_call_resent_after_a_stale_output_in_a_later_tool_round_reaches_the_next_stored_turn_once() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "weather in Paris, then Berlin"},
+                _call_turn("paris"),
+                _stored_tool_output("paris", "Paris is sunny"),
+                _call_turn("berlin"),
+                _stored_tool_output("stale", "output of stale"),
+                _call_turn("berlin"),
+                _stored_tool_output("berlin", "Berlin is rainy"),
+                {"role": "assistant", "content": "Sunny in Paris, rainy in Berlin."},
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [{"type": "message", "role": "user", "content": "and Rome?"}])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+        custom_llm_provider="anthropic",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "weather in Paris, then Berlin"),
+        ("assistant", ""),
+        ("tool", "Paris is sunny"),
+        ("assistant", ""),
+        ("tool", "Berlin is rainy"),
+        ("user", "output of stale"),
+        ("assistant", "Sunny in Paris, rainy in Berlin."),
+        ("user", "and Rome?"),
+    ]
+    assert [
+        [message_field(call, "id") for call in message_field(message, "tool_calls") or ()]
+        for message in request["messages"]
+        if message_field(message, "tool_calls")
+    ] == [["paris"], ["berlin"]]
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+def _weather_call(city: str) -> dict[str, object]:
+    return {
+        "id": "call_0",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": f'{{"city":"{city}"}}'},
+    }
+
+
+def _weather_call_item(city: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": "call_0", "name": "get_weather", "arguments": f'{{"city":"{city}"}}'}
+
+
+@pytest.mark.parametrize(
+    ("question", "city"),
+    (
+        pytest.param("And Berlin?", "Berlin", id="another_call_after_a_new_question"),
+        pytest.param(None, "Berlin", id="another_call_in_the_same_turn"),
+        pytest.param("Paris again?", "Paris", id="the_same_call_after_a_new_question"),
+    ),
+)
+def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_model_as_a_tool_call(
+    question: str | None, city: str
+) -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "weather in Paris?"},
+                {"role": "assistant", "content": None, "tool_calls": [_weather_call("Paris")]},
+                _stored_tool_output("call_0", "sunny, 20C"),
+                {"role": "assistant", "content": "Paris is sunny."},
+            ],
+            litellm_session_id=None,
+        )
+
+    question_items: Final = [{"type": "message", "role": "user", "content": question}] if question else []
+    input_items: Final = cast(
+        ResponseInputParam,
+        [
+            *question_items,
+            _weather_call_item(city),
+            {"type": "function_call_output", "call_id": "call_0", "output": "cloudy, 12C"},
+        ],
+    )
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_WEATHER_TOOL]},
+        custom_llm_provider="anthropic",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    messages: Final = request["messages"]
+    assert [text for role, text in _roles_and_texts(messages) if role == "tool"] == ["sunny, 20C", "cloudy, 12C"]
+    assert [
+        [message_field(message_field(call, "function"), "arguments") for call in message_field(message, "tool_calls")]
+        for message in messages
+        if message_field(message, "tool_calls")
+    ] == [['{"city":"Paris"}'], [f'{{"city":"{city}"}}']]
 
 
 def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_without_a_made_up_call() -> None:

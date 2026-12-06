@@ -12,6 +12,7 @@ from litellm.types.llms.vertex_ai import ContentType, PartType, RequestBody
 Sent: Final = TypeVar("Sent")
 
 _REJECTED_SIGNATURE_MARKER: Final = "thought signature"
+_UNDECODABLE_SIGNATURE_MARKERS: Final = ("thought_signature", "base64 decoding failed")
 _SIGNATURE_KEYS: Final = frozenset({"thoughtSignature", "thought_signature"})
 _ENTRIES: Final = TypeAdapter(list[dict[str, object]])
 
@@ -19,8 +20,12 @@ _ENTRIES: Final = TypeAdapter(list[dict[str, object]])
 def names_rejected_thought_signature(status_code: int, message: str) -> bool:
     """A signature only validates on the backend that minted it. AI Studio answers a replayed Vertex signature
     with ``400 Corrupted thought signature.`` and Vertex answers an AI Studio one with ``400 Invalid thought
-    signature.``"""
-    return status_code == 400 and _REJECTED_SIGNATURE_MARKER in message.lower()
+    signature.``, and both answer a signature cut short in storage with ``400 Invalid value at
+    'contents[N].parts[M].thought_signature' (TYPE_BYTES), Base64 decoding failed``"""
+    lowered: Final = message.lower()
+    return status_code == 400 and (
+        _REJECTED_SIGNATURE_MARKER in lowered or all(marker in lowered for marker in _UNDECODABLE_SIGNATURE_MARKERS)
+    )
 
 
 def _status_and_message(error: httpx.HTTPStatusError | BaseLLMException) -> tuple[int, str]:

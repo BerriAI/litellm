@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import uuid
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -672,8 +673,46 @@ def _starts_a_turn_outside_tool_runs(previous: object, message: object) -> bool:
     return role not in ("assistant", "tool") or (role == "assistant" and message_field(previous, "role") == "tool")
 
 
-def _first_turn_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str | None, int]:
-    return MappingProxyType(dict(reversed(tuple(call_ids_at_turns))))
+def _turns_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str, tuple[int, ...]]:
+    by_call_id: Final = tuple(sorted(((call_id, turn) for call_id, turn in call_ids_at_turns if call_id), key=_first))
+    return MappingProxyType(
+        {call_id: tuple(turn for _, turn in group) for call_id, group in groupby(by_call_id, key=_first)}
+    )
+
+
+def _first(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+
+def _arguments_value(arguments: object) -> object:
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        return _OBJECT_ADAPTER.validate_json(arguments)
+    except ValidationError:
+        return arguments
+
+
+def _call_signature(call: object) -> tuple[object, object]:
+    function: Final = message_field(call, "function")
+    return message_field(function, "name"), _arguments_value(message_field(function, "arguments"))
+
+
+def _is_the_same_call(earlier: object | None, call: object) -> bool:
+    return (
+        earlier is not None
+        and _str_field(earlier, "id") == _str_field(call, "id")
+        and _call_signature(earlier) == _call_signature(call)
+    )
+
+
+def _makes_the_same_call(message: object, call: object) -> bool:
+    return any(_is_the_same_call(earlier, call) for earlier in _assistant_tool_calls(message))
+
+
+def _has_turn_between(turns: Sequence[int], start: int, end: int) -> bool:
+    next_turn: Final = bisect_right(turns, start)
+    return next_turn < len(turns) and turns[next_turn] < end
 
 
 @dataclass(frozen=True, slots=True)
@@ -685,27 +724,34 @@ class _KeptTurnScan:
 
 @dataclass(frozen=True, slots=True)
 class _ToolCallTurns:
-    first_call: Mapping[str | None, int]
-    first_output: Mapping[str | None, int]
+    messages: Sequence[object]
+    call_turns: Mapping[str, tuple[int, ...]]
+    output_turns: Mapping[str, tuple[int, ...]]
+    user_turns: tuple[int, ...]
 
-    def _repeats_an_earlier_call(self, call_id: str, turn: int, latest_turn_outside_tool_runs: int) -> bool:
-        first_call: Final = self.first_call[call_id]
-        first_output: Final = self.first_output.get(call_id, turn)
-        answered_before: Final = first_call < first_output < turn
-        still_open: Final = first_call < turn <= first_output and latest_turn_outside_tool_runs < first_call
+    def _repeats_an_earlier_call(self, call: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
+        call_id: Final = _str_field(call, "id") or ""
+        call_turns: Final = self.call_turns.get(call_id, ())
+        earlier_calls: Final = bisect_left(call_turns, turn)
+        if earlier_calls == 0:
+            return False
+        earlier: Final = call_turns[earlier_calls - 1]
+        if not _makes_the_same_call(self.messages[earlier], call):
+            return False
+        output_turns: Final = self.output_turns.get(call_id, ())
+        next_output: Final = bisect_right(output_turns, earlier)
+        first_output: Final = output_turns[next_output] if next_output < len(output_turns) else turn
+        answered_before: Final = first_output < turn and not _has_turn_between(self.user_turns, earlier, turn)
+        still_open: Final = turn <= first_output and latest_turn_outside_tool_runs <= earlier
         return answered_before or still_open
 
     def only_repeats_earlier_calls(self, message: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
-        call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
+        calls: Final = _assistant_tool_calls(message)
         return (
-            bool(call_ids)
+            bool(calls)
             and not message_field(message, "content")
-            and all(call_ids)
-            and all(
-                self._repeats_an_earlier_call(call_id, turn, latest_turn_outside_tool_runs)
-                for call_id in call_ids
-                if call_id
-            )
+            and all(_str_field(call, "id") for call in calls)
+            and all(self._repeats_an_earlier_call(call, turn, latest_turn_outside_tool_runs) for call in calls)
         )
 
     def scan(self, state: _KeptTurnScan, indexed_message: tuple[int, object]) -> _KeptTurnScan:
@@ -722,23 +768,48 @@ def _call_ids_made_in(messages: Iterable[object]) -> frozenset[str]:
     )
 
 
-def _only_repeats_calls_from(message: object, made_call_ids: frozenset[str]) -> bool:
-    call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
-    return bool(call_ids) and not message_field(message, "content") and made_call_ids.issuperset(call_ids)
+def _is_a_user_turn(message: object) -> bool:
+    return message_field(message, "role") == "user"
+
+
+def _calls_since_the_last_user_turn(history: Sequence[object]) -> Mapping[str, object]:
+    last_user_turn: Final = max(
+        (index for index, message in enumerate(history) if _is_a_user_turn(message)), default=-1
+    )
+    calls: Final = chain.from_iterable(map(_assistant_tool_calls, history[last_user_turn + 1 :]))
+    return MappingProxyType({call_id: call for call in calls if (call_id := _str_field(call, "id"))})
+
+
+def _only_repeats_calls_from(message: object, earlier_calls: Mapping[str, object]) -> bool:
+    calls: Final = _assistant_tool_calls(message)
+    return (
+        bool(calls)
+        and not message_field(message, "content")
+        and all(_is_the_same_call(earlier_calls.get(_str_field(call, "id") or ""), call) for call in calls)
+    )
 
 
 def without_calls_the_history_made(
     request_messages: Sequence[_MessageT], history: Sequence[object]
 ) -> tuple[_MessageT, ...]:
-    made_call_ids: Final = _call_ids_made_in(history)
-    return tuple(message for message in request_messages if not _only_repeats_calls_from(message, made_call_ids))
+    earlier_calls: Final = _calls_since_the_last_user_turn(history)
+    first_user_turn: Final = next(
+        (index for index, message in enumerate(request_messages) if _is_a_user_turn(message)), len(request_messages)
+    )
+    return tuple(
+        message
+        for index, message in enumerate(request_messages)
+        if index > first_user_turn or not _only_repeats_calls_from(message, earlier_calls)
+    )
 
 
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
     indexed: Final = tuple(enumerate(messages))
     turns: Final = _ToolCallTurns(
-        first_call=_first_turn_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
-        first_output=_first_turn_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
+        messages=messages,
+        call_turns=_turns_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
+        output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
+        user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),
     )
     scans: Final = tuple(accumulate(indexed, turns.scan, initial=_KeptTurnScan(-1, None, kept=True)))[1:]
     return tuple(message for message, scan in zip(messages, scans, strict=True) if scan.kept)

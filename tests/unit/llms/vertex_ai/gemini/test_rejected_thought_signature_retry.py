@@ -70,7 +70,12 @@ ANSWER: Final = {
 # Wording observed from Google on 2026-10-08 when a signature minted by the other backend is replayed
 AI_STUDIO_REJECTION: Final = "Corrupted thought signature."
 VERTEX_REJECTION: Final = "Invalid thought signature."
+# Wording observed from Google on 2026-12-05 when a replayed signature was cut short in the spend log
+UNDECODABLE_REJECTION: Final = (
+    "Invalid value at 'contents[4].parts[0].thought_signature' (TYPE_BYTES), Base64 decoding failed for \"EsUOCsIO\""
+)
 UNRELATED_REJECTION: Final = 'Invalid JSON payload received. Unknown name "foo".'
+OTHER_SIGNATURE_FIELD_REJECTION: Final = "Function call is missing a thought_signature in functionCall parts."
 
 
 def _rejected(message: str) -> httpx.Response:
@@ -182,10 +187,30 @@ async def test_placeholder_rejected_too_is_raised_after_the_second_post(is_async
 @pytest.mark.parametrize("is_async", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.asyncio
-async def test_unrelated_400_is_raised_without_a_resend(is_async: bool, stream: bool):
+async def test_signature_cut_short_in_storage_is_resent_once_with_the_placeholder(is_async: bool, stream: bool):
     sent: Final[list[dict[str, object]]] = []
-    with pytest.raises(litellm.BadRequestError, match="Unknown name"):
-        await _complete(HISTORY_WITH_FOREIGN_SIGNATURES, _replay((_rejected(UNRELATED_REJECTION),), sent), is_async, stream)
+    answer: Final = await _complete(
+        HISTORY_WITH_FOREIGN_SIGNATURES,
+        _replay((_rejected(UNDECODABLE_REJECTION), _answer(stream)), sent),
+        is_async,
+        stream,
+    )
+    assert answer == "Berlin is 12C."
+    assert len(sent) == 2
+    assert _signatures_of(sent[1]) == [get_dummy_thought_signature()] * len(_signatures_of(sent[0]))
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("rejection", "raised"),
+    [(UNRELATED_REJECTION, "Unknown name"), (OTHER_SIGNATURE_FIELD_REJECTION, "missing a thought_signature")],
+)
+@pytest.mark.asyncio
+async def test_unrelated_400_is_raised_without_a_resend(is_async: bool, stream: bool, rejection: str, raised: str):
+    sent: Final[list[dict[str, object]]] = []
+    with pytest.raises(litellm.BadRequestError, match=raised):
+        await _complete(HISTORY_WITH_FOREIGN_SIGNATURES, _replay((_rejected(rejection),), sent), is_async, stream)
     assert len(sent) == 1
 
 
