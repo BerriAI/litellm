@@ -15,9 +15,8 @@ command against the other two, untouched nodes stall for the full pause duration
 ``get_litellm_async_redis_cluster_class`` returns a ``RedisCluster`` subclass that resets
 only the node that actually failed (mirroring what a plain, non-cluster Redis client
 already does when one of its pooled connections errors), leaving every other node's
-connections untouched. Every other branch (MOVED, ASK, CLUSTERDOWN, slot-not-covered,
-retry-exhaustion) is unchanged from upstream, since those already carry real evidence the
-topology changed.
+connections untouched. On older redis-py versions the ASK retry also reserves a single
+connection for both ASKING and the redirected command.
 
 redis-py 8.x recovers connections per-connection, so the copied override is not used. Upstream
 still flips the shared ``_initialize`` flag on any node's timeout, funneling every concurrent
@@ -37,6 +36,15 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import RedisCluster as _AsyncRedisClusterType
 
 
+class _ClusterConnection(Protocol):
+    async def send_command(self, *args: object, check_health: bool) -> None: ...
+    async def disconnect(self, nowait: bool = False) -> None: ...
+
+
+class _FreeConnections(Protocol):
+    def append(self, connection: _ClusterConnection) -> None: ...
+
+
 class _ClusterNodeAttrs(Protocol):
     """The subset of ``redis.asyncio.cluster.ClusterNode`` this override reads. redis-py
     ships no resolvable stub for these members under the repo's current types-redis pin,
@@ -52,6 +60,35 @@ class _ClusterNodeAttrs(Protocol):
         **kwargs: object,  # kwargs-ok: mirrors redis-py's own ClusterNode.execute_command signature, a raw command dispatch with no fixed keyword contract
     ) -> object: ...
     async def disconnect(self) -> None: ...
+
+    _free: _FreeConnections
+
+    def acquire_connection(self) -> _ClusterConnection: ...
+
+    async def parse_response(
+        self,
+        connection: _ClusterConnection,
+        command: object,
+        **kwargs: object,  # kwargs-ok: Redis response callback options
+    ) -> object: ...
+
+
+async def _execute_asking(
+    node: _ClusterNodeAttrs,
+    *args: object,
+    **kwargs: object,  # kwargs-ok: Redis response callback options
+) -> object:
+    connection: Final = node.acquire_connection()
+    try:
+        await connection.send_command("ASKING", check_health=False)
+        await node.parse_response(connection, "ASKING")
+        await connection.send_command(*args, check_health=False)
+        return await node.parse_response(connection, args[0], **kwargs)
+    except BaseException:
+        await connection.disconnect(nowait=True)
+        raise
+    finally:
+        node._free.append(connection)  # pyright: ignore[reportPrivateUsage]  # redis-py 5.x exposes acquisition but no public release method
 
 
 class _NodesManagerAttrs(Protocol):
@@ -216,8 +253,8 @@ def get_litellm_async_redis_cluster_class(  # noqa: C901  # supports redis-py ve
                     if asking:
                         assert redirect_addr is not None
                         node = cluster.get_node(node_name=redirect_addr)
-                        await node.execute_command("ASKING")
                         asking = False
+                        return await _execute_asking(node, *args, **kwargs)
                     elif moved:
                         slot = await cluster._determine_slot(*args)  # pyright: ignore[reportPrivateUsage]  # mirrors upstream's own un-overridden branch, which makes this identical private call from the same subclass
                         node = cluster.nodes_manager.get_node_from_slot(
