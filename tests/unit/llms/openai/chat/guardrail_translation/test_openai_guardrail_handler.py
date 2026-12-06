@@ -153,6 +153,24 @@ class MockMisalignedToolCallGuardrail(CustomGuardrail):
         )
 
 
+class MockMaskingGuardrail(CustomGuardrail):
+    """Mock guardrail that redacts any text containing a secret marker."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts = inputs.get("texts", [])
+        masked = ["[REDACTED]" if "SECRET" in text else text for text in texts]
+        return GenericGuardrailAPIInputs(
+            texts=masked,
+            tool_calls=inputs.get("tool_calls", []),
+        )
+
+
 def _server_tool_call(call_id: str, name: str, arguments: Mapping[str, object]) -> dict[str, object]:
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
@@ -963,6 +981,77 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
         tool_calls = response.choices[0].message.tool_calls
         assert tool_calls[0].function.arguments == first_args
         assert tool_calls[1].function.arguments == second_args
+
+    @pytest.mark.asyncio
+    async def test_output_guardrail_rewrite_drops_thinking_text_segments(self):
+        """A guardrail rewrite must not leave the unmasked answer behind in
+        provider_specific_fields: the segments hold a second copy of the text."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockMaskingGuardrail(guardrail_name="test")
+        answer = "my number is SECRET-4111-1111"
+        segments = [{"type": "text", "text": answer}, {"type": "thinking", "index": 0}]
+
+        response = ModelResponse(
+            id="chatcmpl-segments",
+            created=1234567890,
+            model="claude-test",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(
+                        content=answer,
+                        role="assistant",
+                        provider_specific_fields={
+                            "thinking_text_segments": segments,
+                            "native_finish_reason": "end_turn",
+                        },
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        message = response.choices[0].message
+        assert message.content == "[REDACTED]"
+        assert "thinking_text_segments" not in (message.provider_specific_fields or {})
+        assert message.provider_specific_fields == {"native_finish_reason": "end_turn"}
+        assert "SECRET" not in json.dumps(response.model_dump())
+
+    @pytest.mark.asyncio
+    async def test_output_guardrail_unchanged_text_keeps_thinking_text_segments(self):
+        """When the guardrail leaves the answer untouched the segments still
+        describe the content, so replaying them stays valid."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockMaskingGuardrail(guardrail_name="test")
+        answer = "a plain answer with nothing to mask"
+        segments = [{"type": "text", "text": answer}, {"type": "thinking", "index": 0}]
+
+        response = ModelResponse(
+            id="chatcmpl-segments-kept",
+            created=1234567890,
+            model="claude-test",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(
+                        content=answer,
+                        role="assistant",
+                        provider_specific_fields={"thinking_text_segments": segments},
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        message = response.choices[0].message
+        assert message.content == answer
+        assert message.provider_specific_fields == {"thinking_text_segments": segments}
 
     @pytest.mark.asyncio
     async def test_input_guardrail_rewrite_of_a_replayed_server_tool_call_lands_on_the_request(self):
