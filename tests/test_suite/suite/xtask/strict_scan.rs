@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use ::xtask::strict_scan::{
     ACTOR_SCOPE_HELPER_ALLOWLIST, CLAMP_ALLOWLIST, CRATE_ENV_READS, ENV_ALLOWLIST,
-    MATRIX_ROW_PENDING, REFUSAL_REASON_ALLOWLIST, ScanRule, UNUSED_ACTOR_ALLOWLIST, scan,
+    REFUSAL_REASON_ALLOWLIST, ScanRule, scan,
 };
 use litellm_test_suite::{dist_dir, workspace_root};
 
@@ -381,16 +381,9 @@ fn an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not() {
         "    }\n",
         "}\n",
     );
-    let (listed, text, _) = UNUSED_ACTOR_ALLOWLIST[0];
     let root = fixture(
         "strict_scan_unused_actor",
-        &[
-            ("crates/x/src/a.rs", crate_body.to_owned()),
-            (
-                listed,
-                format!("impl SystemFlows for S {{\n    {text}&self, _actor: &Actor) {{}}\n}}\n"),
-            ),
-        ],
+        &[("crates/x/src/a.rs", crate_body.to_owned())],
     );
     let unused = |line| {
         (
@@ -429,11 +422,8 @@ fn a_new_copy_of_the_actor_scope_helpers_is_rejected_outside_the_allowlist() {
 }
 
 #[test]
-fn an_admin_resource_without_a_matrix_row_is_rejected_unless_it_is_pending() {
-    let (pending, _) = MATRIX_ROW_PENDING[0];
-    let source = format!(
-        "#[derive(Debug)]\npub enum AdminResource {{\n    /// The teams, with a {{ brace.\n    Teams,\n    Keys,\n    {pending},\n}}\n\npub enum Action {{\n    Read,\n}}\n"
-    );
+fn an_admin_resource_without_a_matrix_row_is_rejected() {
+    let source = "#[derive(Debug)]\npub enum AdminResource {\n    /// The teams, with a { brace.\n    Teams,\n    Keys,\n}\n\npub enum Action {\n    Read,\n}\n".to_owned();
     let matrix = "rows = [\n  [\"org_admin\", \"own_org\", \"Teams\", \"write\", \"allow\"],\n]\n";
     let root = fixture(
         "strict_scan_matrix_rows",
@@ -457,8 +447,7 @@ fn an_admin_resource_without_a_matrix_row_is_rejected_unless_it_is_pending() {
 
 #[test]
 fn every_new_allowlist_entry_is_under_crates_and_names_a_reason() {
-    let three = CLAMP_ALLOWLIST.iter().chain(UNUSED_ACTOR_ALLOWLIST.iter());
-    for (path, text, reason) in three {
+    for (path, text, reason) in CLAMP_ALLOWLIST {
         assert!(path.starts_with("crates/") && !text.is_empty() && !reason.trim().is_empty());
     }
     assert!(
@@ -466,19 +455,6 @@ fn every_new_allowlist_entry_is_under_crates_and_names_a_reason() {
             .iter()
             .all(|(path, reason)| path.starts_with("crates/") && !reason.trim().is_empty())
     );
-}
-
-#[test]
-fn every_pending_matrix_resource_is_a_variant_of_admin_resource() {
-    let source =
-        std::fs::read_to_string(workspace_root().join("crates/domain/src/authz.rs")).unwrap();
-    for (name, reason) in MATRIX_ROW_PENDING {
-        assert!(
-            source.contains(&format!("\n    {name},\n")),
-            "{name} is not an AdminResource variant"
-        );
-        assert!(!reason.trim().is_empty());
-    }
 }
 
 #[test]

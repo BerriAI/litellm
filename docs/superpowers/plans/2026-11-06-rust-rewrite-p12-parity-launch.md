@@ -1407,3 +1407,17 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] A.2 g14 `POST .../oauth-user-credential` 映射到只有 DELETE 的管理路由 ↔ 用户 token 由授权流程存入：处理：映射改为 `POST /authorize/connect`；路由级用例缺失，保持"实现中"。
 
 结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表补行（合并分支 merge-1206c 的 strict_scan 清单收尾，2026-12-06）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.21.14 矩阵覆盖：`AdminResourceWithoutMatrixRow` 无例外 | 每个变体都已有矩阵行，删除 `MATRIX_ROW_PENDING` 与其放行判断（含已删除变体 `McpSubmissions`） | `xtask/src/strict_scan.rs::matrix_row_violations`；用例 `xtask::strict_scan::an_admin_resource_without_a_matrix_row_is_rejected` |
+| §8.21.14 `UnusedActorInFlows` 无例外 | `egress_ips` 已做 system 读与 `McpServers` 写判断，删除放行清单 | `xtask/src/strict_scan.rs::unused_actor_violations`；用例 `xtask::strict_scan::an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not` |
+| §8.21.14 `ClampedClientValue`、`ActorScopeHelperCopy` 清单 | 删除已合入修复的项：realtime `asked.min(cap)`，以及 `agents/service.rs`、`policy/{admin,preview,templates}.rs` 的 actor 助手 | `CLAMP_ALLOWLIST`、`ACTOR_SCOPE_HELPER_ALLOWLIST`；用例 `xtask::strict_scan::the_real_repository_has_zero_violations` |
+
+**双向审查结论**：核对范围为设计 §8.21.14 骨架约定段的 merge-1206c 回写与本次收尾提交。正向，回写的三项各有一行；反向，提交只改 `xtask/src/strict_scan.rs`、其 suite 文件与上述设计句，全部追溯到上表。不匹配清单：无。

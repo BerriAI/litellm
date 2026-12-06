@@ -19,8 +19,7 @@ pub enum ScanRule {
     /// Another copy of `fn actor_orgs`/`fn actor_teams` outside `ACTOR_SCOPE_HELPER_ALLOWLIST`:
     /// the admin reach comes from one helper (visible-scope SSOT).
     ActorScopeHelperCopy,
-    /// An `AdminResource` variant that no authz matrix row names, outside
-    /// `MATRIX_ROW_PENDING`.
+    /// An `AdminResource` variant that no authz matrix row names.
     AdminResourceWithoutMatrixRow,
 }
 
@@ -111,7 +110,7 @@ const CLIENT_LIMIT_NEEDLES: [&str; 15] = [
 /// Clamps under `crates` that the scan accepts: `(file, text on the line, reason)`. The text
 /// keeps an entry on its line when other lines of the file move. Each reason says why the value
 /// is not a client limit lowered in silence (reaudit 2026-12-06c appendix A, OK rows).
-pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 27] = [
+pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 26] = [
     (
         "crates/api-http/src/inbound.rs",
         "limit.max_bytes.min(length)",
@@ -188,11 +187,6 @@ pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 27] = [
         "billing observation bounded by the operator turn window, which closes there",
     ),
     (
-        "crates/app/src/session/realtime.rs",
-        "asked.min(cap)",
-        "fixed by lane realtime-frames (ruling 123: Gemini Live maxOutputTokens above the cap is refused); remove after merge",
-    ),
-    (
         "crates/client/src/request.rs",
         "w.min(MAX_RETRY_AFTER)",
         "the SDK bounds the server's Retry-After",
@@ -249,98 +243,17 @@ pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 27] = [
     ),
 ];
 
-/// `_actor` parameters inside an `impl ... *Flows for ...` that the scan accepts:
-/// `(file, text on the line, reason)`.
-pub const UNUSED_ACTOR_ALLOWLIST: [(&str, &str, &str); 1] = [(
-    "crates/app/src/admin/system.rs",
-    "fn egress_ips(",
-    "fixed by lane visible-scope-sweep (I76: egress ips take the system read check); remove after merge",
-)];
-
 const ACTOR_SCOPE_HELPERS: [&str; 2] = ["fn actor_orgs(", "fn actor_teams("];
 
 /// Files under `crates` that may define `fn actor_orgs`/`fn actor_teams`.
-pub const ACTOR_SCOPE_HELPER_ALLOWLIST: [(&str, &str); 5] = [
-    (
-        "crates/app/src/platform/mod.rs",
-        "the one admin reach helper of the platform resources",
-    ),
-    (
-        "crates/app/src/agents/service.rs",
-        "fixed by lane visible-scope-sweep (agent lists read the visible scope); remove after merge",
-    ),
-    (
-        "crates/app/src/policy/admin.rs",
-        "fixed by lane visible-scope-sweep (policy lists reach organizations through admin_reach); remove after merge",
-    ),
-    (
-        "crates/app/src/policy/preview.rs",
-        "fixed by lane visible-scope-sweep; remove after merge",
-    ),
-    (
-        "crates/app/src/policy/templates.rs",
-        "fixed by lane visible-scope-sweep; remove after merge",
-    ),
-];
+pub const ACTOR_SCOPE_HELPER_ALLOWLIST: [(&str, &str); 1] = [(
+    "crates/app/src/platform/mod.rs",
+    "the one admin reach helper of the platform resources",
+)];
 
 const ADMIN_RESOURCE_FILE: &str = "crates/domain/src/authz.rs";
 const ADMIN_RESOURCE_ENUM: &str = "pub enum AdminResource {";
 const AUTHZ_MATRIX_FILE: &str = "tests/test_suite/fixtures/admin/authz_matrix.toml";
-
-/// `AdminResource` variants that no authz matrix row names yet, each with the reason. A new
-/// variant needs rows; an entry leaves this list when its rows are written.
-pub const MATRIX_ROW_PENDING: [(&str, &str); 42] = [
-    ("Users", MATRIX_ROWS_NOT_WRITTEN),
-    ("Memberships", MATRIX_ROWS_NOT_WRITTEN),
-    ("Tags", MATRIX_ROWS_NOT_WRITTEN),
-    ("ModelGroups", MATRIX_ROWS_NOT_WRITTEN),
-    ("Deployments", MATRIX_ROWS_NOT_WRITTEN),
-    ("Plugins", MATRIX_ROWS_NOT_WRITTEN),
-    ("AuditLogs", MATRIX_ROWS_NOT_WRITTEN),
-    ("IdentityProviders", MATRIX_ROWS_NOT_WRITTEN),
-    ("RoleMappings", MATRIX_ROWS_NOT_WRITTEN),
-    ("ScimTokens", MATRIX_ROWS_NOT_WRITTEN),
-    ("ScimGuard", MATRIX_ROWS_NOT_WRITTEN),
-    ("EmailDomains", MATRIX_ROWS_NOT_WRITTEN),
-    ("JwtKeyMappings", MATRIX_ROWS_NOT_WRITTEN),
-    ("UserIdentities", MATRIX_ROWS_NOT_WRITTEN),
-    ("AuthSettings", MATRIX_ROWS_NOT_WRITTEN),
-    ("AuthPolicy", MATRIX_ROWS_NOT_WRITTEN),
-    ("Sessions", MATRIX_ROWS_NOT_WRITTEN),
-    ("Invitations", MATRIX_ROWS_NOT_WRITTEN),
-    ("License", MATRIX_ROWS_NOT_WRITTEN),
-    ("DeploymentIdentity", MATRIX_ROWS_NOT_WRITTEN),
-    ("GatedConfigs", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpOpenapiSpecs", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpStdioSpecs", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpToolsets", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpGrants", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpSubmissions", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpSessions", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpUserCredentials", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpPermissions", MATRIX_ROWS_NOT_WRITTEN),
-    (
-        "McpToolPrices",
-        "fixed by lane visible-scope-sweep (I75 matrix rows); remove after merge",
-    ),
-    ("McpSettings", MATRIX_ROWS_NOT_WRITTEN),
-    ("McpCatalog", MATRIX_ROWS_NOT_WRITTEN),
-    ("Tools", MATRIX_ROWS_NOT_WRITTEN),
-    ("OauthClients", MATRIX_ROWS_NOT_WRITTEN),
-    (
-        "System",
-        "fixed by lane visible-scope-sweep (I76 matrix rows); remove after merge",
-    ),
-    ("EndUsers", MATRIX_ROWS_NOT_WRITTEN),
-    ("AccessGroups", MATRIX_ROWS_NOT_WRITTEN),
-    ("Grants", MATRIX_ROWS_NOT_WRITTEN),
-    ("TenantDefaults", MATRIX_ROWS_NOT_WRITTEN),
-    ("ProviderSpecs", MATRIX_ROWS_NOT_WRITTEN),
-    ("Cache", MATRIX_ROWS_NOT_WRITTEN),
-    ("JobRuns", MATRIX_ROWS_NOT_WRITTEN),
-];
-const MATRIX_ROWS_NOT_WRITTEN: &str =
-    "gap found when the check was added: no matrix row written yet (reaudit 2026-12-06c)";
 
 pub const ENV_ALLOWLIST: [(&str, &str); 24] = [
     (
@@ -688,8 +601,8 @@ fn flows_impl_bodies(text: &str) -> Vec<(usize, usize)> {
     bodies
 }
 
-/// `_actor` parameters inside admin flow implementations outside `UNUSED_ACTOR_ALLOWLIST`.
-fn unused_actor_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+/// `_actor` parameters inside admin flow implementations.
+fn unused_actor_violations(text: &str, path: &Path) -> Vec<Violation> {
     let bodies = flows_impl_bodies(text);
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -697,11 +610,7 @@ fn unused_actor_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation>
         let inside = bodies
             .iter()
             .any(|(open, close)| offset > *open && offset < *close);
-        if inside
-            && !is_pure_comment(line)
-            && line.contains("_actor:")
-            && !listed(&UNUSED_ACTOR_ALLOWLIST, rel, line)
-        {
+        if inside && !is_pure_comment(line) && line.contains("_actor:") {
             out.push(Violation {
                 path: path.to_path_buf(),
                 line: index + 1,
@@ -756,8 +665,8 @@ fn admin_resource_variants(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
-/// `AdminResource` variants that no row of the authz matrix names, outside
-/// `MATRIX_ROW_PENDING`. A row names its resource as its third string.
+/// `AdminResource` variants that no row of the authz matrix names. A row names its resource as
+/// its third string.
 fn matrix_row_violations(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let enum_path = root.join(ADMIN_RESOURCE_FILE);
     let matrix_path = root.join(AUTHZ_MATRIX_FILE);
@@ -768,12 +677,7 @@ fn matrix_row_violations(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let matrix = std::fs::read_to_string(&matrix_path)?;
     Ok(admin_resource_variants(&source)
         .into_iter()
-        .filter(|(_, name)| {
-            !matrix.contains(&format!("\", \"{name}\", \""))
-                && !MATRIX_ROW_PENDING
-                    .iter()
-                    .any(|(pending, _)| pending == name)
-        })
+        .filter(|(_, name)| !matrix.contains(&format!("\", \"{name}\", \"")))
         .map(|(line, _)| Violation {
             path: enum_path.clone(),
             line,
@@ -1041,7 +945,7 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
         violations.extend(refusal_reason_violations(&rel, &text, &file));
         violations.extend(crate_env_violations(&rel, &text, &file));
         violations.extend(clamp_violations(&rel, &text, &file));
-        violations.extend(unused_actor_violations(&rel, &text, &file));
+        violations.extend(unused_actor_violations(&text, &file));
         violations.extend(actor_helper_violations(&rel, &text, &file));
     }
     violations.extend(matrix_row_violations(root)?);
