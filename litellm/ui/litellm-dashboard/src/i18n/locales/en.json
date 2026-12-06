@@ -22361,7 +22361,7 @@
     },
     "unavailable": {
       "title": "Could not connect to Lens",
-      "body": "The gateway couldn’t reach Lens. Check the connection again or reopen this page."
+      "body": "The gateway still can’t reach Lens. Ask your proxy administrator to check Lens service health and logs. This page checks again every minute."
     },
     "signedOut": {
       "title": "Your session has expired",
