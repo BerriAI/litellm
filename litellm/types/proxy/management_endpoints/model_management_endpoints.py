@@ -49,6 +49,8 @@ class ModelGroupInfoProxy(ModelGroupInfo):
 
 
 class ModelGroupInfoWithConfiguredLimits(ModelGroupInfoProxy):
+    model_config = ConfigDict(frozen=True)
+
     configured_max_input_tokens: tuple[int | None, ...] = Field(
         description=(
             "The max_input_tokens each deployment a request to this model group can route to sets in its own "

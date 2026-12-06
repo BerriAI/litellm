@@ -1215,8 +1215,13 @@ class TestCodexModelSync:
         ],
     )
     def test_a_name_whose_deployments_set_max_input_tokens_takes_the_window_they_give(
-        self, tmp_path, listed, limits, max_context_window, expected
-    ):
+        self,
+        tmp_path: Path,
+        listed: str,
+        limits: tuple[int | None, ...],
+        max_context_window: int | None,
+        expected: int,
+    ) -> None:
         self._sync(
             self._listing(self._row(listed, max_input_tokens=922000)),
             tmp_path,
@@ -1236,7 +1241,9 @@ class TestCodexModelSync:
         ],
         ids=["no_deployment_sets_one", "proxy_lists_no_configured_limits", "model_group_info_fails"],
     )
-    def test_a_name_whose_deployments_set_no_max_input_tokens_keeps_the_installed_codex_window(self, tmp_path, groups):
+    def test_a_name_whose_deployments_set_no_max_input_tokens_keeps_the_installed_codex_window(
+        self, tmp_path: Path, groups: tuple[Mapping[str, object], ...] | int
+    ) -> None:
         self._sync(
             self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
             tmp_path,
@@ -1252,7 +1259,7 @@ class TestCodexModelSync:
             == _STOCK_MODELS["gpt-5.6-terra"]["context_window"]
         )
 
-    def test_a_configured_window_needs_no_served_catalog_and_no_extra_request(self, tmp_path):
+    def test_a_configured_window_needs_no_served_catalog_and_no_extra_request(self, tmp_path: Path) -> None:
         captured, _ = self._sync(
             self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
             tmp_path,
