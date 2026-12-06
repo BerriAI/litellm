@@ -5899,6 +5899,25 @@ def _bridge_params_without_unretrievable_background_run(
     return optional_params
 
 
+def _bridge_params_without_dropped_reasoning_fields(
+    optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    routing_kwargs: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    from litellm.litellm_core_utils.tool_fields import drop_policy
+    from litellm.responses.utils import without_dropped_reasoning_fields
+
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None:
+        return optional_params
+    dropped: Final = drop_policy(routing_kwargs).additional_drop_params
+    kept: Final = without_dropped_reasoning_fields(
+        without_dropped_reasoning_fields(extra_body, dropped), dropped, key="reasoning_effort"
+    )
+    if kept is extra_body:
+        return optional_params
+    return {**optional_params, "extra_body": dict(kept)}
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
@@ -5915,7 +5934,7 @@ def _responses_bridge_optional_params(
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        mapped_params,
+        _bridge_params_without_dropped_reasoning_fields(mapped_params, routing_kwargs),
         streams_upstream=streams_upstream,
         routing_kwargs=routing_kwargs,
         model=model,
