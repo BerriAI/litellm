@@ -34,6 +34,7 @@ from litellm._internal_context import pinned_billing_time
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost_calculator import default_image_cost_calculator, default_video_cost_calculator
+from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.scheduled_pricing import ScheduledPrices
@@ -106,6 +107,50 @@ def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(
     after: Final = litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai")
 
     assert (before, after) == ((1.0, 3.0), (4.0, 3.0))
+
+
+def test_scheduled_refresh_replaces_shared_alias_rows_without_changing_existing_references(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+) -> None:
+    names: Final = ("scheduled", "scheduled-alias", "detached")
+    registered_fields: Final = frozenset({"input_cost_per_token"})
+    original: Final = AliasedCostEntry(
+        {
+            "input_cost_per_token": 7.0,
+            "output_cost_per_token": 2.0,
+            "cache_read_input_token_cost": 0.5,
+            "scheduled_pricing": [
+                {
+                    "effective_at": "2028-01-01T01:00:00Z",
+                    "input_cost_per_token": 4.0,
+                    "output_cost_per_token": 6.0,
+                    "cache_read_input_token_cost": None,
+                }
+            ],
+        },
+        names,
+        registered_fields,
+    )
+    detached: Final = {"output_cost_per_token": 11.0}
+    table: Final = {"scheduled": original, "scheduled-alias": original, "detached": detached}
+    monkeypatch.setattr(litellm, "model_cost", table)
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    litellm.utils.refresh_scheduled_pricing()
+
+    updated: Final = table["scheduled"]
+    assert isinstance(updated, AliasedCostEntry)
+    assert (
+        updated is table["scheduled-alias"],
+        updated.names,
+        updated.registered_fields,
+        table["detached"] is detached,
+        original["output_cost_per_token"],
+        original["cache_read_input_token_cost"],
+        updated["input_cost_per_token"],
+        updated["output_cost_per_token"],
+        "cache_read_input_token_cost" in updated,
+    ) == (True, names, registered_fields, True, 2.0, 0.5, 7.0, 6.0, False)
 
 
 @pytest.mark.parametrize(

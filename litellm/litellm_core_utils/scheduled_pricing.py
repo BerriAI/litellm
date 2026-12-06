@@ -95,16 +95,24 @@ def _has_boolean_change(before: object, after: object) -> bool:
     return isinstance(before, bool) != isinstance(after, bool)
 
 
+def _row_with_scheduled_prices(row: Mapping[str, object], prices: Mapping[str, object]) -> Mapping[str, object]:
+    updated: Final = {
+        **{key: value for key, value in row.items() if key not in prices},
+        **{key: value for key, value in prices.items() if value is not None},
+    }
+    return AliasedCostEntry(updated, row.names, row.registered_fields) if isinstance(row, AliasedCostEntry) else updated
+
+
 class ScheduledPrices:
     def __init__(self, epoch_seconds: Callable[[], float]) -> None:
         self._epoch_seconds: Final = epoch_seconds
         self._checked: tuple[int, int, int, int] | None = None
         self._version: int = 0
-        self._lock: Final = threading.Lock()
+        self.write_lock: Final = threading.Lock()
 
     def refresh(
         self,
-        table: Mapping[str, Mapping[str, object]],
+        table: dict[str, Mapping[str, object]],  # mutable-ok: publishes replacement rows into the public cost map
         writes: int,
         invalidate: Callable[[], None],
     ) -> int:
@@ -112,25 +120,25 @@ class ScheduledPrices:
         stamp: Final = (int(now_seconds // 3600), id(table), len(table), writes)
         if self._checked == stamp:
             return self._version
-        with self._lock:
+        with self.write_lock:
             checked_seconds: Final = self._epoch_seconds()
             checked_stamp: Final = (int(checked_seconds // 3600), id(table), len(table), writes)
             if self._checked == checked_stamp:
                 return self._version
             now: Final = datetime.fromtimestamp(checked_seconds, timezone.utc)
-            rows: Final = {
-                id(row): row for row in tuple(table.values()) if isinstance(row, dict) and _SCHEDULED_PRICING in row
+            entries: Final = tuple(table.items())
+            rows: Final = {id(row): row for _, row in entries if isinstance(row, dict) and _SCHEDULED_PRICING in row}
+            replacements: Final = {
+                identity: _row_with_scheduled_prices(row, prices)
+                for identity, row in rows.items()
+                if (prices := _due_price_changes(row, now))
             }
-            changed: Final = tuple((row, prices) for row in rows.values() if (prices := _due_price_changes(row, now)))
-            for row, prices in changed:
-                row.update({key: value for key, value in prices.items() if value is not None})
-                for key in (key for key, value in prices.items() if value is None):
-                    row.pop(key, None)
-            if changed:
+            if replacements:
+                table.update({key: replacements[id(row)] for key, row in entries if id(row) in replacements})
                 invalidate()
                 self._version += 1
             # A concurrent table write must leave a different stamp for the next reader.
-            self._checked = (*checked_stamp[:3], writes + bool(changed))
+            self._checked = (*checked_stamp[:3], writes + bool(replacements))
             return self._version
 
 
