@@ -799,6 +799,51 @@ async fn me_servers_lists_only_the_servers_visible_to_the_user_without_credentia
     assert!(ids.contains(&r.byok.to_string()), "{ids:?}");
 }
 
+fn server_ids(body: &Value, field: &str) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn me_mcp_credentials_omits_global_servers_not_granted_to_the_user() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.alice, "GET", "/admin/v1/me/mcp-credentials", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    assert!(
+        !ids.contains(&r.ungranted.to_string()),
+        "a granted-only global server without a grant is not listed: {ids:?}"
+    );
+    let (status, _) = r
+        .as_user(
+            r.alice,
+            "PUT",
+            &format!("/admin/v1/me/mcp-servers/{}/credential", r.ungranted),
+            Some(json!({"key": "k"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "and is as absent on write");
+}
+
+#[tokio::test]
+async fn me_mcp_variable_status_lists_only_reachable_servers() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.carol, "GET", "/admin/v1/me/mcp-variables/status", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    for hidden in [r.org_server, r.granted, r.ungranted, r.pending] {
+        assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
+    }
+}
+
 #[tokio::test]
 async fn credential_writes_carry_their_own_audit_entry_and_no_secret() {
     let r = rig();
