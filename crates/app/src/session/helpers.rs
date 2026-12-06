@@ -619,8 +619,9 @@ fn key_seconds(longest_call: u64) -> u64 {
 /// User ruling 2026-12-06 (ruling 125): a short-lived key the client asks to live longer than the
 /// deployment's longest call (`max_call_seconds`, the figure the call's bound is computed from) or
 /// shorter than the realtime API accepts is refused with 400 naming the range before anything is
-/// admitted, never shortened or lengthened. A missing or null lifetime of a client secret is filled
-/// with the longest when the body goes upstream (`constrain`).
+/// admitted, never shortened or lengthened. A missing or null lifetime (of a client secret, and of a
+/// transcription session per ruling 132) is filled with the longest when the body goes upstream
+/// (`constrain`).
 fn check_key_lifetime(
     helper: RealtimeHelper,
     body: &[u8],
@@ -653,10 +654,30 @@ fn check_key_lifetime(
     }
 }
 
+/// `holder[key]` as a key expiry whose missing or null parts are filled: the anchor `created_at`
+/// and `seconds`. A lifetime the client asked for was checked before admission
+/// (`check_key_lifetime`, user ruling 2026-12-06, ruling 125) and goes as asked.
+fn fill_expiry(holder: &mut serde_json::Map<String, Value>, key: &str, seconds: u64) {
+    let expiry = holder.entry(key).or_insert(Value::Null);
+    if !expiry.is_object() {
+        *expiry = serde_json::json!({});
+    }
+    if let Some(expiry) = expiry.as_object_mut() {
+        let anchor = expiry.entry("anchor").or_insert(Value::Null);
+        if anchor.is_null() {
+            *anchor = Value::String("created_at".to_owned());
+        }
+        let slot = expiry.entry("seconds").or_insert(Value::Null);
+        if slot.is_null() {
+            *slot = Value::from(seconds);
+        }
+    }
+}
+
 /// The body that goes upstream: every model the client named replaced by the deployment's own,
-/// a client secret's missing lifetime and its session's missing output cap filled from `limits`
-/// (a value the client stated was checked before admission). An SDP offer carries none of these
-/// and goes as it is.
+/// a key's missing lifetime (client secret and transcription session) and a client secret's missing
+/// session output cap filled from `limits` (a value the client stated was checked before
+/// admission). An SDP offer carries none of these and goes as it is.
 fn constrain(
     helper: RealtimeHelper,
     body: Bytes,
@@ -674,28 +695,25 @@ fn constrain(
         })?
     };
     set_models(&mut document, upstream_model);
+    if helper == RealtimeHelper::TranscriptionSession
+        && let Some(root) = document.as_object_mut()
+    {
+        // Ruling 132: a transcription session's key lives the longest call when the client
+        // states no lifetime, as a client secret's does.
+        let secret = root
+            .entry("client_secret")
+            .or_insert_with(|| serde_json::json!({}));
+        if !secret.is_object() {
+            *secret = serde_json::json!({});
+        }
+        if let Some(secret) = secret.as_object_mut() {
+            fill_expiry(secret, "expires_at", key_seconds(limits.seconds));
+        }
+    }
     if helper == RealtimeHelper::ClientSecret
         && let Some(root) = document.as_object_mut()
     {
-        let expiry = root
-            .entry("expires_after")
-            .or_insert_with(|| serde_json::json!({"anchor": "created_at"}));
-        if let Some(expiry) = expiry.as_object_mut() {
-            expiry
-                .entry("anchor")
-                .or_insert_with(|| Value::String("created_at".to_owned()));
-            // A lifetime the client asked for was checked before admission (`check_key_lifetime`,
-            // user ruling 2026-12-06, ruling 125) and goes as asked; one it left out is the longest.
-            let slot = expiry.entry("seconds").or_insert(Value::Null);
-            if slot.is_null() {
-                *slot = Value::from(key_seconds(limits.seconds));
-            }
-        } else {
-            *expiry = serde_json::json!({
-                "anchor": "created_at",
-                "seconds": key_seconds(limits.seconds),
-            });
-        }
+        fill_expiry(root, "expires_after", key_seconds(limits.seconds));
         if let Some(cap) = limits.output_cap
             && let Some(session) = root.get_mut("session").and_then(Value::as_object_mut)
         {

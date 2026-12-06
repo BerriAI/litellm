@@ -957,6 +957,43 @@ async fn a_short_lived_key_outside_the_longest_call_is_refused_not_shortened() {
     .await;
 }
 
+/// Ruling 132: a transcription session that states no key lifetime gets the longest call (60
+/// seconds here) like a client secret, and one it states within the range goes as asked.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_transcription_session_without_a_lifetime_lives_the_longest_call() {
+    bounded(async {
+        let w = world("rt_transcription_lifetime", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        for body in [
+            json!({"model": GROUP}),
+            json!({"model": GROUP, "client_secret": {"expires_at": {"seconds": 30}}}),
+        ] {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(SECRET_PATHS[2], Some(w.site.key()), "application/json", &body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let sent: Vec<Value> = w
+            .site
+            .rig
+            .stub_realtime
+            .helper_calls()
+            .iter()
+            .map(|sent| serde_json::from_slice(&sent.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent[0]["client_secret"]["expires_at"],
+            json!({"anchor": "created_at", "seconds": 60})
+        );
+        assert_eq!(sent[1]["client_secret"]["expires_at"]["seconds"], 30, "sent as asked");
+        w.site.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn key_helpers_without_a_declared_longest_call_fail_closed() {
