@@ -479,7 +479,9 @@ fn cutover_precondition_passes_when_client_major_equals_the_admin_api_major() {
     ));
     assert!(!disagreeing.ok);
     assert!(
-        disagreeing.detail.contains("client major 2 differs from the API path major 1"),
+        disagreeing
+            .detail
+            .contains("client major 2 differs from the API path major 1"),
         "a client at another major is refused: {}",
         disagreeing.detail
     );

@@ -1472,7 +1472,12 @@ async fn connect_and_callback_store_the_users_own_server_credential_only_for_the
         Some(connect_form(&server.to_string())),
     )
     .await;
-    assert_eq!(connected.status, StatusCode::SEE_OTHER, "{}", connected.body);
+    assert_eq!(
+        connected.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        connected.body
+    );
     let upstream = location(&connected);
     assert_eq!(upstream.host_str(), Some("idp.example.test"));
     let state = query(&upstream, "state").unwrap();
