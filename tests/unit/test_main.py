@@ -3800,11 +3800,9 @@ _CHAT_PARAMS_THE_REASONING_BRIDGE_DROPS: Final = (
     ("logit_bias", {"logit_bias": {"50256": -100}}, _ACCEPTED_REASONING, "o9"),
     ("prediction", {"prediction": {"type": "content", "content": "hi"}}, _ACCEPTED_REASONING, "o9"),
     ("prompt_cache_key", {"prompt_cache_key": "k" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
+    ("user", {"user": "u" * 65}, _PRO_MODE_REASONING, "gpt-6.1-terra"),
 )
-_CHAT_PARAMS_THE_REASONING_BRIDGE_ADJUSTS: Final = (
-    ("max_tokens", {"max_tokens": 10}, "max_output_tokens", 16),
-    ("user", {"user": "u" * 65}, "user", "u" * 64),
-)
+_CHAT_PARAMS_THE_REASONING_BRIDGE_ADJUSTS: Final = (("max_tokens", {"max_tokens": 10}, "max_output_tokens", 16),)
 
 
 @pytest.mark.parametrize(
@@ -3869,6 +3867,24 @@ def test_openai_chat_bridges_a_reasoning_mode_and_drops_a_chat_param_the_bridge_
     assert openai_chat_route.called is False
     assert request_body["reasoning"] == reasoning
     assert param not in request_body
+
+
+def test_openai_chat_rejects_a_chat_param_the_reasoning_bridge_cannot_send_when_function_tools_bridge_it(
+    openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="`n`") as refusal:
+        litellm.completion(
+            model="openai/gpt-6.1-terra",
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[_FUNCTION_TOOL],
+            reasoning_effort=_PRO_MODE_REASONING,
+            n=2,
+            api_key="fake-key",
+        )
+
+    assert refusal.value.status_code == 400
+    assert openai_chat_route.called is False
+    assert openai_responses_route.called is False
 
 
 @pytest.mark.parametrize(
@@ -3967,6 +3983,22 @@ def test_openai_chat_keeps_the_only_reasoning_mode_a_model_declares_on_chat(
         model="openai/gpt-6.1-standard-only",
         messages=[{"role": "user", "content": "hello"}],
         reasoning_effort=reasoning,
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_openai_chat_keeps_a_context_that_leaves_it_to_the_model_on_chat(
+    drop_params: bool, openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-6.1-terra",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort={"effort": "low", "context": "auto"},
         drop_params=drop_params,
         api_key="fake-key",
     )
@@ -4961,6 +4993,24 @@ def test_chatgpt_bridge_keeps_a_reasoning_mode_its_catalog_row_declares_under_dr
     )
 
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "mode": "pro"}
+
+
+def test_chatgpt_bridge_keeps_a_long_prompt_cache_key_as_its_session_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("chatgpt")
+    prompt_cache_key: Final = "k" * 100
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PRO_MODE_REASONING,
+        prompt_cache_key=prompt_cache_key,
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert route.calls[0].request.headers["session_id"] == prompt_cache_key
 
 
 @pytest.mark.parametrize(

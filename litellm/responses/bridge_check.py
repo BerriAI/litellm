@@ -438,9 +438,11 @@ def _openai_needs_responses_for_reasoning(
     return any(
         _only_responses_carries(accepted.get(field), allowed_by_field.get(field), drop_params=drop_params)
         for field in _RESPONSES_ONLY_REASONING_FIELDS
+        if (field, accepted.get(field)) not in _VALUES_THAT_LEAVE_IT_TO_THE_MODEL
     )
 
 
+_VALUES_THAT_LEAVE_IT_TO_THE_MODEL: Final = frozenset({("context", "auto")})
 _TRANSPORT_PARAMS: Final = frozenset({"extra_headers", "max_retries"})
 _RESPONSES_STRING_MAX_LENGTH: Final = 64
 _LENGTH_CAPPED_PARAMS: Final = ("user", "prompt_cache_key")
@@ -457,14 +459,20 @@ def _over_the_responses_length_cap(value: object) -> bool:
     return isinstance(value, str) and len(value) > _RESPONSES_STRING_MAX_LENGTH
 
 
-def bridge_params_without_a_prompt_cache_key_the_responses_api_refuses(
+def _over_its_responses_length_cap(key: str, value: object) -> bool:
+    return key in _LENGTH_CAPPED_PARAMS and _over_the_responses_length_cap(value)
+
+
+def bridge_params_without_strings_openai_responses_refuses(
     params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     *,
+    custom_llm_provider: str,
+    api_base: str | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    if not drop_params or not _over_the_responses_length_cap(params.get("prompt_cache_key")):
+    if not drop_params or not _reaches_openai(custom_llm_provider, api_base):
         return params
-    return {key: value for key, value in params.items() if key != "prompt_cache_key"}
+    return {key: value for key, value in params.items() if not _over_its_responses_length_cap(key, value)}
 
 
 def _below_the_responses_token_floor(value: object) -> bool:
@@ -676,6 +684,17 @@ def responses_api_bridge_check(
             )
         )
     )
+    bridges_for_reasoning: Final = _openai_needs_responses_for_reasoning(
+        reasoning_effort,
+        model_info=model_info,
+        custom_llm_provider=custom_llm_provider,
+        model=model,
+        base_model=base_model,
+        api_base=reached_api_base or api_base,
+        deployment_model_info=deployment_model_info,
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -695,17 +714,7 @@ def responses_api_bridge_check(
         model_info["mode"] = "responses"
         model = model.replace("responses/", "")
 
-    if _openai_needs_responses_for_reasoning(
-        reasoning_effort,
-        model_info=model_info,
-        custom_llm_provider=custom_llm_provider,
-        model=model,
-        base_model=base_model,
-        api_base=reached_api_base or api_base,
-        deployment_model_info=deployment_model_info,
-        drop_params=drop_params,
-        additional_drop_params=additional_drop_params,
-    ):
+    if bridges_for_reasoning:
         _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(chat_params, model=model, drop_params=drop_params)
         model_info["mode"] = "responses"
 
