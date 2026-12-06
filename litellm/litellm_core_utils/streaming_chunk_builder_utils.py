@@ -2009,6 +2009,39 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         yield "provider_specific_fields", combined_provider_fields
 
 
+_RAW_FRAME_TYPES: Final = (str, bytes)
+_FRAME_FIELDS_WITHOUT_OUTPUT: Final = (":", "event:", "id:", "retry:")
+# SSE ends a line at CR or LF only, but str.splitlines() readers also break at these.
+_FRAME_READER_DEPENDENT_BREAKS: Final = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _frame_ends_stream(frame: str | bytes) -> bool:
+    """Whether a raw frame beside parsed chunks is the [DONE] marker. Raises if a client could read output from it."""
+    decoded: Final = frame if isinstance(frame, str) else frame.decode("utf-8")
+    text: Final = decoded.replace("\r\n", "\n").replace("\r", "\n")
+    lines: Final = tuple(filter(None, text.split("\n")))
+    other: Final = tuple(line for line in lines if not line.startswith(_FRAME_FIELDS_WITHOUT_OUTPUT))
+    if not (
+        _FRAME_READER_DEPENDENT_BREAKS.isdisjoint(text)
+        and text.endswith("\n\n")
+        and all(line.startswith("data:") and line.removeprefix("data:").strip(" ") == "[DONE]" for line in other)
+    ):
+        raise ValueError("a raw frame beside parsed chunks is more than a comment or the [DONE] marker")
+    return bool(other)
+
+
+def _without_raw_frames(chunks: Sequence[object]) -> Sequence[object]:
+    frames: Final = tuple((at, chunk) for at, chunk in enumerate(chunks) if isinstance(chunk, _RAW_FRAME_TYPES))
+    if len(frames) in (0, len(chunks)):
+        return chunks
+    verbose_logger.warning("stream_chunk_builder: dropping %d raw SSE frame(s) found among parsed chunks", len(frames))
+    ends: Final = tuple(at for at, frame in frames if _frame_ends_stream(frame))
+    # A client stops reading at [DONE], so output after it would change the scanned text but not the delivered one.
+    if ends and any(not isinstance(chunk, _RAW_FRAME_TYPES) for chunk in chunks[ends[0] :]):
+        raise ValueError("a raw frame beside parsed chunks ends the stream before further chunks")
+    return tuple(chunk for chunk in chunks if not isinstance(chunk, _RAW_FRAME_TYPES))
+
+
 def stream_chunk_builder(
     chunks: list,
     messages: Sequence | None = None,
@@ -2041,7 +2074,7 @@ def _assembled_stream_response(
         if not chunks:
             return None
 
-        processor: Final = ChunkProcessor(list(chunks), messages)
+        processor: Final = ChunkProcessor(list(_without_raw_frames(chunks)), messages)
         chunks = processor.chunks
 
         ### BASE-CASE ###

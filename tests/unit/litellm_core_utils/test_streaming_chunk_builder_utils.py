@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock
@@ -3102,6 +3103,176 @@ def test_stream_chunk_builder_keeps_the_last_chunks_provider_specific_fields(ove
 
     assert response is not None
     assert getattr(response.choices[0], "provider_specific_fields", None) == {"native_finish_reason": "SAFETY"}
+
+
+def _streamed_text(content: str) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-raw-frames",
+        created=1,
+        model="gpt-5.4-mini",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=content))],
+    )
+
+
+_RAW_FRAMES_CARRYING_NO_OUTPUT: Final = (
+    pytest.param(b": keepalive\n\n", id="comment"),
+    pytest.param(b"event: ping\n\n", id="event_only"),
+    pytest.param(": note\r\n\r\n", id="crlf_str"),
+)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("frame", _RAW_FRAMES_CARRYING_NO_OUTPUT)
+def test_stream_chunk_builder_assembles_the_parsed_chunks_beside_a_raw_frame(frame: str | bytes, position: int) -> None:
+    parsed: Final = [_streamed_text("Hello"), _streamed_text(" world")]
+
+    built: Final = stream_chunk_builder(chunks=[*parsed[:position], frame, *parsed[position:]])
+
+    assert built is not None
+    assert built.choices[0].message.content == "Hello world"
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([b"data: [DONE]\n\n"], id="bytes"),
+        pytest.param(["data: [DONE]\n\n"], id="str"),
+        pytest.param([b"data: [DONE]\r\n\r\n", ": bye\n\n"], id="then_a_comment"),
+    ],
+)
+def test_stream_chunk_builder_assembles_the_parsed_chunks_before_the_end_marker(frames: list[str | bytes]) -> None:
+    built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), *frames])
+
+    assert built is not None
+    assert built.choices[0].message.content == "Hello world"
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_stream_chunk_builder_fails_on_output_after_the_end_marker(position: int) -> None:
+    parsed: Final = [_streamed_text("SSN: 123-45-6789"), _streamed_text("0")]
+
+    with pytest.raises(litellm.APIError):
+        stream_chunk_builder(chunks=[*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]])
+
+
+_SECRET_CHUNK: Final[dict[str, object]] = {
+    "id": "chatcmpl-raw-frames",
+    "object": "chat.completion.chunk",
+    "created": 1,
+    "model": "gpt-5.4-mini",
+    "choices": [{"index": 0, "delta": {"content": "LEAKED-SECRET"}}],
+}
+
+
+def _data_line(payload: Mapping[str, object]) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pytest.param(_data_line(_SECRET_CHUNK), id="chunk_str"),
+        pytest.param(_data_line(_SECRET_CHUNK).encode(), id="chunk_bytes"),
+        pytest.param(f"data: [DONE]\n\n{_data_line(_SECRET_CHUNK)}", id="chunk_after_done"),
+        pytest.param(f"event: message\r{_data_line(_SECRET_CHUNK)}", id="data_line_after_a_cr"),
+        pytest.param(_data_line({**_SECRET_CHUNK, "choices": [{"index": "1", "delta": {}}]}), id="string_index"),
+        pytest.param(b'data: {"error": {"message": "blocked", "code": 400}}\n\n', id="error_payload"),
+        pytest.param(b"data: not json\n\n", id="payload_that_is_not_json"),
+        pytest.param(_data_line(_SECRET_CHUNK).replace("data:", " data:"), id="data_field_after_a_space"),
+        *(
+            pytest.param(f": note{line_break}data: [DONE]\n\n", id=f"comment_broken_by_{name}")
+            for name, line_break in (
+                ("vertical_tab", "\x0b"),
+                ("form_feed", "\x0c"),
+                ("separator", "\x1c"),
+                ("next_line", "\x85"),
+                ("line_separator", "\u2028"),
+                ("paragraph_separator", "\u2029"),
+            )
+        ),
+        pytest.param(json.dumps(_SECRET_CHUNK), id="chunk_without_a_data_field"),
+        pytest.param("a plain text frame", id="plain_text_str"),
+        pytest.param(b"a plain text frame\n\n", id="plain_text_bytes"),
+        pytest.param("[DONE]", id="bare_done"),
+        pytest.param(b"data\n\n", id="bare_data_field"),
+        pytest.param(b"data:\n\n", id="empty_data_field"),
+        pytest.param(b"data: [DONE]\n", id="done_without_the_blank_line"),
+        pytest.param(b": note", id="comment_without_a_line_end"),
+        pytest.param(b"\xef\xbb\xbfdata: [DONE]\n\n", id="byte_order_mark"),
+        pytest.param(bytearray(b"data: [DONE]\n\n"), id="bytearray"),
+    ],
+)
+def test_stream_chunk_builder_still_fails_on_a_raw_frame_that_could_carry_output(frame: bytes | str) -> None:
+    with pytest.raises(litellm.APIError):
+        stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), frame])
+
+
+def test_stream_chunk_builder_keeps_a_rejected_payload_out_of_the_error_and_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"), pytest.raises(litellm.APIError) as raised:
+        stream_chunk_builder(chunks=[_streamed_text("Hello"), b'data: ["SSN: 123-45-6789"]\n\n'])
+
+    assert "123-45-6789" not in f"{raised.value} {caplog.text}"
+    assert "Exception occurred" in caplog.text
+
+
+def _built_content(chunks: list[object]) -> str | None:
+    try:
+        built: Final = stream_chunk_builder(chunks=chunks)
+    except litellm.APIError:
+        return None
+    return None if built is None else built.choices[0].message.content
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+def test_stream_chunk_builder_never_skips_a_data_line_when_its_frame_is_split_in_two(line_break: str) -> None:
+    frame: Final = f"event: message{line_break}data: {json.dumps(_SECRET_CHUNK)}{line_break}{line_break}".encode()
+
+    skipped: Final = [
+        at
+        for at in range(1, len(frame))
+        if (content := _built_content([_streamed_text("Hello"), frame[:at], frame[at:], _streamed_text("!")]))
+        is not None
+        and "LEAKED-SECRET" not in content
+    ]
+
+    assert skipped == []
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([b"data: [DONE]\n\n"], id="done_only"),
+        pytest.param([_openai_sse({"choices": [{"index": 0, "delta": {"content": "Hi"}}]}).encode()], id="chunk_frame"),
+    ],
+)
+def test_stream_chunk_builder_still_fails_on_a_stream_of_raw_frames_only(frames: list[bytes]) -> None:
+    with pytest.raises(litellm.APIError):
+        stream_chunk_builder(chunks=frames)
+
+
+@pytest.mark.parametrize("frames", [1, 3])
+def test_stream_chunk_builder_warns_with_the_number_of_raw_frames_it_drops(
+    frames: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    stream: Final = [_streamed_text("Hello"), *[b": keepalive\n\n"] * frames, _streamed_text(" world")]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        built: Final = stream_chunk_builder(chunks=stream)
+
+    assert built is not None
+    assert [record.getMessage() for record in caplog.records if "raw SSE frame" in record.getMessage()] == [
+        f"stream_chunk_builder: dropping {frames} raw SSE frame(s) found among parsed chunks"
+    ]
+
+
+def test_stream_chunk_builder_does_not_warn_when_no_raw_frame_is_present(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world")])
+
+    assert built is not None
+    assert not [record for record in caplog.records if "raw SSE frame" in record.getMessage()]
 
 
 def test_anthropic_fallback_attempts_survive_stream_assembly():
