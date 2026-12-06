@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use http::Method;
 use http::header::SET_COOKIE;
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_test_suite::http_fixture::{LocalHttp, LocalReply};
 use litellm_test_suite::oauth_fixture::{FakeOAuthConfig, FakeOAuthServer};
 use litellm_test_suite::server::{ServerProcess, free_port};
@@ -500,8 +501,34 @@ impl AuthorizationRig {
             )
             .await;
         assert_eq!(status, 201, "{admin}");
+        rig.home_org(admin["user_id"].as_str().unwrap()).await;
         rig.sign_in().await;
         rig
+    }
+
+    /// Gives the administrator a home organization. A user's upstream credentials (a draft's token
+    /// among them) are sealed under the organization they call home, so a user without one is
+    /// refused at the authorization of a draft; an invitation or a sign-in sets it in a real
+    /// deployment, the bootstrap does not.
+    async fn home_org(&self, user: &str) {
+        let (status, org) = self
+            .send(
+                Method::POST,
+                "/admin/v1/organizations",
+                &self.bearer(MASTER),
+                &json!({"name": "rig-home"}),
+            )
+            .await;
+        assert_eq!(status, 201, "{org}");
+        let id = |text: &str| to_uuid(text.parse::<ulid::Ulid>().unwrap());
+        sqlx::query!(
+            "UPDATE users SET home_org_id = $2 WHERE id = $1",
+            id(user),
+            id(org["id"].as_str().unwrap())
+        )
+        .execute(&self._fx.db.pool().await.unwrap())
+        .await
+        .unwrap();
     }
 
     fn url(&self, path: &str) -> String {
