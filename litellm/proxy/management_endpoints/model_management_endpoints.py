@@ -1583,8 +1583,16 @@ def _cost_map_entry(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
 ) -> Mapping[str, object]:
     base_model: Final = incoming_model_info.get("base_model")
-    lookup: Final = base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
-    return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+    if isinstance(base_model, str):
+        return model_info_cost_map_entry(base_model)
+    lookup: Final = _live_cost_map_model(db_model, listed_row)
+    raw_provider: Final = db_model.litellm_params.custom_llm_provider
+    custom_llm_provider: Final = raw_provider if isinstance(raw_provider, str) and raw_provider else None
+    return (
+        MappingProxyType({})
+        if lookup is None
+        else model_info_cost_map_entry(lookup, custom_llm_provider=custom_llm_provider)
+    )
 
 
 def _discovered_limits(

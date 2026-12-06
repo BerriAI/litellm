@@ -898,10 +898,59 @@ def test_get_litellm_model_info_uses_base_model_for_lookup(monkeypatch):
 
 
 def test_get_litellm_model_info_invalid_empty_dict_returns_empty():
-    """Empty input means model_to_lookup is None — internal exception is caught
+    """Empty input means model_to_lookup is None so the internal exception is caught
     and the function returns {}."""
     result = get_litellm_model_info(model={})
     assert result == {}
+
+
+def test_get_litellm_model_info_scopes_bare_model_by_custom_llm_provider(monkeypatch):
+    import litellm
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    catalog: Final = {
+        "shared-bare-model": {
+            "litellm_provider": "deepseek",
+            "mode": "chat",
+            "input_cost_per_token": 2.8e-07,
+            "supports_reasoning": True,
+        },
+        "azure/my-deployment": {
+            "litellm_provider": "azure",
+            "mode": "chat",
+            "input_cost_per_token": 5.0e-06,
+        },
+    }
+    monkeypatch.setattr(litellm, "model_cost", catalog)
+    publish(litellm.model_cost)
+    litellm.get_model_info.cache_clear()
+    try:
+        mismatched: Final = get_litellm_model_info(
+            model={
+                "litellm_params": {"model": "shared-bare-model", "custom_llm_provider": "openai"},
+                "model_info": {},
+            }
+        )
+        matched_provider: Final = get_litellm_model_info(
+            model={
+                "litellm_params": {"model": "my-deployment", "custom_llm_provider": "azure"},
+                "model_info": {},
+            }
+        )
+        with_base_model: Final = get_litellm_model_info(
+            model={
+                "litellm_params": {"model": "shared-bare-model", "custom_llm_provider": "openai"},
+                "model_info": {"base_model": "shared-bare-model"},
+            }
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert mismatched == {}
+    assert matched_provider["key"] == "azure/my-deployment"
+    assert matched_provider["litellm_provider"] == "azure"
+    assert with_base_model["key"] == "shared-bare-model"
+    assert with_base_model["litellm_provider"] == "deepseek"
 
 
 # ---------------------------------------------------------------------------

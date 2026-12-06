@@ -11184,14 +11184,27 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
 
 
 def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
-    model_info: Final = model.get("model_info", {})
+    model_info: Final = _with_get(model.get("model_info") or _EMPTY_MAPPING)
     priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+    litellm_params: Final = _with_get(model.get("litellm_params") or _EMPTY_MAPPING)
+    model_to_lookup: Final = litellm_params.get("model", None)
+    raw_provider: Final = litellm_params.get("custom_llm_provider")
+    custom_llm_provider: Final = (
+        raw_provider if not priced_base_model and isinstance(raw_provider, str) and raw_provider else None
+    )
     try:
-        if "azure" in model_to_lookup or priced_base_model:
-            model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
-        return litellm_model_info
+        resolved_model: Final = (
+            priced_base_model
+            if (isinstance(model_to_lookup, str) and "azure" in model_to_lookup) or priced_base_model
+            else model_to_lookup
+        )
+        if not isinstance(resolved_model, str):
+            return {}
+        return (
+            litellm.get_model_info(resolved_model, custom_llm_provider=custom_llm_provider)
+            if custom_llm_provider is not None
+            else litellm.get_model_info(resolved_model)
+        )
     except Exception:
         # this should not block returning on /model/info
         # if litellm does not have info on the model it should return {}
@@ -17638,13 +17651,22 @@ def _enrich_model_info_with_litellm_data(
         if isinstance(billed_model, str)
         else model
     )
-    priced_litellm_model: Final = _with_get(priced_model.get("litellm_params", {})).get("model")
+    priced_litellm_params: Final = _with_get(priced_model.get("litellm_params", {}))
+    priced_litellm_model: Final = priced_litellm_params.get("model")
+    raw_custom_llm_provider: Final = priced_litellm_params.get("custom_llm_provider")
+    custom_llm_provider: Final = (
+        raw_custom_llm_provider
+        if isinstance(raw_custom_llm_provider, str)
+        and raw_custom_llm_provider
+        and not isinstance(priced_as, OtherDeploymentsBill)
+        else None
+    )
     litellm_model_info: Final[Mapping[str, object]] = (
         MappingProxyType({})
         if isinstance(priced_as, RoutedElsewhere)
         else get_litellm_model_info(model=priced_model)
         or (
-            model_info_cost_map_entry(priced_litellm_model)
+            model_info_cost_map_entry(priced_litellm_model, custom_llm_provider=custom_llm_provider)
             if isinstance(priced_litellm_model, str)
             else MappingProxyType({})
         )
