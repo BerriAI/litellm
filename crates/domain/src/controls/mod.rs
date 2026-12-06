@@ -275,9 +275,9 @@ pub enum ControlError {
 
 const HEADER_PREFIX: &str = "x-litellm-";
 
-/// `x-litellm-*` headers other components own (authentication, span attributes, the P8
-/// `client_may_disable` callback check); they are not request controls.
-const FOREIGN_HEADERS: &[&str] = &["api-key", "trace-id", "disable-callbacks"];
+/// `x-litellm-*` headers other components own (authentication, span attributes); they are not
+/// request controls.
+const FOREIGN_HEADERS: &[&str] = &["api-key", "trace-id"];
 
 /// Paths inside the typed objects that are not separate controls.
 const NESTED_PATHS: &[&str] = &[

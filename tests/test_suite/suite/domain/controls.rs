@@ -715,7 +715,6 @@ fn headers_carry_scalars_and_comma_lists() {
         ("x-litellm-semantic-filter-tools", "x"),
         ("x-litellm-min-quality-tier", "1"),
         ("x-litellm-adaptive-router-model", "m"),
-        ("x-litellm-disable-callbacks", "c"),
     ])
     .unwrap();
     let expected = RequestControls {
@@ -774,6 +773,10 @@ fn headers_carry_scalars_and_comma_lists() {
             "x-litellm-enable-message-redaction",
             "litellm.logging.redact",
         ),
+        (
+            "X-LiteLLM-Disable-Callbacks",
+            "x-litellm-disable-integrations",
+        ),
     ] {
         let err = from_headers(&[(header, "1")]).unwrap_err();
         assert_eq!(
@@ -785,7 +788,7 @@ fn headers_carry_scalars_and_comma_lists() {
         );
         assert!(err.to_string().contains(successor), "{err}");
     }
-    assert_eq!(legacy::HEADERS.len(), 3);
+    assert_eq!(legacy::HEADERS.len(), 4);
     // header-only controls take no body key
     for key in ["x-litellm-agent-id", "agent_id", "min_quality_tier"] {
         assert_eq!(

@@ -162,11 +162,7 @@ fn header_only_hints_are_parsed_and_semantic_filter_headers_are_keyed() {
 
 #[test]
 fn headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor() {
-    for owned in [
-        "x-litellm-api-key",
-        "x-litellm-trace-id",
-        "x-litellm-disable-callbacks",
-    ] {
+    for owned in ["x-litellm-api-key", "x-litellm-trace-id"] {
         let controls = with_headers(&[(owned, "v")]).unwrap();
         assert_eq!(controls, parse_controls(&[], None).unwrap(), "{owned}");
     }
@@ -177,6 +173,10 @@ fn headers_other_components_own_are_not_controls_and_legacy_headers_name_their_s
             "litellm.logging.redact",
         ),
         ("x-litellm-customer-id", "x-litellm-end-user-id"),
+        (
+            "x-litellm-disable-callbacks",
+            "x-litellm-disable-integrations",
+        ),
     ] {
         assert_eq!(
             with_headers(&[(legacy, "v")]),
