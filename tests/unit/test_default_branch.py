@@ -51,14 +51,63 @@ def remote_and_clone(tmp_path: Path) -> tuple[Path, Path]:
     return remote, repo
 
 
-def _resolve(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _resolve(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(ROOT / "litellm/scripts" / "default_branch.py"), *args],
+        [sys.executable, "-I", str(ROOT / "litellm/scripts" / "default_branch.py"), *args],
         cwd=repo,
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
+
+
+TRANSIENT_ERRORS: Final = {
+    "fetch": "error: cannot lock ref 'refs/remotes/origin/release_branch': File exists",
+    "ls-remote": "fatal: unable to access 'origin': Connection reset by peer",
+}
+
+
+def _git_failing(tmp_path: Path, subcommand: str, failures: int) -> dict[str, str]:
+    real_git: Final = shutil.which("git")
+    assert real_git is not None
+    bin_dir: Final = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    counter: Final = tmp_path / "failures"
+    counter.write_text("")
+    (bin_dir / "git").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = {subcommand} ] && [ "$(wc -c < "{counter}")" -lt {failures} ]; then\n'
+        f'  printf x >> "{counter}"\n'
+        f"  echo \"{TRANSIENT_ERRORS[subcommand]}\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        f'exec "{real_git}" "$@"\n'
+    )
+    (bin_dir / "git").chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
+@pytest.mark.parametrize("subcommand", sorted(TRANSIENT_ERRORS))
+def test_transient_remote_failure_is_retried(
+    remote_and_clone: tuple[Path, Path], tmp_path: Path, subcommand: str
+) -> None:
+    remote, repo = remote_and_clone
+    result: Final = _resolve(repo, env=_git_failing(tmp_path, subcommand, failures=1))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "origin/release_branch"
+    assert _git(repo, "rev-parse", "origin/release_branch") == _git(remote, "rev-parse", "release_branch")
+
+
+@pytest.mark.parametrize("subcommand", sorted(TRANSIENT_ERRORS))
+def test_persistent_remote_failure_reports_git_error(
+    remote_and_clone: tuple[Path, Path], tmp_path: Path, subcommand: str
+) -> None:
+    _, repo = remote_and_clone
+    result: Final = _resolve(repo, env=_git_failing(tmp_path, subcommand, failures=99))
+    assert result.returncode != 0
+    assert not result.stdout
+    assert TRANSIENT_ERRORS[subcommand] in result.stderr
 
 
 def _make(repo: Path, target: str, *args: str) -> subprocess.CompletedProcess[str]:
