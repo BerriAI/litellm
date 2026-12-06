@@ -1130,18 +1130,36 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
-def _bedrock_invoke_price_map_entries(model: str) -> tuple[Mapping[str, object], ...]:
-    keyed: Final = (*_bedrock_price_map_entries(model), _model_cost_entry(get_bedrock_base_model(model)))
-    return tuple(entry for entry in keyed if entry is not None)
+_BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
+
+
+def _bedrock_invoke_price_map_keys(model: str) -> tuple[str, ...]:
+    return (
+        model,
+        strip_bedrock_routing_prefix(model),
+        split_bedrock_region_path(model)[1],
+        get_bedrock_base_model(model),
+    )
+
+
+def _bedrock_invoke_body_flag_entries(model: str) -> tuple[Mapping[str, object], ...]:
+    from litellm.utils import get_bundled_model_cost_map
+
+    keys: Final = _bedrock_invoke_price_map_keys(model)
+    loaded: Final = tuple(entry for entry in map(_model_cost_entry, keys) if entry is not None)
+    if any(not _BEDROCK_INVOKE_BODY_FLAGS.isdisjoint(entry) for entry in loaded):
+        return loaded
+    bundled: Final = get_bundled_model_cost_map()
+    return tuple(entry for entry in map(bundled.get, keys) if entry is not None)
 
 
 def bedrock_invoke_takes_messages(model: str) -> bool:
-    entries: Final = _bedrock_invoke_price_map_entries(model)
+    entries: Final = _bedrock_invoke_body_flag_entries(model)
     return not any(entry.get("supports_bedrock_invoke_messages") is False for entry in entries)
 
 
 def bedrock_invoke_takes_prompt(model: str) -> bool:
-    entries: Final = _bedrock_invoke_price_map_entries(model)
+    entries: Final = _bedrock_invoke_body_flag_entries(model)
     return any(entry.get("supports_bedrock_invoke_prompt") is True for entry in entries)
 
 
