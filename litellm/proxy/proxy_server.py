@@ -16694,6 +16694,7 @@ async def token_counter(
                             for name, value in (
                                 ("drop_params", counted_request.drop_params),
                                 ("additional_drop_params", counted_request.additional_drop_params),
+                                ("allowed_openai_params", counted_request.allowed_openai_params),
                             )
                             if value is not None
                         }
@@ -16892,6 +16893,7 @@ def _counted_thinking_request(
 def _counted_thinking_deployment(
     deployment: _TokenCountDeployment,
     params: Mapping[str, object],
+    sent_params: Mapping[str, object],
     request_model: str,
     model_group: str,
     responses_request: Mapping[str, object] | None,
@@ -16908,11 +16910,19 @@ def _counted_thinking_deployment(
         model_group=model_group,
         drop_params=policy.drop_params,
         additional_drop_params=tuple(sorted(policy.additional_drop_params)),
-        allowed_openai_params=allowed_openai_param_names(params.get("allowed_openai_params")),
+        allowed_openai_params=allowed_openai_param_names({**params, **sent_params}.get("allowed_openai_params")),
         thinks_by_default=settings.thinks_by_default,
         host_switches=settings.host_switches,
         responses_host_switches=settings.responses_host_switches,
     )
+
+
+def _thinks_when_counted(
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> bool:
+    return settings.counts_thinking and thinks(request(), deployment())
 
 
 def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -17119,6 +17129,32 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+
+    counted_thinking: Final = partial(
+        _thinks_when_counted,
+        settings,
+        partial(
+            _counted_thinking_request,
+            request,
+            messages_format,
+            forwarded_count_options,
+            request_litellm_params,
+            responses_request,
+            native_responses,
+        ),
+        partial(
+            _counted_thinking_deployment,
+            deployment_view,
+            deployment_defaults,
+            {**request_litellm_params, **(responses_request or {})},
+            request.model,
+            count_route.served,
+            responses_request,
+            count_policy,
+            settings,
+        ),
+    )
+
     ladder: Final = (
         None
         if provider_counter is None
@@ -17171,7 +17207,9 @@ async def _count_request_tokens(
             added_framing=(
                 0
                 if provider_counter.includes_framing
-                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                else settings.hidden_prompt_tokens(
+                    carries_tools=counted_carries_tools, responses_api=native_responses, thinking=counted_thinking()
+                )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
@@ -17247,26 +17285,7 @@ async def _count_request_tokens(
         else settings.hidden_prompt_tokens(
             carries_tools=sends_function_tools(counted_tools),
             responses_api=native_responses,
-            thinking=settings.counts_thinking
-            and thinks(
-                _counted_thinking_request(
-                    request,
-                    messages_format,
-                    forwarded_count_options,
-                    request_litellm_params,
-                    responses_request,
-                    native_responses,
-                ),
-                _counted_thinking_deployment(
-                    deployment_view,
-                    deployment_defaults,
-                    request.model,
-                    count_route.served,
-                    responses_request,
-                    count_policy,
-                    settings,
-                ),
-            ),
+            thinking=counted_thinking(),
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None

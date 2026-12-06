@@ -2239,6 +2239,26 @@ async def test_xai_deployment_counts_the_rendered_prompt_with_xai_plus_its_cost_
     assert route.calls.last.request.headers["Authorization"] == "Bearer xai-deployment-key"
 
 
+@pytest.mark.parametrize(("thinks_by_default", "framing"), [(True, 30), (False, 10)], ids=["thinking", "not_thinking"])
+@pytest.mark.asyncio
+async def test_an_xai_count_adds_the_framing_for_the_thinking_state_the_request_leaves_the_host_in(
+    monkeypatch: pytest.MonkeyPatch, thinks_by_default: bool, framing: int
+) -> None:
+    deployment: Final = {
+        "model_name": "grok",
+        "litellm_params": {"model": "xai/grok-4.7", "api_key": "k"},
+        "model_info": {
+            "token_count_non_thinking_framing": 10,
+            "token_count_thinking_framing": 30,
+            "token_count_thinking_on_by_default": thinks_by_default,
+        },
+    }
+
+    response, _ = await _count_with_xai_mocked(monkeypatch, deployment, token_ids=7)
+
+    assert response == {"input_tokens": 7 + REPLY_PRIMER_TOKENS + framing, "litellm_count_source": "provider"}
+
+
 @pytest.mark.parametrize(
     "count_model",
     [
@@ -5017,6 +5037,42 @@ async def test_a_thinking_switch_the_deployment_allows_through_is_counted_as_the
     assert await route_count(plain, switches, ()) == thinking_on
 
 
+_ALLOWS_EFFORT: Final = {"allowed_openai_params": ["reasoning_effort"]}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "model", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, "nebius-1017", {"reasoning_effort": "none", **_ALLOWS_EFFORT}, False),
+        (_messages_route_thinking_count, "nebius-1017", {**_THINKING_DISABLED, **_ALLOWS_EFFORT}, False),
+        (_responses_route_thinking_count, "nebius-1017", {"reasoning": {"effort": "none"}, **_ALLOWS_EFFORT}, False),
+        (
+            _chat_route_thinking_count,
+            "nebius-1017-allows-effort",
+            {"reasoning_effort": "none", "allowed_openai_params": ["thinking"]},
+            True,
+        ),
+    ],
+)
+async def test_a_thinking_switch_the_request_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("nebius-1017", {}, ())
+    thinking_off: Final = await route_count("nebius-1017", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(model, switches, ()) == (thinking_on if thinking else thinking_off)
+
+
 _KEEPS_PARAMS: Final = {"drop_params": False}
 _DROPS_PARAMS: Final = {"drop_params": True}
 _DECLARES_NONE: Final = {"reasoning_effort_levels": ["none", "low", "high"]}
@@ -5085,6 +5141,48 @@ async def test_a_reasoning_effort_the_deployment_declares_is_counted_as_inferenc
 
     assert thinking_off < thinking_on
     assert await route_count("nebius-1017-declared", switches, ()) == (thinking_on if thinking else thinking_off)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "medium"}),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+async def test_a_count_leaves_logging_a_remapped_reasoning_level_to_the_inference_call(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **_DROPS_PARAMS,
+                },
+                "model_info": dict(_DECLARES_LOW_AND_HIGH),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    caplog.set_level(logging.INFO, logger=verbose_logger.name)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await route_count("nebius-1017-declared", switches, ())
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert [record.getMessage() for record in caplog.records if "reasoning" in record.getMessage()] == []
 
 
 @pytest.mark.usefixtures("checked_in_cost_map")

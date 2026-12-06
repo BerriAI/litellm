@@ -32,6 +32,7 @@ _THINKING_FRAMING_KEYS: Final = ("token_count_thinking_framing", "token_count_no
 _THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
 _THINKING_SWITCHES_KEY: Final = "token_count_thinking_switches"
 _RESPONSES_THINKING_SWITCHES_KEY: Final = "token_count_responses_thinking_switches"
+_THINKING_SWITCHES_KEYS: Final = (_THINKING_SWITCHES_KEY, _RESPONSES_THINKING_SWITCHES_KEY)
 ALL_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(get_args(TokenCountThinkingSwitch))
 DEFAULT_RESPONSES_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset({"reasoning.effort"})
 _LAX_BOOL: Final = TypeAdapter(bool)
@@ -223,6 +224,7 @@ def _sets_thinking(configured: Mapping[str, object]) -> bool:
     return (
         _first_framing(configured, _THINKING_FRAMING_KEYS) is not None
         or _lax_bool(configured.get(_THINKS_BY_DEFAULT_KEY)) is not None
+        or any(_thinking_switch_set(configured.get(key)) is not None for key in _THINKING_SWITCHES_KEYS)
     )
 
 

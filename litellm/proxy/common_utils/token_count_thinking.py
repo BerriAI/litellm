@@ -46,8 +46,11 @@ class _OptionalParamSwitches(TypedDict, total=False):
 _OPTIONAL_PARAM_SWITCH_VALUES: Final = TypeAdapter(_OptionalParamSwitches)
 
 
-class _DiscardedWarnings:
-    def warning(self, msg: str, /, *args: object) -> None:
+class _DiscardedLogs:
+    def warning(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None:
+        return None
+
+    def info(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None:
         return None
 
 
@@ -138,6 +141,7 @@ def _sent_chat_params(
         deployment_model_info=deployment.model_info,
         model_group=deployment.model_group,
         drop_params=deployment.drop_params,
+        remap_logger=_DiscardedLogs(),
     )
     allowed: Final = (
         (*deployment.allowed_openai_params, "reasoning_effort")
@@ -158,7 +162,7 @@ def _sent_chat_params(
             allowed_openai_params=list(allowed) or None,
             base_model=deployment.base_model,
             model_info=deployment.model_info,
-            _litellm_reasoning_drop_logger=_DiscardedWarnings(),
+            _litellm_reasoning_drop_logger=_DiscardedLogs(),
             **special_params,
         )
     except (BadRequestError, TypeError):

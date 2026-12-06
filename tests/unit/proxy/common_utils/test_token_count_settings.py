@@ -496,6 +496,24 @@ _BASETEN_THINKING_ROW: Final = {"token_count_thinking_framing": 24, "token_count
             True,
         ),
         ({"token_count_tool_framing": 50}, _BASETEN_THINKING_ROW, ((0, 50, 0, 50), (0, 50, 0, 50)), False),
+        (
+            {"token_count_framing": 10, "token_count_thinking_switches": ["reasoning_effort", "thinking"]},
+            _BASETEN_THINKING_ROW,
+            ((10, 10, 10, 10), (24, 24, 24, 24)),
+            True,
+        ),
+        (
+            {"token_count_tool_framing": 50, "token_count_responses_thinking_switches": ["reasoning.effort"]},
+            _BASETEN_THINKING_ROW,
+            ((0, 50, 0, 50), (24, 74, 24, 74)),
+            True,
+        ),
+        (
+            {"token_count_framing": 10, "token_count_thinking_switches": ["enable-thinking"]},
+            _BASETEN_THINKING_ROW,
+            ((10, 10, 10, 10), (10, 10, 10, 10)),
+            False,
+        ),
         ({"token_count_responses_framing": 40}, _BASETEN_THINKING_ROW, ((0, 0, 40, 40), (0, 0, 40, 40)), False),
         ({"token_count_thinking_framing": "30"}, _BASETEN_THINKING_ROW, ((0, 0, 0, 0), (24, 24, 24, 24)), True),
         (
