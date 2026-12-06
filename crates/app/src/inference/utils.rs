@@ -268,7 +268,7 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
     }
 
     /// The caller of a utility call, admitted to the gate of `count_tokens` (rpm only).
-    async fn caller(&self, inbound: &Inbound) -> Result<Principal, AppError> {
+    async fn caller(&self, inbound: &Inbound) -> Result<Arc<Principal>, AppError> {
         let svc = &*self.svc;
         let principal = svc
             .auth
