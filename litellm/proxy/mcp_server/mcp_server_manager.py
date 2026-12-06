@@ -2139,13 +2139,16 @@ async def _gather_tool_call(
     gathered: Final = asyncio.create_task(_gather_before_relaying_url_elicitation((*hook_tasks, tool_task)))
     try:
         return await asyncio.wait_for(asyncio.shield(gathered), timeout=timeout)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
+    except (asyncio.CancelledError, asyncio.TimeoutError) as stopped:
         tool_scope.cancel()
         for hook_task in hook_tasks:
             _ = hook_task.cancel()
         _DETACHED_TOOL_CALLS.add(tool_task)
         tool_task.add_done_callback(_DETACHED_TOOL_CALLS.discard)
         gathered.add_done_callback(_retrieve_exception)
+        if isinstance(stopped, asyncio.TimeoutError) and hook_tasks:
+            # Failure logging reads what the cancelled hooks record (Noma's not_run), so let them finish first.
+            _ = await asyncio.wait(hook_tasks, timeout=timeout)
         raise
 
 
