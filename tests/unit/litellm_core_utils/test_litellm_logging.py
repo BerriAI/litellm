@@ -12874,6 +12874,29 @@ def test_deployment_pricing_model_info_honors_a_200k_tier_batch_override(
     assert {key: info[key] for key in carried_keys} == {key: _PUBLISHED_BATCH_RATES[key] for key in carried_keys}
 
 
+def test_deployment_pricing_model_info_preserves_non_batch_above_200k_and_tiered_pricing_without_base_rates(
+    _published_batch_model: None,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+
+    tiered_entry: Final = [{"range": [0, 200000], "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6}]
+    custom_only_id: Final = _batch_deployment_id(
+        {
+            "cache_creation_input_token_cost_above_200k_tokens": 7.5e-6,
+            "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+            "tiered_pricing": tiered_entry,
+        }
+    )
+
+    info: Final = deployment_pricing_model_info(custom_only_id, _PUBLISHED_BATCH_DEPLOYMENT)
+
+    assert info is not None
+    assert info["cache_creation_input_token_cost_above_200k_tokens"] == 7.5e-6
+    assert info["cache_read_input_token_cost_above_200k_tokens"] == 6e-7
+    assert info["tiered_pricing"] == tiered_entry
+    assert deployment_pricing_model_info(_batch_deployment_id({}), _PUBLISHED_BATCH_DEPLOYMENT) is None
+
+
 def test_deployment_pricing_model_info_keeps_custom_pricing_when_the_id_is_another_providers_builtin_model(
     _published_batch_model: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
