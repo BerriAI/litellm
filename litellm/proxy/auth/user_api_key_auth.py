@@ -2172,7 +2172,7 @@ async def _reject_from_headers_before_reading_body(
         failure: Final = transformed if transformed is not None else rejection
         if isinstance(failure, ProxyException):
             raise failure
-        raise proxy_exception_from_http_exception(failure, dict(failure.headers or {}))
+        raise proxy_exception_from_http_exception(failure, {})
 
 
 async def run_pre_body_auth_checks(

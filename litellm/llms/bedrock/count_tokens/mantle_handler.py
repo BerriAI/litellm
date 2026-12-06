@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from typing import Final
 
 import httpx
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -14,6 +14,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensRequestError, aws_credentials_error
 from litellm.llms.bedrock.count_tokens.transformation import count_tokens_messages_problem
+from litellm.llms.bedrock_mantle.common_utils import mantle_url_region
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 
 MANTLE_COUNT_TOKENS_SUFFIX: Final = "/count_tokens"
@@ -31,6 +32,11 @@ _COUNT_REQUEST: Final = TypeAdapter(MantleCountTokensRequest)
 _COUNT_RESPONSE: Final = TypeAdapter(dict[str, JsonValue])
 _COUNT_OPTIONS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
+
+
+def _count_request_problem(error: ValidationError) -> str:
+    first: Final = error.errors()[0]
+    return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
 
 
 class BedrockMantleCountTokensHandler(BaseAWSLLM):
@@ -60,13 +66,24 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
     ) -> dict[str, JsonValue]:
         try:
             request: Final = _COUNT_REQUEST.validate_python(request_data)
-            problem: Final = count_tokens_messages_problem(request["messages"])
-            if problem is not None:
-                raise BedrockCountTokensRequestError(problem)
+        except ValidationError as e:
+            raise BedrockCountTokensRequestError(_count_request_problem(e)) from e
+        problem: Final = (
+            count_tokens_messages_problem(request["messages"])
+            if request["messages"]
+            else "messages parameter is required"
+        )
+        if problem is not None:
+            raise BedrockCountTokensRequestError(problem)
+        try:
             aws_region_name: Final = await run_aws_signing(
                 self.get_aws_region_name, optional_params=litellm_params, model=resolved_model, model_id=None
             )
             endpoint_url: Final = await run_aws_signing(self.get_mantle_count_tokens_endpoint, aws_region_name)
+            signing_params: Final = {
+                **litellm_params,
+                "aws_region_name": mantle_url_region(endpoint_url, {"aws_region_name": aws_region_name}),
+            }
             tools: Final = request.get("tools")
             body: Final = self._anthropic_config.transform_request_to_count_tokens(
                 model=resolved_model,
@@ -98,7 +115,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                     "anthropic-version": MANTLE_ANTHROPIC_VERSION,
                     **({"anthropic-beta": ",".join(betas)} if betas else {}),
                 },
-                optional_params=litellm_params,
+                optional_params=signing_params,
                 request_data=body,
                 api_base=endpoint_url,
                 model=resolved_model,
