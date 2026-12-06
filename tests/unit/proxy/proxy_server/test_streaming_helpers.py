@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
-from unittest.mock import AsyncMock, MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -55,7 +55,6 @@ from litellm.proxy._types import ProxyException, SpendLogsPayload, StreamingCall
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.proxy_server import (
@@ -73,8 +72,7 @@ from litellm.proxy.proxy_server import (
     data_generator,
     select_data_generator,
 )
-from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingCacheKeys
@@ -1495,13 +1493,13 @@ async def _stream_through_the_proxy(
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
-    proxy_logging.db_spend_update_writer = spend_writer
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
     monkeypatch.setattr(litellm, "callbacks", callbacks)
     for name, value in (
         ("proxy_logging_obj", proxy_logging),
         ("llm_router", router),
-        ("prisma_client", None),
+        ("prisma_client", database),
         ("general_settings", {}),
     ):
         monkeypatch.setattr(ps, name, value)
@@ -1533,15 +1531,7 @@ async def _stream_through_the_proxy(
     await drain_logging_tasks()
     await drain_logging_tasks()
     await GLOBAL_LOGGING_WORKER.flush()
-    rows: Final = tuple(
-        get_logging_payload(
-            kwargs=call.kwargs["kwargs"],
-            response_obj=call.kwargs["completion_response"],
-            start_time=call.kwargs["start_time"],
-            end_time=call.kwargs["end_time"],
-        )
-        for call in spend_writer.update_database.await_args_list
-    )
+    rows: Final[tuple[SpendLogsPayload, ...]] = tuple(database.spend_log_transactions)
     return events, rows
 
 
@@ -2377,42 +2367,6 @@ def _cut_luna_falling_back_to_bridged_luna() -> Router:
     )
 
 
-@pytest.mark.respx(assert_all_called=False)
-@pytest.mark.asyncio
-async def test_a_guardrail_block_after_a_mid_stream_fallback_to_a_cached_reply_bills_the_fallback_at_no_cost(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    _serve_the_full_reply_as_responses_events(respx_mock)
-    _cut_the_chat_stream_before_its_first_word(respx_mock)
-    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
-    router: Final = _cut_luna_falling_back_to_bridged_luna()
-    _, primed = await _stream_through_the_proxy(
-        monkeypatch, router, [ProxyDBLogger()], {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE}, "aresponses"
-    )
-    logged: Final = _LoggedEvents()
-
-    events, rows = await _stream_through_the_proxy(
-        monkeypatch,
-        router,
-        [
-            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
-            ProxyDBLogger(),
-            logged,
-        ],
-        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": "luna-primary"},
-    )
-
-    costs: Final = {failure["api_base"]: failure["response_cost"] for failure in logged.failures}
-    assert primed[0]["spend"] > 0
-    assert events[-1]["error"]["message"] == "cedar is not allowed"
-    assert [call.request.url.host for call in respx_mock.calls] == ["responses.example.com", "cut.example.com"]
-    assert costs[_BRIDGED_DEPLOYMENT["api_base"]] == 0.0
-    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [
-        ("failure", "False", costs[_CUT_LUNA_API_BASE])
-    ]
-    assert rows[0]["completion_tokens"] > 0
-
-
 class _BlocksTheStreamAfterItsFirstWord(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(
@@ -2460,12 +2414,74 @@ async def test_a_guardrail_cutting_a_stream_after_a_mid_stream_fallback_bills_wh
     fallback: Final = [failure for failure in logged.failures if failure["api_base"] != _CUT_LUNA_API_BASE]
     assert events[-1]["error"]["message"] == "cedar is not allowed"
     assert [(failure["cache_hit"], failure["response_cost"] > 0) for failure in fallback] == [
-        (served_from_the_cache, not served_from_the_cache)
+        (False, not served_from_the_cache)
     ]
     assert str(fallback[0]["api_base"]).startswith(_BRIDGED_DEPLOYMENT["api_base"])
     assert [(row["status"], row["api_base"]) for row in rows] == [("failure", fallback[0]["api_base"])]
     assert rows[0]["completion_tokens"] > 0
     assert rows[0]["spend"] == pytest.approx(sum(failure["response_cost"] for failure in logged.failures))
+
+
+class _WatchesTheReply(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="watches-the-reply", event_hook=GuardrailEventHooks.post_call, default_on=True)
+
+
+class _CrashesOnCedarAsALogger(CustomLogger):
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        if "ced" in response:
+            raise ValueError("chunk hook crashed")
+
+
+_REFUSALS_AFTER_A_CACHED_FALLBACK: Final[Mapping[str, Callable[[], tuple[CustomLogger, ...]]]] = MappingProxyType(
+    {
+        "guardrail-cut-mid-stream": lambda: (_BlocksTheStreamAfterItsFirstWord(),),
+        "guardrail-block-at-the-end": lambda: (
+            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+        ),
+        "logger-chunk-hook-crash-mid-stream": lambda: (_WatchesTheReply(), _CrashesOnCedarAsALogger()),
+        "logger-chunk-hook-crash-at-the-end": lambda: (
+            _WatchesTheReply(),
+            _HoldsTheWholeStream(),
+            _CrashesOnCedarAsALogger(),
+        ),
+    }
+)
+
+
+@pytest.mark.parametrize("refused_by", tuple(_REFUSALS_AFTER_A_CACHED_FALLBACK))
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_stream_refused_after_a_mid_stream_fallback_to_a_cached_reply_is_no_cache_hit_and_bills_the_primary(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, refused_by: str
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE}, "aresponses"
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [*_REFUSALS_AFTER_A_CACHED_FALLBACK[refused_by](), ProxyDBLogger(), logged],
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": "luna-primary"},
+    )
+
+    primary: Final = [failure for failure in logged.failures if failure["api_base"] == _CUT_LUNA_API_BASE]
+    fallback: Final = [failure for failure in logged.failures if failure["api_base"] != _CUT_LUNA_API_BASE]
+    assert primed[0]["spend"] > 0
+    assert "error" in events[-1]
+    assert [call.request.url.host for call in respx_mock.calls] == ["responses.example.com", "cut.example.com"]
+    assert [(failure["cache_hit"], failure["response_cost"] > 0) for failure in primary] == [(False, True)]
+    assert [(failure["cache_hit"], failure["response_cost"]) for failure in fallback] == [(False, 0.0)]
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [
+        ("failure", "False", pytest.approx(primary[0]["response_cost"]))
+    ]
+    assert rows[0]["completion_tokens"] > 0
 
 
 @pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cache-hit", "provider-call"])
@@ -2578,8 +2594,12 @@ async def test_a_chunk_hook_error_mid_stream_bills_what_was_sent_once_when_the_c
 
     logged: Final = _LoggedEvents()
     error: Final = HTTPException(status_code=400, detail="cedar is not allowed")
-    monkeypatch.setattr(litellm, "callbacks", [_SignalsItsCrash(error), logged])
-    monkeypatch.setattr(ps, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(litellm, "callbacks", [_SignalsItsCrash(error), ProxyDBLogger(), logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(ps, "prisma_client", database)
     stream: Final = await litellm.acompletion(
         model="openai/gpt-6-luna",
         messages=[{"role": "user", "content": "name four trees"}],
@@ -2616,9 +2636,13 @@ async def test_a_chunk_hook_error_mid_stream_bills_what_was_sent_once_when_the_c
     await GLOBAL_LOGGING_WORKER.flush()
     await drain_logging_tasks()
 
+    rows: Final = tuple(database.spend_log_transactions)
     assert (len(logged.successes), len(logged.failures)) == (0, 1)
     assert logged.failures[0]["completion_tokens"] > 0
     assert logged.failures[0]["response_cost"] > 0
+    assert [(row["status"], row["completion_tokens"], row["spend"]) for row in rows] == [
+        ("failure", logged.failures[0]["completion_tokens"], pytest.approx(logged.failures[0]["response_cost"]))
+    ]
 
 
 # ---------------------------------------------------------------------------

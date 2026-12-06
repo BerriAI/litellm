@@ -4760,7 +4760,17 @@ async def test_chat_stream_blocked_partway_bills_what_it_sent_once_when_the_clie
                 block_raised.set()
                 raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
 
-    monkeypatch.setattr(litellm, "callbacks", [BlockingHook()])
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import PrismaClient, ProxyLogging
+
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(litellm, "callbacks", [BlockingHook(), ProxyDBLogger()])
     spend_rows: Final = _SpendRows()
     relayed: Final = _relayed_chat_stream(
         _deferred_chat_stream_logging_obj(spend_rows),
@@ -4790,6 +4800,9 @@ async def test_chat_stream_blocked_partway_bills_what_it_sent_once_when_the_clie
     _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
     assert streamed_tokens > 0
     assert streamed_cost > 0
+    assert [(row["status"], row["completion_tokens"], row["spend"]) for row in database.spend_log_transactions] == [
+        ("failure", streamed_tokens, pytest.approx(streamed_cost))
+    ]
 
 
 @pytest.mark.asyncio
