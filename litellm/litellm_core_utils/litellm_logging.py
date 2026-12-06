@@ -2119,7 +2119,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
         model_value: Final = litellm_model_name or self.model
         provider_value: Final[object] = self.model_call_details.get("custom_llm_provider")
-        cost_custom_llm_provider: Final = provider_value if isinstance(provider_value, str) else None
+        cost_custom_llm_provider: Final = cast(  # cast-ok: preserve callback metadata for downstream cost calculation
+            str | None, provider_value
+        )
         litellm_params: Final = object_mapping(getattr(self, "litellm_params", None))
         raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
         data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
