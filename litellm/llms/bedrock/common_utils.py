@@ -1404,11 +1404,14 @@ def bedrock_model_is_openai_daybreak(model: str) -> bool:
     return _OPENAI_DAYBREAK_MODEL_MARKER in model
 
 
-def bedrock_price_map_declares_sampling(model: str) -> bool:
-    return any(
-        entry is not None and isinstance(entry.get("supports_sampling_params"), bool)
-        for entry in _bedrock_price_map_entries(model)
-    )
+def bedrock_price_map_declares(model: str, flag: str) -> bool:
+    return any(entry is not None and isinstance(entry.get(flag), bool) for entry in _bedrock_price_map_entries(model))
+
+
+def bedrock_openai_gpt_base_model(model: str) -> str | None:
+    if not bedrock_model_is_openai_gpt(model):
+        return None
+    return split_bedrock_region_path(model)[1].partition("openai.")[2]
 
 
 def bedrock_runtime_chat_completions_serves_reasoning_inline(model: str) -> bool:
