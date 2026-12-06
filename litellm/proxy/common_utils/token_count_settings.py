@@ -171,9 +171,13 @@ def _configured_framing(configured: Mapping[str, object], default: Mapping[str, 
     return _first_framing(configured if operator_sets_one else default, keys)
 
 
+def _has_thinking_total(default: Mapping[str, object]) -> bool:
+    return _framing(default.get("token_count_thinking_framing")) is not None
+
+
 def _flat_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
     from_deployment: Final = _framing(configured.get("token_count_framing"))
-    if from_deployment is not None or _first_framing(default, _THINKING_FRAMING_KEYS) is not None:
+    if from_deployment is not None or _has_thinking_total(default):
         return from_deployment
     return _framing(default.get("token_count_framing"))
 
@@ -250,10 +254,7 @@ def _framing_by_thinking_state(
 ) -> ThinkingFraming | None:
     if _sets_thinking(configured):
         return _thinking_key_by_key(configured, default)
-    if (
-        _first_framing(configured, _FRAMING_KEYS) is not None
-        or _framing(default.get("token_count_thinking_framing")) is None
-    ):
+    if _first_framing(configured, _FRAMING_KEYS) is not None or not _has_thinking_total(default):
         return None
     return _thinking_key_by_key(MappingProxyType({}), default)
 

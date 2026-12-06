@@ -20,7 +20,10 @@ THINKING_SWITCHES: Final = ("reasoning_effort", "thinking", "reasoning", "chat_t
 _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
 _OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
-_NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning")
+_NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning", "extra_body")
+_NATIVE_RESPONSES_HOST_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(
+    ("reasoning.effort", "reasoning.enabled")
+)
 _FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
 _OBJECT_SWITCHES: Final = (
     ("reasoning", ("effort", "enabled")),
@@ -180,13 +183,21 @@ def _responses_switches(request: Mapping[str, object], deployment: CountedDeploy
     return thinking_switches(deployment.params, bridged, {} if effort is None else {"reasoning_effort": effort})
 
 
+def _native_responses_sent(request: Mapping[str, object], deployment: CountedDeployment) -> Mapping[str, object]:
+    switches: Final = {
+        name: value
+        for name in _NATIVE_RESPONSES_SWITCHES
+        if (value := _last_set((deployment.params, request), name)) is not None
+    }
+    effort: Final = switches.get("reasoning_effort")
+    reasoning: Final = switches.get("reasoning", None if effort is None else {"effort": effort})
+    sent: Final = (("reasoning", reasoning), ("extra_body", switches.get("extra_body")))
+    return {name: value for name, value in sent if value is not None}
+
+
 def _native_responses_thinking(request: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
-    requested: Final = requested_thinking({"reasoning": request.get("reasoning")})
-    return (
-        requested_thinking({name: deployment.params.get(name) for name in _NATIVE_RESPONSES_SWITCHES})
-        if requested is None
-        else requested
-    )
+    host_switches: Final = deployment.host_switches | _NATIVE_RESPONSES_HOST_SWITCHES
+    return requested_thinking(_read_by_host(_native_responses_sent(request, deployment), host_switches))
 
 
 def _host_thinking(switches: Mapping[str, object], deployment: CountedDeployment) -> bool | None:

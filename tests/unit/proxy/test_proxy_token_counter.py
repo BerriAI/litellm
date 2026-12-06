@@ -4406,6 +4406,9 @@ async def _responses_route_thinking_count(
             (),
             11,
         ),
+        (_chat_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
+        (_chat_route_thinking_count, "together", {"reasoning": {"effort": "none"}}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks", {"reasoning": {"effort": "none"}}, (), 37),
         (_chat_route_thinking_count, "baseten", _REASONING_EFFORT_NONE_IN_EXTRA_BODY, (), 12),
         (_chat_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
         (
