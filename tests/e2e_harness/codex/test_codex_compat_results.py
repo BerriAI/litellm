@@ -180,7 +180,11 @@ def wait_for_spend_logs():
 
 @pytest.mark.parametrize(
     "deployment",
-    (pytest.param("subagent", id="openai"), pytest.param("effort", id="vertex_ai"), pytest.param("stopped", id="azure_openai")),
+    (
+        pytest.param("subagent", id="openai"),
+        pytest.param("effort", id="vertex_ai"),
+        pytest.param("stopped", id="azure_openai"),
+    ),
 )
 class TestCodexOtherChecks:
     def test_cell(self, deployment):

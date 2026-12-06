@@ -179,7 +179,9 @@ def test_cli_build_keeps_the_last_attempt_across_the_results_files_of_a_build(tm
 
 def _results_file(path: Path, *revisions: str | None) -> Path:
     for setup, revision in zip(("openai", "vertex_ai"), revisions, strict=False):
-        append_result(path, _result(f"vision[{setup}]", Passed(), setup=setup).model_copy(update={"litellm_revision": revision}))
+        append_result(
+            path, _result(f"vision[{setup}]", Passed(), setup=setup).model_copy(update={"litellm_revision": revision})
+        )
     return path
 
 
@@ -192,7 +194,11 @@ def _results_file(path: Path, *revisions: str | None) -> Path:
     ),
 )
 def test_cli_build_names_the_litellm_commit_the_results_tested(
-    tmp_path: Path, first_run: tuple[str | None, ...], retry: tuple[str | None, ...], typed: str | None, table_version: str
+    tmp_path: Path,
+    first_run: tuple[str | None, ...],
+    retry: tuple[str | None, ...],
+    typed: str | None,
+    table_version: str,
 ) -> None:
     out: Final = tmp_path / "matrix.json"
 
@@ -403,7 +409,9 @@ def test_publish_refuses_a_table_that_turns_a_green_cell_red(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     green: Final = _matrix(MappingProxyType({("vision", "openai"): Passed()}))
-    red: Final = _matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")}), litellm_version=NEWER_COMMIT)
+    red: Final = _matrix(
+        MappingProxyType({("vision", "openai"): Failed(error="no image")}), litellm_version=NEWER_COMMIT
+    )
 
     code, published = _publish(tmp_path, green, red)
 
@@ -417,7 +425,9 @@ def test_publish_refuses_a_table_that_turns_a_green_cell_red(
 def test_publish_writes_an_accepted_regression_and_still_lists_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    red: Final = _matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")}), litellm_version=NEWER_COMMIT)
+    red: Final = _matrix(
+        MappingProxyType({("vision", "openai"): Failed(error="no image")}), litellm_version=NEWER_COMMIT
+    )
 
     code, published = _publish(
         tmp_path, _matrix(MappingProxyType({("vision", "openai"): Passed()})), red, "--accept-regressions"

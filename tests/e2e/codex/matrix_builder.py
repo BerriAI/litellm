@@ -108,12 +108,16 @@ def latest_attempts(attempts: tuple[tuple[CellResult, ...], ...]) -> tuple[CellR
 
 
 def _merge_retry(earlier: Mapping[str, CellResult], retry: Mapping[str, CellResult]) -> Mapping[str, CellResult]:
-    kept: Final = {nodeid: result for nodeid, result in retry.items() if not _hides_a_failure(result, earlier.get(nodeid))}
+    kept: Final = {
+        nodeid: result for nodeid, result in retry.items() if not _hides_a_failure(result, earlier.get(nodeid))
+    }
     return MappingProxyType({**earlier, **kept})
 
 
 def _hides_a_failure(retry: CellResult, earlier: CellResult | None) -> bool:
-    return isinstance(retry.outcome, NotTested | KnownGap) and earlier is not None and isinstance(earlier.outcome, Failed)
+    return (
+        isinstance(retry.outcome, NotTested | KnownGap) and earlier is not None and isinstance(earlier.outcome, Failed)
+    )
 
 
 def _note_rerun(result: CellResult, first_failure: str | None) -> CellResult:
@@ -244,7 +248,9 @@ def _litellm_version(tested: frozenset[str | None], typed: str | None) -> str | 
         case (str() as revision,), str() as version:
             return _Refusal(f"The results tested LiteLLM {revision}, not the {version} that --litellm-version names")
         case (None,), None:
-            return _Refusal("The results name no LiteLLM commit, so pass the one the build tested with --litellm-version")
+            return _Refusal(
+                "The results name no LiteLLM commit, so pass the one the build tested with --litellm-version"
+            )
         case _:
             names: Final = ", ".join(sorted(revision or "none" for revision in tested))
             return _Refusal(f"The results name several LiteLLM commits ({names}), so they are not from one build")
