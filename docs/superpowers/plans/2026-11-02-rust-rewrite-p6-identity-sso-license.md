@@ -1357,7 +1357,8 @@ CREATE TABLE invitations (
 
 **Files:** Modify: 根 `Cargo.toml`（`im = "15.1"` 换成 `imbl` 当日最新稳定版）、`crates/app/Cargo.toml`、`crates/app/src/config/snapshot.rs`（`orgs`、`org_catalogs`）、`crates/app/src/config/reloader.rs`（`OrgCatalogs` 与组织映射的构建）、`deny.toml`（删除上述五条忽略）。
 
-- [ ] **Step 1:** 用 `imbl::HashMap` 原样替换 `im::HashMap`（只用到 HashMap，无 OrdSet、OrdMap、Vector），确认 `imbl` 及其传递依赖（`imbl-sized-chunks`、`bitmaps` 的替代）在 advisory-db 中无公告。
+- [x] **Step 1:** 用 `imbl::HashMap` 原样替换 `im::HashMap`（只用到 HashMap，无 OrdSet、OrdMap、Vector），确认 `imbl` 及其传递依赖（`imbl-sized-chunks`、`bitmaps` 的替代）在 advisory-db 中无公告。
+  - 车道 imbl-swap 回写（2026-12-06，只写代码，未运行 cargo）：根 `Cargo.toml` 改为 `imbl = "7.0.2"`（crates.io API 2026-12-06 读取：max_stable_version = newest_version = 7.0.2，发布于 2026-09-09，未撤回，rust_version 1.85，低于工作区 1.98）；`crates/app/Cargo.toml` 改为 `imbl.workspace = true`；`snapshot.rs` 的 `orgs`、`org_catalogs` 与 `reloader.rs` 的组织映射构建、`OrgCatalogs` 改为 `imbl::HashMap`（`imbl::HashMap<K, V>` 是 `GenericHashMap<K, V, RandomState, DefaultSharedPtr>` 的别名，用到的 `new`、`get`、`insert`、`remove`、`values`、`clone`、`collect` 均在）。imbl 7.0.2 的普通依赖：archery ^1.2.1、equivalent ^1.0.2、imbl-sized-chunks ^0.2.0、rand_core ^0.9、rand_xoshiro ^0.7、wide ^0.7；不再依赖 `bitmaps` 与 `sized-chunks`。公告核对（rustsec.org，2026-12-06）：imbl、archery、wide、safe_arch 无公告页；imbl-sized-chunks 有 RUSTSEC-2026-0292（`Chunk`/`InlineArray` 删除方法在元素 Drop panic 时二次释放），受影响 < 0.2.0、0.2.0 修复，imbl 7.0.2 要求 ^0.2.0，因此不受影响。许可证：imbl MPL-2.0+、archery MIT、wide 与 safe_arch Zlib OR Apache-2.0 OR MIT，均在 deny.toml 允许列表内。`deny.toml` 已删除五条 im 系忽略项。Cargo.lock 由协调方在编译槽刷新（会新增 imbl、imbl-sized-chunks、archery、wide、safe_arch、rand_xoshiro 0.7，移除仅由 im 引入的 im、bitmaps、sized-chunks、rand_xoshiro 0.6.0；equivalent、rand_core 0.9.5、bytemuck 已在锁文件中）。
 - [ ] **Step 2:** 现有快照与重载用例不改即通过：`cargo test --release --test test_suite app::config`；`cargo deny check advisories` 在删掉五条忽略后退出码 0。
 - [ ] **Step 3: Commit**：`chore(deps): replace im with imbl for the config snapshot maps`。
 

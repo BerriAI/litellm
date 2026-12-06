@@ -18,7 +18,7 @@ use tokio::sync::watch;
 pub struct Snapshot {
     pub revisions: RevisionVector,
     pub global: Arc<GlobalConfig>,
-    pub orgs: im::HashMap<OrgId, Arc<OrgConfig>>,
+    pub orgs: imbl::HashMap<OrgId, Arc<OrgConfig>>,
     /// The active price catalog, loaded together with the snapshot that names it.
     pub catalog: Option<Arc<CatalogDocument>>,
     /// The active Anthropic beta header catalog, loaded with the snapshot that names it. `None`
@@ -26,7 +26,7 @@ pub struct Snapshot {
     pub beta_headers: Option<Arc<BetaCatalog>>,
     /// The catalog with the entries an organization holds laid over it, for each organization that
     /// holds any. Only that organization's private deployments are priced from it (§8.8).
-    pub org_catalogs: im::HashMap<OrgId, Arc<CatalogDocument>>,
+    pub org_catalogs: imbl::HashMap<OrgId, Arc<CatalogDocument>>,
     /// The live cost adjustments of the price version the snapshot holds.
     pub cost_adjustments: Arc<CostAdjustments>,
     pub generation: u64,
@@ -176,10 +176,10 @@ impl Shared {
                 policies: Default::default(),
                 router_profiles: Vec::new(),
             }),
-            orgs: im::HashMap::new(),
+            orgs: imbl::HashMap::new(),
             catalog: None,
             beta_headers: None,
-            org_catalogs: im::HashMap::new(),
+            org_catalogs: imbl::HashMap::new(),
             cost_adjustments: Arc::default(),
             generation: 0,
         };

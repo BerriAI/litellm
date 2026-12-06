@@ -373,7 +373,7 @@ infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，�
 
 - tokio 多线程 runtime；每请求一个 task；CPU 密集（token 计数、大 JSON 转换）> 阈值时 `spawn_blocking`。
 - **大请求体**（Claude Code / Codex 常见 ~1 MB、10 万 token 以上）只反序列化一次，透传字段保留为 `Box<RawValue>`。重试复用同一份已序列化的上游请求体，只在换 deployment 或经过桥接时重新序列化。cache key 只在该 model group 启用缓存时计算。字节数只用于选择 CPU 工作是否进入 `spawn_blocking`，不得作为硬预算 token 上界。准入采用 §8.2 按模型与模态验证的费用上界，不以估算值是否接近预算来决定是否验证。图片 URL、文件引用、工具 schema 与消息封装的计费输入不能由请求字节数推导。参见 [OpenAI token 计数说明](https://developers.openai.com/api/docs/guides/token-counting)，核对日期为 2026-10-31
-- 只读配置快照按组织分片：`ArcSwap<Snapshot>`，`Snapshot { global: Arc<GlobalSnapshot>, orgs: im::HashMap<OrgId, Arc<OrgSnapshot>> }`（持久化 map，结构共享），单个实体变更只重建对应的 `OrgSnapshot`，不整体克隆。快照中凭证只保存密文与引用，首次使用时解密，明文放入带 TTL 的 `zeroize` 缓存，不常驻全部租户明文。
+- 只读配置快照按组织分片：`ArcSwap<Snapshot>`，`Snapshot { global: Arc<GlobalSnapshot>, orgs: imbl::HashMap<OrgId, Arc<OrgSnapshot>> }`（持久化 map，结构共享；[用户裁定 2026-12-06：ruling 75] 以仍在维护的 `imbl` 替换已归档的 `im`，P6 Task 34），单个实体变更只重建对应的 `OrgSnapshot`，不整体克隆。快照中凭证只保存密文与引用，首次使用时解密，明文放入带 TTL 的 `zeroize` 缓存，不常驻全部租户明文。
 - 有界 `tokio::mpsc` 仅用于任务唤醒和可丢弃的缓存写入，不能保存唯一一份计费或管理审计事件
 - server 是 SQLx pool 与 LISTEN 连接的唯一生命周期所有者，repository 借用句柄，构造时不做 IO，不按请求连接或关闭 pool。app 通过 ports 调用包含完整事务的业务操作，api 不接触数据库句柄。请求固定配置版本，连接配置变更通过重启生效，关闭 pool 前排空请求和后台任务
 
