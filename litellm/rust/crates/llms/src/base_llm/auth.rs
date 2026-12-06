@@ -10,7 +10,9 @@ use litellm_auth_azure::AzureAuthInputs;
 use litellm_secret_value::SecretValue;
 
 use litellm_auth::VertexParams;
-use litellm_auth_aws::{AwsCredentialSource, CallerSigningHeaders, SigV4Signer, aws_host_region};
+use litellm_auth_aws::{
+    AwsCredentialSource, CallerSigningHeaders, SigV4Signer, bedrock_host_region,
+};
 use litellm_auth_gcp::vertex::{vertex_credentials, vertex_project};
 use litellm_http::request::with_header;
 
@@ -65,7 +67,7 @@ pub enum AuthScheme {
 
 impl AuthScheme {
     pub fn signed_for_aws_host(self, url: &str) -> Self {
-        match (self, aws_host_region(url)) {
+        match (self, bedrock_host_region(url)) {
             (
                 AuthScheme::AwsSigV4 {
                     service,

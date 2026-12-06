@@ -1781,6 +1781,11 @@ mod tests {
         &[("aws_region_name", "us-west-2")],
         "us-east-1"
     )]
+    #[case::an_api_gateway_host_keeps_aws_region_name(
+        "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+        &[("aws_region_name", "eu-central-1")],
+        "eu-central-1"
+    )]
     #[tokio::test]
     async fn the_invoke_signer_region_follows_the_aws_host_else_the_model_path(
         shaping: MessagesShaping,
@@ -1798,7 +1803,7 @@ mod tests {
                 litellm_params: crate::litellm_params(Map::from_iter(
                     [
                         ("model".to_string(), json!(model)),
-                        ("aws_access_key_id".to_string(), json!("AKIDEXAMPLE")),
+                        ("aws_access_key_id".to_string(), json!("test-access-key-id")),
                         ("aws_secret_access_key".to_string(), json!("secret")),
                     ]
                     .into_iter()
