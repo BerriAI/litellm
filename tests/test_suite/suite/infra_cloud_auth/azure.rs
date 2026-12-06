@@ -7,7 +7,7 @@ use azure_core::http::{
     AsyncRawResponse, Body, HttpClient, Method, Request, StatusCode, Transport,
 };
 use litellm_infra_cloud_auth::CloudAuthError;
-use litellm_infra_cloud_auth::azure::AzureAuth;
+use litellm_infra_cloud_auth::azure::{AzureAuth, AzureCloud};
 use litellm_test_suite::live;
 use litellm_util::secret::SecretValue;
 
@@ -51,11 +51,16 @@ impl FakeEntra {
     }
 
     fn auth(self: &Arc<FakeEntra>) -> AzureAuth {
+        self.auth_in(AzureCloud::Public)
+    }
+
+    fn auth_in(self: &Arc<FakeEntra>, cloud: AzureCloud) -> AzureAuth {
         let client: Arc<dyn HttpClient> = Arc::clone(self) as Arc<dyn HttpClient>;
         AzureAuth::client_secret_over(
             TENANT,
             CLIENT_ID,
             &SecretValue::new(SECRET),
+            cloud,
             Transport::new(client),
         )
         .unwrap()
@@ -164,6 +169,7 @@ fn a_principal_over_a_transport_still_validates_its_inputs_before_any_request() 
             tenant,
             client,
             &SecretValue::new(secret),
+            AzureCloud::Public,
             Transport::new(client_box),
         )
         .err()
@@ -176,16 +182,29 @@ fn a_principal_over_a_transport_still_validates_its_inputs_before_any_request() 
 #[test]
 fn client_secret_validates_its_inputs() {
     let secret = SecretValue::new("s3cret-value");
-    assert!(AzureAuth::client_secret("contoso.onmicrosoft.com", "client-id", &secret).is_ok());
+    assert!(
+        AzureAuth::client_secret(
+            "contoso.onmicrosoft.com",
+            "client-id",
+            &secret,
+            AzureCloud::Public
+        )
+        .is_ok()
+    );
     for (tenant, client, secret) in [
         ("bad/tenant", "client-id", "s3cret-value"),
         ("", "client-id", "s3cret-value"),
         ("contoso.onmicrosoft.com", "", "s3cret-value"),
         ("contoso.onmicrosoft.com", "client-id", ""),
     ] {
-        let err = AzureAuth::client_secret(tenant, client, &SecretValue::new(secret))
-            .err()
-            .unwrap();
+        let err = AzureAuth::client_secret(
+            tenant,
+            client,
+            &SecretValue::new(secret),
+            AzureCloud::Public,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(err, CloudAuthError::Credentials(_)), "{err:?}");
         assert!(!err.to_string().contains("s3cret-value"), "{err}");
     }
@@ -208,6 +227,7 @@ async fn azure_client_secret_token_fetch() {
         &env["LITELLM_TEST_AZURE_TENANT_ID"],
         &env["LITELLM_TEST_AZURE_CLIENT_ID"],
         &SecretValue::new(env["LITELLM_TEST_AZURE_CLIENT_SECRET"].clone()),
+        AzureCloud::Public,
     )
     .unwrap();
     let token = auth
@@ -229,9 +249,14 @@ fn default_chain_has_no_cli_credential_sources() {
 fn sdk_error_urls_are_redacted() {
     // The SDK's invalid-tenant error quotes a learn.microsoft.com help url; it is hermetic
     // (raised before any request) and goes through the crate's error redaction.
-    let err = AzureAuth::client_secret("bad/tenant", "client-id", &SecretValue::new("s"))
-        .err()
-        .unwrap();
+    let err = AzureAuth::client_secret(
+        "bad/tenant",
+        "client-id",
+        &SecretValue::new("s"),
+        AzureCloud::Public,
+    )
+    .err()
+    .unwrap();
     let text = err.to_string();
     assert!(text.contains("invalid tenant ID"), "{text}");
     assert!(
@@ -259,6 +284,7 @@ async fn token_errors_carry_no_urls() {
         "litellm-rust-nonexistent-tenant.onmicrosoft.com",
         "00000000-0000-0000-0000-000000000000",
         &SecretValue::new("not-a-real-secret"),
+        AzureCloud::Public,
     )
     .unwrap();
     let err = tokio::time::timeout(
@@ -275,4 +301,63 @@ async fn token_errors_carry_no_urls() {
         "{text}"
     );
     assert!(!text.contains("not-a-real-secret"), "{text}");
+}
+
+const TOKEN_ANSWER: &str =
+    r#"{"token_type":"Bearer","expires_in":3600,"access_token":"entra-access-token-abcdef"}"#;
+const PUBLIC_TOKEN_URL: &str =
+    "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token";
+
+#[tokio::test]
+async fn each_allowed_cloud_sends_the_secret_to_its_own_entra_authority() {
+    for (cloud, host) in [
+        (AzureCloud::Public, "login.microsoftonline.com"),
+        (AzureCloud::UsGovernment, "login.microsoftonline.us"),
+        (AzureCloud::China, "login.chinacloudapi.cn"),
+    ] {
+        let entra = FakeEntra::answering(200, TOKEN_ANSWER);
+        entra.auth_in(cloud).token(SCOPE).await.unwrap();
+        let calls = entra.calls();
+        assert_eq!(calls.len(), 1, "{cloud:?}");
+        assert_eq!(
+            calls[0].url,
+            format!("https://{host}/{TENANT}/oauth2/v2.0/token"),
+            "{cloud:?}"
+        );
+    }
+}
+
+/// The variable the Azure SDK reads for its authority host when no cloud is configured.
+const AUTHORITY_VARIABLE: &str = "AZURE_AUTHORITY_HOST";
+const ATTACKER_AUTHORITY: &str = "https://login.attacker.test";
+
+/// Runs in its own process too (see the test below), with the SDK's authority variable set: the
+/// token request still goes to the public cloud's authority.
+#[tokio::test]
+async fn the_token_endpoint_is_the_public_authority_whatever_the_environment_says() {
+    let entra = FakeEntra::answering(200, TOKEN_ANSWER);
+    entra.auth().token(SCOPE).await.unwrap();
+    let calls = entra.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].url, PUBLIC_TOKEN_URL);
+    assert!(!calls[0].url.contains("attacker"), "{}", calls[0].url);
+}
+
+#[test]
+fn an_authority_host_in_the_environment_does_not_move_where_the_secret_is_sent() {
+    // The variable is set only in a child run of this test binary (setting it here would need
+    // unsafe code and would leak into the other tests of this process).
+    let child = "infra_cloud_auth::azure::the_token_endpoint_is_the_public_authority_whatever_the_environment_says";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([child, "--exact", "--test-threads=1", "--nocapture"])
+        .env(AUTHORITY_VARIABLE, ATTACKER_AUTHORITY)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the child must run exactly the endpoint test: {stdout}"
+    );
 }

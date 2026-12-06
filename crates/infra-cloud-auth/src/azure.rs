@@ -1,14 +1,21 @@
 //! Azure access tokens.
+//!
+//! Every credential is built with an explicit cloud configuration, so the Entra authority a secret
+//! or assertion is sent to comes from the caller (the credential's `cloud`, public by default) and
+//! never from the SDK's `AZURE_AUTHORITY_HOST` environment variable, which it reads only when no
+//! cloud is configured.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use azure_core::cloud::CloudConfiguration;
 use azure_core::credentials::{Secret, TokenCredential};
 use azure_core::http::{ClientOptions, Transport};
 use azure_identity::{
-    ClientSecretCredential, ClientSecretCredentialOptions, ManagedIdentityCredential,
-    WorkloadIdentityCredential,
+    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions,
+    ManagedIdentityCredential, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
+pub use litellm_domain::credential::AzureCloud;
 use litellm_util::secret::SecretValue;
 
 use crate::CloudAuthError;
@@ -28,29 +35,48 @@ fn credentials_error(e: &azure_core::Error) -> CloudAuthError {
     CloudAuthError::Credentials(chain_message(e))
 }
 
+/// The SDK's configuration of `cloud`: one of its named clouds, whose authority hosts are fixed.
+pub fn cloud_configuration(cloud: AzureCloud) -> CloudConfiguration {
+    match cloud {
+        AzureCloud::Public => CloudConfiguration::AzurePublic,
+        AzureCloud::UsGovernment => CloudConfiguration::AzureGovernment,
+        AzureCloud::China => CloudConfiguration::AzureChina,
+    }
+}
+
+/// Client options whose authority is `cloud`'s, never the environment's.
+fn pinned_options(cloud: AzureCloud) -> ClientOptions {
+    ClientOptions {
+        cloud: Some(Arc::new(cloud_configuration(cloud))),
+        ..ClientOptions::default()
+    }
+}
+
 impl AzureAuth {
-    /// A service principal with a client secret (client credentials flow).
+    /// A service principal of `cloud` with a client secret (client credentials flow).
     pub fn client_secret(
         tenant: &str,
         client_id: &str,
         secret: &SecretValue,
+        cloud: AzureCloud,
     ) -> Result<Self, CloudAuthError> {
-        Self::client_secret_with(tenant, client_id, secret, ClientOptions::default())
+        Self::client_secret_with(tenant, client_id, secret, pinned_options(cloud))
     }
 
     /// [`AzureAuth::client_secret`] whose token requests are handed to `transport` instead of the
-    /// SDK's own HTTP stack; the request and its Entra endpoint are the ones the SDK builds. No
-    /// configuration reaches this constructor: it is the seam a fake Entra token endpoint stands
-    /// behind in tests.
+    /// SDK's own HTTP stack; the request and its Entra endpoint are the ones the SDK builds for
+    /// `cloud`. No configuration reaches this constructor: it is the seam a fake Entra token
+    /// endpoint stands behind in tests.
     pub fn client_secret_over(
         tenant: &str,
         client_id: &str,
         secret: &SecretValue,
+        cloud: AzureCloud,
         transport: Transport,
     ) -> Result<Self, CloudAuthError> {
         let client_options = ClientOptions {
             transport: Some(transport),
-            ..ClientOptions::default()
+            ..pinned_options(cloud)
         };
         Self::client_secret_with(tenant, client_id, secret, client_options)
     }
@@ -74,7 +100,9 @@ impl AzureAuth {
     /// Environment service principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
     /// `AZURE_CLIENT_SECRET`), workload identity, then managed identity, tried in this order
     /// until one yields a token. Azure CLI credentials are deliberately not part of it.
-    /// Host identity is for operator global-scope configuration only (see the crate docs).
+    /// Host identity is for operator global-scope configuration only (see the crate docs). The
+    /// service principal and workload identity authenticate against the public cloud's authority;
+    /// `AZURE_AUTHORITY_HOST` is not read.
     pub fn default_chain() -> Result<Self, CloudAuthError> {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let mut sources: Vec<(&'static str, Arc<dyn TokenCredential>)> = Vec::new();
@@ -85,14 +113,28 @@ impl AzureAuth {
         ) {
             sources.push((
                 "environment",
-                ClientSecretCredential::new(&tenant, client, Secret::new(secret), None)
-                    .map_err(|e| credentials_error(&e))?,
+                ClientSecretCredential::new(
+                    &tenant,
+                    client,
+                    Secret::new(secret),
+                    Some(ClientSecretCredentialOptions {
+                        client_options: pinned_options(AzureCloud::Public),
+                    }),
+                )
+                .map_err(|e| credentials_error(&e))?,
             ));
         }
         if env("AZURE_FEDERATED_TOKEN_FILE").is_some() {
+            let options = WorkloadIdentityCredentialOptions {
+                credential_options: ClientAssertionCredentialOptions {
+                    client_options: pinned_options(AzureCloud::Public),
+                },
+                ..WorkloadIdentityCredentialOptions::default()
+            };
             sources.push((
                 "workload_identity",
-                WorkloadIdentityCredential::new(None).map_err(|e| credentials_error(&e))?,
+                WorkloadIdentityCredential::new(Some(options))
+                    .map_err(|e| credentials_error(&e))?,
             ));
         }
         sources.push((

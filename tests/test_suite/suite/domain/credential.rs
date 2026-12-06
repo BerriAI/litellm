@@ -2,8 +2,8 @@ use std::str::FromStr;
 
 use litellm_domain::UnknownVariant;
 use litellm_domain::credential::{
-    CredentialError, CredentialKind, CredentialPayload, WorkloadProvider, credential_aad,
-    parse_payload, validate_keypair_pem, validate_scope,
+    AzureCloud, CredentialError, CredentialKind, CredentialPayload, WorkloadProvider,
+    credential_aad, parse_payload, validate_keypair_pem, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::scope::ConfigScope;
@@ -1193,4 +1193,54 @@ fn file_reference_in_a_credential_is_refused_in_every_scope() {
             );
         }
     }
+}
+
+fn azure_cloud_of(json: &str) -> Result<AzureCloud, CredentialError> {
+    match parse(CredentialKind::AzureClientSecret, json)? {
+        CredentialPayload::AzureClientSecret(principal) => Ok(principal.cloud),
+        other => panic!("not an azure principal: {other:?}"),
+    }
+}
+
+#[test]
+fn an_azure_principal_names_one_of_the_allowed_clouds_and_defaults_to_the_public_cloud() {
+    let base = r#""tenant_id":"t","client_id":"c","client_secret":"s""#;
+    assert_eq!(
+        azure_cloud_of(&format!("{{{base}}}")).unwrap(),
+        AzureCloud::Public
+    );
+    for (name, cloud) in [
+        ("public", AzureCloud::Public),
+        ("us_government", AzureCloud::UsGovernment),
+        ("china", AzureCloud::China),
+    ] {
+        let json = format!(r#"{{{base},"cloud":"{name}"}}"#);
+        assert_eq!(azure_cloud_of(&json).unwrap(), cloud, "{name}");
+        assert_eq!(cloud.name(), name);
+    }
+}
+
+#[test]
+fn an_azure_principal_naming_any_other_cloud_or_an_authority_url_is_refused() {
+    let base = r#""tenant_id":"t","client_id":"c","client_secret":"s""#;
+    for value in [
+        r#""custom""#,
+        r#""germany""#,
+        r#""PUBLIC""#,
+        r#""https://login.attacker.test""#,
+        r#""""#,
+        r#"null"#,
+        r#"{"authority_host":"https://login.attacker.test"}"#,
+    ] {
+        let json = format!(r#"{{{base},"cloud":{value}}}"#);
+        assert!(
+            matches!(azure_cloud_of(&json), Err(CredentialError::Json(_))),
+            "{value}"
+        );
+    }
+    let json = format!(r#"{{{base},"authority_host":"https://login.attacker.test"}}"#);
+    assert!(matches!(
+        azure_cloud_of(&json),
+        Err(CredentialError::Json(_))
+    ));
 }

@@ -32,6 +32,7 @@ use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_cloud_auth::CloudIdentities;
+use litellm_infra_cloud_auth::azure::AzureCloud;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
@@ -262,7 +263,7 @@ impl MicrosoftPurviewDriver {
         };
         let token: SecretValue = self
             .identities
-            .azure_client_secret(tenant, &s.client_id, client_secret)
+            .azure_client_secret(tenant, &s.client_id, client_secret, AzureCloud::Public)
             .map_err(|_| DriverFailure::Error)?
             .token(GRAPH_SCOPE)
             .await

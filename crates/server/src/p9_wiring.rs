@@ -1274,6 +1274,7 @@ async fn object_store(
                         tenant,
                         client,
                         &reference(resolver, secret).await?,
+                        litellm_infra_cloud_auth::azure::AzureCloud::Public,
                     )
                 }
                 _ => litellm_infra_cloud_auth::azure::AzureAuth::default_chain(),

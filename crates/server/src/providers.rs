@@ -520,7 +520,12 @@ impl TokenSource for AzureAdSource {
             };
             let auth = self
                 .identities
-                .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
+                .azure_client_secret(
+                    &principal.tenant_id,
+                    &principal.client_id,
+                    &secret,
+                    principal.cloud,
+                )
                 .map_err(token_failed)?;
             azure::ad_credentials(&auth, scope)
                 .await

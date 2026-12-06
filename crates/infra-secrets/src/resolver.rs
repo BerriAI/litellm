@@ -6,7 +6,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
-use litellm_infra_cloud_auth::azure::AzureAuth;
+use litellm_infra_cloud_auth::azure::{AzureAuth, AzureCloud};
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
 use litellm_ports::secrets::{SecretError, SecretProbe, SecretResolver};
@@ -340,7 +340,7 @@ fn azure_state(
         (None, (Some(tenant), Some(client), Some(secret))) => {
             let secret = env_credential(secret)?;
             Arc::new(
-                AzureAuth::client_secret(tenant, client, &secret)
+                AzureAuth::client_secret(tenant, client, &secret, AzureCloud::Public)
                     .map_err(|_| malformed("azure", "invalid service principal"))?,
             )
         }
