@@ -130,6 +130,16 @@ pub(crate) fn stated_default_price(price: Money) -> Result<Money, ServerAdminErr
     Ok(price)
 }
 
+/// Stating or changing the default per-call price of a server owned by `owner` writes its `*`
+/// price row, so it needs `mcp-tool-prices` write there (rulings 108, 116; I75), beside the
+/// server write itself.
+pub(crate) fn check_price_write(
+    actor: &Actor,
+    owner: Option<OrgId>,
+) -> Result<(), ServerAdminError> {
+    check(actor, Action::Write(AdminResource::McpToolPrices), owner)
+}
+
 /// The idempotency key of `actor` for a request digest.
 pub(crate) fn idempotency_key(
     actor: &Actor,
@@ -483,6 +493,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             Action::Write(AdminResource::McpServers),
             def.owner_org,
         )?;
+        check_price_write(actor, def.owner_org)?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
         let default_price = stated_default_price(default_price)?;
@@ -562,6 +573,9 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
         let default_price = patch.default_price.map(stated_default_price).transpose()?;
+        if default_price.is_some() {
+            check_price_write(actor, current.def.owner_org)?;
+        }
         let stored = current.credential_id;
         if credentials.credential.apply(stored) != stored
             && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
@@ -665,6 +679,10 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
     ) -> Result<McpServerRow, ServerAdminError> {
         let current = visible(&self.repo, actor, id).await?;
         check(actor, Action::McpReviewSubmission, current.def.owner_org)?;
+        // Approving puts the submitted default price in force (ruling 116).
+        if approve {
+            check_price_write(actor, current.def.owner_org)?;
+        }
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
