@@ -1666,3 +1666,14 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 ### 双向审查结论（ruling 130 补行）
 
 **核对范围**：本节五行与设计 §8.23.12、§8.16 `platform_retention` 行、§9 `telemetry_reports` 行与 §9 末"未建表"段、§A.3.10 #3、§8.23.2 SSE 段的 ruling 130 注。**正向**：DDL、清理、配置、对等格、流式校验各一行。**反向**：改动文件（`scripts/schema.sql`、`ports/telemetry_reports.rs`、`infra-postgres/telemetry_reports.rs`、`app/jobs/platform_retention.rs`、`server/{config,startup}.rs`、`config/litellm.example.toml`、`app/policy/templates.rs`、`api-http/admin/policy_templates.rs`、上述测试）都追溯到上表。**不匹配清单**：无；报告的生产与 `/telemetry/*` 路由仍按 §16.1 第 3 项不适用，不在本计划内。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `x-litellm-agent-id`：须是调用方 key 与 team 可调用的已注册 agent，否则 403，不发上游 | `app::agents::call::{reachable_agent, AgentCallGate, AgentReach}`（A2A card、调用与该头共用一处可达判定）；`PipelineServices.agents`，`pipeline::freeze` 在模型组解析之前判定；`server::startup` 装配 `PgAgentRepo` + `PgAgentGrants`；测试 `app::inference::request_control_effects::an_agent_id_header_naming_an_agent_the_team_may_not_call_is_403_and_reaches_no_upstream` | 已实现，待编译验证 |
+| §A.3.13.1 `x-litellm-agent-id` 错误路径：头值不是 agent id、未注册、不在授权内回 403；注册表或授权读取失败回 503 | 同上（`AgentReach::may_call`） | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1 `x-litellm-agent-id` 行的 ruling 138 注。**正向**：判定与错误路径各一行。**反向**：改动文件（`app/agents/{call,mod}.rs`、`app/inference/{services,pipeline}.rs`、`server/startup.rs`、`suite/app/inference/rig.rs`）都追溯到上表。**不匹配清单**：无。

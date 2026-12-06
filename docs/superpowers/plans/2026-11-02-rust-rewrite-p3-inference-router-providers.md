@@ -1299,3 +1299,14 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 ### 双向审查结论（ruling 130 补行）
 
 **核对范围**：本节两行与设计 §A.3.13.1"`model` 逗号分隔"行的 ruling 130 注。**正向**：拒绝时点与解析不命中各一行。**反向**：改动文件（`domain/admission/models.rs`、`app/inference/pipeline.rs`、上述两个测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `stream_timeout`、`x-litellm-stream-timeout`：收窄值写入 `ttft` 与 `idle` 并到达上游调用 | Task 21 补丁：`app::inference::controls::call_policy`；测试 `app::inference::controls::a_stream_timeout_shorter_than_a_silent_upstream_ends_the_stream_with_an_error_and_no_done` | 已实现，待编译验证 |
+| §A.3.13.1 `timeout`、`request_timeout`、`x-litellm-timeout`：经 `total_non_stream` 到达上游（核对，无改动） | 既有 `call_policy` → `CallPolicy.timeouts` → 适配器 `attempt_deadline`；测试 `app::inference::controls::a_request_timeout_shorter_than_a_slow_upstream_ends_the_call_as_a_timeout_and_never_cools_the_deployment` | 已核对 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1 `stream_timeout` 行的 ruling 138 注与 `timeout` 行。**正向**：stream_timeout 生效与 timeout 核对各一行。**反向**：改动文件（`app/inference/controls.rs`）追溯到上表。**不匹配清单**：无。

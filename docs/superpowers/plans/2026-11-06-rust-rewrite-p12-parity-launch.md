@@ -1283,3 +1283,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §13 第 4 项 离线回放验收：批次 O2 记录缺失、`pending` 或不完整时切换门禁拒绝（adr_010 §6） | `xtask::replay_gate::manifest::Manifest::reconciliation_gap`（唯一判定）、`ReplayRule::BatchUnreconciled`（`manifest_findings`）；测试 `xtask::replay_gate::gate::a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover`、`xtask::replay_gate::gate::a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence`；`every_recorded_batch_is_reconciled_with_the_providers_own_export` 复用判定并另查 `o2/` | 已实现，待编译验证 |
 
 **双向审查结论**：核对范围为设计 §13 第 4 项的 ruling 130 注与 adr_010 §6 批次判定。正向一行覆盖缺失、pending、不完整三种拒绝；反向改动文件（`xtask/src/replay_gate/{manifest,mod}.rs`、`suite/xtask/replay_gate.rs`）都追溯到本行。不匹配清单：无。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §2（对外契约）`litellm-client` 主版本与 `/admin/v<N>` 绑定：切换门禁 Preconditions 在 llvm-cov 与 rustup 主机检查之前拒绝 `0.y.z` 预发布与主版本不等的客户端 | Task 39b 补丁：`xtask::release::client_follows_admin_api`（复用 `release_check::check_client_major`、`api_path_major`），`preconditions` 在 cutover profile 下先调用；测试 `xtask::release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`xtask::release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §2 对外契约段的 ruling 138 注与 P11 OD-12。正向一行覆盖预发布、主版本不等与检查次序；反向改动文件（`xtask/src/release.rs`）追溯到本行。不匹配清单：无。
