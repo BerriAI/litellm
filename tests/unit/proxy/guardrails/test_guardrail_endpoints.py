@@ -5,7 +5,7 @@ from functools import partial
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Dict, Final, List, Literal, NamedTuple, Optional
-from unittest.mock import AsyncMock, Mock, create_autospec
+from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec
 
 import httpx
 import pytest
@@ -272,7 +272,7 @@ def mock_in_memory_handler(mocker):
 
 
 @pytest.fixture
-def mock_guardrail_registry(mocker):
+def mock_guardrail_registry(mocker, _guardrail_history_encryption_key):
     """Mock GuardrailRegistry for testing"""
     mock_registry = mocker.Mock()
     mock_registry.add_guardrail_to_db = AsyncMock(
@@ -282,6 +282,19 @@ def mock_guardrail_registry(mocker):
     mock_registry.get_guardrail_by_id_from_db = AsyncMock(return_value=MOCK_DB_GUARDRAIL)
     mock_registry.update_guardrail_in_db = AsyncMock(return_value=MOCK_DB_GUARDRAIL)
     return mock_registry
+
+
+def _transactional_prisma(client: Mock) -> Mock:
+    client.db.query_raw = AsyncMock(return_value=[])
+    client.db.execute_raw = AsyncMock(return_value=1)
+    client.tx.return_value = MagicMock()
+    client.tx.return_value.__aenter__.return_value = client.db
+    return client
+
+
+@pytest.fixture
+def _guardrail_history_encryption_key(monkeypatch):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "guardrail-history-test")
 
 
 def _setup_patch_scope_guardrail(
@@ -309,7 +322,7 @@ def _setup_patch_scope_guardrail(
     )
     handler = InMemoryGuardrailHandler()
     handler.initialize_guardrail(guardrail=guardrail, source="db")
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", _transactional_prisma(mocker.Mock()))
     mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", mock_guardrail_registry)
     mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler)
     return handler, guardrail
@@ -1287,7 +1300,7 @@ async def test_create_guardrail_endpoint(
     # Configure mocks based on scenario
     mock_logger = None
     if scenario == "success_with_sync":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
         mocker.patch(
             "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY",
@@ -1299,7 +1312,7 @@ async def test_create_guardrail_endpoint(
         )
 
     elif scenario == "success_sync_fails":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.initialize_guardrail.side_effect = Exception("Sync failed")
         mock_logger = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.verbose_proxy_logger")
 
@@ -1314,7 +1327,7 @@ async def test_create_guardrail_endpoint(
         )
 
     elif scenario == "database_failure":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_guardrail_registry.add_guardrail_to_db.side_effect = Exception("Database error")
 
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1385,7 +1398,7 @@ async def test_update_guardrail_endpoint(
     # Configure mocks based on scenario
     mock_logger = None
     if scenario == "success_with_sync":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock()
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
         mocker.patch(
@@ -1401,7 +1414,7 @@ async def test_update_guardrail_endpoint(
         # A non-ValueError/TypeError failure is not a config-rejection signal,
         # so it keeps the pre-existing swallow-and-warn behavior rather than
         # rolling back the DB write.
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock(side_effect=Exception("Sync failed"))
         mock_logger = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.verbose_proxy_logger")
 
@@ -1420,7 +1433,7 @@ async def test_update_guardrail_endpoint(
         # in-place update_in_memory_guardrail raised exactly this on every PUT)
         # must roll back the DB write and surface a 422, not persist the
         # rejected config with a 200.
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock(
             side_effect=TypeError("vars() argument must have __dict__ attribute")
         )
@@ -1435,7 +1448,7 @@ async def test_update_guardrail_endpoint(
         )
 
     elif scenario == "database_failure":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_guardrail_registry.update_guardrail_in_db.side_effect = Exception("Database error")
 
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1463,10 +1476,7 @@ async def test_update_guardrail_endpoint(
         elif scenario == "sync_fails_invalid_config":
             assert exc_info.value.status_code == 422
             assert "update rejected" in str(exc_info.value.detail)
-            # Rolled back: update_guardrail_in_db is called once for the
-            # rejected write and once more to restore the previous config.
-            assert mock_guardrail_registry.update_guardrail_in_db.call_count == 2
-            assert mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"] == MOCK_DB_GUARDRAIL
+            assert mock_prisma_client.tx.return_value.__aexit__.await_args.args[1] is exc_info.value
 
     else:
         result = await update_guardrail("test-guardrail-id", MOCK_UPDATE_REQUEST, user_api_key_dict=MOCK_ADMIN_USER)
@@ -1522,7 +1532,7 @@ async def test_patch_guardrail_endpoint(
     # Configure mocks based on scenario
     mock_logger = None
     if scenario == "success_with_sync":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock()
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
         mocker.patch(
@@ -1538,7 +1548,7 @@ async def test_patch_guardrail_endpoint(
         # A non-ValueError/TypeError failure (e.g. a transient bug) is not a
         # config-rejection signal, so it keeps the pre-existing swallow-and-warn
         # behavior rather than rolling back the DB write.
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock(side_effect=Exception("Sync failed"))
         mock_logger = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.verbose_proxy_logger")
 
@@ -1557,7 +1567,7 @@ async def test_patch_guardrail_endpoint(
         # sync_guardrail_from_db (e.g. an invalid on_flagged combination) must
         # roll back the DB write and surface a 422, not persist the rejected
         # config with a 200.
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_in_memory_handler.sync_guardrail_from_db = mocker.Mock(
             side_effect=ValueError("on_flagged='inject_system_message' requires payload=True and breakdown=True")
         )
@@ -1572,7 +1582,7 @@ async def test_patch_guardrail_endpoint(
         )
 
     elif scenario == "database_failure":
-        mock_prisma_client = mocker.Mock()
+        mock_prisma_client = _transactional_prisma(mocker.Mock())
         mock_guardrail_registry.update_guardrail_in_db.side_effect = Exception("Database error")
 
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1600,9 +1610,7 @@ async def test_patch_guardrail_endpoint(
         elif scenario == "sync_fails_invalid_config":
             assert exc_info.value.status_code == 422
             assert "update rejected" in str(exc_info.value.detail)
-            # Rolled back: update_guardrail_in_db is called once for the
-            # rejected write and once more to restore the previous config.
-            assert mock_guardrail_registry.update_guardrail_in_db.call_count == 2
+            assert mock_prisma_client.tx.return_value.__aexit__.await_args.args[1] is exc_info.value
 
     else:
         result = await patch_guardrail("test-guardrail-id", MOCK_PATCH_REQUEST, user_api_key_dict=MOCK_ADMIN_USER)
@@ -1625,7 +1633,9 @@ async def test_patch_guardrail_endpoint(
 
 @pytest.mark.asyncio
 async def test_patch_guardrail_rejects_mcp_only_on_violation_with_422(mocker, mock_guardrail_registry):
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: endpoint has no DI seam
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", _transactional_prisma(mocker.Mock())
+    )  # test-quality-ok: endpoint has no DI seam
     mocker.patch(  # test-quality-ok: endpoint has no DI seam
         "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", mock_guardrail_registry
     )
@@ -1641,7 +1651,7 @@ async def test_patch_guardrail_rejects_mcp_only_on_violation_with_422(mocker, mo
 
 @pytest.mark.asyncio
 async def test_patch_guardrail_rejects_invalid_logging_only_scope_with_422(mocker, mock_guardrail_registry):
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", _transactional_prisma(mocker.Mock()))
     mocker.patch(
         "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY",
         mock_guardrail_registry,
@@ -1665,6 +1675,57 @@ async def test_patch_guardrail_rejects_invalid_logging_only_scope_with_422(mocke
         guardrail=mocker.ANY,
         reject_invalid_logging_only_scope=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ("create", "patch", "delete"))
+async def test_failed_guardrail_commit_keeps_the_previous_live_policy(
+    mocker, monkeypatch, mock_guardrail_registry, action: str
+) -> None:
+    handler, stored = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "failed_commit_policy",
+        {"mode": "pre_call", "default_on": True},
+    )
+    guardrail_id: Final = stored["guardrail_id"]
+    prior_callbacks: Final = tuple(litellm.callbacks)
+    prisma = _transactional_prisma(mocker.Mock())
+    prisma.tx.return_value.__aexit__.side_effect = RuntimeError("Commit rejected")
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+    new_guardrail: Final = Guardrail(
+        guardrail_id="rejected-create",
+        guardrail_name="Rejected create",
+        litellm_params={"guardrail": "failed_commit_policy", "mode": "post_call", "default_on": True},
+    )
+    mock_guardrail_registry.add_guardrail_to_db.return_value = new_guardrail
+    if action == "create":
+        write = create_guardrail(CreateGuardrailRequest(guardrail=new_guardrail), MOCK_ADMIN_USER)
+    elif action == "patch":
+        write = patch_guardrail(
+            guardrail_id,
+            PatchGuardrailRequest(litellm_params=BaseLitellmParams(mode="post_call")),
+            MOCK_ADMIN_USER,
+        )
+    else:
+        write = delete_guardrail(guardrail_id, MOCK_ADMIN_USER)
+
+    try:
+        with pytest.raises(HTTPException, match="Commit rejected") as rejected:
+            await write
+
+        assert rejected.value.status_code == 500
+        assert handler.get_guardrail_by_id("rejected-create") is None
+        callback = handler.guardrail_id_to_custom_guardrail[guardrail_id]
+        assert callback is not None
+        assert callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call)
+        assert not callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.post_call)
+        assert tuple(litellm.callbacks) == prior_callbacks
+    finally:
+        handler.delete_in_memory_guardrail(guardrail_id)
+        handler.delete_in_memory_guardrail("rejected-create")
 
 
 @pytest.mark.asyncio
@@ -1733,7 +1794,9 @@ async def test_patch_guardrail_rejects_description_scan_that_never_runs_with_422
 
         assert exc_info.value.status_code == 422
         assert "tool descriptions would never be scanned" in str(exc_info.value.detail)
-        assert mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"] == stored_guardrail
+        from litellm.proxy.proxy_server import prisma_client
+
+        assert prisma_client.tx.return_value.__aexit__.await_args.args[1] is exc_info.value
     finally:
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 
@@ -1870,9 +1933,6 @@ async def test_patch_guardrail_rejects_explicit_unsupported_scope_and_rolls_back
             )
 
         assert exc_info.value.status_code == 422
-        assert mock_guardrail_registry.update_guardrail_in_db.call_count == 2
-        restored_guardrail = mock_guardrail_registry.update_guardrail_in_db.call_args_list[-1].kwargs["guardrail"]
-        assert restored_guardrail["litellm_params"] == stored_guardrail["litellm_params"]
         callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
         assert callback.logging_only_scope is None
     finally:
@@ -1906,9 +1966,6 @@ async def test_patch_guardrail_rejects_invalid_continue_flag_with_422(mocker, mo
         assert "logging_only_continue_on_input_failure is set, but mode does not include logging_only" in str(
             exc_info.value.detail
         )
-        assert mock_guardrail_registry.update_guardrail_in_db.call_count == 2
-        restored_guardrail = mock_guardrail_registry.update_guardrail_in_db.call_args_list[-1].kwargs["guardrail"]
-        assert restored_guardrail["litellm_params"] == stored_guardrail["litellm_params"]
         callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
         assert callback.logging_only_continue_on_input_failure is False
     finally:
@@ -1977,9 +2034,8 @@ async def test_add_guardrail_rejects_continue_flag_outside_logging_only_with_400
     )
     handler: Final = InMemoryGuardrailHandler()
     mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", mock_guardrail_registry)
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", _transactional_prisma(mocker.Mock()))
     mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler)
-    delete_row = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints._delete_guardrail_row", AsyncMock())
 
     with pytest.raises(HTTPException) as exc_info:
         await create_guardrail(
@@ -1999,7 +2055,6 @@ async def test_add_guardrail_rejects_continue_flag_outside_logging_only_with_400
     )
     assert "flag-400-test" not in handler.guardrail_id_to_custom_guardrail
     assert all(getattr(callback, "guardrail_name", None) != "flag-400-test" for callback in litellm.callbacks)
-    delete_row.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2025,9 +2080,6 @@ async def test_patch_guardrail_rejected_update_restores_invalid_stored_scope_ver
             )
 
         assert exc_info.value.status_code == 422
-        assert mock_guardrail_registry.update_guardrail_in_db.call_count == 2
-        restored_guardrail = mock_guardrail_registry.update_guardrail_in_db.call_args_list[-1].kwargs["guardrail"]
-        assert restored_guardrail["litellm_params"] == stored_guardrail["litellm_params"]
         callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
         assert callback.logging_only_scope is None
     finally:
@@ -2054,7 +2106,7 @@ async def test_delete_guardrail_endpoint(
     """Test delete_guardrail endpoint with different scenarios"""
 
     # Configure mocks based on scenario
-    mock_prisma_client = mocker.Mock()
+    mock_prisma_client = _transactional_prisma(mocker.Mock())
     mock_logger = None
 
     if scenario == "success_with_sync":
@@ -2090,10 +2142,10 @@ async def test_delete_guardrail_endpoint(
         assert result == MOCK_DB_GUARDRAIL
 
         mock_guardrail_registry.get_guardrail_by_id_from_db.assert_called_once_with(
-            guardrail_id=expected_result, prisma_client=mock_prisma_client
+            guardrail_id=expected_result, prisma_client=mocker.ANY
         )
         mock_guardrail_registry.delete_guardrail_from_db.assert_called_once_with(
-            guardrail_id=expected_result, prisma_client=mock_prisma_client
+            guardrail_id=expected_result, prisma_client=mocker.ANY
         )
 
         mock_in_memory_handler.delete_in_memory_guardrail.assert_called_once_with(guardrail_id=expected_result)
@@ -2166,7 +2218,7 @@ def _stored_row():
 
 
 @pytest.fixture
-def audit_prisma(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> Mock:
+def audit_prisma(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, _guardrail_history_encryption_key) -> Mock:
     """Audit logging on, with a prisma client whose LiteLLM_AuditLog inserts are recorded and whose guardrails
     table holds one stored guardrail and returns whatever the registry writes."""
     import litellm
@@ -2175,7 +2227,7 @@ def audit_prisma(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> Mock
     monkeypatch.setattr(litellm, "audit_log_callbacks", [])
     monkeypatch.delenv("GENERIC_GUARDRAIL_API_BASE", raising=False)
     mocker.patch("litellm.proxy.proxy_server.premium_user", True)
-    prisma: Final = Mock()
+    prisma: Final = _transactional_prisma(Mock())
     prisma.db.litellm_auditlog.create = AsyncMock()
     prisma.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=_stored_row())
     prisma.db.litellm_guardrailstable.update = AsyncMock(side_effect=_row_as_written)
@@ -2366,11 +2418,10 @@ async def test_guardrail_submission_review_audit_row_shows_the_status_change(
     mocker: MockerFixture,
     audit_prisma: Mock,
 ):
-    audit_prisma.db.litellm_guardrailstable.find_unique = AsyncMock(
-        return_value=_team_guardrail_row("pending_review", params_stored_as_json_string)
-    )
+    pending: Final = _team_guardrail_row("pending_review", params_stored_as_json_string)
+    audit_prisma.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=pending)
     audit_prisma.db.litellm_guardrailstable.update = AsyncMock(
-        return_value=_team_guardrail_row(new_status, params_stored_as_json_string)
+        return_value=pending.model_copy(update={"status": new_status})
     )
     _live_guardrails(mocker)
 
@@ -3982,15 +4033,15 @@ async def test_add_guardrail_rolls_back_a_custom_code_guardrail_that_fails_to_co
     }
     mock_guardrail_registry.add_guardrail_to_db = AsyncMock(return_value=stored)
     mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", mock_guardrail_registry)
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
-    delete_row = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints._delete_guardrail_row", AsyncMock())
+    prisma: Final = _transactional_prisma(Mock())
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
 
     with pytest.raises(HTTPException) as exc_info:
         await create_guardrail(CreateGuardrailRequest(guardrail=stored), user_api_key_dict=MOCK_ADMIN_USER)
 
     assert exc_info.value.status_code == 400
     assert "apply_guardrail" in exc_info.value.detail
-    delete_row.assert_awaited_once_with(mocker.ANY, where={"guardrail_id": "custom-code-broken"})
+    assert prisma.tx.return_value.__aexit__.await_args.args[1] is exc_info.value
 
 
 @pytest.mark.asyncio
@@ -4316,9 +4367,7 @@ async def test_guardrail_success_delivers_sync_callback_once_with_overlapping_wo
 
 
 _GUARDRAIL_RECORDS: Final = "standard_logging_guardrail_information"
-_PNG_BASE64: Final = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-)
+_PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 _PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
 _BEDROCK_TEXT_ALLOWED: Final = {"action": "NONE", "outputs": [], "assessments": []}
 _BEDROCK_IMAGE_ALLOWED: Final = {**_BEDROCK_TEXT_ALLOWED, "guardrailCoverage": {"images": {"guarded": 1, "total": 1}}}
@@ -4502,11 +4551,16 @@ async def test_apply_guardrail_never_logs_a_verdict_the_caller_supplied(mocker: 
             MappingProxyType({}),
             id="callback-sets-message-logging-false",
         ),
-        pytest.param(_CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"),
+        pytest.param(
+            _CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"
+        ),
     ],
 )
 async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_callback_receives(
-    mocker: MockerFixture, bedrock_action: str, capture_logger: Callable[[], _CapturingLogger], headers: Mapping[str, str]
+    mocker: MockerFixture,
+    bedrock_action: str,
+    capture_logger: Callable[[], _CapturingLogger],
+    headers: Mapping[str, str],
 ) -> None:
     answer: Final = {
         "action": "GUARDRAIL_INTERVENED",
@@ -4531,7 +4585,9 @@ async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_c
     )
 
     assert [name for name, _ in _logged_verdicts(call)] == ["bedrock-guard"]
-    redacted_fields: Final = str({field: call.logged[field] for field in ("messages", "response", "guardrail_information")})
+    redacted_fields: Final = str(
+        {field: call.logged[field] for field in ("messages", "response", "guardrail_information")}
+    )
     assert "please bill my card" not in redacted_fields
     assert "4111111111111111" not in redacted_fields
 
@@ -4546,7 +4602,9 @@ async def test_one_callback_opting_out_of_message_logging_leaves_the_guardrail_d
         "assessments": [
             {
                 "sensitiveInformationPolicy": {
-                    "piiEntities": [{"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}]
+                    "piiEntities": [
+                        {"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}
+                    ]
                 }
             }
         ],

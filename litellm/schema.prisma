@@ -1566,6 +1566,18 @@ model LiteLLM_ManagedVectorStoresTable {
 }
 
 // Guardrails table for storing guardrail configurations
+model LiteLLM_ConfigVersion {
+  entity_type String
+  entity_id String
+  version Int
+  snapshot Json
+  change_type String
+  created_by String
+  created_at DateTime @default(now())
+
+  @@id([entity_type, entity_id, version])
+}
+
 model LiteLLM_GuardrailsTable {
   guardrail_id String @id @default(uuid())
   guardrail_name String @unique

@@ -22,7 +22,7 @@ export const PAGE_TABS = [
 ] as const;
 export type McpPageTab = (typeof PAGE_TABS)[number];
 
-export const SERVER_TABS = ["overview", "tools", "settings", "user-credentials"] as const;
+export const SERVER_TABS = ["overview", "tools", "settings", "user-credentials", "versions"] as const;
 export type McpServerTab = (typeof SERVER_TABS)[number];
 
 export interface McpPageAccess {
@@ -33,6 +33,7 @@ export interface McpPageAccess {
 export interface McpServerAccess {
   isProxyAdmin: boolean;
   canViewUserCredentials: boolean;
+  canManageVersions?: boolean;
 }
 
 const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
@@ -51,6 +52,7 @@ const SERVER_TAB_GATES: Record<McpServerTab, (access: McpServerAccess) => boolea
   tools: () => true,
   settings: ({ isProxyAdmin }) => isProxyAdmin,
   "user-credentials": ({ canViewUserCredentials }) => canViewUserCredentials,
+  versions: ({ canManageVersions }) => canManageVersions === true,
 };
 
 export const visiblePageTabs = (access: McpPageAccess): readonly McpPageTab[] =>

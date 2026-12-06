@@ -14684,6 +14684,36 @@
         "settings": "Settings",
         "userCredentials": "User Credentials"
       },
+      "versions": {
+        "title": "Version history",
+        "scope": "Restore server names, descriptions, instructions, tool settings, and limits. Connections, access settings, and credentials are not restored.",
+        "restored": "Version restored. A new history entry was added.",
+        "loading": "Loading version history…",
+        "loadOlder": "Load older versions",
+        "historyError": "Version history could not be loaded.",
+        "detailError": "The version snapshot could not be loaded.",
+        "empty": "No versions have been recorded yet.",
+        "version": "Version",
+        "change": "Change",
+        "actor": "Changed by",
+        "time": "Date",
+        "actions": "Actions",
+        "types": {
+          "baseline": "Baseline",
+          "create": "Created",
+          "update": "Updated",
+          "delete": "Deleted",
+          "rollback": "Rolled back"
+        },
+        "view": "View snapshot",
+        "details": "Version {{version}}",
+        "rollback": "Rollback",
+        "confirmTitle": "Roll back to version {{version}}?",
+        "confirmDescription": "The saved settings will replace the current settings and create a new version. Your existing history will be kept.",
+        "cancel": "Cancel",
+        "confirm": "Confirm rollback",
+        "rollbackError": "The selected version could not be restored."
+      },
       "overview": {
         "transport": "Transport",
         "authentication": "Authentication",
