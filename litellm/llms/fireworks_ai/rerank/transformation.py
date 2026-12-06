@@ -167,9 +167,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if model.startswith("fireworks_ai/"):
             model = model.replace("fireworks_ai/", "")
 
-        # If model doesn't start with "fireworks/", add it
-        # But don't add if it already has the prefix
-        if not model.startswith("fireworks/"):
+        # A bare name like "qwen3-reranker-8b" gets the "fireworks/" account prefix; full paths such as
+        # "accounts/<account>/deployments/<id>" for dedicated deployments are sent as given.
+        if "/" not in model:
             model = f"fireworks/{model}"
 
         request_data: Final[dict[str, object]] = {

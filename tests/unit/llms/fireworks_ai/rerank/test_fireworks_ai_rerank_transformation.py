@@ -4,11 +4,15 @@ Tests for Fireworks AI rerank transformation functionality.
 
 import json
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
+
+import litellm
 
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
 from litellm.types.rerank import RerankResponse
@@ -407,3 +411,33 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
         _transform({"data": [{"index": {"leaked": "document text"}, "relevance_score": 0.5}]})
 
     assert "document text" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [
+        ("fireworks_ai/accounts/acme/deployments/abc123", "accounts/acme/deployments/abc123"),
+        ("fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b", "accounts/fireworks/models/qwen3-reranker-8b"),
+        ("fireworks_ai/fireworks/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+        ("fireworks_ai/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+    ],
+)
+def test_rerank_sends_full_fireworks_model_paths_unchanged(
+    respx_mock: respx.MockRouter, model: str, sent_model: str
+) -> None:
+    route: Final = respx_mock.post("https://api.fireworks.ai/inference/v1/rerank").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": sent_model,
+                "data": [{"index": 0, "relevance_score": 0.9}],
+                "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            },
+        )
+    )
+
+    litellm.rerank(model=model, query="q", documents=["d"], api_key="test-key")
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert sent["model"] == sent_model
