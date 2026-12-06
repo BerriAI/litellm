@@ -1276,7 +1276,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 | 设计条目 | 内容 | 任务 |
 |---|---|---|
-| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[用户裁定 2026-12-06：P2-1 常设规则，失败关闭]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
+| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[协调方按推荐裁定 2026-12-06：依 ruling 14/71 与失败关闭常设规则]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
 | A.3.13.8 验收 | 旧头拒绝且不触达上游 | `app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call`、`app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor`、`domain::controls::headers_carry_scalars_and_comma_lists` |
 
 **双向审查结论**：正向与反向均无未处理项；提交 `fix(controls): refuse x-litellm-disable-callbacks ...` 只改上表所列文件与用例。

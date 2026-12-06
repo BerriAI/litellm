@@ -2119,7 +2119,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 | 设计条目 | 内容 | 任务 |
 |---|---|---|
-| §8.20.5 跨驱动计费规则（[用户裁定 2026-12-06：P2-7 常设规则，依 ruling 14/71]） | `azure/prompt_shield` 免费档声明并上报 `text_records`，驱动在 `Metering.unit_prices` 显式写 0.0；付费档不写，由目录定价 | Task 50 补丁：`crates/infra-guardrails-cloud/src/azure_prompt_shield.rs`、`crates/domain/src/money.rs`（`UnitPrice::ZERO`） |
+| §8.20.5 跨驱动计费规则（[协调方按推荐裁定 2026-12-06：依 ruling 14/71 与失败关闭常设规则]） | `azure/prompt_shield` 免费档声明并上报 `text_records`，驱动在 `Metering.unit_prices` 显式写 0.0；付费档不写，由目录定价 | Task 50 补丁：`crates/infra-guardrails-cloud/src/azure_prompt_shield.rs`、`crates/domain/src/money.rs`（`UnitPrice::ZERO`） |
 | §8.20.5 实例 `price_override` 与驱动声明价格的关系 | runner 把实例覆盖价叠在驱动声明的价格之上（`unit_prices.extend`），覆盖者胜 | Task 50 补丁：`crates/app/src/guardrails/{apply,binder}.rs`、`crates/ports/src/guardrail.rs` 文档 |
 | §8.20.5 验收 | 免费检查以 0 预占并按上报记录以 0 结算；实例覆盖价替换驱动声明的 0 | `infra_guardrails::cloud_b::{a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_the_catalog, text_records_are_reported_on_the_free_and_the_paid_tier}`、`app::guardrails::billing::{a_free_check_stating_zero_without_a_catalog_price_is_admitted_and_settles_zero, an_instance_price_override_replaces_the_price_a_driver_states}` |
 | 附录 A.3.13.5 `include_guardrail_response`（[用户裁定 2026-12-06：ruling 93]） | 控制解析（`litellm.include_guardrail_response`，`Open`，顶层旧名拒绝并指名继任） | Task 16b 补丁：`crates/domain/src/controls/{mod,rules,legacy}.rs` |
