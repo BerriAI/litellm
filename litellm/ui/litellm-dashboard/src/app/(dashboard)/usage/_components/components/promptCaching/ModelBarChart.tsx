@@ -22,9 +22,9 @@ const MIN_THRESHOLD = 5;
 const MAX_THRESHOLD = 80;
 const AXIS_TICKS = [0, 25, 50, 75, 100] as const;
 
-const getMetricTextTone = (row: ModelPromptCachingRow, barMetric: BarMetric, thresholdPct: number): string => {
+const getMetricTextTone = (row: ModelPromptCachingRow, barMetric: BarMetric): string => {
   if (barMetric !== BarMetric.HitRate) return "text-foreground";
-  if (row.hitRate < thresholdPct) return "text-destructive";
+  if (row.isLow) return "text-destructive";
   if (row.isRegression) return "text-amber-600";
   return "text-foreground";
 };
@@ -96,7 +96,7 @@ export function ModelBarChart({
     if (barMetric !== BarMetric.HitRate) {
       return row.isFlagged ? ALERT_RED : BRAND;
     }
-    if (row.hitRate < thresholdPct) return ALERT_RED;
+    if (row.isLow) return ALERT_RED;
     if (row.isRegression) return ALERT_AMBER;
     return BRAND;
   };
@@ -221,7 +221,7 @@ export function ModelBarChart({
                 <div
                   className={cn(
                     "w-14 shrink-0 text-right text-xs font-semibold tabular-nums",
-                    getMetricTextTone(row, barMetric, thresholdPct),
+                    getMetricTextTone(row, barMetric),
                   )}
                 >
                   {formatMetric(row)}

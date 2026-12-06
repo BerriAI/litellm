@@ -34,6 +34,7 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.trace_controls import TraceControls
 
+LANGFUSE_OBSERVATION_TYPE: Final = "langfuse.observation.type"
 LANGFUSE_OBSERVATION_INPUT: Final = "langfuse.observation.input"
 LANGFUSE_OBSERVATION_OUTPUT: Final = "langfuse.observation.output"
 LANGFUSE_TRACE_NAME: Final = "langfuse.trace.name"
@@ -60,7 +61,7 @@ def _identity_field(name: str) -> Callable[[LLMCallSpanData], AttrValue | None]:
 
 class LangfuseMapper:
     _LLM_CALL_ATTRS: dict[str, Callable[[LLMCallSpanData], AttrValue | None]] = {
-        "langfuse.observation.type": lambda _: "generation",
+        LANGFUSE_OBSERVATION_TYPE: lambda _: "generation",
         "langfuse.observation.model.name": lambda d: d.request_model or None,
         "langfuse.observation.metadata.provider": lambda d: d.provider or None,
         "langfuse.observation.id": lambda d: d.identity.call_id or None,

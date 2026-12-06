@@ -159,6 +159,7 @@ fn team_entry(team: Team) -> Result<TeamEntry, Error> {
         allow_team_guardrail_config,
         object_permission_id,
         litellm_model_table,
+        budget_scopes,
     } = team;
     Ok(TeamEntry {
         team_alias,
@@ -195,6 +196,7 @@ fn team_entry(team: Team) -> Result<TeamEntry, Error> {
         updated_at: time("updated_at", Some(updated_at))?,
         created_at: time("created_at", Some(created_at))?,
         last_refreshed_at: None,
+        budget_scopes: nullable("budget_scopes", Some(&budget_scopes))?,
         unread: Vec::new(),
     })
 }
