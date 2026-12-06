@@ -57,10 +57,10 @@ The replay part is checked with `xtask replay-gate --as-of 2027-01-29T00:00:00Z`
 The replay gate evaluates the freshness rules against a date.
 
 ```
-xtask replay-gate --as-of <date>
+xtask replay-gate --fixtures <dir> --results <json> --as-of <timestamp> --root <repo> --rehearsal <file> [--record-run <dir>]
 ```
 
-The command is specified by P12 Task 26 and is not in the tree yet. With `--as-of` set to the planned cut-over date it must report every cell whose newest batch would be older than 90 days on that day, and every batch whose provider export is missing or was read before the 72 hour wait. Until then the same facts are read from the `manifest.toml` of each batch under `tests/test_suite/fixtures/replay/`.
+The command is in the tree (`xtask/src/replay_gate/`, P12 Task 26). With `--as-of` set to the planned cut-over date it reports every batch whose recording window ended more than 90 days before that day (`BatchStale`), every missing or under-filled cell, and every reconciliation outside the adr_010 section 5 formulas. The `manifest.toml` of a batch has no field for the time the provider export was read, so the 72 hour wait is not checked by the command: the reviewer checks it against the reconciliation record of each batch under `tests/test_suite/fixtures/replay/`.
 
 ## Execution
 
