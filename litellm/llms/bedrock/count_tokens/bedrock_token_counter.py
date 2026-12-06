@@ -31,7 +31,6 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     bedrock_capability_model,
     get_bedrock_base_model,
-    is_bedrock_mantle_model,
     is_bedrock_mantle_route,
     strip_bedrock_routing_prefix,
 )
@@ -288,7 +287,9 @@ class BedrockTokenCounter(BaseTokenCounter):
             return None
         rendered_messages: Final = without_unrendered_blocks(messages)
 
-        use_mantle: Final = is_bedrock_mantle_model(model_to_use)
+        use_mantle: Final = model_to_use.startswith("bedrock_mantle/") or (
+            is_bedrock_mantle_route(model_to_use) and is_mantle_claude_model(model_to_use)
+        )
         counted_model: Final = model_to_use.removeprefix("bedrock_mantle/")
         resolved_model: Final = get_bedrock_base_model(counted_model)
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE

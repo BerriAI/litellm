@@ -1903,6 +1903,7 @@ async def test_claude_chat_tool_use_counted_on_mantle_metadata_route_is_translat
         ("bedrock_mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
         ("mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
         ("bedrock/mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("bedrock/mantle/openai.gpt-oss-120b", RUNTIME_HOST, "bedrock_api", 193),
         ("bedrock/anthropic.claude-3-haiku-20240307-v1:0", RUNTIME_HOST, "bedrock_api", 193),
     ),
 )
