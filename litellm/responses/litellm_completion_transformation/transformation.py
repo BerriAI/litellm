@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     EMPTY_TEXT_PLACEHOLDER,
     continues_empty_user_turns,
     is_empty_user_message,
+    is_same_tool_call,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_anthropic_tool_search_use,
@@ -113,6 +114,7 @@ from litellm.responses.bridge_check import (
     empty_user_turn_for_model_turn_end,
     target_reads_gemini_slices,
 )
+from litellm.responses.litellm_completion_transformation.repeated_tool_calls import without_repeated_tool_calls
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
     StoredTurns,
@@ -209,7 +211,12 @@ from .custom_tools import (
     validated_tool_search_execution,
     without_malformed_tool_flags,
 )
-from .reasoning_items import decode_thinking_blocks, encode_thinking_blocks, mint_reasoning_item_id
+from .reasoning_items import (
+    decode_thinking_blocks,
+    encode_thinking_blocks,
+    is_verifiable_thinking_block,
+    mint_reasoning_item_id,
+)
 from .tool_search import (
     CompletionRoute,
     ToolSearchRouting,
@@ -824,6 +831,24 @@ SessionMessage: TypeAlias = (
 )
 
 
+def _made_with_signed_thinking(message: SessionMessage) -> bool:
+    blocks: Final = filter(None, map(as_str_mapping, parts_of(message_field(message, "thinking_blocks"))))
+    return any(map(is_verifiable_thinking_block, blocks))
+
+
+def _keeps_stored_arguments(target_checks_whole_conversation: bool, message: SessionMessage) -> bool:
+    return target_checks_whole_conversation or _made_with_signed_thinking(message)
+
+
+def _with_each_call_made_once(
+    messages: Sequence[SessionMessage], model: str, custom_llm_provider: str | None
+) -> Sequence[SessionMessage]:
+    return without_repeated_tool_calls(
+        messages,
+        keep_stored_arguments=partial(_keeps_stored_arguments, target_refuses_blank_text(model, custom_llm_provider)),
+    )
+
+
 def _replayed_assistant_without_tool_search_uses(message: Mapping[str, object]) -> SessionMessage | None:
     kept_calls: Final = without_tool_search_calls(message)
     if not kept_calls and not message.get("content"):
@@ -924,6 +949,13 @@ def _answered_tool_call_ids(messages: Sequence[object]) -> frozenset[str]:
     )
 
 
+def _answered_call_id(tool_call_id: str, call_ids: Sequence[str]) -> str | None:
+    if tool_call_id in call_ids:
+        return tool_call_id
+    same_call: Final = frozenset(call_id for call_id in call_ids if is_same_tool_call(call_id, tool_call_id))
+    return next(iter(same_call)) if len(same_call) == 1 else None
+
+
 def _stored_turn_with_calls(message: SessionMessage, call_ids: frozenset[str]) -> SessionMessage | None:
     calls: Final = [call for call in _assistant_tool_calls(message) if _str_field(call, "id") in call_ids]
     if not calls:
@@ -948,8 +980,12 @@ def _newest_stored_calls_the_input_answers(
     newest_turn_by_call_id: Final = MappingProxyType(
         dict(chain.from_iterable(map(_call_ids_at_turn, enumerate(session_history))))
     )
+    stored_call_ids: Final = tuple(call_id for call_id in newest_turn_by_call_id if call_id is not None)
+    answered_stored_call_ids: Final = (_answered_call_id(call_id, stored_call_ids) for call_id in answered)
     answered_turns: Final = tuple(
-        sorted((newest_turn_by_call_id[call_id], call_id) for call_id in answered if call_id in newest_turn_by_call_id)
+        sorted(
+            (newest_turn_by_call_id[call_id], call_id) for call_id in answered_stored_call_ids if call_id is not None
+        )
     )
     answered_by_turn: Final = MappingProxyType(
         {
@@ -2093,7 +2129,8 @@ class LiteLLMCompletionResponsesConfig:
         combined_messages = list(
             with_unpaired_tool_outputs_as_user_turns(
                 LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-                    messages=combined_messages, tools=request_tools
+                    messages=_with_each_call_made_once(combined_messages, model, provider),
+                    tools=request_tools,
                 )
             )
         )
@@ -2649,20 +2686,26 @@ class LiteLLMCompletionResponsesConfig:
         return []
 
     @staticmethod
-    def _check_tool_call_exists(tool_calls: Sequence[object], tool_call_id: str) -> bool:
-        """Check if a tool_call with the given ID exists in the list."""
-        for tool_call in tool_calls:
-            tool_call_id_to_check: object = None
-            if isinstance(tool_call, dict):
-                tool_call_id_to_check = _ANY_KEY_DICT_ADAPTER.validate_python(tool_call).get("id")
-            elif hasattr(tool_call, "id"):
-                tool_call_id_to_check = getattr(tool_call, "id", None)
-            if tool_call_id_to_check == tool_call_id:
-                return True
-        return False
+    def _tool_call_id(tool_call: object) -> object:
+        return (
+            _ANY_KEY_DICT_ADAPTER.validate_python(tool_call).get("id")
+            if isinstance(tool_call, dict)
+            else getattr(tool_call, "id", None)
+        )
 
     @staticmethod
-    def _reconstruct_tool_call_from_tools(tool_call_id: str, tools: Sequence[object]) -> dict[str, object] | None:
+    def _id_of_the_call_answered_by(tool_call_id: str, tool_calls: Sequence[object]) -> str | None:
+        return _answered_call_id(
+            tool_call_id,
+            tuple(
+                call_id
+                for call_id in map(LiteLLMCompletionResponsesConfig._tool_call_id, tool_calls)
+                if isinstance(call_id, str)
+            ),
+        )
+
+    @staticmethod
+    def _reconstruct_tool_call_from_tools(tool_call_id: str, tools: Sequence[object]) -> Mapping[str, object] | None:
         """Reconstruct a minimal tool_call definition from tools list."""
         for tool in tools:
             if isinstance(tool, dict):
@@ -2846,20 +2889,18 @@ class LiteLLMCompletionResponsesConfig:
                 tool_call_id = LiteLLMCompletionResponsesConfig._recover_tool_call_id_from_assistant(
                     prev_assistant, _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : i])
                 )
-                if tool_call_id:
-                    # Type-safe way to set tool_call_id on tool message
-                    if isinstance(message, dict):
-                        # Cast to dict to allow setting tool_call_id
-                        message_dict = cast(dict[str, object], message)
-                        message_dict["tool_call_id"] = tool_call_id
-                    elif hasattr(message, "tool_call_id"):
-                        setattr(message, "tool_call_id", tool_call_id)
 
             if prev_assistant_idx is not None and tool_call_id:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
-                if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
+                if (
+                    answered_call_id := LiteLLMCompletionResponsesConfig._id_of_the_call_answered_by(
+                        tool_call_id, tool_calls
+                    )
+                ) is not None:
+                    tool_call_id = answered_call_id
+                else:
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
 
                     if not _tool_use_definition and tools:
@@ -2878,6 +2919,13 @@ class LiteLLMCompletionResponsesConfig:
                             len(tool_calls),
                         )
                         LiteLLMCompletionResponsesConfig._add_tool_call_to_assistant(prev_assistant, tool_call_chunk)
+
+            if tool_call_id and tool_call_id != tool_call_id_raw:
+                if isinstance(message, dict):
+                    message_dict = cast(dict[str, object], message)
+                    message_dict["tool_call_id"] = tool_call_id
+                elif hasattr(message, "tool_call_id"):
+                    setattr(message, "tool_call_id", tool_call_id)
 
         return fixed_messages
 
