@@ -268,6 +268,7 @@ _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
 _DEEPSEEK_THINKING_REASON: Final = "DeepSeek on Bedrock reasons natively and takes no thinking field."
 _DEEPSEEK_R1_EFFORT_REASON: Final = "DeepSeek R1 on Bedrock always reasons and rejects reasoning_effort."
 _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
+_OUTPUT_CONFIG_EFFORT_OUTRANKED: Final = "_output_config_effort_outranked"
 
 
 def _effort_block_thinking_effort(thinking: object, *, drop_params: bool) -> str | None:
@@ -1707,14 +1708,7 @@ class AmazonConverseConfig(BaseConfig):
                     model=model, reasoning_effort=value, optional_params=optional_params, drop_params=drop_params
                 )
             elif param == "output_config" and isinstance(value, dict):
-                mapped_output_config = (
-                    {key: field for key, field in _JSON_OBJECT.validate_python(value).items() if key != "effort"}
-                    if takes_effort_block_row
-                    and _effort_outranks_output_config(
-                        _JSON_VALUE.validate_python(request_params), drop_params=drop_params
-                    )
-                    else dict(value)
-                )
+                mapped_output_config = dict(value)
                 normalize_bedrock_opus_output_config_effort(model=model, output_config=mapped_output_config)
                 optional_params["output_config"] = mapped_output_config  # rebind-ok: out-param store like siblings
             elif param == "context_management" and isinstance(value, (dict, list)):
@@ -1740,6 +1734,11 @@ class AmazonConverseConfig(BaseConfig):
                     optional_params = self._add_tools_to_optional_params(
                         optional_params=optional_params, tools=[grounding_tool]
                     )
+
+        if takes_effort_block_row and _effort_outranks_output_config(
+            _JSON_VALUE.validate_python(request_params), drop_params=drop_params
+        ):
+            optional_params[_OUTPUT_CONFIG_EFFORT_OUTRANKED] = True  # rebind-ok: out-param store like siblings
 
         # Only update thinking tokens for non-GPT-OSS models and non-Nova-Lite-2 models
         # Nova 2 handles token budgeting differently through reasoningConfig
@@ -1789,7 +1788,11 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: Mapping[str, object],
         request_fields: dict[str, object],  # mutable-ok: out-param like _handle_reasoning_effort_parameter
         drop_params: bool,
+        *,
+        outranked: bool,
     ) -> None:
+        if outranked:
+            return
         output_config: Final = as_str_mapping(optional_params.get("output_config"))
         effort: Final = None if output_config is None else output_config.get("effort")
         if (
@@ -2425,6 +2428,7 @@ class AmazonConverseConfig(BaseConfig):
         # Consume the internal ``_output_config_normalized`` marker set by
         # ``_handle_reasoning_effort_parameter``.
         anthropic_output_config_already_normalized = optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, False) is True
+        output_config_effort_outranked: Final = optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, False) is True
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
         cleaned_params: Final = _JSON_VALUE.validate_python(_params_without_exceptions(optional_params))
@@ -2501,7 +2505,9 @@ class AmazonConverseConfig(BaseConfig):
             as_str_mapping(_JSON_VALUE.validate_python(filter_exceptions_from_params(additional_request_params))) or {}
         )
 
-        self._map_output_config_effort(model, optional_params, serializable_request_params, drop_params)
+        self._map_output_config_effort(
+            model, optional_params, serializable_request_params, drop_params, outranked=output_config_effort_outranked
+        )
         if anthropic_output_config is not None and isinstance(anthropic_output_config, dict):
             # Application inference profile ARNs hide the underlying model, so the
             # effort ceiling and capability gates below cannot run; forward
@@ -3028,6 +3034,7 @@ class AmazonConverseConfig(BaseConfig):
             _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
         )
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
+        optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, None)
         return request_params
 
     @staticmethod
