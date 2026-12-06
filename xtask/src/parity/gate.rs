@@ -263,23 +263,29 @@ pub fn evaluate(inv: &[Row], input: &Evaluation<'_>) -> Report {
     for row in inv {
         let id = row.id.0.as_str();
         let evidence = expanded.get(id).unwrap_or(&none);
-        match row.status.0 {
-            RowStatus::NotStarted | RowStatus::InProgress | RowStatus::ToVerify => {
+        match (row.status.0, evidence.is_empty()) {
+            (RowStatus::NotStarted | RowStatus::InProgress | RowStatus::ToVerify, _)
+            | (RowStatus::FromEvidence, true) => {
                 report.open.push(id.to_owned());
+                let detail = if row.status.0 == RowStatus::FromEvidence {
+                    "row has no status cell and no evidence entry"
+                } else {
+                    "row is not accepted"
+                };
                 report.findings.push(ParityFinding {
                     rule: ParityRule::R2NotAccepted,
                     row: Some(id.to_owned()),
-                    detail: "row is not accepted".to_owned(),
+                    detail: detail.to_owned(),
                     blocking: profile == Profile::Cutover,
                 });
             }
-            RowStatus::NotApplicable => {
+            (RowStatus::NotApplicable, _) => {
                 report.not_applicable += 1;
                 report
                     .findings
                     .extend(reason_findings(row, waivers, approvers));
             }
-            RowStatus::Accepted => {
+            (RowStatus::Accepted, _) | (RowStatus::FromEvidence, false) => {
                 report.accepted += 1;
                 report
                     .findings
@@ -353,6 +359,22 @@ pub fn check_counts(inventory: &Inventory, ledger: &Ledger) -> Vec<ParityFinding
             blocking: true,
         })
         .collect();
+    let a1_rows = inventory
+        .rows
+        .iter()
+        .filter(|row| row.id.0.starts_with("A1:"))
+        .count();
+    if a1_rows != inventory.a1_stated_count {
+        out.push(ParityFinding {
+            rule: ParityRule::R9Counts,
+            row: None,
+            detail: format!(
+                "appendix A.1 states {} providers but {a1_rows} rows were extracted",
+                inventory.a1_stated_count
+            ),
+            blocking: true,
+        });
+    }
     if inventory.baseline_commit != ledger.meta_baseline {
         out.push(ParityFinding {
             rule: ParityRule::R9Counts,

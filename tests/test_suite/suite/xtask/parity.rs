@@ -471,7 +471,7 @@ fn shipped_parity_files_load_and_the_ledger_baseline_is_the_design_baseline() {
 
 fn minimal_design(a1_status: &str, a2_status: &str) -> String {
     format!(
-        "### A.1 Provider\n\n| provider | 家族 | 端点 | 鉴权 | 差异 | crate | 凭证 | 状态 |\n|---|---|---|---|---|---|---|---|\n| `acme` | f | chat | Bearer | none | infra | 是 | {a1_status} |\n\n### A.2 HTTP\n\n共 **1** 条，提交 `abc123`。\n\n#### Chat（1 条）\n\n| 方法 | 旧路径 | 来源 | 企业 | 状态 |\n|---|---|---|---|---|\n| POST | `/v1/chat` | `P/x.py` |  | {a2_status} |\n\n### A.3 Next\n"
+        "### A.1 Provider\n\n其中 1 个 provider 逐行列出。\n\n| provider | 家族 | 端点 | 鉴权 | 差异 | crate | 凭证 | 状态 |\n|---|---|---|---|---|---|---|---|\n| `acme` | f | chat | Bearer | none | infra | 是 | {a1_status} |\n\n### A.2 HTTP\n\n共 **1** 条，提交 `abc123`。\n\n#### Chat（1 条）\n\n| 方法 | 旧路径 | 来源 | 企业 | 状态 |\n|---|---|---|---|---|\n| POST | `/v1/chat` | `P/x.py` |  | {a2_status} |\n\n### A.3 Next\n"
     )
 }
 
@@ -495,6 +495,31 @@ fn a_status_cell_with_a_decision_marker_is_flagged_and_one_without_is_not() {
     let flags: Vec<bool> = mixed.rows.iter().map(|row| row.marker).collect();
     assert_eq!(flags, [true, false]);
     assert_eq!(mixed.baseline_commit, "abc123");
+}
+
+#[test]
+fn a1_stated_provider_count_is_read_from_the_design_and_a_section_without_it_is_an_error() {
+    let design = design();
+    let inv = extract_a1_a2(&design).unwrap();
+    assert_eq!(
+        inv.a1_stated_count,
+        number_before(&a1_text(&design), " 个 provider 逐行列出")
+    );
+    assert_eq!(
+        inv.a1_stated_count,
+        inv.rows
+            .iter()
+            .filter(|r| r.id.0.starts_with("A1:"))
+            .count()
+    );
+    assert_eq!(
+        extract_a1_a2(&minimal_design("未开始", "未开始"))
+            .unwrap()
+            .a1_stated_count,
+        1
+    );
+    let unstated = minimal_design("未开始", "未开始").replace("其中 1 个 provider 逐行列出。", "");
+    assert!(extract_a1_a2(&unstated).is_err());
 }
 
 #[test]
@@ -715,7 +740,7 @@ mod results_parsing {
 mod gate_rules {
     use ::xtask::parity::cli::parse_args;
     use ::xtask::parity::gate::{
-        Evaluation, ParityRule, Profile, Report, RunArtifact, check_counts, evaluate,
+        Evaluation, ParityFinding, ParityRule, Profile, Report, RunArtifact, check_counts, evaluate,
     };
     use ::xtask::parity::ledger::{Approvers, Ledger, Waiver};
     use ::xtask::parity::ratchet::{compare, compare_waivers};
@@ -1127,12 +1152,287 @@ mod gate_rules {
     fn counts_check_flags_domain_mismatch_and_baseline_drift() {
         let inventory = Inventory {
             rows: vec![row("A2-g01:GET /x", RowStatus::NotStarted, None)],
+            a1_stated_count: 0,
             a2_domain_counts: vec![(1, 2)],
             baseline_commit: "other".to_owned(),
         };
         let findings = check_counts(&inventory, &ledger(""));
         assert_eq!(findings.len(), 2);
         assert!(findings.iter().all(|f| f.rule == ParityRule::R9Counts));
+    }
+
+    #[test]
+    fn counts_check_flags_an_a1_row_count_that_differs_from_the_design_statement() {
+        let counted = |stated: usize| {
+            check_counts(
+                &Inventory {
+                    rows: vec![
+                        row("A1:a", RowStatus::InProgress, None),
+                        row("A1:b", RowStatus::InProgress, None),
+                    ],
+                    a1_stated_count: stated,
+                    a2_domain_counts: Vec::new(),
+                    baseline_commit: "abc".to_owned(),
+                },
+                &ledger(""),
+            )
+        };
+        assert!(counted(2).is_empty());
+        for stated in [1, 3] {
+            let findings = counted(stated);
+            assert_eq!(rules_of(&findings), [ParityRule::R9Counts]);
+            assert!(findings[0].blocking);
+        }
+    }
+
+    #[test]
+    fn real_design_and_ledger_pass_every_count_check() {
+        let inventory = ::xtask::parity::rows::extract_all(&super::design()).unwrap();
+        let ledger =
+            Ledger::load(&super::workspace_root().join("docs/parity/ledger.toml")).unwrap();
+        let findings = check_counts(&inventory, &ledger);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    fn rules_of(findings: &[ParityFinding]) -> Vec<ParityRule> {
+        findings.iter().map(|f| f.rule).collect()
+    }
+
+    fn s11_row(scenario: &str) -> Row {
+        Row {
+            id: RowId(format!("S11:{scenario}")),
+            status: (RowStatus::FromEvidence, None),
+            reason_cell: None,
+            enterprise: false,
+            credentials_ready: None,
+            marker: false,
+            endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn s11_rows_need_evidence_like_any_other_row() {
+        let rows = [s11_row("x")];
+        let rc = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Rc);
+        assert_eq!(rc.open, ["S11:x"]);
+        assert_eq!(rc.accepted, 0);
+        assert_eq!(rules(&rc), [ParityRule::R2NotAccepted]);
+        assert!(!rc.blocking());
+        let cutover = evaluate_with(&rows, &ledger(""), &[], &[], Profile::Cutover);
+        assert_eq!(cutover.open, ["S11:x"]);
+        assert!(cutover.blocking());
+
+        let evidenced = ledger(&replay_evidence("\"S11:x\"", "\"t::one\""));
+        for profile in [Profile::Rc, Profile::Cutover] {
+            let passing = evaluate_with(
+                &rows,
+                &evidenced,
+                &[],
+                &[passing_run(&["t::one"], 1, true)],
+                profile,
+            );
+            assert!(passing.open.is_empty(), "{:?}", passing.open);
+            assert_eq!(passing.accepted, 1);
+            assert!(passing.findings.is_empty(), "{:?}", passing.findings);
+        }
+    }
+
+    #[test]
+    fn s11_evidence_never_passes_a_row_by_its_text_alone() {
+        let rows = [s11_row("x")];
+        let evidenced = ledger(&replay_evidence("\"S11:x\"", "\"t::one\""));
+        for profile in [Profile::Rc, Profile::Cutover] {
+            let cases: [(Vec<RunArtifact>, ParityRule); 5] = [
+                (Vec::new(), ParityRule::R3TestNotPassed),
+                (
+                    vec![passing_run(&["t::other"], 1, true)],
+                    ParityRule::R3TestNotPassed,
+                ),
+                (
+                    vec![passing_run(&["t::one"], 1, false)],
+                    ParityRule::R3TestNotPassed,
+                ),
+                (
+                    vec![{
+                        let mut run = passing_run(&["t::one"], 1, true);
+                        run.run
+                            .outcomes
+                            .insert("t::one".to_owned(), TestOutcome::Failed);
+                        run
+                    }],
+                    ParityRule::R3TestNotPassed,
+                ),
+                (
+                    vec![passing_run(&["t::one"], 73, true)],
+                    ParityRule::R6Stale,
+                ),
+            ];
+            for (runs, expected) in cases {
+                let report = evaluate_with(&rows, &evidenced, &[], &runs, profile);
+                assert_eq!(rules(&report), [expected]);
+                assert!(report.blocking());
+                assert!(report.open.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn s11_drill_evidence_with_an_invalid_artifact_fails() {
+        let rows = [s11_row("x")];
+        let drill = ledger(
+            "[[evidence]]\nid = \"d1\"\nrows = [\"S11:x\"]\nartifact = \"docs/release/drills/x.json\"\nkind = \"drill\"\nfresh = \"days7\"\n",
+        );
+        let approvers = Approvers(vec!["lead".to_owned()]);
+        let evaluate_artifact = |ok: bool| {
+            evaluate(
+                &rows,
+                &Evaluation {
+                    ledger: &drill,
+                    waivers: &[],
+                    approvers: &approvers,
+                    runs: &[],
+                    profile: Profile::Cutover,
+                    as_of: Timestamp::from_second(NOW).unwrap(),
+                    artifact_ok: &|_| ok,
+                },
+            )
+        };
+        assert_eq!(
+            rules(&evaluate_artifact(false)),
+            [ParityRule::R3TestNotPassed]
+        );
+        let valid = evaluate_artifact(true);
+        assert!(valid.findings.is_empty(), "{:?}", valid.findings);
+        assert_eq!(valid.accepted, 1);
+    }
+
+    #[test]
+    fn enterprise_s11_row_needs_a_license_gate_evidence() {
+        let mut ent = s11_row("x");
+        ent.enterprise = true;
+        let evidenced = ledger(&replay_evidence("\"S11:x\"", "\"t::one\""));
+        let report = evaluate_with(
+            &[ent],
+            &evidenced,
+            &[],
+            &[passing_run(&["t::one"], 1, true)],
+            Profile::Cutover,
+        );
+        assert_eq!(rules(&report), [ParityRule::R10EnterpriseGate]);
+    }
+
+    #[test]
+    fn s11_row_that_loses_its_evidence_or_a_test_fails_the_ratchet_and_gaining_evidence_does_not() {
+        let rows = [s11_row("x")];
+        let two = ledger(&replay_evidence("\"S11:x\"", "\"t::one\", \"t::two\""));
+        let one = ledger(&replay_evidence("\"S11:x\"", "\"t::one\""));
+        let none = ledger("");
+        let lost = compare(&two, &none, &rows, &rows);
+        assert_eq!(rules_of(&lost), [ParityRule::R8Ratchet]);
+        let shrunk = compare(&two, &one, &rows, &rows);
+        assert_eq!(rules_of(&shrunk), [ParityRule::R8Ratchet]);
+        assert_eq!(
+            rules_of(&compare(&two, &two, &rows, &[])),
+            [ParityRule::R8Ratchet]
+        );
+        assert!(compare(&none, &one, &rows, &rows).is_empty());
+        assert!(compare(&one, &two, &rows, &rows).is_empty());
+        assert!(compare(&none, &none, &rows, &rows).is_empty());
+    }
+
+    #[test]
+    fn s11_drill_evidence_removed_since_the_baseline_fails_the_ratchet() {
+        let rows = [s11_row("x")];
+        let drill = ledger(
+            "[[evidence]]\nid = \"d1\"\nrows = [\"S11:x\"]\nartifact = \"docs/release/drills/x.json\"\nkind = \"drill\"\nfresh = \"days7\"\n",
+        );
+        assert_eq!(
+            rules_of(&compare(&drill, &ledger(""), &rows, &rows)),
+            [ParityRule::R8Ratchet]
+        );
+        assert!(compare(&drill, &drill, &rows, &rows).is_empty());
+    }
+
+    #[test]
+    fn empty_ledger_on_the_real_design_reports_every_non_accepted_row_open() {
+        let inventory = ::xtask::parity::rows::extract_all(&super::design()).unwrap();
+        let expected: Vec<&str> = inventory
+            .rows
+            .iter()
+            .filter(|row| !matches!(row.status.0, RowStatus::Accepted | RowStatus::NotApplicable))
+            .map(|row| row.id.0.as_str())
+            .collect();
+        let s11: Vec<&str> = inventory
+            .rows
+            .iter()
+            .filter(|row| row.id.0.starts_with("S11:"))
+            .map(|row| row.id.0.as_str())
+            .collect();
+        assert!(!s11.is_empty());
+        assert!(s11.iter().all(|id| expected.contains(id)));
+        let report = evaluate_with(&inventory.rows, &ledger(""), &[], &[], Profile::Cutover);
+        assert_eq!(report.open, expected);
+        assert!(report.blocking());
+        let rc = evaluate_with(&inventory.rows, &ledger(""), &[], &[], Profile::Rc);
+        assert_eq!(rc.open, expected);
+        assert!(
+            rc.findings
+                .iter()
+                .filter(|f| f.rule == ParityRule::R2NotAccepted)
+                .all(|f| !f.blocking)
+        );
+    }
+
+    #[test]
+    fn every_s11_row_has_an_evidence_entry_or_is_reported_open() {
+        let inventory = ::xtask::parity::rows::extract_all(&super::design()).unwrap();
+        let shipped =
+            Ledger::load(&super::workspace_root().join("docs/parity/ledger.toml")).unwrap();
+        let ids: std::collections::BTreeSet<String> =
+            inventory.rows.iter().map(|row| row.id.0.clone()).collect();
+        let expanded = shipped.expand(&ids).unwrap();
+        let approvers = Approvers(vec!["lead".to_owned()]);
+        let report = evaluate(
+            &inventory.rows,
+            &Evaluation {
+                ledger: &shipped,
+                waivers: &[],
+                approvers: &approvers,
+                runs: &[],
+                profile: Profile::Rc,
+                as_of: Timestamp::from_second(NOW).unwrap(),
+                artifact_ok: &|_| false,
+            },
+        );
+        let mut open = Vec::new();
+        let mut evidenced = 0usize;
+        for row in inventory.rows.iter().filter(|r| r.id.0.starts_with("S11:")) {
+            let id = row.id.0.as_str();
+            let row_rules: Vec<ParityRule> = report
+                .findings
+                .iter()
+                .filter(|f| f.row.as_deref() == Some(id))
+                .map(|f| f.rule)
+                .collect();
+            if expanded.contains_key(id) {
+                evidenced += 1;
+                assert!(!report.open.iter().any(|o| o == id), "{id}");
+                assert!(!row_rules.contains(&ParityRule::R2NotAccepted), "{id}");
+                assert!(
+                    row_rules.contains(&ParityRule::R3TestNotPassed),
+                    "evidence of {id} passed without a run: {row_rules:?}"
+                );
+            } else {
+                assert!(report.open.iter().any(|o| o == id), "{id}");
+                assert_eq!(row_rules, [ParityRule::R2NotAccepted], "{id}");
+                open.push(id);
+            }
+        }
+        eprintln!(
+            "section 11: {evidenced} rows with evidence, {} reported open:\n{}",
+            open.len(),
+            open.join("\n")
+        );
     }
 
     #[test]
@@ -1754,7 +2054,10 @@ mod a3_a4_tables {
         assert_eq!(rows.len(), table_lines - 2);
         let ids: BTreeSet<&str> = rows.iter().map(|row| row.id.0.as_str()).collect();
         assert_eq!(ids.len(), rows.len());
-        assert!(rows.iter().all(|row| row.status.0 == RowStatus::NotStarted));
+        assert!(
+            rows.iter()
+                .all(|row| row.status.0 == RowStatus::FromEvidence)
+        );
     }
 
     #[test]

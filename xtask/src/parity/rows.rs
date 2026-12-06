@@ -7,6 +7,11 @@ pub enum RowStatus {
     Accepted,
     NotApplicable,
     ToVerify,
+    /// A row of a table without a status column (the section 11 scenario table). The design
+    /// writes no status for it: the gate treats it as accepted exactly when the ledger names it,
+    /// and that evidence then has to hold like the evidence of any 已验收 row; without evidence the
+    /// row is open. No status cell parses to it.
+    FromEvidence,
 }
 
 const STATUS_WORDS: [(&str, RowStatus); 5] = [
@@ -70,6 +75,8 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inventory {
     pub rows: Vec<Row>,
+    /// The number of providers appendix A.1 says it lists (`其中 N 个 provider 逐行列出`).
+    pub a1_stated_count: usize,
     pub a2_domain_counts: Vec<(u8, usize)>,
     pub baseline_commit: String,
 }
@@ -186,9 +193,29 @@ fn build_row(
     })
 }
 
-fn a1_rows(design: &str) -> Result<Vec<Row>, XtaskError> {
-    let lines = section(design, "### A.1 ", "### A.2 ")?;
-    let table = tables(&lines)?
+/// The provider count the A.1 preamble states: the number right before ` 个 provider 逐行列出`. A
+/// section without that statement is an error, so the count check cannot be skipped.
+fn a1_stated_count(lines: &[&str]) -> Result<usize, XtaskError> {
+    lines
+        .iter()
+        .find_map(|line| {
+            let (head, _) = line.split_once(A1_COUNT_SUFFIX)?;
+            let digits: String = head
+                .chars()
+                .rev()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.chars().rev().collect::<String>().parse().ok()
+        })
+        .ok_or_else(|| {
+            XtaskError::Parity(format!(
+                "appendix A.1 does not state how many providers it lists (`N{A1_COUNT_SUFFIX}`)"
+            ))
+        })
+}
+
+fn a1_rows(lines: &[&str]) -> Result<Vec<Row>, XtaskError> {
+    let table = tables(lines)?
         .into_iter()
         .find(|table| table.header.first() == Some(&"provider"))
         .ok_or_else(|| XtaskError::Parity("appendix A.1 provider table is missing".to_owned()))?;
@@ -286,7 +313,9 @@ fn a2_rows(lines: &[&str]) -> Result<(Vec<Row>, DomainCounts), XtaskError> {
 }
 
 pub fn extract_a1_a2(design: &str) -> Result<Inventory, XtaskError> {
-    let mut rows = a1_rows(design)?;
+    let a1_lines = section(design, "### A.1 ", "### A.2 ")?;
+    let mut rows = a1_rows(&a1_lines)?;
+    let a1_stated_count = a1_stated_count(&a1_lines)?;
     let a2_lines = section(design, "### A.2 ", "### A.3 ")?;
     let (a2, a2_domain_counts) = a2_rows(&a2_lines)?;
     rows.extend(a2);
@@ -302,6 +331,7 @@ pub fn extract_a1_a2(design: &str) -> Result<Inventory, XtaskError> {
         })?;
     Ok(Inventory {
         rows,
+        a1_stated_count,
         a2_domain_counts,
         baseline_commit,
     })
@@ -310,6 +340,7 @@ pub fn extract_a1_a2(design: &str) -> Result<Inventory, XtaskError> {
 const STATUS_HEADER: &str = "状态";
 const ENTERPRISE_SUFFIX: &str = " [ENT]";
 const S11_ANCHOR: &str = "**集成与故障注入**";
+const A1_COUNT_SUFFIX: &str = " 个 provider 逐行列出";
 
 /// The key of a row: the first cell with backticks removed and a trailing ` [ENT]` cut. Whether the
 /// row is an enterprise item is read from the raw cell (any `[ENT` marker).
@@ -432,7 +463,8 @@ pub fn extract_a3_a4(design: &str) -> Result<Vec<Row>, XtaskError> {
 }
 
 /// Rows of the section 11 integration and fault-injection table (`S11:<scenario>`). The table has
-/// no status column, so every row starts as `NotStarted`; the ledger evidence decides the rest.
+/// no status column, so every row is [`RowStatus::FromEvidence`]: the gate reads the ledger
+/// evidence to decide whether it is accepted or open.
 pub fn extract_s11(design: &str) -> Result<Vec<Row>, XtaskError> {
     let body: Vec<&str> = design
         .lines()
@@ -459,7 +491,15 @@ pub fn extract_s11(design: &str) -> Result<Vec<Row>, XtaskError> {
                 "S11: duplicate scenario `{key}`"
             )));
         }
-        rows.push(build_row(format!("S11:{key}"), "未开始", enterprise, None)?);
+        rows.push(Row {
+            id: RowId(format!("S11:{key}")),
+            status: (RowStatus::FromEvidence, None),
+            reason_cell: None,
+            enterprise,
+            credentials_ready: None,
+            marker: false,
+            endpoints: Vec::new(),
+        });
     }
     Ok(rows)
 }

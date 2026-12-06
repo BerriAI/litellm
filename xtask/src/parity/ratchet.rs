@@ -77,6 +77,20 @@ fn tests_by_row(
     Ok(out)
 }
 
+/// Whether `row` was accepted at the baseline: its design status is 已验收, or it has no status
+/// cell ([`RowStatus::FromEvidence`]) and the baseline ledger names it. `tests` is the baseline's
+/// [`tests_by_row`], which holds an entry for every row with evidence.
+fn accepted_at(row: &Row, tests: &BTreeMap<String, BTreeSet<String>>) -> bool {
+    match row.status.0 {
+        RowStatus::Accepted => true,
+        RowStatus::FromEvidence => tests.contains_key(&row.id.0),
+        RowStatus::NotStarted
+        | RowStatus::InProgress
+        | RowStatus::NotApplicable
+        | RowStatus::ToVerify => false,
+    }
+}
+
 pub fn compare(
     base: &Ledger,
     head: &Ledger,
@@ -100,11 +114,17 @@ pub fn compare(
     let empty = BTreeSet::new();
     base_rows
         .iter()
-        .filter(|row| row.status.0 == RowStatus::Accepted)
+        .filter(|row| accepted_at(row, &base_tests))
         .filter_map(|row| {
             let id = row.id.0.as_str();
             if !head_ids.contains(id) {
                 return Some(ratchet(id, "accepted row was removed from the design"));
+            }
+            if row.status.0 == RowStatus::FromEvidence && !head_tests.contains_key(id) {
+                return Some(ratchet(
+                    id,
+                    "row accepted through its evidence lost every evidence entry",
+                ));
             }
             let before = base_tests.get(id).unwrap_or(&empty);
             let after = head_tests.get(id).unwrap_or(&empty);
