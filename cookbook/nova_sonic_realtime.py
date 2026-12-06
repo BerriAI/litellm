@@ -173,23 +173,25 @@ class RealtimeClient:
             frames_per_buffer=CHUNK_SIZE,
         )
 
+        read = None
         try:
             while self.is_active:
-                # Stream.read() blocks the calling thread until the requested frames
-                # are recorded (PyAudio "blocking mode" semantics). Run it off the
-                # event loop thread so it doesn't stall receive_messages()/play_audio()
-                # for the duration of every read.
-                audio_data = await asyncio.to_thread(
-                    self.input_stream.read, CHUNK_SIZE, exception_on_overflow=False
+                read = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        self.input_stream.read, CHUNK_SIZE, exception_on_overflow=False
+                    )
                 )
+                audio_data = await asyncio.shield(read)
                 await self.send_audio_chunk(audio_data)
                 await asyncio.sleep(0.01)  # Small delay to prevent overwhelming
         except Exception as e:
             print(f"Error capturing audio: {e}")
         finally:
-            if self.input_stream:
-                self.input_stream.stop_stream()
-                self.input_stream.close()
+            if read is not None:
+                await asyncio.gather(read, return_exceptions=True)
+            self.input_stream.stop_stream()
+            self.input_stream.close()
+            self.input_stream = None
 
     async def play_audio(self):
         """Play audio responses from the server."""
@@ -203,6 +205,7 @@ class RealtimeClient:
             frames_per_buffer=CHUNK_SIZE,
         )
 
+        write = None
         try:
             while self.is_active:
                 try:
@@ -210,17 +213,20 @@ class RealtimeClient:
                         self.audio_queue.get(), timeout=0.1
                     )
                     if audio_data:
-                        # Stream.write() also blocks in PyAudio's blocking mode;
-                        # same reasoning as capture_audio() above.
-                        await asyncio.to_thread(self.output_stream.write, audio_data)
+                        write = asyncio.ensure_future(
+                            asyncio.to_thread(self.output_stream.write, audio_data)
+                        )
+                        await asyncio.shield(write)
                 except asyncio.TimeoutError:
                     continue
         except Exception as e:
             print(f"Error playing audio: {e}")
         finally:
-            if self.output_stream:
-                self.output_stream.stop_stream()
-                self.output_stream.close()
+            if write is not None:
+                await asyncio.gather(write, return_exceptions=True)
+            self.output_stream.stop_stream()
+            self.output_stream.close()
+            self.output_stream = None
 
     async def close(self):
         """Close the connection and cleanup."""
@@ -249,6 +255,7 @@ async def main():
     print()
 
     client = RealtimeClient(LITELLM_PROXY_URL, LITELLM_API_KEY)
+    tasks = []
 
     try:
         # Connect to server
@@ -261,17 +268,14 @@ async def main():
         await asyncio.sleep(0.5)
 
         # Start tasks
-        receive_task = asyncio.create_task(client.receive_messages())
-        capture_task = asyncio.create_task(client.capture_audio())
-        playback_task = asyncio.create_task(client.play_audio())
+        tasks = [
+            asyncio.create_task(client.receive_messages()),
+            asyncio.create_task(client.capture_audio()),
+            asyncio.create_task(client.play_audio()),
+        ]
 
         # Wait for user to interrupt
-        await asyncio.gather(
-            receive_task,
-            capture_task,
-            playback_task,
-            return_exceptions=True,
-        )
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     except KeyboardInterrupt:
         print("\n\n⚠ Interrupted by user")
@@ -281,6 +285,10 @@ async def main():
 
         traceback.print_exc()
     finally:
+        client.is_active = False
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await client.close()
 
 
