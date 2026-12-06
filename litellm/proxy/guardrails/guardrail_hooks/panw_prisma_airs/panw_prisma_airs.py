@@ -155,6 +155,15 @@ _RESPONSES_INPUT: Final[TypeAdapter[_ResponsesInput]] = TypeAdapter(_ResponsesIn
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
+# AIRS answers HTTP 400 "app user name too long" above this many UTF-8 bytes, though its OpenAPI spec sets no maxLength.
+_AIRS_APP_USER_MAX_BYTES: Final = 100
+
+
+def _within_airs_app_user_limit(app_user: str) -> str:
+    encoded: Final = app_user.encode("utf-8", "replace")
+    if len(encoded) <= _AIRS_APP_USER_MAX_BYTES:
+        return app_user
+    return encoded[:_AIRS_APP_USER_MAX_BYTES].decode("utf-8", "ignore")
 
 
 class _AirsToolEvent(TypedDict):
@@ -433,10 +442,11 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         else:
             app_name_value = self.app_name  # Defaults to "LiteLLM"
 
+        app_user: Final = (
+            (metadata.get("app_user") or metadata.get("user") or "litellm_user") if metadata else "litellm_user"
+        )
         panw_metadata: Final[dict[str, object]] = {
-            "app_user": (
-                (metadata.get("app_user") or metadata.get("user") or "litellm_user") if metadata else "litellm_user"
-            ),
+            "app_user": _within_airs_app_user_limit(app_user) if isinstance(app_user, str) else app_user,
             "ai_model": metadata.get("model", "unknown") if metadata else "unknown",
             "app_name": app_name_value,
             "source": "litellm_builtin_guardrail",

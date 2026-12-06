@@ -1567,6 +1567,61 @@ class TestPanwAirsAppUserMetadata:
                 assert payload["metadata"]["app_user"] == expected_app_user, f"Failed: {description}"
 
 
+class TestPanwAirsAppUserLength:
+    AIRS_APP_USER_MAX_BYTES: Final = 100
+    LONG_USER: Final = "user-" + "0123456789" * 15
+
+    @classmethod
+    def _airs(cls, request: httpx.Request) -> httpx.Response:
+        """AIRS answers 400 above 100 UTF-8 bytes of app_user (its OpenAPI spec has no maxLength)."""
+        app_user: Final = json.loads(request.content)["metadata"]["app_user"]
+        if isinstance(app_user, str) and len(app_user.encode("utf-8")) > cls.AIRS_APP_USER_MAX_BYTES:
+            return httpx.Response(400, json={"error": {"message": '"app user name too long"\n'}})
+        return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_fields", "expected_app_user"),
+        [
+            ({"user": LONG_USER}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
+            ({"metadata": {"app_user": LONG_USER}}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
+            ({"user": LONG_USER[:AIRS_APP_USER_MAX_BYTES]}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
+            ({"user": "alice@example.com"}, "alice@example.com"),
+            ({"metadata": {"app_user": 12345}}, 12345),
+            ({"user": "é" * 51}, "é" * 50),
+            ({"user": "\U0001f600" * 26}, "\U0001f600" * 25),
+            ({"user": "a" + "é" * 50}, "a" + "é" * 49),
+        ],
+        ids=[
+            "long_user",
+            "long_metadata_app_user",
+            "user_at_the_limit",
+            "short_user",
+            "non_string_app_user",
+            "accented_user_over_100_bytes",
+            "four_byte_characters_are_never_split",
+            "cut_before_a_character_that_does_not_fit",
+        ],
+    )
+    async def test_pre_call_scan_sends_app_user_cut_to_the_length_airs_accepts(
+        self, monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], expected_app_user: object
+    ) -> None:
+        transport: Final = MagicMock(side_effect=self._airs)
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
+        monkeypatch.setattr(litellm, "callbacks", [make_handler(event_hook="pre_call", http_client=http_client)])
+        try:
+            await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                data={**_simple_data(litellm_call_id="call-app-user", metadata={}), **request_fields},
+                call_type="acompletion",
+            )
+        finally:
+            await http_client.client.aclose()
+
+        sent: Final = [json.loads(call.args[0].content)["metadata"]["app_user"] for call in transport.call_args_list]
+        assert sent == [expected_app_user]
+
+
 class TestPanwAirsDeduplicationMissingCallId:
     """Test _check_and_mark_scanned fallback behavior when litellm_call_id is missing."""
 
