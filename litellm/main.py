@@ -1394,7 +1394,9 @@ def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, ob
                 **tier,
                 "_registered_output_by_tier": {
                     key: rate
-                    for key, rate in (tier.get("_registered_output_by_tier") or {}).items()
+                    for key, rate in _MODEL_INFO_ADAPTER.validate_python(
+                        tier.get("_registered_output_by_tier") or {}
+                    ).items()
                     if not key.startswith("output_cost_per_token_") or kwargs.get(key) is not None
                 },
             }

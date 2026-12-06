@@ -356,7 +356,7 @@ def get_batch_cost_rates(model_info: ModelInfo, usage: Usage, custom_llm_provide
     )
 
 
-def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
+def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict[str, object] | None:
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if not isinstance(tiered_pricing, list) or not tiered_pricing:
         return None
@@ -364,7 +364,7 @@ def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
     tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
     if tier is None or "input_cost_per_token" not in tier:
         return None
-    return tier
+    return cast(dict[str, object], tier)  # cast-ok: the price table uses string keys
 
 
 def _get_tiered_reasoning_rate(
@@ -387,9 +387,10 @@ def _get_tiered_reasoning_rate(
 
 def registered_scheduled_tier_output_rate(tier: Mapping[str, object], cost_key: str) -> float | None:
     rates: Final = tier.get("_registered_output_by_tier")
-    if not isinstance(rates, dict) or rates.get(cost_key) is None:
+    if not isinstance(rates, Mapping):
         return None
-    return tier_rate(rates, cost_key)
+    prices: Final = cast(Mapping[object, object], rates)  # cast-ok: runtime check leaves key and value types open
+    return parse_off_peak_rate(prices.get(cost_key))
 
 
 def _get_tiered_base_costs(
@@ -582,8 +583,13 @@ def _off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str |
     registered: Final = off_peak.get("_registered_reasoning_by_tier")
     if standard is None or service_tier is None or not isinstance(registered, Mapping):
         return standard
-    exact: Final = parse_off_peak_rate(registered.get(_SERVICE_TIER_TO_COST_KEY_SUFFIX.get(service_tier.lower())))
+    rates: Final = cast(Mapping[object, object], registered)  # cast-ok: runtime check leaves key and value types open
+    exact: Final = parse_off_peak_rate(rates.get(_SERVICE_TIER_TO_COST_KEY_SUFFIX.get(service_tier.lower())))
     return standard if exact is None else exact
+
+
+def active_off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str | None) -> float | None:
+    return _off_peak_reasoning_rate(off_peak, service_tier) if _is_off_peak(off_peak) else None
 
 
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:

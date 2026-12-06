@@ -19,8 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
-    _is_off_peak,
-    _off_peak_reasoning_rate,
+    active_off_peak_reasoning_rate,
     get_service_tier_cost_key,
     registered_scheduled_tier_output_rate,
 )
@@ -1463,21 +1462,24 @@ def _max_cost_for_cost_info(
         return None
 
     output_multiplier: Final = _get_output_multiplier(request_body=request_body)
-    requested_tier: Final = request_body.get("service_tier") or model_info.get("_deployment_service_tier")
+    request_fields: Final = cast(Mapping[str, object], request_body)  # cast-ok: JSON request with unvalidated values
+    requested_tier: Final = request_fields.get("service_tier") or model_info.get("_deployment_service_tier")
     service_tier: Final = requested_tier if isinstance(requested_tier, str) else None
     reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
     off_peak: Final = _scheduled_reasoning_window(model_info.get("off_peak_pricing"))
     active_window_reasoning: Final = (
-        _off_peak_reasoning_rate(off_peak, service_tier) if off_peak is not None and _is_off_peak(off_peak) else None
+        active_off_peak_reasoning_rate(off_peak, service_tier) if off_peak is not None else None
     )
     window_reasoning: Final = active_window_reasoning if active_window_reasoning is not None else 0.0
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if isinstance(tiered_pricing, list) and tiered_pricing:
-        tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
-        if tier is not None:
+        selected: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
+        if selected is not None:
+            tier: Final = cast(dict[str, object], selected)  # cast-ok: the price table uses string keys
             tier_output: Final = (
                 _to_float(model_info.get("output_cost_per_token")) or 0.0
-                if active_window_reasoning is not None and "output_cost_per_token" not in tier
+                if "output_cost_per_token" not in tier
+                and (active_window_reasoning is not None or "_registered_output_by_tier" in tier)
                 else tier_rate(tier, "output_cost_per_token")
             )
             tier_reasoning: Final = tier_rate(tier, "output_cost_per_reasoning_token")
@@ -1619,9 +1621,19 @@ def _deployment_pricing_overrides(
     off_peak: Final = _scheduled_reasoning_window(deployment_model_info.get("off_peak_pricing"))
     if not tiered_pricing and off_peak is None:
         return {}
+    window_prices: Final = (
+        {
+            "off_peak_pricing": off_peak,
+            "input_cost_per_token": deployment_model_info.get("input_cost_per_token"),
+            "output_cost_per_token": deployment_model_info.get("output_cost_per_token"),
+            "output_cost_per_reasoning_token": deployment_model_info.get("output_cost_per_reasoning_token"),
+        }
+        if off_peak is not None and active_off_peak_reasoning_rate(off_peak, None) is not None
+        else {}
+    )
     return {
         **({"tiered_pricing": tiered_pricing} if tiered_pricing else {}),
-        **({"off_peak_pricing": off_peak} if off_peak is not None else {}),
+        **window_prices,
         "_deployment_service_tier": _get_value(params, "service_tier"),
     }
 

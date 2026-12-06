@@ -3531,7 +3531,7 @@ def without_overridden_price_variants(
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
     )
-    if not overridden_fields:
+    if not overridden_fields and not preserve_scheduled_precedence:
         return entry
     from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 
@@ -3539,7 +3539,10 @@ def without_overridden_price_variants(
         MappingProxyType(
             {
                 rate: value[rate]
-                for base_rate, suffix in itertools.product(overridden_fields, ("", *SERVICE_TIER_COST_KEY_SUFFIXES))
+                for base_rate, suffix in itertools.product(
+                    ("input_cost_per_token", "output_cost_per_token", "output_cost_per_reasoning_token"),
+                    ("", *SERVICE_TIER_COST_KEY_SUFFIXES),
+                )
                 if (not suffix or base_rate != "input_cost_per_token")
                 and value.get(rate := base_rate + suffix) is not None
             }
