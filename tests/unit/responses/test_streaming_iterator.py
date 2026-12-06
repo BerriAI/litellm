@@ -1326,6 +1326,38 @@ def test_responses_stream_usage_distinguishes_free_from_unpriced_calls(
     )
 
 
+def test_a_real_round_on_the_logging_object_a_cached_round_used_is_priced_at_the_provider_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.responses.streaming_iterator import stamp_responses_usage_cost
+
+    model: Final = "responses-round-after-a-cached-round"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="responses",
+        start_time=1.0,
+        litellm_call_id="mcp-rounds",
+        function_id="test",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    cached_round: Final = _responses_api_response_with_usage().model_copy(update={"model": model})
+    CachedResponsesAPIStreamingIterator(response=cached_round, logging_obj=logging_obj)
+    real_round: Final = _responses_api_response_with_usage().model_copy(update={"model": model, "id": "resp_round_2"})
+
+    stamp_responses_usage_cost(real_round, logging_obj)
+
+    assert getattr(real_round.usage, "cost", None) == pytest.approx(20 * 1e-6 + 60 * 2e-6)
+
+
 def test_stamp_responses_usage_cost_stamps_computed_cost():
     from litellm.responses.streaming_iterator import stamp_responses_usage_cost
 

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Final
 
 from openai import AsyncOpenAI, OpenAI
@@ -9,7 +9,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base import BaseLLM
 from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUserMessage
-from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
+from litellm.types.utils import LlmProviders, ModelResponse, ModelResponseStream, TextCompletionResponse
 from litellm.utils import ProviderConfigManager
 
 from ..common_utils import BaseOpenAILLM, OpenAIError, upstream_error_body, upstream_error_response
@@ -306,7 +306,7 @@ class OpenAITextCompletion(BaseLLM):
                 status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
             )
 
-    async def async_streaming(
+    def async_streaming(
         self,
         logging_obj: LiteLLMLoggingObj,
         api_key: str,
@@ -320,31 +320,43 @@ class OpenAITextCompletion(BaseLLM):
         client: AsyncOpenAI | None = None,
         organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ):
-        openai_client: Final = (
-            client
-            if client is not None
-            else build_async_openai_client(
-                api_key=api_key,
-                api_base=api_base,
-                timeout=timeout,
-                max_retries=max_retries,
-                organization=organization,
-                litellm_params=litellm_params,
-                static_key_http_client_factory=lambda: litellm.aclient_session,
+    ) -> "OpenAITextCompletionStream":
+        async def open_stream() -> CustomStreamWrapper:
+            openai_client: Final = (
+                client
+                if client is not None
+                else build_async_openai_client(
+                    api_key=api_key,
+                    api_base=api_base,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    organization=organization,
+                    litellm_params=litellm_params,
+                    static_key_http_client_factory=lambda: litellm.aclient_session,
+                )
             )
-        )
+            raw_response: Final = await openai_client.completions.with_raw_response.create(**data)
+            return CustomStreamWrapper(
+                completion_stream=raw_response.parse(),
+                model=model,
+                custom_llm_provider="text-completion-openai",
+                logging_obj=logging_obj,
+                stream_options=data.get("stream_options", None),
+            )
 
-        raw_response: Final = await openai_client.completions.with_raw_response.create(**data)
-        response: Final = raw_response.parse()
-        streamwrapper: Final = CustomStreamWrapper(
-            completion_stream=response,
-            model=model,
-            custom_llm_provider="text-completion-openai",
-            logging_obj=logging_obj,
-            stream_options=data.get("stream_options", None),
-        )
+        return OpenAITextCompletionStream(open_stream)
 
+
+class OpenAITextCompletionStream:
+    def __init__(self, open_stream: Callable[[], Awaitable[CustomStreamWrapper]]) -> None:
+        self._serving: CustomStreamWrapper | None = None
+        self._chunks: Final = self._relay(open_stream)
+
+    async def _relay(
+        self, open_stream: Callable[[], Awaitable[CustomStreamWrapper]]
+    ) -> AsyncGenerator[ModelResponseStream, None]:
+        streamwrapper: Final = await open_stream()
+        self._serving = streamwrapper
         try:
             async for transformed_chunk in streamwrapper:
                 yield transformed_chunk
@@ -358,3 +370,19 @@ class OpenAITextCompletion(BaseLLM):
             raise OpenAIError(
                 status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
             )
+
+    def __aiter__(self) -> "OpenAITextCompletionStream":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        return await anext(self._chunks)
+
+    async def aclose(self) -> None:
+        try:
+            await self._chunks.aclose()
+        finally:
+            if self._serving is not None:
+                await self._serving.aclose()
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        return self._serving is not None and self._serving.record_streamed_usage_for_failure()

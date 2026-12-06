@@ -56,6 +56,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.responses.mcp.chat_completions_handler import _add_mcp_metadata_to_response
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import (
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
@@ -6776,7 +6777,7 @@ def test_record_partial_usage_for_failure_stashes_usage_and_cost():
         )
     ]
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.prompt_tokens == 30
@@ -6847,6 +6848,90 @@ async def test_log_stream_failure_bills_the_dropped_attempt_even_after_the_route
     assert logging_obj.model_call_details.get("has_logged_async_failure") is not True
 
 
+@pytest.mark.asyncio
+async def test_record_streamed_usage_for_failure_adds_nothing_once_the_stream_logged_its_own_failure() -> None:
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="partial-usage-own-failure",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    async def provider_chunks() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(
+            id="chatcmpl-own-failure",
+            created=1742056047,
+            model="gpt-5.6",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="The", role="assistant"))],
+        )
+        raise httpx.ReadError("connection dropped")
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=provider_chunks(), model="gpt-5.6", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in wrapper:
+            pass
+    await wrapper.wait_for_failure_logging(timeout=10)
+    logging_obj.carry_failed_attempt_usage()
+
+    wrapper.record_streamed_usage_for_failure()
+
+    ((attempt_usage, _),) = logging_obj.model_call_details["failed_attempts_usage"]
+    assert (attempt_usage.completion_tokens > 0, "combined_usage_object" in logging_obj.model_call_details) == (
+        True,
+        False,
+    )
+
+
+def _a_streamed_chunk() -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-partial-recorded",
+        created=1742056047,
+        model="gpt-4o-mini",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason=None, index=0, delta=Delta(content="The Roman Empire began when", role="assistant")
+            )
+        ],
+        usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "recorded"),
+    [((_a_streamed_chunk(),), True), ((object(),), False), ((), False)],
+    ids=["chunks-it-can-price", "a-chunk-the-builder-cannot-read", "nothing-streamed"],
+)
+def test_record_streamed_usage_for_failure_reports_whether_it_recorded_usage(
+    chunks: tuple[object, ...], recorded: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-recorded",
+        function_id="1245",
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    wrapper.chunks = list(chunks)
+
+    assert (
+        wrapper.record_streamed_usage_for_failure(),
+        "combined_usage_object" in logging_obj.model_call_details,
+    ) == (recorded, recorded)
+
+
 def test_record_partial_usage_for_failure_noop_without_chunks():
     """With no chunks delivered there is nothing billed to recover, so the
     failure stash must stay absent and not force a zero-usage row.
@@ -6868,7 +6953,7 @@ def test_record_partial_usage_for_failure_noop_without_chunks():
     )
     wrapper.chunks = []
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     assert "combined_usage_object" not in logging_obj.model_call_details
 
@@ -7260,7 +7345,7 @@ def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_
     )
     assert "bedrock/bedrock-claude-opus-5" not in litellm.model_cost
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.completion_tokens == 5
@@ -7272,16 +7357,63 @@ def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_
 def test_record_partial_usage_for_failure_counts_prompt_tokens_from_request_messages():
     wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="my-public-alias")
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.prompt_tokens > 0
 
 
+_ORCHARD_FACT_TOOL: Final[ChatCompletionToolParam] = {
+    "type": "function",
+    "function": {
+        "name": "orchard_fact",
+        "description": "Return one fact about where a fruit tree grows in the orchard.",
+        "parameters": {"type": "object", "properties": {"fruit": {"type": "string"}}, "required": ["fruit"]},
+    },
+}
+
+
+@pytest.mark.parametrize("hosted_tools", [(), ({"type": "tool_search"},)])
+@pytest.mark.asyncio
+async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_its_prompt_tokens(
+    hosted_tools: tuple[Mapping[str, str], ...], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://bridged-tool-stream-cut.test/v1"
+    respx_mock.post(f"{api_base}/responses").mock(
+        return_value=httpx.Response(
+            200,
+            content=b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in _BRIDGED_TEXT_EVENTS[:3]),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    messages: Final = [{"role": "user", "content": "Tell me a long story"}]
+    stream: Final = await litellm.acompletion(
+        model="openai/responses/gpt-6-luna",
+        api_base=api_base,
+        api_key="<API_KEY>",
+        messages=messages,
+        tools=[_ORCHARD_FACT_TOOL, *hosted_tools],
+        stream=True,
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            break
+
+    stream.record_streamed_usage_for_failure()
+
+    stashed: Final = stream.logging_obj.model_call_details["combined_usage_object"]
+    assert stashed.prompt_tokens == litellm.token_counter(
+        model="gpt-6-luna", messages=messages, tools=[_ORCHARD_FACT_TOOL]
+    )
+    assert stashed.prompt_tokens > litellm.token_counter(model="gpt-6-luna", messages=messages)
+
+
 def test_record_partial_usage_for_failure_backfills_missing_cache_fields():
     wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini")
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.cache_creation_input_tokens == 0
@@ -7298,7 +7430,7 @@ def test_record_partial_usage_for_failure_prices_corrected_model_not_chunk_model
         custom_llm_provider="openai",
     )
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     rates = litellm.model_cost["gpt-4o-mini"]
     expected = 40 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"]
@@ -7316,7 +7448,7 @@ def test_record_partial_usage_for_failure_carries_up_openai_style_cached_tokens(
         chunk_model="gpt-4o-mini", usage=recovered
     )
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.cache_read_input_tokens == 500
@@ -7335,7 +7467,7 @@ def test_record_partial_usage_for_failure_keeps_cache_values_recovered_from_chun
         chunk_model="gpt-4o-mini", usage=recovered
     )
 
-    wrapper._record_partial_usage_for_failure()
+    wrapper.record_streamed_usage_for_failure()
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.cache_read_input_tokens == 7

@@ -69,7 +69,7 @@ def asyncify(
     return wrapper
 
 
-async def finish_even_if_cancelled(work: Awaitable[None]) -> None:
+async def finish_even_if_cancelled(work: Awaitable[object]) -> None:
     task: Final = asyncio.ensure_future(work)
     try:
         await asyncio.shield(task)

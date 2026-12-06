@@ -698,6 +698,7 @@ class BaseResponsesAPIStreamingIterator:
             ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
             price.cost or 0.0,
             price.cost_breakdown,
+            cache_hit=self._completed_response_cache_hit is True,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
 
@@ -1188,6 +1189,10 @@ class BaseResponsesAPIStreamingIterator:
     def started_tool_call(self) -> bool:
         """Whether the stream began a tool call, which a text continuation could never finish."""
         return self._started_tool_call
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._completed_response_cache_hit is True
 
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments

@@ -66,7 +66,9 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
+    partial_usage_recorder,
     replace_complexity_router_headers,
+    stream_served_from_cache,
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
@@ -953,10 +955,21 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _serving_stream: object = None
 
     @property
     def finish_evidence(self) -> FinishEvidence:
         return self._source_stream.finish_evidence
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        recorder: Final = partial_usage_recorder(
+            self._source_stream if self._serving_stream is None else self._serving_stream
+        )
+        return recorder is not None and recorder.record_streamed_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return stream_served_from_cache(self._source_stream)
 
     def adopt_fallback_response_headers(
         self,
@@ -971,6 +984,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
         served_hidden_params: Final = get_hidden_params(served_stream) or {}

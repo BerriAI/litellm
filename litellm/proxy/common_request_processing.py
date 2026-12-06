@@ -149,9 +149,12 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProces
 from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
+    request_tools_for_prompt_count,
 )
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -243,7 +246,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
-from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
+from litellm.responses.mcp.parked_stream_dispatch import bill_in_flight_round, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
@@ -418,6 +421,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     StandardLoggingPayloadErrorInformation,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -671,13 +675,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         request_data.get("litellm_call_id"),
     )
     messages: Final[object] = getattr(response, "messages", None)
-    try:
-        partial_response: Final = await asyncio.to_thread(
-            litellm.stream_chunk_builder,
+
+    def assemble_partial_response() -> ModelResponse | TextCompletionResponse | None:
+        return litellm.stream_chunk_builder(
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
+            tools=request_tools_for_prompt_count(logging_obj),
         )
+
+    try:
+        partial_response: Final = await offload_token_count(assemble_partial_response)()
     except Exception as e:  # noqa: BLE001  # partial billing is best-effort; never break stream teardown
         verbose_proxy_logger.debug("Failed to assemble partial streamed response for disconnect billing: %s", e)
         return False
@@ -878,16 +886,6 @@ def _with_received_finish_reason(choice: Choices, received_finish_reason: str | 
     finish_reason: Final = map_finish_reason(received_finish_reason)
     ends_a_tool_call_turn: Final = finish_reason == "stop" and bool(choice.message.tool_calls)
     return choice.model_copy(update={"finish_reason": "tool_calls" if ends_a_tool_call_turn else finish_reason})
-
-
-async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]) -> None:
-    bill_in_flight_round: Final = in_flight_round_biller(request_data.get("litellm_logging_obj"))
-    if bill_in_flight_round is None:
-        return
-    try:
-        await bill_in_flight_round()
-    except Exception as e:  # noqa: BLE001  # disconnect billing is best-effort; never break stream teardown
-        verbose_proxy_logger.debug("Failed to bill the in-flight round after client disconnect: %s", e)
 
 
 async def _log_google_genai_stream_on_disconnect(
@@ -5550,8 +5548,8 @@ class ProxyBaseLLMRequestProcessing:
         guardrail_information.
 
         Two closure shapes, matching who owns logging for the stream:
-        - CustomStreamWrapper (chat completions) stores
-          (assembled_response, cache_hit); the closure also runs
+        - CustomStreamWrapper (chat completions), or the text-completion relay
+          serving one, stores (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
           _run_deferred_stream_guardrails.
         - Every other anthropic_messages/aresponses/atext_completion stream
@@ -5577,7 +5575,7 @@ class ProxyBaseLLMRequestProcessing:
 
         unwrapped: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
-        if isinstance(unwrapped, CustomStreamWrapper):
+        if isinstance(unwrapped, (CustomStreamWrapper, OpenAITextCompletionStream)):
             # Intentionally a live reference (not a copy) — mirrors
             # ProxyLogging.post_call_success_hook which also mutates
             # data["guardrail_to_apply"] during iteration.
@@ -5990,7 +5988,7 @@ class ProxyBaseLLMRequestProcessing:
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
-                await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))
+                await bill_in_flight_round(request_logging_obj)
                 deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
                 fire_deferred_logging: Final[Callable[[], None]] = partial(
                     ProxyLogging.fire_deferred_stream_logging, request_data

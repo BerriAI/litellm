@@ -4290,6 +4290,10 @@ class ModelAccessDeniedProxyException(ProxyException):
         return self.internal_message.replace("\r", "").replace("\n", "")
 
 
+class StreamingCallbackError(Exception):
+    pass
+
+
 class AwsErrorTypeProxyException(Exception):
     """A ProxyException answered to an AWS SDK, which reads the error code from the ``x-amzn-errortype`` header and
     the message from a top-level ``message`` field."""

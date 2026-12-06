@@ -2,6 +2,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
@@ -55,6 +56,16 @@ class ParkedSuccess:
 def in_flight_round_biller(logging_obj: object) -> InFlightRoundBiller | None:
     biller: Final[InFlightRoundBiller | None] = getattr(logging_obj, IN_FLIGHT_ROUND, None)
     return biller if isinstance(logging_obj, LiteLLMLoggingObj) and callable(biller) else None
+
+
+async def bill_in_flight_round(logging_obj: object) -> None:
+    biller: Final = in_flight_round_biller(logging_obj)
+    if biller is None:
+        return
+    try:
+        await biller()
+    except Exception as e:  # noqa: BLE001  # billing is best-effort, so the way the stream ended still stands
+        verbose_logger.debug("Failed to bill the in-flight round of a stream that ended early: %s", e)
 
 
 def held_round_spend(logging_obj: object) -> BilledRoundsSpend | None:
