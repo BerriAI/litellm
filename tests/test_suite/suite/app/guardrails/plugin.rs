@@ -62,6 +62,8 @@ enum Behavior {
     Mask,
     Unreachable,
     Route(ModelGroupId),
+    /// Allows the request and blocks the response.
+    BlockResponse,
 }
 
 struct ProbeDriver {
@@ -106,6 +108,10 @@ impl GuardrailDriver for ProbeDriver {
                 }
                 Behavior::Unreachable => Err(DriverFailure::Unreachable),
                 Behavior::Route(group) => Ok(Verdict::Route(*group)),
+                Behavior::BlockResponse if cx.mode == Mode::PostCall => {
+                    Ok(blocked(BlockStatus::BadRequest))
+                }
+                Behavior::BlockResponse => Ok(Verdict::Allow),
                 Behavior::Mask => {
                     let texts: Vec<TextEdit> = cx
                         .input
@@ -708,6 +714,88 @@ async fn the_guardrail_report_names_each_guardrail_that_ran_with_its_verdict_onl
     for detail in [SECRET, "[REDACTED]", "policy", "plugin_probe"] {
         assert!(!shown.contains(detail), "{shown}");
     }
+}
+
+/// Ruling 104 ①: a `Route` verdict changed where the request goes, so it is reported as `rewrite`.
+#[tokio::test]
+async fn a_route_verdict_is_reported_as_rewrite_not_pass() {
+    let target = ModelGroupId::new(Ulid::from_parts(9, 9));
+    let routing = named(
+        Behavior::Route(target),
+        &[Mode::PreCall],
+        FailurePolicy::default(),
+        "router",
+    );
+    let report = GuardrailReport::new(vec![Arc::clone(&routing.plugin)]);
+    let chain = PluginChain::new(
+        vec![
+            routing.plugin.binding(PluginMode::Blocking),
+            report.binding(),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut ctx = context();
+    chain.pre_call(&mut ctx).await.unwrap();
+    assert_eq!(routing.plugin.route(), Some(target));
+    let out = chain.post_call(&ctx, answer("fine")).await.unwrap();
+    assert_eq!(
+        out.body[REPORT_FIELD],
+        json!([{ "guardrail": "router", "verdict": "rewrite" }])
+    );
+}
+
+/// Ruling 104 ②: a guardrail that ran in several modes is listed once, with the most severe
+/// verdict of its checks (`block` > `rewrite` > `pass`), in whichever mode it came.
+#[tokio::test]
+async fn a_guardrail_checked_in_several_modes_is_listed_once_with_its_most_severe_verdict() {
+    let masking = named(
+        Behavior::Mask,
+        &[Mode::PreCall, Mode::PostCall],
+        FailurePolicy::default(),
+        "pii",
+    );
+    let report = GuardrailReport::new(vec![Arc::clone(&masking.plugin)]);
+    let chain = PluginChain::new(
+        vec![
+            masking.plugin.binding(PluginMode::Blocking),
+            report.binding(),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut ctx = context();
+    assert_eq!(
+        chain.pre_call(&mut ctx).await.unwrap(),
+        PreCallEffect::RequestModified
+    );
+    let out = chain.post_call(&ctx, answer("fine")).await.unwrap();
+    assert_eq!(masking.calls.load(Ordering::SeqCst), 2, "both modes ran");
+    assert_eq!(
+        out.body[REPORT_FIELD],
+        json!([{ "guardrail": "pii", "verdict": "rewrite" }]),
+        "a rewritten request and a passed response are one rewrite entry"
+    );
+
+    let late = named(
+        Behavior::BlockResponse,
+        &[Mode::PreCall, Mode::PostCall],
+        FailurePolicy::default(),
+        "tone",
+    );
+    let chain = chain_of(&late, PluginMode::Blocking);
+    let mut ctx = context();
+    assert_eq!(
+        chain.pre_call(&mut ctx).await.unwrap(),
+        PreCallEffect::Unchanged
+    );
+    assert!(chain.post_call(&ctx, answer("fine")).await.is_err());
+    assert_eq!(late.calls.load(Ordering::SeqCst), 2, "both modes ran");
+    assert_eq!(
+        GuardrailReport::new(vec![Arc::clone(&late.plugin)]).entries(),
+        vec![json!({ "guardrail": "tone", "verdict": "block" })],
+        "a passed request and a blocked response are one block entry"
+    );
 }
 
 #[tokio::test]

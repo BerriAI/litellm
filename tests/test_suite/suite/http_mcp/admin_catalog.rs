@@ -33,6 +33,8 @@ use litellm_app::mcp::toolsets::ToolsetService;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::mcp::price::price_for;
+use litellm_domain::money::Money;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
@@ -50,7 +52,7 @@ use tower::ServiceExt;
 use ulid::Ulid;
 
 /// Maps the `x-actor` header to the roles of the caller: `platform`, `org:<id>` (organization
-/// administrator) or `team:<id>` (team administrator).
+/// administrator), `team:<id>` (team administrator) or `member-team:<id>` (a member of the team).
 #[derive(Clone)]
 struct Actors(TrustedProxies);
 
@@ -81,6 +83,11 @@ impl AdminAuthority for Actors {
             RoleGrant {
                 role: Role::OrgAdmin,
                 scope: RoleScope::Org(org.parse().unwrap()),
+            }
+        } else if let Some(team) = actor.strip_prefix("member-team:") {
+            RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(team.parse().unwrap()),
             }
         } else if let Some(team) = actor.strip_prefix("team:") {
             RoleGrant {
@@ -946,6 +953,103 @@ async fn tool_price_write_bumps_the_scope_revision_and_reaches_the_snapshot() {
             "mcp_tool_price.put",
             "mcp_tool_price.delete"
         ]
+    );
+    w.close().await;
+}
+
+/// Ruling 116: a member's submission states its default price only as a proposal. The reviewing
+/// organization administrator changes it with `mcp-tool-prices` before approving; the approval body
+/// is unchanged, and the approved server is priced (and its calls admitted and settled, through
+/// `price_for` over the snapshot, `app::mcp::call`) at the changed price, never the proposed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_changes_a_proposed_price_before_approval_and_the_approved_server_is_priced_at_the_change()
+ {
+    let w = world("http_mcp_catalog_reviewed_price").await;
+    let member = format!("member-team:{}", w.team_a1);
+    let (status, submitted) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &member,
+            Some(json!({
+                "owner_org": w.org_a.to_string(),
+                "name": "proposed",
+                "transport": "http",
+                "url": "https://mcp.example.org/mcp",
+                "auth": {"kind": "none"},
+                "default_cost_per_query": "0.001",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{submitted}");
+    assert_eq!(submitted["approval_status"], "pending_review");
+    let id = submitted["id"].as_str().unwrap().to_owned();
+    let server: McpServerId = id.parse().unwrap();
+    let pending = snapshot_source(&w).load_full().await.unwrap();
+    assert!(
+        pending.orgs[&w.org_a]
+            .mcp
+            .servers
+            .iter()
+            .all(|row| row.id != server),
+        "a pending server is not served"
+    );
+
+    // The member who proposed the price cannot change it.
+    let changed = json!({"server_id": id, "tool": "*", "unit_price": "0.25"});
+    let (status, _) = w
+        .call(
+            "PUT",
+            "/admin/v1/mcp-tool-prices",
+            &member,
+            Some(changed.clone()),
+        )
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "a member cannot price the server: {status}"
+    );
+    let (status, row) = w
+        .call(
+            "PUT",
+            "/admin/v1/mcp-tool-prices",
+            &w.org_admin(w.org_a),
+            Some(changed),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["unit_price"], "0.25");
+
+    let approve = format!("/admin/v1/mcp-server-submissions/{id}/approve");
+    let (status, approved) = w
+        .call("POST", &approve, &w.org_admin(w.org_a), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["approval_status"], "active");
+
+    let stored: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT unit_price::text AS "unit_price!" FROM mcp_tool_prices
+            WHERE server_id = $1 AND tool_name = '*'"#,
+        to_uuid(server.ulid())
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 1, "one default price row");
+    assert_eq!(
+        stored[0].parse::<rust_decimal::Decimal>().unwrap(),
+        "0.25".parse::<rust_decimal::Decimal>().unwrap()
+    );
+    let served = snapshot_source(&w).load_full().await.unwrap();
+    let config = &served.orgs[&w.org_a].mcp;
+    assert!(
+        config.servers.iter().any(|row| row.id == server),
+        "the approved server is served"
+    );
+    assert_eq!(
+        price_for(&config.prices, server, "search"),
+        Ok(Money::new("0.25".parse().unwrap())),
+        "a call of the approved server is priced at the reviewer's price"
     );
     w.close().await;
 }

@@ -3,7 +3,10 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::authz::Role;
+use litellm_domain::ids::{McpServerId, OrgId};
+use litellm_infra_postgres::ids::to_uuid;
 use serde_json::{Value, json};
+use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{body_json, body_json_or_null};
@@ -348,6 +351,140 @@ async fn grants_access_groups_and_meta_roles() {
             .any(|p| p.as_str().unwrap().ends_with(":write")),
         "a viewer holds no write permission"
     );
+}
+
+/// An MCP server row of the rig's database (the same statement as `app::admin::grants_admin`).
+async fn mcp_server(rig: &AdminRig, owner: Option<OrgId>, name: &str, status: &str) -> McpServerId {
+    let id = McpServerId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, owner_org, name, transport, url, auth, approval_status)
+         VALUES ($1, $2, $3, 'http', 'https://mcp.example.test', '{}', $4)",
+        to_uuid(id.ulid()),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+        status
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+fn sorted_ids(value: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The served form of the legacy `GET /v1/mcp/access_groups` (appendix A.2 g14, design 8.11.2,
+/// P7 Task 31 D5): the access-groups resource lists the groups, and each group reads back its MCP
+/// server members (`mcp_server_ids`). An organization's admin reads its own organization's group
+/// with the global and own servers it holds.
+#[tokio::test]
+async fn access_groups_are_listed_and_each_reads_back_its_mcp_server_members() {
+    let rig = AdminRig::new("tenancy_http_access_group_mcp").await;
+    let root = platform(&rig).await;
+    let org = rig.base.org;
+    let global = mcp_server(&rig, None, "global_tools", "active").await;
+    let own = mcp_server(&rig, Some(org), "own_tools", "active").await;
+    let create = |body: Value| {
+        call(
+            &rig,
+            &root,
+            Method::POST,
+            "/admin/v1/access-groups",
+            None,
+            body,
+        )
+    };
+    let (status, platform_group) = create(json!({"name": "mcp-everyone"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{platform_group}");
+    let platform_group = platform_group["id"].as_str().unwrap().to_owned();
+    let (status, org_group) =
+        create(json!({"name": "mcp-org", "owner_org_id": org.to_string()})).await;
+    assert_eq!(status, StatusCode::CREATED, "{org_group}");
+    let org_group = org_group["id"].as_str().unwrap().to_owned();
+
+    for (group, members) in [
+        (&platform_group, vec![global.to_string()]),
+        (&org_group, vec![global.to_string(), own.to_string()]),
+    ] {
+        let (_, read) = get(&rig, &root, &format!("/admin/v1/access-groups/{group}")).await;
+        let (status, body) = call(
+            &rig,
+            &root,
+            Method::PUT,
+            &format!("/admin/v1/access-groups/{group}/members"),
+            Some(read["version"].as_u64().unwrap()),
+            json!({"mcp_server_ids": members}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, listed) = get(&rig, &root, "/admin/v1/access-groups").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed_ids: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["id"].as_str().unwrap())
+        .collect();
+    assert!(listed_ids.contains(&platform_group.as_str()), "{listed}");
+    assert!(listed_ids.contains(&org_group.as_str()), "{listed}");
+
+    let (_, read) = get(
+        &rig,
+        &root,
+        &format!("/admin/v1/access-groups/{platform_group}"),
+    )
+    .await;
+    assert_eq!(sorted_ids(&read["mcp_server_ids"]), [global.to_string()]);
+    assert_eq!(read["model_group_ids"], json!([]));
+    let mut both = vec![global.to_string(), own.to_string()];
+    both.sort();
+    let (_, read) = get(&rig, &root, &format!("/admin/v1/access-groups/{org_group}")).await;
+    assert_eq!(sorted_ids(&read["mcp_server_ids"]), both);
+    assert_eq!(read["owner_org_id"], json!(org.to_string()));
+
+    let admin = rig.browser_with("org-admin@example.test", None, true).await;
+    let (status, listed) = get(&rig, &admin, "/admin/v1/access-groups").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["id"] == json!(org_group)),
+        "the organization's admin lists its organization's group: {listed}"
+    );
+    let (status, read) = get(
+        &rig,
+        &admin,
+        &format!("/admin/v1/access-groups/{org_group}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(sorted_ids(&read["mcp_server_ids"]), both);
+
+    // Dropping a server from the members drops it from what the group reads back.
+    let (status, _) = call(
+        &rig,
+        &root,
+        Method::PUT,
+        &format!("/admin/v1/access-groups/{org_group}/members"),
+        Some(read["version"].as_u64().unwrap()),
+        json!({"mcp_server_ids": [own.to_string()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, read) = get(&rig, &root, &format!("/admin/v1/access-groups/{org_group}")).await;
+    assert_eq!(sorted_ids(&read["mcp_server_ids"]), [own.to_string()]);
 }
 
 fn referrer_ids(listed: &Value, kind: &str) -> Vec<String> {

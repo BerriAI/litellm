@@ -12021,3 +12021,129 @@ tests = [
 ]
 kind = "live"
 fresh = "hours72"
+
+# Closure round 2 (lane closure-docs findings): contracts that had no test.
+
+[[evidence]]
+id = "closure-a3-13-5-guardrail-response-verdicts"
+rows = [
+  "A3.13.5:include_guardrail_response",
+]
+tests = [
+  "app::guardrails::plugin::a_route_verdict_is_reported_as_rewrite_not_pass",
+  "app::guardrails::plugin::a_guardrail_checked_in_several_modes_is_listed_once_with_its_most_severe_verdict",
+]
+kind = "local"
+fresh = "hours72"
+note = "ruling 104: Route reports rewrite, one entry per guardrail at its most severe verdict"
+
+[[evidence]]
+id = "closure-g14-oauth-user-credential"
+rows = [
+  "A2-g14:POST /v1/mcp/server/{server_id}/oauth-user-credential",
+]
+tests = [
+  "http_mcp::oauth::connect_and_callback_store_the_users_own_server_credential_only_for_the_flow_that_started_it",
+]
+kind = "local"
+fresh = "hours72"
+note = "requests POST /authorize/connect and GET /callback, the mapping of fixtures/admin/parity/g14-mcp.toml"
+
+[[evidence]]
+id = "closure-g14-access-groups"
+rows = [
+  "A2-g14:GET /v1/mcp/access_groups",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::access_groups_are_listed_and_each_reads_back_its_mcp_server_members",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a3-2-a3-3-core-without-license"
+rows = [
+  "A3.2:blocked_user_list",
+  "A3.2:aporia_ai [ENT]（企业 hook 版本）",
+  "A3.3:managed_files",
+  "A3.3:managed_vector_stores",
+]
+tests = [
+  "domain::license::blocked_users_aporia_and_managed_resources_are_core_and_name_no_license_feature",
+  "app::admission::e2e::without_a_license_an_end_user_on_the_blocked_list_is_still_refused_at_admission",
+]
+kind = "local"
+fresh = "hours72"
+note = "the design classes all four as core (no license gate); the tests pin that they work unlicensed"
+
+[[evidence]]
+id = "closure-a3-13-1-control-effects"
+rows = [
+  "A3.13.1:disable_fallbacks",
+  "A3.13.1:timeout、request_timeout、x-litellm-timeout",
+  "A3.13.1:stream_timeout、x-litellm-stream-timeout",
+]
+tests = [
+  "app::inference::controls::disable_fallbacks_keeps_a_failed_call_off_the_fallback_group_that_it_would_otherwise_reach",
+  "app::inference::controls::a_request_timeout_shorter_than_a_slow_upstream_ends_the_call_as_a_timeout_and_never_cools_the_deployment",
+  "app::inference::controls::a_stream_timeout_shorter_than_a_silent_upstream_ends_the_stream_with_an_error_and_no_done",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a3-13-1-agent-id"
+rows = [
+  "A3.13.1:x-litellm-agent-id",
+]
+tests = [
+  "app::inference::request_control_effects::an_agent_id_header_naming_an_agent_the_team_may_not_call_is_403_and_reaches_no_upstream",
+]
+kind = "local"
+fresh = "hours72"
+note = "fails until the pipeline checks HeaderControls.agent_id against the team and key allowlist (crates/domain/src/controls/mod.rs:121 is read nowhere)"
+
+[[evidence]]
+id = "closure-a3-13-5-licensed-opt-out"
+rows = [
+  "A3.13.5:disable_global_guardrails、opted_out_global_guardrails",
+]
+tests = [
+  "app::guardrails::resolver::licensed_opt_out_removes_the_default_on_guardrail_keeps_the_enforced_one_and_audits_each_use",
+]
+kind = "local"
+fresh = "hours72"
+note = "the audit assertions fail until effective_opts writes an audit row (crates/app/src/guardrails/resolver.rs:657-672)"
+
+[[evidence]]
+id = "closure-a3-8-llm-exceptions"
+rows = [
+  "A3.8:llm_exceptions",
+]
+tests = [
+  "e2e::ollama::an_upstream_server_error_raises_one_llm_exceptions_alert_that_reaches_its_routed_webhook",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a41-utilities-real-gateway"
+rows = [
+  "A41:get_valid_models",
+  "A41:get_model_info、get_max_tokens、get_llm_provider、get_supported_regions、get_provider_info",
+  "A41:supports_* 全部 35 个（supports_function_calling、supports_vision、supports_reasoning、supports_prompt_caching、supports_response_schema、supports_web_search、supports_pdf_input、supports_audio_input/output、supports_tool_choice、supports_parallel_function_calling、supports_computer_use、supports_url_context、supports_native_streaming、supports_system_messages、supports_embedding_image_input 等，litellm/utils.py）",
+  "A41:acount_tokens（litellm/main.py）、token_counter（litellm/utils.py）",
+  "A41:encode、decode（litellm/utils.py）",
+  "A41:completion_cost、cost_per_token（litellm/cost_calculator.py）",
+  "A41:get_supported_openai_params、get_standard_openai_params",
+  "A41:get_optional_params 及各 transform_request（ProviderConfigManager）",
+  "A41:register_model、model_cost（全局 dict）、get_bundled_model_cost_map",
+  "A41:validate_environment、check_valid_key",
+  "A41:health_check/ahealth_check",
+]
+tests = [
+  "client::sdk_replacement::every_a41_replacement_endpoint_answers_through_the_client_from_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+note = "fails until the gateway serves the /v1/utils paths the client and design use (crates/api-http/src/inference.rs:360-368 serves /utils/* and has no tokenize, detokenize or cost route)"
