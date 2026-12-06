@@ -3459,6 +3459,16 @@ def _resolve_request_principal(request: Request, valid_token: UserAPIKeyAuth) ->
     )
 
 
+async def _caller_for_resource_access(
+    caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object], *, dpop_bound: bool
+) -> UserAPIKeyAuth:
+    if not dpop_bound or caller.is_session_token is not True:
+        return caller
+    from litellm.proxy.mcp_server.proxy_api_credentials import authorize_hosted_request
+
+    return await authorize_hosted_request(caller, request, body)
+
+
 async def _authorize_authenticated_request(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
@@ -3483,21 +3493,24 @@ async def _authorize_authenticated_request(
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+    resource_caller: Final = await _caller_for_resource_access(
+        user_api_key_auth_obj, request, request_data, dpop_bound=dpop_jkt is not None
+    )
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router
 
     billing_model: Final = get_model_from_request_context(
-        request_data, route, request, llm_router=billing_router, team_id=user_api_key_auth_obj.team_id
+        request_data, route, request, llm_router=billing_router, team_id=resource_caller.team_id
     )
     billing_auth: Final = (
         await dashboard_model_billing_auth(
-            user_api_key_auth_obj,
+            resource_caller,
             billing_model,
             llm_router=billing_router,
         )
         if RouteChecks.is_llm_api_route(route=route)
-        else user_api_key_auth_obj
+        else resource_caller
     )
     recovered: Final = await _authorize_authenticated_request_checks(
         billing_auth, request, request_data, route, api_key, force_virtual_key_checks=force_virtual_key_checks

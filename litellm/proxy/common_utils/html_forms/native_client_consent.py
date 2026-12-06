@@ -3,6 +3,41 @@ from html import escape
 from typing import Final
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
+from litellm.proxy.auth.hosted_grant import HostedGrant
+
+
+def _consent_description(grant: HostedGrant | None) -> str:
+    if grant is HostedGrant.RESOURCES:
+        return (
+            "Moyai can use your team's models, call permitted MCP tools, read and upload skills under your "
+            "Gateway role, and message permitted A2A agents. Signing out stops the credential from being renewed."
+        )
+    if grant is HostedGrant.MODELS:
+        return "Moyai can use your team's models. Signing out stops the credential from being renewed."
+    return (
+        f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. "
+        "<code>lite logout</code> stops it from being renewed."
+    )
+
+
+def _form_content(
+    client_origin: str, user_id: str, hosted_grant: HostedGrant | None, *, choose_team_only: bool
+) -> tuple[str, str, str]:
+    if choose_team_only:
+        return (
+            "Choose a team for Moyai",
+            f"<p>You’re signed in as <strong>{escape(user_id)}</strong>. Choose the team to use in Moyai.</p>",
+            '<button type="submit" class="approve">Continue</button>',
+        )
+    client: Final = "A command-line client" if hosted_grant is None else "Moyai"
+    return (
+        "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access",
+        f"<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as "
+        f"<strong>{escape(user_id)}</strong>.</p>"
+        f"<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>",
+        '<button type="submit" name="decision" value="deny" class="deny">Deny</button>'
+        '<button type="submit" name="decision" value="approve" class="approve">Approve</button>',
+    )
 
 
 def render_native_client_consent_page(
@@ -12,18 +47,17 @@ def render_native_client_consent_page(
     teams: Sequence[tuple[str, str]],
     flow_handle: str,
     complete_url: str,
+    hosted_grant: HostedGrant | None = None,
+    choose_team_only: bool = False,
 ) -> str:
-    """The consent page a native client's sign-in lands on: who is signed in, which
-    loopback client asked, which team the credential is attributed to, and an explicit
-    Approve or Deny that POSTs back to ``complete_url``. Every value is client- or
-    user-influenced and HTML-escaped; the flow handle travels only in the form body."""
+    title, description, actions = _form_content(client_origin, user_id, hosted_grant, choose_team_only=choose_team_only)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="no-referrer">
-<title>Authorize CLI access - LiteLLM</title>
+<title>{title} - LiteLLM</title>
 <style>
 body {{
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
@@ -57,16 +91,12 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 </head>
 <body>
 <div class="container">
-<h1>Authorize CLI access</h1>
-<p>A command-line client at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>
-<p>Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed. Only approve if you started this sign-in yourself.</p>
+<h1>{title}</h1>
+{description}
 <form method="post" action="{escape(complete_url)}">
 <input type="hidden" name="flow" value="{escape(flow_handle)}">
-{team_select_field(teams)}
-<div class="actions">
-<button type="submit" name="decision" value="deny" class="deny">Deny</button>
-<button type="submit" name="decision" value="approve" class="approve">Approve</button>
-</div>
+{team_select_field(teams, require_choice=choose_team_only)}
+<div class="actions">{actions}</div>
 </form>
 </div>
 </body>

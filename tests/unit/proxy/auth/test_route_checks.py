@@ -5417,3 +5417,83 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize("resource_consent", [False, True], ids=["models", "models-and-resources"])
+@pytest.mark.parametrize(
+    "method,path,operation",
+    [
+        ("GET", "/v1/models", "model"),
+        ("POST", "/v1/chat/completions", "model"),
+        ("POST", "/v1/messages/count_tokens", "model"),
+        ("POST", "/claude_code_gateway/v1/messages/count_tokens", "model"),
+        ("POST", "/v1/embeddings", "model"),
+        ("POST", "/engines/deployment/embeddings", "model"),
+        ("POST", "/v1/audio/transcriptions", "model"),
+        ("POST", "/v1/images/generations", "model"),
+        ("POST", "/v2/rerank", "model"),
+        ("GET", "/v1/responses/previous/input_items", "model"),
+        ("POST", "/v1beta/models/publishers/google/models/example:countTokens", "model"),
+        ("POST", "/anthropic/v1/messages/count_tokens", "model"),
+        ("POST", "/nvidia_nim/nim-page-elements/v1/infer", "model"),
+        ("POST", "/eu_jev/v1/systemone", "model"),
+        ("POST", "/deepgram/v1/listen", "model"),
+        ("POST", "/bedrock/model/selected/converse", "model"),
+        ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", "model"),
+        ("POST", "/cohere/v2/embed", "model"),
+        ("GET", "/openai/v1/organization/projects", "denied"),
+        ("GET", "/v1/embeddings", "denied"),
+        ("GET", "/v1beta/agents", "denied"),
+        ("GET", "/model_group/info", "model"),
+        ("GET", "/auto_router/session", "model"),
+        ("POST", "/auto_router/session", "denied"),
+        ("GET", "/claude-code/plugins", "denied"),
+        ("POST", "/v1/skills", "denied"),
+        ("GET", "/v1/mcp/server", "denied"),
+        ("GET", "/v1/traces", "denied"),
+        ("POST", "/v1/messages", "model"),
+        ("GET", "/v1/messages", "denied"),
+        ("POST", "/messages", "denied"),
+        ("POST", "/responses", "model"),
+        ("POST", "/v1/responses/compact", "model"),
+        ("GET", "/mcp-rest/tools/list", "resource"),
+        ("POST", "/mcp-rest/tools/call", "resource"),
+        ("GET", "/skill-hub/skills", "resource"),
+        ("GET", "/skill-hub/skills/example", "resource"),
+        ("GET", "/skill-hub/skills/example/archive", "resource"),
+        ("POST", "/skill-hub/skills/upload", "resource"),
+        ("GET", "/agents", "resource"),
+        ("POST", "/a2a/example/message/send", "resource"),
+        ("DELETE", "/skill-hub/skills/example", "denied"),
+        ("POST", "/skill-hub/skills/example/publish", "denied"),
+        ("GET", "/skill-hub/submissions", "denied"),
+        ("GET", "/v1/agents", "denied"),
+        ("POST", "/v1/agents", "denied"),
+        ("POST", "/mcp", "denied"),
+        ("POST", "/mcp-rest/tools/list", "denied"),
+        ("GET", "/spend/logs", "denied"),
+    ],
+)
+def test_hosted_login_only_permits_the_consented_operations(role, resource_consent, method, path, operation):
+    scopes = ["moyai.resources"] if resource_consent else ["hosted_model_routes"]
+    token = UserAPIKeyAuth(user_role=role, allowed_routes=scopes)
+    request = Request({"type": "http", "method": method, "path": path, "headers": []})
+    if operation == "model" or (operation == "resource" and resource_consent):
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("scope", ["hosted_model_routes", "moyai.resources"])
+def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant(scope: str) -> None:
+    path: Final = "/watsonx/ml/v1/text/generation"
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+    caller: Final = UserAPIKeyAuth(allowed_routes=[scope])
+    with pytest.raises(HTTPException) as denied:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request)
+    assert denied.value.status_code == 403
+    allowed: Final = caller.model_copy(update={"team_metadata": {"allowed_passthrough_routes": ["/watsonx"]}})
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(path, allowed, request)

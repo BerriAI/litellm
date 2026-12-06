@@ -415,7 +415,7 @@ class UISettings(LiteLLMBaseModel):
 
     moyai_url: str | None = Field(
         default=None,
-        description="URL of a connected Moyai deployment. When set, the Moyai entry in the UI navigation opens this deployment instead of the Moyai landing page.",
+        description="The Moyai deployment opened from the sidebar. Connecting a hosted HTTPS deployment authorizes its sign-in callback to use each signed-in user's permitted Gateway resources.",
     )
 
     @field_validator("moyai_url", mode="before")

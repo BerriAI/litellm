@@ -210,7 +210,7 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
     await _exchange_env(monkeypatch)
     payload = json.dumps(
         {
-            "moyai_origin": "https://moyai.example.com",
+            "moyai_url": "https://moyai.example.com",
             "user_id": "admin-user",
             "exp": int(time.time()) - 10,
             "nonce": "n",
@@ -224,6 +224,31 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(HTTPException) as exc:
         await _exchange_call(code, "https://moyai.example.com")
     assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_quick_connect_persists_only_the_deployment_path_selected_by_the_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.moyai_endpoints import MoyaiConnectStartRequest, moyai_connect_start
+
+    persisted, _, _ = await _exchange_env(monkeypatch)
+    deployment = "https://apps.example.com/moyai"
+    start = await moyai_connect_start(
+        _request(),
+        MoyaiConnectStartRequest(moyai_url=deployment + "/", return_to="https://gateway.example/ui"),
+        _admin(),
+    )
+    code = parse_qs(urlparse(start.connect_url).query)["code"][0]
+    with pytest.raises(HTTPException) as refused:
+        await _exchange_call(code, "https://apps.example.com/another-app")
+    assert refused.value.status_code == 400 and not persisted
+    await _exchange_call(code, deployment)
+    assert persisted["moyai_url"] == deployment
 
 
 @pytest.mark.asyncio

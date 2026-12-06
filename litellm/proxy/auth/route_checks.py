@@ -1,6 +1,6 @@
 import re
 from collections.abc import Collection, Iterable, Mapping
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from fastapi import HTTPException, Request, status
 
@@ -17,6 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.hosted_grant import HostedGrant, is_hosted_model_route
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -165,9 +166,32 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
+        if (
+            route in LiteLLMRoutes.own_spend_log_routes.value
+            and HostedGrant.from_credential(valid_token) is None
+            and not RouteChecks.password_reset_required(valid_token)
+        ):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
+
+    @staticmethod
+    def require_hosted_operation(
+        grant: HostedGrant, route: str, caller: UserAPIKeyAuth, request: Request | None
+    ) -> Literal["model", "resource"]:
+        from .auth_utils import request_dispatched_to_pass_through_endpoint
+
+        method: Final = RouteChecks.get_request_method(request)
+        if method is not None and grant.allows_resource(method, route):
+            return "resource"
+        if method is None or not (
+            is_hosted_model_route(method, route)
+            or request_dispatched_to_pass_through_endpoint(request)
+            or (method == "POST" and RouteChecks.is_builtin_eu_jev_decision_route(route))
+        ):
+            raise HTTPException(403, "This operation is outside the scope of the Gateway sign-in")
+        if RouteChecks.is_auth_enforced_pass_through_route(route, method):
+            RouteChecks._require_auth_pass_through_access(route, caller)
+        return "model"
 
     @staticmethod
     def password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
@@ -193,6 +217,11 @@ class RouteChecks:
         if not isinstance(valid_token.allowed_routes, list):
             return True
         if len(valid_token.allowed_routes) == 0:
+            return True
+
+        hosted: Final = HostedGrant.from_credential(valid_token)
+        if hosted is not None:
+            RouteChecks.require_hosted_operation(hosted, route, valid_token, request)
             return True
 
         denied_auth_enforced_pass_through_route = False
