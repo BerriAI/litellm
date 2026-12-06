@@ -28,7 +28,6 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refr
     AuthorizationCodeTokenUnreachable,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.dual_cache_token_backend import (
-    AsyncCache,
     DualCacheTokenCacheBackend,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_store import (

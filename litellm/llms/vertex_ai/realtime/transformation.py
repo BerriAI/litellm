@@ -144,7 +144,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         """Return the fully-qualified Vertex AI model resource path."""
         return f"projects/{self._project}/locations/{self._location}/publishers/google/models/{model}"
 
-    def _build_vertex_ai_setup_config(self, model: str, session_params: dict) -> dict:
+    def _build_vertex_ai_setup_config(self, model: str, session_params: dict[str, object]) -> dict:
         """Build Vertex AI setup configuration with proper model path and defaults."""
         # Normalize GA-remapped fields (``output_modalities``, nested
         # ``audio.input.transcription``, ``audio.input.turn_detection``) back to
@@ -152,8 +152,8 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         # this, GA clients' explicit modality / transcription / turn-detection
         # settings would be silently dropped because ``map_openai_params`` only
         # recognises the flat OpenAI-beta key names.
-        session_params = self._normalize_session_payload_for_mapping(session_params)
-        setup_config: Final = self.map_openai_params(optional_params={}, non_default_params=session_params)
+        normalized_params: Final = self._normalize_session_payload_for_mapping(session_params)
+        setup_config: Final = self.map_openai_params(optional_params={}, non_default_params=normalized_params)
 
         # Use full Vertex AI model path
         setup_config["model"] = self._vertex_model_path(model)
@@ -172,7 +172,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         # and overriding it here would silently bypass the guardrail.
         # Vertex Live has no "VAD on, no auto-response" mode, so callers
         # that need that behaviour must accept that VAD is off.
-        client_turn_detection: Final = session_params.get("turn_detection")
+        client_turn_detection: Final = normalized_params.get("turn_detection")
         client_disabled_auto_response: Final = (
             isinstance(client_turn_detection, dict) and client_turn_detection.get("create_response") is False
         )
@@ -185,7 +185,7 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         setup_config.setdefault("inputAudioTranscription", {})
         setup_config.setdefault("outputAudioTranscription", {})
 
-        return self._finalize_gemini_live_setup(model, setup_config)
+        return self._finalize_gemini_live_setup(model, setup_config, session_params.get("reasoning"))
 
     def transform_realtime_request(
         self,
