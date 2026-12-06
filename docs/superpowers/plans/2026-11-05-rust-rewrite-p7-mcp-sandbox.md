@@ -1537,7 +1537,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | §8.10.9 E-JWT-3 按 server 的 JWKS 路由 `GET /.well-known/mcp-servers/{server_id}/jwks.json`（组织私有 jwt_signer 公钥，统一 404） | 用户裁定 2026-12-05 第 51 条；lane mcp-org-jwks（E-JWT-3 行；§8.10.12 端点表新增行） |
 | §8.10.15 草稿流程的回调页（`redirect_uri` = `<外部基址>/ui/mcp/oauth/callback`，只来自配置，控制台未提供时拒绝；交换同值；`/callback` 校验不变） | 用户裁定 2026-12-05 第 59 条（MCP OAuth 回调页接入实况流程）；lane mcp-org-jwks；§8.11 `mcp-server-drafts` 行同步 |
 | §8.10.9 E-JWT-2 网关级验收（`McpGateway::authenticate` 在真实 PG/Redis key 认证上：agent 层收窄、无权限行拒绝、agent 头无效、凭证拒绝路径、两层 `act`） | 用户裁定 2026-12-06 第 85 条（审计 P2-8 (a)）；lane gateway-rigs；用例 `app::mcp::gateway_authenticate`（4 个） |
-| §8.10.15 草稿流程的回调页进程级验收（文件密钥签名的授权服务器、管理 API 建草稿、假上游；控制台未提供 503、授权服务器关闭 404、凭证与草稿拒绝路径、阳性对照止于中继 public_only 出站策略；DESIGN-GAP 平台草稿内网放行待裁定） | 用户裁定 2026-12-06 第 85 条（审计 P2-8 (c)）；lane gateway-rigs；用例 `server::mcp_wiring`（4 个） |
+| §8.10.15 草稿流程的回调页进程级验收（文件密钥签名的授权服务器、管理 API 建草稿、假上游；控制台未提供 503、授权服务器关闭 404、凭证与草稿拒绝路径、阳性对照止于中继 public_only 出站策略；平台草稿不放行内网，ruling 98） | 用户裁定 2026-12-06 第 85 条（审计 P2-8 (c)）；lane gateway-rigs；用例 `server::mcp_wiring`（4 个） |
 
 反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
 

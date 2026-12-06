@@ -23,6 +23,7 @@ mod seed;
 mod startup;
 mod task_supervision;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine;
@@ -52,15 +53,25 @@ const STARTUP_STEPS: [&str; 11] = [
     "ready",
 ];
 
-/// The services and secrets one test hands to its server processes.
+/// The file name of the PostgreSQL URL among a fixture's secret files.
+const PG_URL_SECRET: &str = "litellm_pg_url";
+/// The file name of the material of the KEK `k1` among a fixture's secret files.
+const KEK_SECRET: &str = "litellm_kek_k1";
+
+/// The services and secrets one test hands to its server processes. The secrets reach a server
+/// only as test-only files it reads through `secret://file/` (ruling 54); no configuration or
+/// secret travels in an environment variable.
 pub(crate) struct Fixture {
     pub(crate) db: TestDb,
     redis: TestRedis,
-    /// Base64 KEK material of `k1`, passed only through the environment.
+    /// Base64 KEK material of `k1`, in the secret file `litellm_kek_k1`.
     kek: String,
     /// Password carried in the PostgreSQL URL; the local server does not ask for it (socket
     /// trust), so it only serves to prove that the URL never reaches the output.
     pg_password: String,
+    /// `dist/test_suite/<case>_secrets/` as a canonical path (a `secret://file/` reference refuses
+    /// dot segments); not the directory of a server case, which a spawn recreates.
+    secrets: PathBuf,
 }
 
 impl Fixture {
@@ -72,18 +83,24 @@ impl Fixture {
     pub(crate) fn with_db(case: &str, db: TestDb) -> Fixture {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        Fixture {
+        let secrets = litellm_test_suite::dist_dir(&format!("{case}_secrets")).unwrap();
+        let fx = Fixture {
             db,
             redis: TestRedis::new(case).unwrap(),
             kek: STANDARD.encode(key),
             pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
-        }
+            secrets: std::fs::canonicalize(secrets).unwrap(),
+        };
+        fx.secret_file(PG_URL_SECRET, &fx.pg_url());
+        fx.secret_file(KEK_SECRET, &fx.kek);
+        fx
     }
 
     /// This fixture with the KEK `k1` of another one: a database restored from that fixture's
     /// backup holds secrets wrapped under it, so its servers must run with the same material.
     pub(crate) fn with_kek(mut self, material: &str) -> Fixture {
         self.kek = material.to_owned();
+        self.secret_file(KEK_SECRET, material);
         self
     }
 
@@ -96,12 +113,46 @@ impl Fixture {
         format!("{}&password={}", self.db.url(), self.pg_password)
     }
 
-    /// The child's whole environment: the PostgreSQL URL and the KEK, by reference.
-    pub(crate) fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("LITELLM_PG_URL", self.pg_url()),
-            ("LITELLM_KEK_K1", self.kek.clone()),
-        ]
+    /// The `secret://file/` reference of the fixture's secret file `name` (a plain file name),
+    /// whether or not it was written.
+    pub(crate) fn secret_ref(&self, name: &str) -> String {
+        format!("secret://file{}", self.secrets.join(name).to_str().unwrap())
+    }
+
+    /// Writes `value` to the fixture's secret file `name` (replacing it) and returns its
+    /// reference.
+    pub(crate) fn secret_file(&self, name: &str, value: &str) -> String {
+        std::fs::write(self.secrets.join(name), value).unwrap();
+        self.secret_ref(name)
+    }
+
+    /// The reference of the material of the KEK `k1`.
+    pub(crate) fn kek_ref(&self) -> String {
+        self.secret_ref(KEK_SECRET)
+    }
+
+    /// The reference of the PostgreSQL URL: a platform secret every server of the fixture holds.
+    pub(crate) fn pg_url_ref(&self) -> String {
+        self.secret_ref(PG_URL_SECRET)
+    }
+
+    /// `oauth.signing_keys` with one fresh Ed25519 key under `kid`: its PKCS#8 PEM is the
+    /// fixture's secret file `oauth_signing_key`, which the bootstrap view of the resolver reads.
+    pub(crate) fn oauth_signing_keys(&self, kid: &str) -> toml::Value {
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        let pem = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let mut entry = toml::Table::new();
+        entry.insert("kid".to_owned(), kid.into());
+        entry.insert(
+            "secret_ref".to_owned(),
+            self.secret_file("oauth_signing_key", &pem).into(),
+        );
+        toml::Value::Array(vec![toml::Value::Table(entry)])
     }
 
     /// A complete configuration with test-sized pools and fast loops; `durability` is
@@ -117,8 +168,8 @@ shutdown_grace = "5s"
 level = "info"
 
 [postgres]
-url = "secret://env/LITELLM_PG_URL"
-listen_url = "secret://env/LITELLM_PG_URL"
+url = "{pg_url}"
+listen_url = "{pg_url}"
 durability = "single_node_dev"
 
 [postgres.pools]
@@ -135,7 +186,7 @@ key_prefix = "{prefix}"
 
 [[kek]]
 id = "k1"
-source = "secret://env/LITELLM_KEK_K1"
+source = "{kek}"
 
 [heartbeat]
 interval = "1s"
@@ -150,14 +201,14 @@ probe_interval = "1s"
             analytics = sizes.analytics,
             redis_url = TestEnv::get().unwrap().redis_url,
             prefix = self.redis.prefix(),
+            pg_url = self.pg_url_ref(),
+            kek = self.kek_ref(),
         );
         toml::from_str(&text).unwrap()
     }
 
     pub(crate) fn spawn(&self, case: &str, config: &toml::Table, args: &[&str]) -> ServerProcess {
-        let env = self.env();
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
+        ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &[]).unwrap()
     }
 
     /// As [`Fixture::spawn`], with the given server binary (a previous release).
@@ -168,9 +219,7 @@ probe_interval = "1s"
         config: &toml::Table,
         args: &[&str],
     ) -> ServerProcess {
-        let env = self.env();
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        ServerProcess::spawn_binary(binary, case, &toml::to_string(config).unwrap(), args, &env)
+        ServerProcess::spawn_binary(binary, case, &toml::to_string(config).unwrap(), args, &[])
             .unwrap()
     }
 }

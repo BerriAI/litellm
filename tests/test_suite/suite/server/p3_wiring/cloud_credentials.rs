@@ -347,5 +347,13 @@ async fn an_organization_row_never_reads_a_platform_secret() {
     let reply = chat(&gateway, ORG_GROUP).await;
     assert_eq!(reply.status, 500, "{}", reply.body);
     assert!(upstream.scopes().is_empty());
+    // Refused as a reference of an organization row before any resolution is tried: the servers
+    // hold their secrets as files, and a reference that merely failed to resolve would log
+    // `a credential reference cannot be resolved` instead.
+    let output = gateway.server().output_text();
+    assert!(
+        output.contains("an organization's credential holds a secret reference"),
+        "{output}"
+    );
     tenant.close().await;
 }

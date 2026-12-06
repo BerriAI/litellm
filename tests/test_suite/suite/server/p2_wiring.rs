@@ -16,8 +16,8 @@ use super::{Fixture, STARTUP, STARTUP_STEPS, instance_id, is_step, readiness, se
 use crate::app::billing::crash::Probe;
 use crate::infra_postgres::billing::Ledger;
 
-const MASTER_KEY_ENV: &str = "LITELLM_MASTER_KEY";
-const MASTER_KEY_REF: &str = "secret://env/LITELLM_MASTER_KEY";
+/// The fixture's secret file that holds the master key the `[auth]` section references.
+const MASTER_KEY_SECRET: &str = "litellm_master_key";
 
 /// A master key of 28 characters, four short of the minimum.
 fn short_master_key() -> String {
@@ -30,9 +30,10 @@ fn master_key() -> String {
 }
 
 /// `fx.config()` with every `[auth]` key at its documented default and the master key by
-/// reference.
+/// reference (the fixture's secret file `litellm_master_key`).
 fn auth_defaults(fx: &Fixture) -> toml::Table {
     let mut config = fx.config();
+    let master_key_ref = fx.secret_ref(MASTER_KEY_SECRET);
     let auth: toml::Table = toml::from_str(&format!(
         r#"
 cache_ttl = "60s"
@@ -40,7 +41,7 @@ cache_capacity = 100000
 negative_ttl = "10s"
 fail_threshold = 20
 break_glass = false
-master_key = "{MASTER_KEY_REF}"
+master_key = "{master_key_ref}"
 "#
     ))
     .unwrap();
@@ -48,17 +49,15 @@ master_key = "{MASTER_KEY_REF}"
     config
 }
 
-/// Starts a server with the fixture's environment plus the master key variable.
+/// Starts a server whose referenced master key file holds `master_key`.
 fn spawn_with_master_key(
     fx: &Fixture,
     case: &str,
     config: &toml::Table,
     master_key: &str,
 ) -> ServerProcess {
-    let mut env = fx.env();
-    env.push((MASTER_KEY_ENV, master_key.to_owned()));
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap()
+    fx.secret_file(MASTER_KEY_SECRET, master_key);
+    fx.spawn(case, config, &[])
 }
 
 fn startup_steps(server: &ServerProcess) -> Vec<String> {

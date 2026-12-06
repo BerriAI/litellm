@@ -6,13 +6,11 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::pkcs8::EncodePrivateKey as _;
 use http::Method;
 use http::header::SET_COOKIE;
 use litellm_test_suite::http_fixture::{LocalHttp, LocalReply};
 use litellm_test_suite::oauth_fixture::{FakeOAuthConfig, FakeOAuthServer};
 use litellm_test_suite::server::{ServerProcess, free_port};
-use rand::RngCore as _;
 use serde_json::{Value, json};
 use serial_test::serial;
 use url::Url;
@@ -168,11 +166,11 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
     let keys = |kids: [&str; 2]| {
         toml::Value::Array(vec![
             table(&format!(
-                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_ONE\"",
+                "kid = \"{}\"\nsecret_ref = \"secret://file/run/secrets/oauth_key_one\"",
                 kids[0]
             )),
             table(&format!(
-                "kid = \"{}\"\nsecret_ref = \"secret://env/OAUTH_KEY_TWO\"",
+                "kid = \"{}\"\nsecret_ref = \"secret://file/run/secrets/oauth_key_two\"",
                 kids[1]
             )),
         ])
@@ -217,7 +215,9 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
             "oauth.idjag_apps",
             toml::Value::Array(vec![
                 table("client_id = \"public-app\""),
-                table("client_id = \"secret-app\"\nsecret_ref = \"secret://env/OAUTH_APP_SECRET\""),
+                table(
+                    "client_id = \"secret-app\"\nsecret_ref = \"secret://file/run/secrets/oauth_app_secret\"",
+                ),
             ]),
         ),
     ] {
@@ -445,25 +445,6 @@ pub(crate) struct RigSetup {
     pub(crate) console: bool,
 }
 
-/// Writes a fresh Ed25519 PKCS#8 key into a test-only file under `dist/test_suite/<case>_signing/`
-/// and returns its `secret://file/` reference, which the bootstrap view of the resolver reads
-/// (design §8.13, ruling 54). The directory is canonical: the reference refuses dot segments, and
-/// it is not the case's own directory, which the server spawn recreates.
-fn signing_key_file(case: &str) -> String {
-    let dir = litellm_test_suite::dist_dir(&format!("{case}_signing")).unwrap();
-    let path = std::fs::canonicalize(dir)
-        .unwrap()
-        .join("oauth_signing_key.pem");
-    let mut seed = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut seed);
-    let pem = ed25519_dalek::SigningKey::from_bytes(&seed)
-        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-        .unwrap()
-        .to_string();
-    std::fs::write(&path, pem).unwrap();
-    format!("secret://file{}", path.to_str().unwrap())
-}
-
 /// A running gateway with a bootstrapped platform administrator signed in through the local
 /// password login, and a fake upstream OAuth authorization server (the vendor boundary) a draft
 /// names. `server` is declared before `fx` so that the process is killed before its database is
@@ -492,13 +473,10 @@ impl AuthorizationRig {
         set(&mut config, "session.secure", toml::Value::Boolean(false));
         set(&mut config, "console.enabled", setup.console.into());
         if setup.authorization_server {
-            let mut entry = toml::Table::new();
-            entry.insert("kid".to_owned(), SIGNING_KID.into());
-            entry.insert("secret_ref".to_owned(), signing_key_file(case).into());
             set(
                 &mut config,
                 "oauth.signing_keys",
-                toml::Value::Array(vec![toml::Value::Table(entry)]),
+                fx.oauth_signing_keys(SIGNING_KID),
             );
         }
         let server = fx.spawn(case, &config, &[]);

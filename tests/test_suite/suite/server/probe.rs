@@ -5,7 +5,7 @@
 use std::process::Output;
 
 use litellm_test_suite::dist_dir;
-use litellm_test_suite::server::{ServerProcess, free_port, run};
+use litellm_test_suite::server::{free_port, run};
 use serial_test::serial;
 
 use super::{Fixture, STARTUP, set};
@@ -29,24 +29,6 @@ fn all_output(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
-}
-
-/// The fixture's environment plus the drain token variable.
-fn env_with_token(fx: &Fixture, token: &str) -> Vec<(&'static str, String)> {
-    let mut env = fx.env();
-    env.push((DRAIN_ENV, token.to_owned()));
-    env
-}
-
-fn spawn_with_env(
-    case: &str,
-    config: &toml::Table,
-    env: &[(&'static str, String)],
-) -> ServerProcess {
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap_or_else(|e| {
-        panic!("{case}: {e}");
-    })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -108,9 +90,10 @@ async fn healthcheck_ready_flag_is_1_while_not_ready_and_0_when_ready() {
 
 #[test]
 fn drain_without_env_token_exits_2() {
+    // The env backend is the subject: a reference whose variable is unset refuses.
     let referenced = config_file(
         "server_probe_drain_noenv",
-        "drain_token = \"secret://env/LITELLM_DRAIN_TOKEN\"",
+        &format!("drain_token = \"secret://env/{DRAIN_ENV}\""),
     );
     let output = run(&["--config", &referenced, "drain"], &[]).unwrap();
     assert_eq!(code(&output), Some(2), "{}", all_output(&output));
@@ -127,25 +110,31 @@ async fn drain_with_right_token_exits_0_and_wrong_token_exits_1() {
     let fx = Fixture::new("server_probe_drain");
     let token = format!("drain-{}", ulid::Ulid::new()).to_lowercase();
     let wrong = format!("wrong-{}", ulid::Ulid::new()).to_lowercase();
+    let token_ref = fx.secret_file("drain_token", &token);
+    let wrong_ref = fx.secret_file("drain_token_wrong", &wrong);
     let mut config = fx.config();
     set(
         &mut config,
         "server.drain_token",
-        toml::Value::String(format!("secret://env/{DRAIN_ENV}")),
+        toml::Value::String(token_ref.clone()),
     );
-    let server = spawn_with_env("server_probe_drain", &config, &env_with_token(&fx, &token));
+    let server = fx.spawn("server_probe_drain", &config, &[]);
     server.wait_ready(STARTUP).await.unwrap();
-    let path = config_file(
-        "server_probe_drain_cfg",
-        &format!(
-            "listen = \"127.0.0.1:{}\"\ndrain_token = \"secret://env/{DRAIN_ENV}\"\ndrain_timeout = \"5s\"",
-            server.port()
-        ),
-    );
+    let probe = |case: &str, reference: &str| {
+        config_file(
+            case,
+            &format!(
+                "listen = \"127.0.0.1:{}\"\ndrain_token = \"{reference}\"\ndrain_timeout = \"5s\"",
+                server.port()
+            ),
+        )
+    };
+    let wrong_path = probe("server_probe_drain_wrong_cfg", &wrong_ref);
+    let path = probe("server_probe_drain_cfg", &token_ref);
 
-    let refused = run(&["--config", &path, "drain"], &[(DRAIN_ENV, &wrong)]).unwrap();
+    let refused = run(&["--config", &wrong_path, "drain"], &[]).unwrap();
     assert_eq!(code(&refused), Some(1), "{}", all_output(&refused));
-    let drained = run(&["--config", &path, "drain"], &[(DRAIN_ENV, &token)]).unwrap();
+    let drained = run(&["--config", &path, "drain"], &[]).unwrap();
     assert_eq!(code(&drained), Some(0), "{}", all_output(&drained));
 
     // The token never reaches any output, of the probe or of the server.
@@ -172,23 +161,34 @@ async fn wildcard_listen_address_connects_to_loopback() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn healthcheck_works_without_any_secret_env_vars_set() {
-    // The server's own configuration holds secret://env references; the probe never reads them.
+async fn healthcheck_never_resolves_the_secret_references_of_the_config() {
     let fx = Fixture::new("server_probe_noenv");
     let server = fx.spawn("server_probe_noenv", &fx.config(), &[]);
     server.wait_ready(STARTUP).await.unwrap();
-    // The probe file is the server's whole configuration with only the address pointed at it.
+    // The probe file is the server's whole configuration with the address pointed at it and every
+    // secret reference naming a file that does not exist: a probe that resolved one would fail.
     let mut table = fx.config();
     set(
         &mut table,
         "server.listen",
         toml::Value::String(format!("127.0.0.1:{}", server.port())),
     );
+    let absent = toml::Value::String(fx.secret_ref("absent"));
+    for key in ["postgres.url", "postgres.listen_url"] {
+        set(&mut table, key, absent.clone());
+    }
+    let mut kek = toml::Table::new();
+    kek.insert("id".to_owned(), "k1".into());
+    kek.insert("source".to_owned(), absent);
+    set(
+        &mut table,
+        "kek",
+        toml::Value::Array(vec![toml::Value::Table(kek)]),
+    );
     let path = dist_dir("server_probe_noenv_cfg")
         .unwrap()
         .join("full.toml");
     std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
-    assert!(toml::to_string(&table).unwrap().contains("secret://env/"));
     let output = run(&["--config", path.to_str().unwrap(), "healthcheck"], &[]).unwrap();
     assert_eq!(code(&output), Some(0), "{}", all_output(&output));
 }

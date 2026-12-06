@@ -2,12 +2,12 @@
 
 use litellm_infra_postgres::schema::verify_schema;
 use litellm_test_suite::pg::TestDb;
-use litellm_test_suite::server::{ServerProcess, free_port, run};
+use litellm_test_suite::server::{free_port, run};
 use serial_test::serial;
 
 use super::{Fixture, STARTUP, set};
 
-/// Spawns `db init` with the fixture's own environment and returns its exit code.
+/// Spawns `db init` with the fixture's own configuration and returns its exit code.
 async fn init_code(fx: &Fixture, case: &str) -> (Option<i32>, String) {
     let mut server = fx.spawn(case, &fx.config(), &["db", "init"]);
     let status = server.wait_exit(STARTUP).await.unwrap();
@@ -47,25 +47,11 @@ async fn cli_exits_0_on_empty_and_on_repeat_2_on_foreign_4_on_unreachable() {
 
     let port = free_port().unwrap();
     let pg_url = format!("postgres://litellm_rust@127.0.0.1:{port}/nowhere");
-    let env: Vec<(&str, String)> = fx
-        .env()
-        .into_iter()
-        .map(|(key, value)| {
-            if key == "LITELLM_PG_URL" {
-                (key, pg_url.clone())
-            } else {
-                (key, value)
-            }
-        })
-        .collect();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let mut server = ServerProcess::spawn(
-        "db_init_unreachable",
-        &toml::to_string(&fx.config()).unwrap(),
-        &["db", "init"],
-        &env,
-    )
-    .unwrap();
+    let unreachable = toml::Value::String(fx.secret_file("pg_url_unreachable", &pg_url));
+    let mut config = fx.config();
+    set(&mut config, "postgres.url", unreachable.clone());
+    set(&mut config, "postgres.listen_url", unreachable);
+    let mut server = fx.spawn("db_init_unreachable", &config, &["db", "init"]);
     let status = server.wait_exit(STARTUP).await.unwrap();
     assert_eq!(status.code(), Some(4), "{}", server.output_text());
 }
@@ -78,10 +64,8 @@ async fn config_flag_is_accepted_after_the_subcommand() {
     let status = first.wait_exit(STARTUP).await.unwrap();
     assert_eq!(status.code(), Some(0), "{}", first.output_text());
 
-    let env = fx.env();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let path = first.config_path().to_str().unwrap().to_owned();
-    let after = run(&["db", "init", "--config", &path], &env).unwrap();
+    let after = run(&["db", "init", "--config", &path], &[]).unwrap();
     assert_eq!(after.status.code(), Some(0), "{after:?}");
     assert!(
         String::from_utf8_lossy(&after.stdout).contains("schema already initialized"),
@@ -91,17 +75,16 @@ async fn config_flag_is_accepted_after_the_subcommand() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn needs_the_full_config_and_its_secret_env_vars() {
+async fn needs_the_full_config_and_its_resolvable_secrets() {
     let fx = empty_fixture("db_init_full_config");
-    // A secret reference whose variable is not set: the same resolution as startup (exit 4).
-    let env: Vec<(&str, &str)> = Vec::new();
-    let mut server = ServerProcess::spawn(
-        "db_init_no_env",
-        &toml::to_string(&fx.config()).unwrap(),
-        &["db", "init"],
-        &env,
-    )
-    .unwrap();
+    // A secret reference whose file does not exist: the same resolution as startup (exit 4).
+    let mut unresolved = fx.config();
+    set(
+        &mut unresolved,
+        "postgres.url",
+        toml::Value::String(fx.secret_ref("absent")),
+    );
+    let mut server = fx.spawn("db_init_no_secret", &unresolved, &["db", "init"]);
     let status = server.wait_exit(STARTUP).await.unwrap();
     assert_eq!(status.code(), Some(4), "{}", server.output_text());
 
