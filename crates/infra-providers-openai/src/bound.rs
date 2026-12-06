@@ -4,7 +4,8 @@
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundUnit, Unboundable, UpperBound, image_service_unit, price_upper_bound, unit_upper_bound,
+    BoundUnit, PRICE_MISSING, Unboundable, UpperBound, image_service_unit, price_upper_bound,
+    unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::{ServiceUnit, Usage};
@@ -35,7 +36,7 @@ impl CostBoundProvider for OpenAiFamilies {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let prices = &entry.lowered.prices;
         let inputs = bound_inputs(body);
         let mut usage = Usage {

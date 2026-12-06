@@ -1760,6 +1760,8 @@ async fn rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start(
         Some("postgres_rds_iam_invalid"),
         "{failed}"
     );
+    // A PostgreSQL configuration error, reported under the postgres step, not the KEK step.
+    assert_eq!(str_field(&failed, "step"), Some("postgres"), "{failed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

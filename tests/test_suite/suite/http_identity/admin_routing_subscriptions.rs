@@ -2184,6 +2184,104 @@ async fn shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not()
     assert!(hidden.get("summaries").is_none());
 }
 
+/// Ruling 112 (design §8.24.7): the read of a job shows the text of its most recent error attempt
+/// and each target's display name (a team's name, a user's email; a deleted target shows `null`);
+/// a list shows neither, and an administrator who may not read the job still gets a 404.
+#[tokio::test]
+async fn shadow_eval_read_shows_the_last_error_and_target_names_and_the_list_does_not() {
+    let rig = AdminRig::new("shadow_last_error").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let router = smart_router(&rig, None, "auto").await;
+    let team = rig.base.team;
+    sqlx::query!(
+        "UPDATE teams SET name = $2 WHERE id = $1",
+        to_uuid(team.ulid()),
+        "support team"
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let member = sqlx::query_scalar!(
+        "SELECT id FROM users WHERE email = $1",
+        "org-admin@example.test"
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    let member_id = UserId::new(litellm_infra_postgres::ids::from_uuid(member));
+    let mut body = start_body("auto", team);
+    body["user_ids"] = json!([member_id.to_string()]);
+    let (status, job) = post_plain(&rig, &admin, SHADOW, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    assert!(job["last_error"].is_null(), "no attempt failed yet: {job}");
+    let id = job["id"].as_str().unwrap().to_owned();
+    let leg_of = |job: &Value, kind: &str| -> Value {
+        job["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|leg| leg["target_type"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {kind} leg in {job}"))
+    };
+    let team_leg: Ulid = leg_of(&job, "team")["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (error, age_seconds) in [
+        ("timeout", 30.0),
+        ("cost_unreported", 10.0),
+        ("upstream_error", 20.0),
+    ] {
+        sqlx::query!(
+            "INSERT INTO shadow_eval_attempts
+               (id, job_id, request_id, outcome, router_group_id, error, created_at)
+             VALUES ($1, $2, $3, 'error', $4, $5, now() - make_interval(secs => $6))",
+            to_uuid(Ulid::new()),
+            to_uuid(team_leg),
+            to_uuid(Ulid::new()),
+            to_uuid(router),
+            error,
+            age_seconds,
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    }
+
+    let (status, read, _) = get(&rig, &admin, &format!("{SHADOW}/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(
+        read["last_error"], "cost_unreported",
+        "the most recent error attempt, not the first written"
+    );
+    assert_eq!(leg_of(&read, "team")["target_name"], "support team");
+    assert_eq!(
+        leg_of(&read, "user")["target_name"],
+        "org-admin@example.test"
+    );
+
+    let (_, list, _) = get(&rig, &admin, SHADOW).await;
+    assert!(list["items"][0]["last_error"].is_null(), "{list}");
+    assert!(leg_of(&list["items"][0], "team")["target_name"].is_null());
+    let (status, hidden, _) = get(&rig, &oa, &format!("{SHADOW}/{id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    assert!(hidden.get("last_error").is_none());
+
+    sqlx::query!("UPDATE users SET deleted_at = now() WHERE id = $1", member)
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    let (_, read, _) = get(&rig, &admin, &format!("{SHADOW}/{id}")).await;
+    assert!(
+        leg_of(&read, "user")["target_name"].is_null(),
+        "a deleted target has no name: {read}"
+    );
+    assert_eq!(leg_of(&read, "team")["target_name"], "support team");
+}
+
 /// A rig without a data plane has no seat to give: every test below that is refused before the
 /// seat is asked sees 403, and one that is let through to it sees the 503 of this refusal.
 struct NoSeats;

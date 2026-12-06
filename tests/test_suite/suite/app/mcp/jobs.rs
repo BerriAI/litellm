@@ -81,6 +81,7 @@ fn server(name: &str, transport: UpstreamTransport, auth: UpstreamAuth) -> McpSe
         rpm: None,
         max_concurrent_requests: None,
         version: 1,
+        default_price: Some(litellm_domain::money::Money::ZERO),
         features: Default::default(),
     }
 }
@@ -674,6 +675,7 @@ async fn jobs_run_on_exactly_one_leader_and_fence_stale_leader_writes() {
         repo.insert_server(
             id,
             &server("srv", UpstreamTransport::Http, UpstreamAuth::None).def,
+            litellm_domain::money::Money::ZERO,
             None,
         )
         .await
@@ -726,6 +728,7 @@ async fn health_write_does_not_bump_config_revision() {
         repo.insert_server(
             id,
             &server("srv", UpstreamTransport::Http, UpstreamAuth::None).def,
+            litellm_domain::money::Money::ZERO,
             None,
         )
         .await
@@ -915,6 +918,7 @@ async fn oauth_cleanup_deletes_the_sealed_credentials_of_expired_upstream_client
             repo.insert_server(
                 id,
                 &server(name, UpstreamTransport::Http, UpstreamAuth::None).def,
+                litellm_domain::money::Money::ZERO,
                 None,
             )
             .await

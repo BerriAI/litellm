@@ -14,7 +14,7 @@ use litellm_domain::billing::{
     CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Quantity;
@@ -246,7 +246,7 @@ pub(super) fn priced(
             SEARCH_PRICE_MODEL,
             at,
         )
-        .ok_or_else(|| unpriced("price_missing"))?;
+        .ok_or_else(|| unpriced(PRICE_MISSING))?;
     let ctx = PricingContext {
         at,
         explicit_cache: false,

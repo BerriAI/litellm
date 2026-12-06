@@ -582,10 +582,10 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 ### Task 13: 桥接器 B7–B10 请求方向（§7.5.3，D18、D19）
 
-**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b10.rs`
+**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b9.rs`
 **Interfaces:** 同 Task 12 的桥接器形态；`b7::fan_out(prompts: &[String]) -> Vec<FanOutPart>`（字符串数组 → 每元素一个 part，D32 同一机制）。
 - [x] **Step 1: 写失败测试**：`b7_string_array_fans_out_in_order`、`b7_token_array_unsupported`、`b7_n_gt_1_only_to_chat`；`b8_safety_settings_unsupported_never_silent`、`b8_topk_only_to_messages`、`b8_gs_uri_unsupported`；`b9_agent_unsupported`、`b9_background_unsupported`；`b10_data_part_lossy_json_text`、`b10_push_notification_unsupported`。
-- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b10`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
+- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b9`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
 
 ### Task 14: `CacheStore` 端口、L1 内存缓存与 L2 Redis 缓存（§8.5，§12 cache-memory 行，A.3.4 local/redis，D23 路线图）——轨 B
 
@@ -1276,7 +1276,15 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 | 设计条目 | 内容 | 任务 |
 |---|---|---|
-| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[用户裁定 2026-12-06：P2-1 常设规则，失败关闭]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
+| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[协调方按推荐裁定 2026-12-06：依 ruling 14/71 与失败关闭常设规则]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
 | A.3.13.8 验收 | 旧头拒绝且不触达上游 | `app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call`、`app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor`、`domain::controls::headers_carry_scalars_and_comma_lists` |
 
 **双向审查结论**：正向与反向均无未处理项；提交 `fix(controls): refuse x-litellm-disable-callbacks ...` 只改上表所列文件与用例。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，复审 N5 测试文件部分，price-missing-ssot lane）
+
+| 设计条目 | 计划任务 / 交付 | 说明 |
+|---|---|---|
+| §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
+
+**双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。

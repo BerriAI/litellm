@@ -393,10 +393,10 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 
 | 用例 | 样本 | 说明 |
 |---|---|---|
-| `app::bridge::recorded_b6_b10::recorded_b6_{thinking_to_reasoning,encrypted_content_reasoning}` | `b6/<row>` | messages 上游含 thinking 签名与 redacted 块，核对不泄漏签名 |
-| `app::bridge::recorded_b6_b10::recorded_b7_{choices_text,string_array_fans_out_in_order}` | `b7a/<row>` | chat 上游，扇出样本为各部分响应的合并 |
-| `app::bridge::recorded_b6_b10::recorded_b8_{thought_signature_not_produced,usage_metadata}` | `b8b/<row>` | messages 上游，核对 usageMetadata 与不产生 thoughtSignature |
-| `app::bridge::recorded_b6_b10::recorded_b9_outputs_from_target` | `b9b/outputs` | interactions 的 outputs 与 status 形态 |
+| `app::bridge::recorded_b6_b9::recorded_b6_{thinking_to_reasoning,encrypted_content_reasoning}` | `b6/<row>` | messages 上游含 thinking 签名与 redacted 块，核对不泄漏签名 |
+| `app::bridge::recorded_b6_b9::recorded_b7_{choices_text,string_array_fans_out_in_order}` | `b7a/<row>` | chat 上游，扇出样本为各部分响应的合并 |
+| `app::bridge::recorded_b6_b9::recorded_b8_{thought_signature_not_produced,usage_metadata}` | `b8b/<row>` | messages 上游，核对 usageMetadata 与不产生 thoughtSignature |
+| `app::bridge::recorded_b6_b9::recorded_b9_outputs_from_target` | `b9b/outputs` | interactions 的 outputs 与 status 形态 |
 | 响应与流解析 | 文档示例构造的夹具（doc example, not recorded，形态依据 OpenAI chat、Anthropic messages、OpenAI responses 的官方文档，未在本任务内重新抓取） | 录制到位后替换或确认 |
 | interactions 的响应与流事件形态 | 依据本仓库 protocol 夹具与 Gemini interactions 文档的记忆 | `step.*` 事件的 start 与 delta 载荷、`requires_action` 与 `incomplete` 状态未经录制核实 |
 | a2a 流事件 | A2A 0.3 规范的 `status-update` 与 `artifact-update` | 不带 usage，按有损记录 |

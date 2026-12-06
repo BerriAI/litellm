@@ -7,13 +7,14 @@ use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::passthrough::{Audience, Caller, Hit, PassthroughBody};
+use litellm_app::passthrough::{Audience, Caller, Hit, PassthroughBody, UsageSpec};
 use litellm_app::resources::{Activation, BindingTarget, CreateSpec, ResourceEndpoint};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::Money;
 use litellm_domain::passthrough::route::HttpMethod::{Get, Post};
+use litellm_domain::passthrough::usage::Handler;
 use litellm_domain::state::managed_resource::MinBindings;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::SettleItem;
@@ -342,11 +343,21 @@ async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
             ..Setup::default()
         };
         let w = world_with("pt_unbound", setup, 1000).await;
-        let mut parsed = draft("/pt/parsed", &w.capture.url());
-        // A token parser without a maximum: a cost parser always has one (user ruling 78).
-        parsed.usage_parser = Some(json!({"input_tokens": "$.in"}));
-        w.register(&parsed).await;
-        let error = w.call(Get, "/pt/parsed/x", b"").await.err().unwrap();
+        // A configured parser always has a maximum (ruling 106); a built-in provider route whose
+        // request proves no bound is the one passthrough left without one.
+        w.register(&draft("/pt/parsed", &w.capture.url())).await;
+        let mut provider = (*w.target(Get, "/pt/parsed/x")).clone();
+        provider.usage = UsageSpec::Provider(Handler::Anthropic);
+        let error = w
+            .service
+            .call(
+                Caller::Keyed(&w.principal),
+                &provider,
+                request(Get, "/pt/parsed/x", b""),
+            )
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(error, AppError::Admission(AdmissionFailure::Unboundable(_))),
             "{error:?}"

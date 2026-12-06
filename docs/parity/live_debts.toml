@@ -16,8 +16,10 @@
 # from the full live-skip scan (block at the end, register section "Live debts added 2026-12-06"): 208; reconciled 2026-12-06 with the parallel
 # lanes (+8, -1): 215. Live acceptance that has no written test id is not a debt
 # here: the 208 P5 provider-ledger live exceptions are replay cells of the replay gate (adr_010, plan P5
-# Task 45), and the unwritten P7 Docker and Kubernetes backend cases, the P9 agent bridges, harness and
-# Entra managed identity cases are listed in that register section until a case is written. The id of
+# Task 45), and the unwritten P9 agent bridges, harness and
+# Entra managed identity cases are listed in that register section until a case is written. The P7 Docker and
+# Kubernetes sandbox backend cases are written and listed in the ruling 95 block near the end, waived by the
+# A.3 sandbox waiver row (they are counted in the 215). The id of
 # `infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot` gained its missing module. Since 2026-12-06 the
 # skip ids are derived from the test path (`litellm_test_suite::test_id!()`), not typed.
 

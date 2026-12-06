@@ -20,7 +20,7 @@ use litellm_domain::billing::{
     CallEnd, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
-use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal, deadline};
@@ -544,7 +544,7 @@ pub(crate) fn service_bound(
         .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
-            reason: "price_missing",
+            reason: PRICE_MISSING,
         })?;
     let ctx = PricingContext {
         at: now,

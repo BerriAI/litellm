@@ -34,7 +34,7 @@ use litellm_app::error::AppError;
 use litellm_domain::limits::{RateLimits, ScopeKind};
 use litellm_test_suite::tenant::GroupPolicy;
 
-fn settled(w: &World) -> Vec<SettleItem> {
+pub(super) fn settled(w: &World) -> Vec<SettleItem> {
     w.rig
         .settled
         .lock()
@@ -46,7 +46,7 @@ fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-fn json_reply(status: u16, body: &Value) -> Reply {
+pub(super) fn json_reply(status: u16, body: &Value) -> Reply {
     Reply {
         status,
         body: body.to_string().into_bytes(),
@@ -374,7 +374,7 @@ async fn error_response_reported_cost_is_adopted() {
     .await;
 }
 
-fn priced_like_the_catalog(w: &World, item: &SettleItem, provider: &str, model: &str) {
+pub(super) fn priced_like_the_catalog(w: &World, item: &SettleItem, provider: &str, model: &str) {
     let snapshot = w.rig.svc.snapshot.load();
     let catalog = snapshot.catalog.as_deref().expect("a catalog");
     let entry = litellm_app::catalog::lookup(catalog, provider, model).expect("a catalog entry");
@@ -1252,6 +1252,52 @@ async fn a_margin_that_starts_after_admission_does_not_price_the_passthrough_set
             catalog_price(&w, &item, &usage_of(&item)),
             "the settlement uses the instant the request was priced at, so no margin"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+/// Ruling 106: a token-count parser always has a positive cap, so a parse the catalog cannot
+/// price (a model it does not know, or no model at all) settles `declared` at that cap, never 0.
+#[tokio::test]
+async fn unpriced_or_unknown_model_parse_settles_declared_at_the_max_cost_never_zero() {
+    bounded(async {
+        let w = world("pt_unpriced_cap").await;
+        let mut d = draft("/pt/tokens", &w.capture.url());
+        d.usage_parser = Some(json!({"input_tokens": "$.in", "model": "$.model"}));
+        d.max_cost_per_request = Some(dec("2"));
+        w.register(&d).await;
+        for (reply, reason) in [
+            (
+                json!({"in": 10, "model": "no-such-model"}),
+                "model_not_in_catalog",
+            ),
+            (json!({"in": 10}), "model_unknown"),
+        ] {
+            w.capture.reply_with(json_reply(200, &reply));
+            let response = w
+                .service
+                .call(
+                    Caller::Keyed(&w.principal),
+                    &w.target(Get, "/pt/tokens/x"),
+                    request(Get, "/pt/tokens/x", b""),
+                )
+                .await
+                .unwrap();
+            read_all(response).await;
+            let item = last(&w);
+            assert_eq!(
+                item.event,
+                BillingEvent::Settle {
+                    basis: SettlementBasis::ContractEstimated
+                },
+                "{reply}"
+            );
+            assert_eq!(item.cost.total.amount(), dec("2"), "{reply}");
+            let note = evidence(&item);
+            assert_eq!(note["usage_parse"], json!("unpriced"), "{reply}");
+            assert_eq!(note["reason"], json!(reason), "{reply}");
+        }
         w.close().await;
     })
     .await;

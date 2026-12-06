@@ -22,6 +22,7 @@ use litellm_app::jobs::{Job, ShadowEvalCloseJob};
 use litellm_app::router::smart::shadow_consumer::{
     ArmAccess, GroupNames, KeyArmAccess, ShadowEvalConsumer,
 };
+use litellm_app::router::smart::shadow_evals::{JobRead, job_json};
 use litellm_app::router::smart::shadow_jobs::{ActiveLegs, FunnelCounters, FunnelFlusher, Stage};
 use litellm_app::router::smart::shadow_runner::{ReplayCalls, ShadowRunner, SwapSource};
 use litellm_app::router::smart::shadow_stage::{
@@ -40,6 +41,7 @@ use litellm_domain::ids::{
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::smart_routing::shadow::{Staged, StagedTurn, Surface};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
@@ -47,6 +49,7 @@ use litellm_domain::usage::event::{EventControls, UsageEvent, UsageEventStatus};
 use litellm_ports::blob::{ChunkSealer, SealFailure};
 use litellm_ports::cache::{RetentionError, RetentionSource};
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::provider::UpstreamError;
 use litellm_ports::shadow_evals::{
     ActiveLeg, AttemptCell, AttemptOutcome, LegFunnel, LegOutcomes, LegRow, NewAttempt,
     ShadowEvalRunRepo, ShadowEvalStoreError, Target, TargetKind,
@@ -193,6 +196,8 @@ enum Answer {
     NoCost(String),
     Denied,
     TimedOut,
+    /// The upstream failed and named its own error code.
+    Upstream(String),
 }
 
 struct Seen {
@@ -285,6 +290,13 @@ impl ReplayCalls for Calls {
                 Answer::NoCost(text) => Ok((completion(&text), None)),
                 Answer::Denied => Err(SubCallError::BudgetDenied(AdmissionFailure::Forbidden)),
                 Answer::TimedOut => Err(SubCallError::Timeout),
+                Answer::Upstream(code) => Err(SubCallError::Upstream(UpstreamError {
+                    class: UpstreamErrorClass::BadRequest,
+                    status: Some(400),
+                    provider_code: Some(code),
+                    retry_after: None,
+                    sent: true,
+                })),
             }
         })
     }
@@ -961,6 +973,37 @@ async fn a_failed_arm_or_a_call_without_a_reported_cost_is_an_error_never_a_zero
         assert_eq!(attempts[0].error.as_deref(), Some(expected));
         assert_eq!(attempts[0].shadow_cost, Decimal::ZERO);
     }
+}
+
+/// Ruling 112: the job read shows the last error text, so an upstream failure records only the
+/// gateway's own code, never what the upstream said about it.
+#[tokio::test]
+async fn an_upstream_failure_records_the_gateway_code_and_never_the_upstream_text() {
+    let probe = principal();
+    let mut leg = leg_for(&probe, 1);
+    leg.routers.truncate(1);
+    let (hit, _) = sampled_and_not(&leg);
+    let calls = Arc::new(Calls::default());
+    calls.push(
+        UsageOrigin::ShadowEval,
+        Answer::Upstream("vendor said: invalid key sk-live-123".to_owned()),
+    );
+    let w = world(
+        vec![leg],
+        Some(Ok(Some(Staged::Turn(Box::new(turn(None)))))),
+        true,
+        calls,
+        false,
+        16,
+    )
+    .await;
+
+    w.handle(usage_of(&w.principal, hit, UsageOrigin::User))
+        .await;
+
+    let attempts = w.repo.attempts();
+    assert_eq!(attempts[0].outcome, AttemptOutcome::Error);
+    assert_eq!(attempts[0].error.as_deref(), Some("upstream_error"));
 }
 
 #[tokio::test]
@@ -1711,7 +1754,11 @@ fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg
         cell(11, (None, "gpt-a", 50), (0, 1, 0), (0.9, 1), (5, 1, 0, 1)),
     ];
 
-    let job = litellm_app::router::smart::shadow_evals::job_json(&legs, Some(&cells[..])).unwrap();
+    let read = JobRead {
+        cells: cells.to_vec(),
+        ..JobRead::default()
+    };
+    let job = job_json(&legs, Some(&read)).unwrap();
     let summaries = &job["summaries"];
 
     let tiers: Vec<&str> = summaries["by_tier"]
@@ -1815,14 +1862,50 @@ fn a_list_and_a_job_with_nothing_judged_show_no_summaries() {
         (0.5, 1),
         (1, 1, 0, 0),
     )];
-    let job_json = litellm_app::router::smart::shadow_evals::job_json;
 
     let listed = job_json(&legs, None).unwrap();
     assert!(listed["summaries"].is_null());
     assert!(listed["legs"][0]["verdicts"].is_null());
-    let unjudged = job_json(&legs, Some(&cells[..0])).unwrap();
+    let unjudged = job_json(&legs, Some(&JobRead::default())).unwrap();
     assert!(unjudged["summaries"].is_null());
     assert!(unjudged["legs"][0]["verdicts"].is_null());
-    let judged = job_json(&legs, Some(&cells[..])).unwrap();
+    let judged = JobRead {
+        cells: cells.to_vec(),
+        ..JobRead::default()
+    };
+    let judged = job_json(&legs, Some(&judged)).unwrap();
     assert_eq!(judged["summaries"]["judged"], 1);
+}
+
+/// Ruling 112 (design §8.24.7): the read of a job shows the text of its most recent error attempt
+/// and each leg's target name, a leg whose target has no name shows `null`, and a list shows
+/// neither.
+#[test]
+fn the_read_of_a_job_shows_its_last_error_and_target_names_and_a_list_shows_neither() {
+    let legs = [
+        summary_leg(10, 20, LegFunnel::default(), LegOutcomes::default()),
+        summary_leg(11, 21, LegFunnel::default(), LegOutcomes::default()),
+    ];
+    let read = JobRead {
+        last_error: Some("upstream_error".to_owned()),
+        target_names: vec![(ShadowEvalJobId::new(u(11)), "support team".to_owned())],
+        ..JobRead::default()
+    };
+
+    let job = job_json(&legs, Some(&read)).unwrap();
+    assert_eq!(job["last_error"], "upstream_error");
+    assert!(
+        job["legs"][0]["target_name"].is_null(),
+        "a target without a name: {job}"
+    );
+    assert_eq!(
+        job["legs"][1]["target_name"], "support team",
+        "the name of the leg's own target"
+    );
+    let quiet = job_json(&legs, Some(&JobRead::default())).unwrap();
+    assert!(quiet["last_error"].is_null(), "no attempt failed");
+
+    let listed = job_json(&legs, None).unwrap();
+    assert!(listed["last_error"].is_null());
+    assert!(listed["legs"][1]["target_name"].is_null());
 }

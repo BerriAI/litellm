@@ -17,6 +17,7 @@ const PRE_P4_SCHEMA_SHA256: &str =
 const CHECK_VIOLATION: &str = "23514";
 const UNIQUE_VIOLATION: &str = "23505";
 const FOREIGN_KEY_VIOLATION: &str = "23503";
+const NOT_NULL_VIOLATION: &str = "23502";
 
 type ColumnSpec = (&'static str, bool);
 
@@ -590,8 +591,8 @@ async fn passthrough_auth_none_is_global_and_credentialless() {
         let pool = pool.clone();
         async move {
             sqlx::query!(
-                "INSERT INTO passthrough_endpoints (id, org_id, path, target, auth) \
-                 VALUES ($1, $2, $3, 'https://upstream.invalid', $4)",
+                "INSERT INTO passthrough_endpoints (id, org_id, path, target, auth, cost_per_request) \
+                 VALUES ($1, $2, $3, 'https://upstream.invalid', $4, 0)",
                 to_uuid(Ulid::new()),
                 org,
                 path,
@@ -622,6 +623,16 @@ async fn passthrough_auth_none_is_global_and_credentialless() {
         Some(UNIQUE_VIOLATION),
         "global paths are unique although org_id is NULL"
     );
+    // Rulings 107 and 113: an endpoint without a stated price cannot be stored at all.
+    let err = sqlx::query!(
+        "INSERT INTO passthrough_endpoints (id, path, target) \
+         VALUES ($1, '/unpriced', 'https://upstream.invalid')",
+        to_uuid(Ulid::new()),
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(NOT_NULL_VIOLATION));
 }
 
 #[tokio::test]

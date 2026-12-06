@@ -10,6 +10,7 @@ use std::future::Future;
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::{EventId, McpServerId};
 use litellm_domain::mcp::permission::{McpPermissionSet, narrows};
+use litellm_domain::mcp::price::DEFAULT_PRICE_TOOL;
 use litellm_domain::money::Money;
 use litellm_ports::clock::IdGen;
 use litellm_ports::mcp_catalog::{
@@ -295,6 +296,11 @@ impl<R: ToolPriceRepo + 'static, G: IdGen + 'static> ToolPriceFlows for ToolPric
     ) -> Result<(), CatalogAdminError> {
         let owner = self.writable_owner(actor, server).await?;
         check_tool(&tool)?;
+        // Every server states a default price (user ruling 2026-12-06, ruling 108): its `*` row is
+        // replaced with a PUT, never removed.
+        if tool == DEFAULT_PRICE_TOOL {
+            return Err(CatalogAdminError::InUse);
+        }
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self.repo.delete(&audit, owner, server, &tool).await?)
     }

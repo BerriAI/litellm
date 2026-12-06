@@ -53,6 +53,10 @@ pub trait EnvSource {
     fn var(&self, key: &str) -> Option<String>;
 }
 
+/// The one place the client CLI reads its process environment (`LITELLM_API_KEY`,
+/// `LITELLM_CONFIG_DIR`, `HOME`, `CODEX_HOME`): P11 plan S2 and Task 14, design §8.27.1. The CLI
+/// runs on the user's machine; the gateway's own configuration never comes from the environment.
+/// Listed in the strict scan's `CRATE_ENV_READS`.
 pub struct ProcessEnv;
 
 impl EnvSource for ProcessEnv {

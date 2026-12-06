@@ -1881,7 +1881,7 @@ rows = [
   "A1:text-completion-openai",
 ]
 tests = [
-  "app::bridge::recorded_b6_b10::b6_service_tier_reaches_the_responses_body_under_its_openai_name",
+  "app::bridge::recorded_b6_b9::b6_service_tier_reaches_the_responses_body_under_its_openai_name",
   "infra_cloud_auth::p5_token_providers::openai_exchange_posts_the_token_exchange_grant_as_json_to_the_fixed_endpoint",
   "infra_providers::azure_ai::a_chat_response_normalizes_the_openai_usage",
 ]
@@ -2037,7 +2037,7 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::bigmodel_classifies_its_business_codes_and_zai_does_not",
-  "infra_providers::p5_c1::bigmodel_sends_thinking_as_the_client_wrote_it_whatever_the_catalog_says",
+  "infra_providers::p5_c1::bigmodel_rewrites_disabled_thinking_only_for_a_thinking_always_on_model",
   "infra_providers::p5_c1::zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
@@ -3081,7 +3081,7 @@ rows = [
   "A1:sambanova",
 ]
 tests = [
-  "infra_providers::p5_c1::sambanova_offers_tools_by_what_the_catalog_says_and_by_its_profile_for_an_unlisted_model",
+  "infra_providers::p5_c1::sambanova_sends_tools_unless_the_catalog_states_the_model_cannot_call_functions",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
   "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
@@ -3142,7 +3142,7 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_its_page_shows",
-  "infra_providers::p5_c1::snowflake_serves_chat_and_messages_and_needs_the_deployment_to_name_its_account",
+  "infra_providers::p5_c1::snowflake_serves_chat_messages_and_embeddings_and_needs_the_deployment_to_name_its_account",
   "infra_providers::p5_c1::snowflake_messages_post_the_anthropic_form_with_the_bearer_key_and_the_anthropic_version",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
@@ -3303,7 +3303,7 @@ rows = [
   "A1:vertex_ai",
 ]
 tests = [
-  "app::bridge::b7_b10::b8_google_search_needs_a_builtin_tool_target",
+  "app::bridge::b7_b9::b8_google_search_needs_a_builtin_tool_target",
   "infra_cloud_auth::gcp::credentials_file_token_uri_must_be_a_google_https_endpoint",
   "infra_cloud_auth::gcp::token_uri_must_be_a_google_https_endpoint",
 ]
@@ -3349,7 +3349,7 @@ rows = [
   "A1:wandb",
 ]
 tests = [
-  "infra_providers::p5_c1::wandb_offers_reasoning_effort_to_a_reasoning_model_only",
+  "infra_providers::p5_c1::wandb_sends_reasoning_effort_unless_the_catalog_states_the_model_does_not_reason",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
   "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
@@ -6586,10 +6586,13 @@ rows = [
   "A2-g42:GET /get/latest_release_info",
 ]
 tests = [
-  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_reaches_only_a_configured_https_url",
+  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_refuses_a_url_field",
+  "http_identity::admin_release_check::latest_release_is_unauthorized_without_a_credential_and_null_while_the_check_is_off",
+  "http_identity::admin_release_check::latest_release_counts_the_whole_minor_line_once_the_check_is_on",
 ]
 kind = "local"
 fresh = "hours72"
+note = "ruling 53: the row maps to GET /admin/v1/system/latest-release; the settings test is the renamed one (the URL left the setting and comes from bootstrap configuration, design 8.23.17)"
 
 [[evidence]]
 id = "g42-05"
@@ -10707,3 +10710,1134 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "ruling 92 (2026-12-06): the token source is faked at the AWS boundary over the real PG rig; real RDS is the live case infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token"
+
+[[evidence]]
+id = "g02-g11-builtin-unnamed-providers"
+rows = [
+  "A2-g02:POST /cursor/chat/completions",
+  "A2-g02:GET /cursor/models",
+  "A2-g02:GET /cursor/v1/models",
+  "A2-g11:POST /comprehendmedical",
+  "A2-g11:POST /transcribe",
+]
+tests = [
+  "api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call",
+]
+kind = "local"
+fresh = "hours72"
+note = "the test requests each row route with its method (cursor chat and both model lists, POST /comprehendmedical and /transcribe bare and with a path): 401 without a key, 400 with one, nothing reaches the upstream; real vendor bytes are live debt"
+
+[[evidence]]
+id = "g02-responses-compact"
+rows = [
+  "A2-g02:POST /openai/v1/responses/compact",
+  "A2-g02:POST [/v1]/responses/compact",
+]
+tests = [
+  "api_http::responses_routes::compact_is_served_under_every_prefix_by_the_declaring_deployment_as_one_billed_call",
+  "api_http::responses_routes::compact_without_a_declaring_deployment_is_400",
+]
+kind = "local"
+fresh = "hours72"
+note = "both tests post /responses/compact under /v1, the bare and the /openai/v1 prefix"
+
+[[evidence]]
+id = "g06-fine-tuning-jobs"
+rows = [
+  "A2-g06:GET [/v1]/fine_tuning/jobs",
+  "A2-g06:POST [/v1]/fine_tuning/jobs",
+  "A2-g06:GET [/v1]/fine_tuning/jobs/{fine_tuning_job_id:path}",
+  "A2-g06:POST [/v1]/fine_tuning/jobs/{fine_tuning_job_id:path}/cancel",
+]
+tests = [
+  "server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike",
+  "server::p4_wiring::fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_license_required",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): the license test runs list, create, read and cancel on a server with no license and requires that none answers a license refusal; the licensed behaviour is the job route test"
+
+[[evidence]]
+id = "g06-provider-prefixed-batches"
+rows = [
+  "A2-g06:GET /{provider}/v1/batches",
+  "A2-g06:POST /{provider}/v1/batches",
+  "A2-g06:GET /{provider}/v1/batches/{batch_id:path}",
+  "A2-g06:POST /{provider}/v1/batches/{batch_id:path}/cancel",
+]
+tests = [
+  "server::p4_wiring::a_provider_prefixed_batch_route_serves_the_callers_managed_batch_and_hides_it_from_another_organization",
+  "server::p4_wiring::a_provider_prefixed_batch_list_is_refused_and_create_get_and_cancel_answer_as_unprefixed",
+]
+kind = "local"
+fresh = "hours72"
+note = "/openai/v1 and /azure/v1 batch create, read and cancel; the provider-prefixed list is refused with 400 (design 8.18.6.4)"
+
+[[evidence]]
+id = "g07-rag-ingest"
+rows = [
+  "A2-g07:POST [/v1]/rag/ingest",
+]
+tests = [
+  "app::resources::vector_stores::rag_ingest::http::an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_both_paths",
+  "app::resources::vector_stores::rag_ingest::http::an_ingest_without_a_key_is_401_on_both_paths_and_stores_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-resource-creates"
+rows = [
+  "A2-g08:POST [/v1]/assistants",
+  "A2-g08:POST [/v1]/containers",
+  "A2-g08:POST /v1/evals",
+  "A2-g08:POST [/v1]/threads",
+]
+tests = [
+  "server::p4_wiring::resource_creates_on_every_prefix_belong_to_the_caller_and_never_show_a_provider_id",
+  "api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-eval-cancel"
+rows = [
+  "A2-g08:POST /v1/evals/{eval_id}/cancel",
+]
+tests = [
+  "server::p4_wiring::eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_owner",
+  "app::resources::misc::an_eval_cancel_reaches_its_deployment_with_the_provider_id_and_answers_the_gateway_id",
+  "app::resources::misc::every_entry_point_enforces_ownership_with_one_404",
+  "infra_providers::p4_native::an_eval_cancel_posts_an_empty_body_to_the_cancel_path_and_reads_the_eval",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-eval-and-thread-runs"
+rows = [
+  "A2-g08:POST /v1/evals/{eval_id}/runs/{run_id}",
+  "A2-g08:POST [/v1]/threads/{thread_id}/runs",
+]
+tests = [
+  "server::p4_wiring::eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_owner",
+  "server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-byok-metadata-under-root-path"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth",
+]
+tests = [
+  "http_mcp::oauth::byok_metadata_under_the_public_base_root_path_names_the_rooted_issuer_and_another_root_is_404",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-test"
+rows = [
+  "A2-g21:POST /policy/test",
+]
+tests = [
+  "http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path POST /admin/v1/policies/resolve"
+
+[[evidence]]
+id = "g31-router-availability"
+rows = [
+  "A2-g31:POST /auto_router/availability",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::availability_lists_the_gated_capabilities_and_needs_a_writer",
+  "http_identity::admin_routing_subscriptions::licensed_router_capabilities_need_auto_router_and_defaults_and_narrowing_pass",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row: the availability test reads the unlicensed allowances (one per gated capability); the license test covers the auto_router feature those allowances report, unlicensed, licensed and lapsed"
+
+[[evidence]]
+id = "g31-classifier-default-prompt"
+rows = [
+  "A2-g31:GET /auto_router/classifier/default_prompt",
+  "A2-g31:POST /auto_router/classifier/default_prompt",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::classifier_default_prompt_follows_the_labels_preset_and_window_of_the_router",
+  "http_identity::admin_routing_subscriptions::classifier_prompt_of_an_edited_tier_set_carries_the_operators_sections",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path /admin/v1/router-profiles/classifier-prompt (GET and POST)"
+
+[[evidence]]
+id = "g31-shadow-eval"
+rows = [
+  "A2-g31:GET /auto_router/shadow_eval",
+  "A2-g31:POST /auto_router/shadow_eval/start",
+  "A2-g31:GET /auto_router/shadow_eval/{job_id}",
+  "A2-g31:POST /auto_router/shadow_eval/{job_id}/stop",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::shadow_eval_access_follows_the_router_owner_and_the_visible_scope",
+  "http_identity::admin_routing_subscriptions::shadow_eval_start_holds_the_target_until_stop_and_creates_the_budget_account",
+  "http_identity::admin_routing_subscriptions::shadow_eval_start_refuses_invalid_requests_without_writing",
+  "http_identity::admin_routing_subscriptions::shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not",
+]
+kind = "local"
+fresh = "hours72"
+note = "new paths /admin/v1/shadow-evals, /{id} and /{id}/stop; the summaries test is the one that reads a job by id with 200"
+
+[[evidence]]
+id = "g31-test-routing"
+rows = [
+  "A2-g31:POST /auto_router/test_routing",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::routing_test_is_refused_for_callers_that_may_not_act_in_the_team",
+  "http_identity::admin_routing_subscriptions::routing_test_reaches_the_seat_for_the_administrators_of_the_team",
+  "http_identity::admin_routing_subscriptions::routing_test_refuses_a_malformed_request",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path POST /admin/v1/router-profiles/test-routing"
+
+[[evidence]]
+id = "g37-subscription-account-writes"
+rows = [
+  "A2-g37:POST /subscription_accounts/delete",
+  "A2-g37:POST /subscription_accounts/update",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only",
+  "http_identity::admin_routing_subscriptions::an_account_names_a_subscription_provider_and_is_unique_per_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "new paths DELETE and PATCH /admin/v1/subscription-accounts/{id}"
+
+[[evidence]]
+id = "g41-email-event-settings-reset"
+rows = [
+  "A2-g41:POST /email/event_settings/reset",
+]
+tests = [
+  "api_http::alerting::event_email_settings_reset_restores_defaults",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row: the reset is called while the license decision is Block and still restores the defaults (204), so the reset is not license gated; the branded template write in the same test is refused with license_required"
+
+[[evidence]]
+id = "g43-public-agent-fields"
+rows = [
+  "A2-g43:GET /public/agents/fields",
+]
+tests = [
+  "http_identity::public_catalog::every_reference_route_is_off_until_the_hub_settings_switch_the_catalog_on",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g43-public-skill-hub"
+rows = [
+  "A2-g43:GET /public/skill_hub",
+]
+tests = [
+  "server::p9_wiring::the_skill_hub_is_off_until_the_hub_settings_publish_it_and_lists_global_plugins_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g46-plugin-auth-token"
+rows = [
+  "A2-g46:GET /api/plugins/auth-token",
+]
+tests = [
+  "http_identity::admin_ui_plugins::a_write_through_the_cookie_needs_the_csrf_header_or_a_claim_for_that_plugin",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-health-history-latest-warnings"
+rows = [
+  "A3.11:健康历史、最新健康状态、部署告警",
+]
+tests = [
+  "http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org",
+  "http_identity::admin_health::history_pages_newest_first_filters_by_source_and_refuses_bad_parameters",
+  "http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-5-include-guardrail-response"
+rows = [
+  "A3.13.5:include_guardrail_response",
+]
+tests = [
+  "domain::controls::include_guardrail_response_is_an_open_boolean_control_and_its_root_form_names_it",
+  "app::guardrails::plugin::the_guardrail_report_names_each_guardrail_that_ran_with_its_verdict_only",
+  "app::guardrails::plugin::a_refusing_check_reports_block_and_a_failed_open_one_reports_pass",
+  "app::guardrails::binder::a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-5-prompt-reference"
+rows = [
+  "A3.13.5:prompt_id、prompt_variables、prompt_version、prompt_label、prompt_environment",
+]
+tests = [
+  "app::inference::prompt::a_request_with_only_a_prompt_id_is_completed_by_the_template",
+  "app::inference::prompt::the_request_picks_the_environment_and_version_it_names",
+  "app::inference::prompt::a_prompt_outside_the_allowlist_or_the_organization_is_not_found",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-8-disable-callbacks-refused"
+rows = [
+  "A3.13.8:x-litellm-disable-callbacks",
+]
+tests = [
+  "app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call",
+  "domain::controls::headers_carry_scalars_and_comma_lists",
+  "app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-local-login-license"
+rows = [
+  "A2-g24:POST /login",
+  "A2-g24:POST /v2/login",
+  "A2-g24:POST /v3/login",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::local_login_signs_in_and_refuses_a_wrong_password_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): POST /auth/v1/local/login under a license with scim and saml_sso, under community and after a lapse, with the same answers"
+
+[[evidence]]
+id = "g24-identity-link-merge-license"
+rows = [
+  "A2-g24:GET /scim/v2/placeholders",
+  "A2-g24:POST /scim/v2/placeholders/{user_id}/merge",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::identity_link_list_and_account_merge_work_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): GET /admin/v1/user-identities and POST /admin/v1/user-identities/merge licensed, community and lapsed, with the same answers"
+
+[[evidence]]
+id = "g24-debug-login-license"
+rows = [
+  "A2-g24:GET /sso/debug/login",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::debug_login_starts_for_platform_admins_only_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /admin/v1/identity-providers/{id}/debug-login licensed, community and lapsed"
+
+[[evidence]]
+id = "g25-onboarding-token-license"
+rows = [
+  "A2-g25:GET /onboarding/get_token",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::onboarding_token_is_issued_once_per_link_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /onboarding/get_token licensed, community and lapsed"
+
+[[evidence]]
+id = "g49-license-status-license"
+rows = [
+  "A2-g49:GET /health/license",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::license_status_is_readable_by_every_administrator_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /admin/v1/license readable by every administrator licensed, community and lapsed"
+
+[[evidence]]
+id = "g11-azure-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::azure_route_sends_the_deployment_name_its_api_version_and_its_ad_token_never_the_clients_key",
+  "app::passthrough::provider::azure_client_api_version_is_kept_only_when_the_deployment_lists_it",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-azure-ai-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure_ai/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "domain::passthrough::usage::usage_parser_openai_shaped_cloud_handlers_read_the_openai_usage_and_model",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-bedrock-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /bedrock/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::bedrock_route_signs_the_rewritten_model_path_for_the_deployment_region_with_its_identity",
+  "app::passthrough::provider::an_organization_bedrock_deployment_off_its_official_runtime_host_is_unavailable_and_signs_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-mistral-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /mistral/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-nvidia-nim-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /nvidia_nim/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-openrouter-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /openrouter/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-vllm-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /vllm/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-watsonx-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /watsonx/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::watsonx_route_forces_the_deployments_project_and_model_over_the_clients",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-jwks"
+rows = [
+  "A2-g14:GET /.well-known/jwks.json",
+]
+tests = [
+  "http_mcp::oauth::jwks_endpoint_publishes_only_public_keys",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-cli-auth-metadata"
+rows = [
+  "A2-g14:GET /.well-known/litellm-cli-auth",
+]
+tests = [
+  "http_mcp::oauth::metadata_endpoints_use_public_base_url_never_host_header",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-legacy-discovery-paths"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server",
+  "A2-g14:GET /.well-known/oauth-authorization-server/mcp",
+  "A2-g14:GET /.well-known/oauth-authorization-server/mcp/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-authorization-server/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-authorization-server/{mcp_server_name}/mcp",
+  "A2-g14:GET /.well-known/oauth-protected-resource/mcp",
+  "A2-g14:GET /.well-known/oauth-protected-resource/mcp/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-protected-resource/{mcp_server_name}/mcp",
+  "A2-g14:GET /.well-known/openid-configuration",
+]
+tests = [
+  "http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-byok-metadata"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server/v1/mcp/oauth",
+]
+tests = [
+  "http_mcp::oauth::byok_metadata_and_routes_are_their_own_authorization_server",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-protected-resource-metadata"
+rows = [
+  "A2-g14:GET /.well-known/oauth-protected-resource",
+]
+tests = [
+  "http_mcp::oauth::protected_resource_metadata_per_route_shape",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize"
+rows = [
+  "A2-g14:GET /authorize",
+]
+tests = [
+  "http_mcp::oauth::authorize_routes_send_an_anonymous_browser_to_login_and_a_signed_in_one_to_the_connection_page",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize-complete-and-revoke"
+rows = [
+  "A2-g14:POST /authorize/complete",
+  "A2-g14:POST /revoke",
+]
+tests = [
+  "http_mcp::oauth::connection_page_and_complete_issue_a_single_use_code_that_token_exchanges_and_revoke_ends",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize-flow"
+rows = [
+  "A2-g14:GET /authorize/flow",
+]
+tests = [
+  "http_mcp::oauth::the_connection_page_redirects_only_to_the_configured_console",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-rest-test-connection"
+rows = [
+  "A2-g14:POST /mcp-rest/test/connection",
+]
+tests = [
+  "http_mcp::admin_servers::mcp_rest_test_routes_delegate_to_the_same_use_cases_and_require_manage_capability",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-rest-test-tools-list"
+rows = [
+  "A2-g14:POST /mcp-rest/test/tools/list",
+]
+tests = [
+  "http_mcp::admin_servers::test_connection_goes_through_url_policy_and_returns_only_sanitized_class",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-make-public"
+rows = [
+  "A2-g14:POST /v1/mcp/make_public",
+]
+tests = [
+  "http_mcp::admin_servers::public_listing_needs_the_version_and_stays_with_global_servers",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-mcp-mcp-mount"
+rows = [
+  "A2-g14:MOUNT /mcp/mcp",
+]
+tests = [
+  "http_mcp::downstream::the_mcp_mcp_mount_is_scoped_to_the_server_named_mcp_and_needs_authentication",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-network-client-ip"
+rows = [
+  "A2-g14:GET /v1/mcp/network/client-ip",
+]
+tests = [
+  "http_mcp::admin::client_ip_endpoint_reports_internal_cidr_hit_without_trusting_xff_from_untrusted_peer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-update"
+rows = [
+  "A2-g14:PUT /v1/mcp/server",
+]
+tests = [
+  "http_mcp::servers::server_crud_rbac_global_vs_org_private",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-health"
+rows = [
+  "A2-g14:GET /v1/mcp/server/health",
+]
+tests = [
+  "http_mcp::admin_servers::legacy_server_capabilities_are_served_by_the_new_resources",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-per-server-token"
+rows = [
+  "A2-g14:POST /v1/mcp/server/oauth/{server_id}/token",
+]
+tests = [
+  "http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients",
+  "app::oauth::bridge::bridge_code_is_single_use_and_bound_to_client_redirect_and_verifier",
+  "app::oauth::bridge::refresh_envelope_renews_through_the_upstream_and_maps_refusals_to_invalid_grant",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-submissions-list"
+rows = [
+  "A2-g14:GET /v1/mcp/server/submissions",
+]
+tests = [
+  "http_mcp::servers::the_review_list_shows_pending_submissions_to_the_organization_administrator_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-submission-approve-reject"
+rows = [
+  "A2-g14:PUT /v1/mcp/server/{server_id}/approve",
+  "A2-g14:PUT /v1/mcp/server/{server_id}/reject",
+]
+tests = [
+  "http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-oauth-credential-delete"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/oauth-user-credential",
+]
+tests = [
+  "http_mcp::admin_me::oauth_credential_delete_removes_only_the_callers_token_and_leaves_an_audit_entry",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-oauth-credential-status"
+rows = [
+  "A2-g14:GET /v1/mcp/server/{server_id}/oauth-user-credential/status",
+]
+tests = [
+  "http_mcp::admin_me::oauth_credential_status_reports_only_the_callers_own_authorization_and_never_the_secret",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-pin"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/pin",
+  "A2-g14:POST /v1/mcp/server/{server_id}/pin",
+]
+tests = [
+  "http_mcp::admin_servers::pin_requires_credential_for_per_user_servers_409",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-sessions-delete"
+rows = [
+  "A2-g14:DELETE /v1/mcp/sessions",
+]
+tests = [
+  "http_mcp::admin::sessions::sessions_delete_requires_a_selector_and_resolves_a_unique_prefix",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-sessions-list"
+rows = [
+  "A2-g14:GET /v1/mcp/sessions",
+]
+tests = [
+  "http_mcp::admin::sessions::sessions_list_hides_full_session_id_and_is_org_scoped_for_org_admin",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-legacy-sse-trailing-slash"
+rows = [
+  "A2-g14:GET /mcp/sse/",
+  "A2-g14:POST /mcp/sse/messages/",
+]
+tests = [
+  "http_mcp::legacy::trailing_slash_sse_routes_open_a_stream_and_accept_messages",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-toolset-route"
+rows = [
+  "A2-g14:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /toolset/{toolset_name}/mcp",
+]
+tests = [
+  "http_mcp::downstream::the_toolset_route_refuses_every_method_before_the_service_runs_a_tool",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-delete-all-versions"
+rows = [
+  "A2-g21:DELETE /policies/name/{policy_name}/all-versions",
+]
+tests = [
+  "http_identity::admin_policies::deleting_all_versions_removes_every_version_of_the_name_with_one_audit_row",
+  "http_identity::admin_policies::deleting_all_versions_is_refused_whole_while_one_is_in_production_or_seed_managed",
+  "http_identity::admin_policies::deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_platform_viewer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-validate"
+rows = [
+  "A2-g21:POST /policy/validate",
+]
+tests = [
+  "http_identity::admin_policies::validate_collects_every_finding_of_every_policy_and_stores_nothing",
+  "http_identity::admin_policies::validate_reports_a_chain_of_one_hundred_parents_as_too_deep_and_ninety_nine_as_valid",
+  "http_identity::admin_policies::validate_refuses_an_empty_oversized_or_repeated_set_and_unknown_fields",
+  "http_identity::admin_policies::validate_is_forbidden_to_a_caller_that_may_not_write_the_policy",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g39-external-logs-replay"
+rows = [
+  "A2-g39:POST /v1/rust_control_plane/logs",
+]
+tests = [
+  "http_identity::admin_external_logs::accepted_records_become_allowlisted_events_and_each_refused_record_is_named",
+  "http_identity::admin_external_logs::only_a_platform_admin_may_replay_external_logs",
+  "http_identity::admin_external_logs::a_malformed_or_oversized_batch_is_refused_whole_and_writes_nothing",
+  "http_identity::admin_external_logs::a_record_past_the_size_limit_is_refused_alone",
+  "http_identity::admin_external_logs::a_platform_admin_token_with_admin_read_only_is_refused_and_writes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g04-interactions-create"
+rows = [
+  "A2-g04:POST /interactions",
+]
+tests = [
+  "server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids",
+  "app::inference::interactions::interactions_sync_stream_bills_like_chat",
+  "app::inference::interactions::interactions_call_stores_nothing_upstream_and_always_sends_an_output_cap",
+  "app::inference::interactions::interactions_refuse_what_would_reach_the_upstream_with_the_gateways_account",
+  "app::inference::interactions::interactions_on_a_deployment_without_the_family_go_through_the_chat_bridge",
+  "infra_providers::google::interactions::gemini_create_sends_the_deployment_model_with_the_api_key_and_the_revision_header",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g46-plugin-proxy"
+rows = [
+  "A2-g46:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /plugin-proxy/{plugin_name}/{path:path}",
+]
+tests = [
+  "http_identity::admin_ui_plugins::the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses",
+  "http_identity::admin_ui_plugins::a_write_through_the_cookie_needs_the_csrf_header_or_a_claim_for_that_plugin",
+  "http_identity::admin_ui_plugins::a_write_authorized_by_a_claim_keeps_its_method_and_counts_in_the_write_class",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-agent-key-breakdown"
+rows = [
+  "A2-g33:GET /agent/daily/activity/aggregated/keys",
+  "A2-g33:GET /agent/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /agent/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window",
+  "http_identity::admin_request_logs::another_organizations_agent_never_appears_in_a_key_breakdown",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-end-user-key-breakdown"
+rows = [
+  "A2-g33:GET /customer/daily/activity/aggregated/keys",
+  "A2-g33:GET /customer/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /customer/daily/activity/aggregated/search",
+  "A2-g33:GET /end_user/daily/activity/aggregated/keys",
+  "A2-g33:GET /end_user/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /end_user/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window",
+  "http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-requesters"
+rows = [
+  "A2-g33:GET /management/v1/spend_logs/end_users",
+  "A2-g33:GET /management/v1/spend_logs/users",
+]
+tests = [
+  "http_identity::admin_request_logs::requesters_list_the_users_and_end_users_of_the_visible_request_rollups",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-deployment-report"
+rows = [
+  "A2-g33:GET /model/metrics",
+  "A2-g33:GET /model/metrics/exceptions",
+  "A2-g33:GET /model/metrics/slow_responses",
+  "A2-g33:GET /model/streaming_metrics",
+]
+tests = [
+  "http_identity::admin_request_logs::deployment_report_reads_the_group_rollups_and_counts_slow_requests_from_the_detail_rows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-owner-key-breakdown"
+rows = [
+  "A2-g33:GET /organization/daily/activity/aggregated/keys",
+  "A2-g33:GET /organization/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /organization/daily/activity/aggregated/search",
+  "A2-g33:GET /team/daily/activity/aggregated/keys",
+  "A2-g33:GET /team/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /team/daily/activity/aggregated/search",
+  "A2-g33:GET /user/daily/activity/aggregated/keys",
+  "A2-g33:GET /user/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /user/daily/activity/aggregated/search",
+]
+tests = [
+  "http_identity::admin_request_logs::key_breakdown_ranks_visible_keys_by_ledger_spend_and_narrows_by_owner_group_and_search",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-user-breakdown"
+rows = [
+  "A2-g33:GET /user/daily/activity/aggregated/users",
+]
+tests = [
+  "http_identity::admin_request_logs::user_breakdown_sums_the_membership_rollups_of_the_visible_memberships",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-savings-baseline"
+rows = [
+  "A3.6:savings_baseline",
+]
+tests = [
+  "domain::smart_quality::savings_baseline_picks_the_priciest_with_the_total_order_tie_break",
+  "domain::smart_quality::savings_baseline_excludes_unpriced_and_returns_none_without_error",
+  "domain::smart_quality::savings_baseline_is_cached_per_profile_and_price_version",
+  "app::inference::smart_complexity::a_decision_records_the_savings_baseline_of_the_hardest_tier",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-lar1-routing"
+rows = [
+  "A3.6:lar1_routing（§8.24.6）",
+]
+tests = [
+  "domain::smart_quality::lar1_target_type_table_incl_unverified_mem_and_threshold_edges",
+  "domain::smart_quality::lar1_invalid_meta_uses_defaults_and_invalid_thresholds_are_rejected_at_write",
+  "domain::smart_quality::lar1_falls_back_to_first_healthy_with_a_warning",
+  "domain::router::policy::lar1_strategy_arguments_must_keep_the_confidence_thresholds_ordered",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-auto-router"
+rows = [
+  "A3.6:auto_router",
+]
+tests = [
+  "app::router::smart_semantic::the_strategy_candidates_are_the_routes_and_the_default_target",
+  "app::router::smart_semantic::embedding_failure_falls_back_to_default_with_semantic_error_and_reason",
+  "app::router::smart_semantic::utterance_vectors_are_never_computed_on_the_request_path",
+  "app::router::smart_semantic::query_embedding_is_attached_and_billed_to_the_caller",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-complexity-router"
+rows = [
+  "A3.6:complexity_router",
+]
+tests = [
+  "app::inference::smart_complexity::a_short_greeting_is_simple_and_goes_to_the_simple_tier_target",
+  "app::inference::smart_complexity::a_tier_target_the_caller_may_not_use_goes_to_the_default_target",
+  "app::inference::smart_complexity::a_pool_tier_serves_from_its_first_model_the_caller_may_use",
+  "app::inference::smart_complexity::a_keyword_tier_rule_forces_its_tier_before_the_scorer_is_asked",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-adaptive-router"
+rows = [
+  "A3.6:adaptive_router",
+]
+tests = [
+  "app::inference::smart_adaptive::the_callers_tier_floor_leaves_only_the_models_that_reach_it",
+  "app::inference::smart_adaptive::a_floor_no_model_reaches_is_refused_without_an_upstream_call",
+  "app::inference::smart_adaptive::a_model_the_caller_may_not_use_is_never_a_candidate",
+  "app::inference::smart_adaptive::cells_are_read_once_per_refresh_and_a_failing_store_leaves_the_priors",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-quality-router"
+rows = [
+  "A3.6:quality_router",
+]
+tests = [
+  "app::inference::smart_quality::a_keyword_a_group_declares_picks_that_group_and_the_headers_name_only_labels",
+  "app::inference::smart_quality::a_short_request_goes_to_the_lowest_tier_model",
+  "app::inference::smart_quality::a_keyword_of_a_group_the_caller_may_not_use_never_routes_there",
+  "app::inference::smart_quality::a_tie_between_a_priced_and_an_unpriced_group_goes_to_the_priced_one",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-autorouter-baseline-cache"
+rows = [
+  "A3.3:autorouter_baseline_cache",
+]
+tests = [
+  "app::inference::smart_baseline::a_complete_anthropic_answer_records_the_baseline_input_tokens_usage_and_digests",
+  "app::inference::smart_baseline::an_observation_holds_digests_and_counts_and_never_message_content",
+  "app::inference::smart_baseline::a_failed_stream_or_non_anthropic_call_is_recorded_uncertain_without_counting",
+  "app::inference::smart_baseline::the_same_baseline_request_is_counted_once_within_the_hour",
+  "domain::smart_baseline::comparison_scope_binds_key_session_router_deployment_params_and_prices",
+  "domain::smart_baseline::the_count_cache_expires_after_an_hour_and_keeps_at_most_4096_oldest_dropped_first",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-1-vector-store-pre-call"
+rows = [
+  "A3.1:vector_store_pre_call_hook",
+]
+tests = [
+  "app::resources::vector_stores::precall::vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream",
+  "app::resources::vector_stores::precall::retrieved_text_cannot_close_the_fence_or_change_the_system_message",
+  "app::resources::vector_stores::precall::a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search",
+  "app::resources::vector_stores::precall::an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets",
+  "app::resources::vector_stores::precall::the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion",
+  "app::resources::vector_stores::precall::two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named",
+  "app::resources::vector_stores::precall::a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream",
+  "app::resources::vector_stores::precall::retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it",
+  "app::resources::vector_stores::precall::malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-4-redis-batch"
+rows = [
+  "A3.4:redis batch（L2 写缓冲）",
+]
+tests = [
+  "infra_cache::redis::a_batched_cache_honours_the_store_contract",
+  "infra_cache::redis::a_full_buffer_is_written_at_once_and_a_partial_one_waits",
+  "infra_cache::redis::the_interval_and_the_shutdown_write_the_buffer_and_later_writes_go_straight_through",
+  "infra_cache::redis::a_get_sees_the_buffered_write_over_an_older_stored_entry",
+  "infra_cache::redis::a_spent_buffered_write_is_neither_returned_nor_written",
+  "infra_cache::redis::a_namespace_flush_keeps_every_instances_buffered_writes_of_the_team_out",
+  "infra_cache::redis::a_deleted_key_is_not_brought_back_by_another_instances_buffered_write",
+  "infra_cache::redis::a_fence_outlives_the_longest_wait_of_a_buffered_write",
+  "server::config::redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-5-file-secret-backend"
+rows = [
+  "A3.5:file（宿主文件，新增）",
+]
+tests = [
+  "infra_secrets::resolver::bootstrap_view_reads_a_file_reference_and_trims_one_newline",
+  "infra_secrets::resolver::runtime_resolver_and_probe_refuse_a_file_reference_that_exists",
+  "domain::credential::file_reference_in_a_credential_is_refused_in_every_scope",
+  "app::credentials::credential_with_a_host_file_reference_is_rejected_before_db_in_every_scope",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-responses-api-deployment"
+rows = [
+  "A3.6:responses_api_deployment",
+]
+tests = [
+  "domain::router::select::origin_target_comes_before_affinity_only_when_it_passes_every_filter",
+  "app::router::affinity::a_continuation_returns_to_the_parents_deployment_while_it_is_healthy",
+  "app::router::affinity::a_continuation_routes_normally_when_the_parents_deployment_is_cooling",
+  "app::router::affinity::a_continuation_ignores_a_parent_deployment_outside_the_group_or_gone",
+  "app::router::affinity::a_continuation_never_leaves_the_continuity_domain_for_the_parents_deployment",
+  "app::router::affinity::a_parent_deployment_the_caller_may_not_use_is_never_chosen",
+  "app::responses::continuation::a_continuation_chain_stays_on_the_deployment_that_served_its_parent",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-compliance"
+rows = [
+  "A3.9:compliance",
+]
+tests = [
+  "http_identity::admin_workflows_compliance::a_check_follows_the_visibility_of_spend_events",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-onboarding"
+rows = [
+  "A3.9:onboarding",
+]
+tests = [
+  "app::identity::onboarding::claim_is_single_use_under_concurrency",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a41-release-check-and-blog-feed"
+rows = [
+  "A4:版本更新检查、博客 feed",
+]
+tests = [
+  "http_identity::public_catalog::blog_posts_are_fetched_once_per_window_and_a_failure_falls_back_to_the_bundled_posts",
+  "http_identity::admin_release_check::latest_release_is_unauthorized_without_a_credential_and_null_while_the_check_is_off",
+  "http_identity::admin_release_check::latest_release_counts_the_whole_minor_line_once_the_check_is_on",
+  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_refuses_a_url_field",
+]
+kind = "local"
+fresh = "hours72"

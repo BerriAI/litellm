@@ -15,7 +15,8 @@ use bytes::Bytes;
 use http::Method;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
+    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
@@ -284,7 +285,7 @@ impl CostBoundProvider for TextractAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let inputs = BoundInputs {
             ocr_pages: Some(PAGES_PER_CALL),
             ..BoundInputs::default()

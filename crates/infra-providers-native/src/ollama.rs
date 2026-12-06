@@ -22,7 +22,8 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, output_cap, price_upper_bound, token_bound_usage,
+    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
+    token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
@@ -1557,7 +1558,7 @@ impl CostBoundProvider for OllamaAdapter {
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let caps = &entry.capabilities;
         if req.has_images {
             return Err(fail("image_in", "unbounded"));

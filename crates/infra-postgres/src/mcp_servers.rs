@@ -6,7 +6,9 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_domain::ids::{CredentialId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
+use litellm_domain::mcp::price::DEFAULT_PRICE_TOOL;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
+use litellm_domain::money::Money;
 use litellm_ports::config::{ConfigScope, McpServerRow, ServerSettings};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
@@ -29,6 +31,7 @@ use crate::credentials::{
 };
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 use crate::mcp::{McpRepoError, fetch_scope_servers, fetch_server, insert_row, scope_of};
+use crate::mcp_catalog::put_price_row;
 use crate::pools::PgPools;
 use crate::revision;
 use crate::tenancy::{Audited, write_audit_details};
@@ -189,6 +192,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Money,
         credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&PromotedOAuthClient>,
@@ -201,6 +205,9 @@ impl McpServerRepo for PgMcpServerRepo {
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
         insert_row(&mut tx, id, def, Some(created_by)).await?;
+        put_price_row(&mut tx, id, DEFAULT_PRICE_TOOL, default_price)
+            .await
+            .map_err(db)?;
         if credentials.credential.is_some() || credentials.variables.is_some() {
             sqlx::query!(
                 "UPDATE mcp_servers SET credential_id = $2, variables_credential_id = $3
@@ -248,6 +255,7 @@ impl McpServerRepo for PgMcpServerRepo {
                 "credential_id": credentials.credential.map(|id| id.to_string()),
                 "variables_credential_id": credentials.variables.map(|id| id.to_string()),
                 "linked_client": linked_client_audit(&credentials.client),
+                "default_cost_per_query": default_price.amount().to_string(),
             }),
         )
         .await?;
@@ -283,6 +291,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Option<Money>,
         credentials: &ServerCredentialRefs,
         settings: &ServerSettings,
         expected_version: u64,
@@ -380,6 +389,11 @@ impl McpServerRepo for PgMcpServerRepo {
                 None => ServerRepoError::NotFound,
             });
         }
+        if let Some(price) = default_price {
+            put_price_row(&mut tx, id, DEFAULT_PRICE_TOOL, price)
+                .await
+                .map_err(db)?;
+        }
         change_linked_client(&mut tx, id, def, &credentials.client).await?;
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
@@ -395,6 +409,7 @@ impl McpServerRepo for PgMcpServerRepo {
                 "credential_id": credentials.credential.map(|id| id.to_string()),
                 "variables_credential_id": credentials.variables.map(|id| id.to_string()),
                 "linked_client": linked_client_audit(&credentials.client),
+                "default_cost_per_query": default_price.map(|price| price.amount().to_string()),
             }),
         )
         .await?;
@@ -708,6 +723,9 @@ impl ServerOpsRepo for PgMcpServerRepo {
             insert_row(&mut tx, entry.id, &entry.def, Some(created_by))
                 .await
                 .map_err(|e| fail(index, e.into()))?;
+            put_price_row(&mut tx, entry.id, DEFAULT_PRICE_TOOL, entry.default_price)
+                .await
+                .map_err(|e| fail(index, db(e)))?;
             revision::bump(&mut tx, &scope_of(entry.def.owner_org))
                 .await
                 .map_err(|e| fail(index, db(e)))?;
@@ -717,7 +735,11 @@ impl ServerOpsRepo for PgMcpServerRepo {
                 "mcp_server.import",
                 entry.id,
                 entry.def.owner_org,
-                json!({"name": entry.def.name, "transport": entry.def.transport.name()}),
+                json!({
+                    "name": entry.def.name,
+                    "transport": entry.def.transport.name(),
+                    "default_cost_per_query": entry.default_price.amount().to_string(),
+                }),
             )
             .await
             .map_err(|e| fail(index, e))?;

@@ -503,8 +503,8 @@ async fn configure_credential(live: &Live, provider: Option<&str>, origins: &[St
 async fn add_endpoint(live: &Live, path: &str, org: Option<ulid::Ulid>, target: &str) {
     let credential = credential_id(live).await;
     sqlx::query!(
-        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id, cost_per_request) \
+         VALUES ($1, $2, $3, $4, $5, 0)",
         litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
         org.map(litellm_infra_postgres::ids::to_uuid),
         path,

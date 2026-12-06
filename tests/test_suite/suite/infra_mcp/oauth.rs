@@ -1804,7 +1804,10 @@ impl CodeEnv {
             token_validation: rules,
         };
         let id = McpServerId::new(Ulid::new());
-        self.repo.insert_server(id, &def, None).await.unwrap();
+        self.repo
+            .insert_server(id, &def, litellm_domain::money::Money::ZERO, None)
+            .await
+            .unwrap();
         Target {
             id,
             def,
@@ -2748,7 +2751,10 @@ async fn keycloak_authorization_code_with_identity_binding() {
         token_validation: Vec::new(),
     };
     let id = McpServerId::new(Ulid::new());
-    env.repo.insert_server(id, &def, None).await.unwrap();
+    env.repo
+        .insert_server(id, &def, litellm_domain::money::Money::ZERO, None)
+        .await
+        .unwrap();
     let target = Target {
         id,
         def,

@@ -4,7 +4,8 @@
 //! A job on a gateway-wide router is the platform's; a job on an organization's own router is
 //! its administrator's, and every target must belong to that organization. A target that does not
 //! exist and one outside the caller's reach give the same answer. The read of one job carries its
-//! summaries, computed from its judged attempts only after the read was allowed.
+//! summaries, computed from its judged attempts, its last error and its target names, all fetched
+//! only after the read was allowed.
 
 use std::collections::BTreeMap;
 
@@ -247,12 +248,33 @@ fn leg_verdicts(leg: &LegRow, cells: &[AttemptCell]) -> Option<Value> {
     (tally.turns > 0).then(|| tally.slice(target_id(leg.target)))
 }
 
+/// What only the read of one job carries, fetched after the read was allowed: its judged attempt
+/// cells, the text of its most recent error attempt and the display names of its targets.
+#[derive(Debug, Clone, Default)]
+pub struct JobRead {
+    pub cells: Vec<AttemptCell>,
+    /// A code or message the gateway wrote itself, never an upstream body.
+    pub last_error: Option<String>,
+    /// Per leg: a key's name, a team's name or a user's email; a leg without one is absent.
+    pub target_names: Vec<(ShadowEvalJobId, String)>,
+}
+
+impl JobRead {
+    fn target_name(&self, leg: ShadowEvalJobId) -> Option<&str> {
+        self.target_names
+            .iter()
+            .find(|(id, _)| *id == leg)
+            .map(|(_, name)| name.as_str())
+    }
+}
+
 /// A job as the API shows it: its legs, each with its budget, funnel and outcomes. A read of one
-/// job passes its judged attempt cells and gets the summaries and each leg's verdicts; a list
-/// passes none and shows both as `null`.
-pub fn job_json(legs: &[LegRow], cells: Option<&[AttemptCell]>) -> Option<Value> {
+/// job passes what it fetched and gets the summaries, the last error, and each leg's verdicts and
+/// target name; a list passes nothing and shows all of them as `null`.
+pub fn job_json(legs: &[LegRow], read: Option<&JobRead>) -> Option<Value> {
     let first = legs.first()?;
     let stopped = legs.iter().all(|leg| leg.stopped_at.is_some());
+    let cells = read.map(|read| read.cells.as_slice());
     let summaries = cells.and_then(|cells| job_summaries(legs, cells));
     Some(json!({
         "id": ShadowEvalJobId::new(first.group_id),
@@ -269,6 +291,7 @@ pub fn job_json(legs: &[LegRow], cells: Option<&[AttemptCell]>) -> Option<Value>
             "id": leg.id,
             "target_type": leg.target.kind.name(),
             "target_id": target_id(leg.target),
+            "target_name": read.and_then(|read| read.target_name(leg.id)),
             "max_budget": leg.max_budget.map(|budget| budget.to_string()),
             "ends_at": leg.ends_at.to_string(),
             "stopped_at": leg.stopped_at.map(|at| at.to_string()),
@@ -289,6 +312,7 @@ pub fn job_json(legs: &[LegRow], cells: Option<&[AttemptCell]>) -> Option<Value>
             "verdicts": cells.and_then(|cells| leg_verdicts(leg, cells)),
         })).collect::<Vec<_>>(),
         "summaries": summaries,
+        "last_error": read.and_then(|read| read.last_error.as_deref()),
     }))
 }
 
@@ -480,8 +504,12 @@ where
 
     pub async fn get(&self, actor: &Actor, group_id: Ulid) -> Result<Value, AdminFailure> {
         let legs = self.readable(actor, group_id).await?;
-        let cells = self.repo.judged_cells(group_id).await.map_err(store)?;
-        job_json(&legs, Some(cells.as_slice())).ok_or(AdminFailure::NotFound)
+        let read = JobRead {
+            cells: self.repo.judged_cells(group_id).await.map_err(store)?,
+            last_error: self.repo.last_error(group_id).await.map_err(store)?,
+            target_names: self.repo.target_names(group_id).await.map_err(store)?,
+        };
+        job_json(&legs, Some(&read)).ok_or(AdminFailure::NotFound)
     }
 
     /// Stops every active leg of the job.

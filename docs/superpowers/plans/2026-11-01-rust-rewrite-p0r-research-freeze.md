@@ -163,7 +163,7 @@
 
 | # | 来源 | 裁定 | 改动的设计章节 / 路线图 |
 |---|---|---|---|
-| 1 | Task 1 A6 | video 失败作业计费：部署配置 `failed_job_billing = charged \| free`，默认 `charged`（旧系统在创建时计费、与状态无关，默认不少计）**[设计方决定]** | §8.18.3 D（video 行）；路线图 P4 转入项（§7.4 部署配置 schema 增加该字段） |
+| 1 | Task 1 A6 | video 失败作业计费：部署配置 `failed_job_billing = charged \| free`，默认 `charged`（旧系统在创建时计费、与状态无关，默认不少计）**[设计方决定]**。**[用户裁定 2026-12-06：ruling 76]** "默认 `charged`"作废：`failed_job_billing` 没有默认值，视频类 deployment 未声明时在配置校验处拒绝（管理 API 422 `validation_failed`，字段 `params.failed_job_billing`，见 ruling 101；`check-config` 与启动 exit 2），见设计 §8.18.3 D video 行与 §8.12 seed 条 | §8.18.3 D（video 行）；路线图 P4 转入项（§7.4 部署配置 schema 增加该字段） |
 | 2 | Task 1 A4 | evals 补 `GET/DELETE /v1/evals/{id}/runs/{run_id}` 两条路由 | §8.18.3 C/D（evals、eval runs 行）、附录 A.2 |
 | 3 | Task 1 A5 | skills：`litellm_proxy` 托管的 skill 有 `created_by` 所有权，更正原文 | §8.18.3 C（skills 行） |
 | 4 | Task 1 A7 | compact 由"仅 OpenAI/Azure"扩为按 deployment 声明 `CompactProvider`（旧系统对 15 个 OpenAI 兼容 provider 转发） | §8.18.3 A（compact 行）、§8.18.4.4 |

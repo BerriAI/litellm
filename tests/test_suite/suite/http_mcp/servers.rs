@@ -183,6 +183,7 @@ fn server(name: &str, org: Option<OrgId>, url: &str) -> Value {
         "url": url,
         "auth": {"kind": "none"},
         "static_headers": {"x-team": "canary-header-value-7f3a"},
+        "default_cost_per_query": "0",
     })
 }
 
@@ -1016,4 +1017,100 @@ async fn only_the_platform_can_create_a_stdio_server_and_only_as_a_global_one() 
         .unwrap();
     assert_eq!(stored, Some(0), "no refused definition is stored");
     w.close().await;
+}
+
+/// User ruling 2026-12-06, ruling 108: a create or a submission states the server's default
+/// per-call price (its `*` price row); one without it, or with a negative or non-decimal one, is
+/// refused naming the field and stores nothing, and an explicit `"0"` is a free server. A server
+/// stored without one reads as `price_unstated` until an update states a price.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_default_price_is_refused_naming_the_field_and_an_explicit_zero_is_free()
+{
+    let w = world("http_mcp_servers_default_price").await;
+    let admin = w.org_admin(w.org_a);
+    let url = "https://mcp.example.com/mcp";
+    let mut unstated = server("unpriced", Some(w.org_a), url);
+    unstated
+        .as_object_mut()
+        .unwrap()
+        .remove("default_cost_per_query");
+    let mut negative = server("unpriced", Some(w.org_a), url);
+    negative["default_cost_per_query"] = json!("-0.01");
+    let mut not_decimal = server("unpriced", Some(w.org_a), url);
+    not_decimal["default_cost_per_query"] = json!("free");
+    for (path, actor) in [
+        ("/admin/v1/mcp-servers", admin.as_str()),
+        ("/admin/v1/mcp-server-submissions", "platform"),
+    ] {
+        for body in [&unstated, &negative, &not_decimal] {
+            let (status, refused) = w.call("POST", path, actor, &[], Some(body.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {body}: {refused}"
+            );
+            assert_eq!(refused["error"]["code"], "invalid_server_settings");
+            assert_eq!(
+                refused["error"]["details"]["field"], "default_cost_per_query",
+                "{refused}"
+            );
+        }
+    }
+    let stored = sqlx::query_scalar!("SELECT count(*) FROM mcp_servers WHERE name = 'unpriced'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(0), "no refused server is stored");
+
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            &[],
+            Some(server("free_one", Some(w.org_a), url)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["default_cost_per_query"], "0");
+    assert_eq!(created["price_unstated"], false);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/v1/mcp-servers/{id}");
+
+    // A server stored before the rule (no `*` row) reads as unstated; an update without a price
+    // keeps it so, an update with one states it.
+    sqlx::query!(
+        "DELETE FROM mcp_tool_prices WHERE server_id = $1 AND tool_name = '*'",
+        litellm_infra_postgres::ids::to_uuid(id.parse::<Ulid>().unwrap())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, row) = w.call("GET", &path, &admin, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["price_unstated"], true);
+    assert_eq!(row["default_cost_per_query"], Value::Null);
+    let put = async |version: &Value, body: Value| {
+        let if_match = [("if-match", version.as_u64().unwrap().to_string())];
+        w.call("PUT", &path, &admin, &if_match, Some(body)).await
+    };
+    let (status, row) = put(&row["version"], unstated_update(&w, url)).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["price_unstated"], true);
+    let mut priced = server("free_one", Some(w.org_a), url);
+    priced["default_cost_per_query"] = json!("0.05");
+    let (status, row) = put(&row["version"], priced).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["default_cost_per_query"], "0.05");
+    assert_eq!(row["price_unstated"], false);
+    w.close().await;
+}
+
+/// The body of an update of `free_one` that states no default price.
+fn unstated_update(w: &World, url: &str) -> Value {
+    let mut body = server("free_one", Some(w.org_a), url);
+    body.as_object_mut()
+        .unwrap()
+        .remove("default_cost_per_query");
+    body
 }

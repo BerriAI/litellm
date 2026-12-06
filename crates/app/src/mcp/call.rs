@@ -238,7 +238,8 @@ impl McpCallError {
 struct Target {
     resolved: ResolvedTool,
     tool_id: McpToolId,
-    /// The per-call price; an explicit 0.0 for a free tool (§8.10.16).
+    /// The per-call price: the tool's row or its server's `*` row, an explicit 0.0 for a free tool
+    /// (§8.10.16, ruling 108).
     price: Money,
     key: OperationKey,
     version: PriceVersion,
@@ -860,7 +861,15 @@ where
             None => Some(snapshot.global.mcp.prices.as_slice()),
         }
         .unwrap_or_default();
-        let price = price_for(prices, resolved.server, original);
+        // A tool its server prices with no row, not even the server's `*` default, is refused
+        // before anything is admitted or sent (user ruling 2026-12-06, rulings 71 and 108).
+        let price = price_for(prices, resolved.server, original).map_err(|reason| {
+            tracing::warn!(server = %resolved.server, tool = %tool_id, "mcp_tool_price_missing");
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.set_tool(resolved.server, original);
+            });
+            McpCallError::Admission(AdmissionFailure::Unboundable(reason))
+        })?;
         Ok(Target {
             resolved,
             tool_id,

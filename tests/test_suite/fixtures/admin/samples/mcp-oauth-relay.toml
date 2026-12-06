@@ -41,7 +41,7 @@ audit_rows = 0
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-servers"
-body = { owner_org = "${org}", name = "mcpoauth_saved", transport = "http", url = "https://mcp.example.test/oauth-saved", auth = { kind = "oauth_delegate", dcr_bridge = false } }
+body = { owner_org = "${org}", name = "mcpoauth_saved", transport = "http", url = "https://mcp.example.test/oauth-saved", auth = { kind = "oauth_delegate", dcr_bridge = false }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpoauth_saved = "id" }

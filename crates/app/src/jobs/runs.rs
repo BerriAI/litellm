@@ -19,7 +19,7 @@ use jiff::Timestamp;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, priced_upper_bound, token_bound_usage,
+    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, priced_upper_bound, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
@@ -139,7 +139,7 @@ fn token_bound(
         .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
             unit: "cost",
-            reason: "price_missing",
+            reason: PRICE_MISSING,
         })?;
     let ctx = PricingContext {
         at: now,

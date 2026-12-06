@@ -395,6 +395,7 @@ impl World {
                     "transport": "http",
                     "url": "https://mcp.example.com/mcp",
                     "auth": {"kind": "none"},
+                    "default_cost_per_query": "0",
                 })),
             )
             .await;
@@ -925,6 +926,13 @@ async fn tool_price_write_bumps_the_scope_revision_and_reaches_the_snapshot() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = w.call("DELETE", &delete, &w.org_admin(w.org_a), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // A server's default price is replaced, never removed (user ruling 2026-12-06, ruling 108).
+    let default = format!("/admin/v1/mcp-tool-prices?server_id={private}&tool=*");
+    let (status, refused) = w
+        .call("DELETE", &default, &w.org_admin(w.org_a), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "in_use");
     let actions: Vec<String> = sqlx::query_scalar!(
         "SELECT action FROM audit_log WHERE action LIKE 'mcp_tool_price.%' ORDER BY at"
     )
@@ -977,7 +985,8 @@ async fn org_admin_cannot_price_global_servers() {
         .fetch_one(&w.pool)
         .await
         .unwrap();
-    assert_eq!(priced, 1, "the refused writes changed nothing");
+    // The server's own default price row (ruling 108) and the platform's `search` price.
+    assert_eq!(priced, 2, "the refused writes changed nothing");
     w.close().await;
 }
 

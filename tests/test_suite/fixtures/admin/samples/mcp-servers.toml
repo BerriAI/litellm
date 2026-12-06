@@ -7,7 +7,7 @@
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-servers"
-body = { owner_org = "${org}", name = "mcpsrv_main", transport = "http", url = "https://mcp.example.test/main", auth = { kind = "none" } }
+body = { owner_org = "${org}", name = "mcpsrv_main", transport = "http", url = "https://mcp.example.test/main", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpsrv_main = "id", mcpsrv_main_v = "version" }
@@ -40,7 +40,7 @@ audit_rows = 1
 method = "POST"
 path = "/admin/v1/mcp-servers"
 caller = "platform"
-body = { name = "mcpsrv_global", transport = "http", url = "https://mcp.example.test/global", auth = { kind = "none" } }
+body = { name = "mcpsrv_global", transport = "http", url = "https://mcp.example.test/global", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpsrv_global = "id", mcpsrv_global_v = "version" }
@@ -60,7 +60,7 @@ audit_rows = 1
 method = "POST"
 path = "/admin/v1/mcp-server-submissions"
 caller = "platform"
-body = { owner_org = "${org}", name = "mcpsrv_sub_ok", transport = "http", url = "https://mcp.example.test/sub-ok", auth = { kind = "none" } }
+body = { owner_org = "${org}", name = "mcpsrv_sub_ok", transport = "http", url = "https://mcp.example.test/sub-ok", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpsrv_sub_ok = "id" }
@@ -76,7 +76,7 @@ audit_rows = 1
 method = "POST"
 path = "/admin/v1/mcp-server-submissions"
 caller = "platform"
-body = { owner_org = "${org}", name = "mcpsrv_sub_no", transport = "http", url = "https://mcp.example.test/sub-no", auth = { kind = "none" } }
+body = { owner_org = "${org}", name = "mcpsrv_sub_no", transport = "http", url = "https://mcp.example.test/sub-no", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpsrv_sub_no = "id" }
@@ -91,7 +91,7 @@ audit_rows = 1
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-servers:import"
-body = { servers = [{ owner_org = "${org}", name = "mcpsrv_imported", transport = "http", url = "https://mcp.example.test/imported", auth = { kind = "none" } }] }
+body = { servers = [{ owner_org = "${org}", name = "mcpsrv_imported", transport = "http", url = "https://mcp.example.test/imported", auth = { kind = "none" }, default_cost_per_query = "0" }] }
 status = 201
 audit_rows = 1
 
@@ -120,7 +120,7 @@ capture = { mcpsrv_draft_saved = "id" }
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-server-drafts/${mcpsrv_draft_saved}/save"
-body = { owner_org = "${org}", name = "mcpsrv_drafted", transport = "http", url = "https://mcp.example.test/drafted", auth = { kind = "none" } }
+body = { owner_org = "${org}", name = "mcpsrv_drafted", transport = "http", url = "https://mcp.example.test/drafted", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 

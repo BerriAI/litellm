@@ -405,6 +405,10 @@ pub struct McpServerRow {
     pub max_concurrent_requests: Option<u32>,
     pub features: ServerFeatures,
     pub version: u64,
+    /// The server's default per-call price (its `*` row in `mcp_tool_prices`); `None` for a
+    /// server stored before every server had to state one (ruling 108, `price_unstated`): its
+    /// calls without a tool price row are refused with `price_missing`.
+    pub default_price: Option<litellm_domain::money::Money>,
 }
 
 impl McpServerRow {

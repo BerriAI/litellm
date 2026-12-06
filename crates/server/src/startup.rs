@@ -2634,12 +2634,11 @@ async fn resolve_master_key(
     Ok(value)
 }
 
-/// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
-/// client (exit 2); an inline value was checked when the file was loaded. Errors never carry
-/// the value.
 /// How the PostgreSQL connections authenticate ([用户裁定 2026-12-06：ruling 92]): with RDS IAM
 /// tokens when `[postgres.rds_iam]` is set, after every resolved URL passed
 /// `pools::check_iam_url` (no password, TLS required); otherwise with what the URLs carry.
+/// Every refusal is a PostgreSQL configuration error: it is reported under step `postgres`,
+/// not under the secret step that resolved the URLs.
 fn pg_credential(
     iam: Option<&RdsIamSection>,
     urls: [(&str, Option<&SecretValue>); 3],
@@ -2650,7 +2649,7 @@ fn pg_credential(
     for (key, url) in urls {
         if let Some(url) = url {
             pools::check_iam_url(url).map_err(|reason| {
-                fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid")(format!(
+                fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid")(format!(
                     "`{key}`: {reason}"
                 ))
             })?;
@@ -2662,9 +2661,9 @@ fn pg_credential(
         role_arn: iam.role_arn.clone(),
         external_id: iam.external_id.clone(),
     })
-    .map_err(fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid"))?;
+    .map_err(fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid"))?;
     let issuer = RdsTokenIssuer::new(Arc::new(auth), &iam.region).map_err(fail(
-        SECRETS_KEK,
+        POSTGRES,
         Exit::Config,
         "postgres_rds_iam_invalid",
     ))?;
@@ -2675,7 +2674,7 @@ fn pg_credential(
             retry_interval: iam.retry_interval,
         },
     )
-    .map_err(fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid"))
+    .map_err(fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid"))
 }
 
 /// The RDS signer of `infra-cloud-auth` as the token source of the pools.
@@ -2697,6 +2696,9 @@ impl DbTokenSource for RdsTokens {
     }
 }
 
+/// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
+/// client (exit 2); an inline value was checked when the file was loaded. Errors never carry
+/// the value.
 async fn resolve_url(
     key: &str,
     source: &SecretField,
@@ -3944,6 +3946,8 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
 /// Names the old OpenTelemetry environment variables that are set. The gateway reads none of
 /// them: each one is reported with the `[telemetry.otlp]` key that replaces it, or as
 /// unsupported. Values are never read.
+/// Design §8.19.7: the old `OTEL_*` variables map to `[telemetry.otlp]` keys and are not read;
+/// only their names are, to say so. Listed in the strict scan's `CRATE_ENV_READS`.
 fn report_legacy_otel_variables() {
     for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
         match legacy_otel(&name) {

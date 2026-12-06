@@ -212,7 +212,7 @@ export const modelSpecs: Readonly<Record<string, PageSpec>> = {
             text('target', true),
             text('credential_id'),
             text('auth'),
-            text('cost_per_request'),
+            text('cost_per_request', true),
             text('max_cost_per_request'),
             names('methods'),
             names('allowed_headers'),

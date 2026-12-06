@@ -5,7 +5,7 @@
 [[step]]
 method = "POST"
 path = "/admin/v1/mcp-servers"
-body = { owner_org = "${org}", name = "mcpcat_server", transport = "http", url = "https://mcp.example.test/catalog", auth = { kind = "none" } }
+body = { owner_org = "${org}", name = "mcpcat_server", transport = "http", url = "https://mcp.example.test/catalog", auth = { kind = "none" }, default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpcat_server = "id", mcpcat_kind = "=org" }

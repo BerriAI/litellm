@@ -207,6 +207,21 @@ pub trait ShadowEvalAdminRepo: Send + Sync {
         group_id: Ulid,
     ) -> impl Future<Output = Result<Vec<AttemptCell>, ShadowEvalStoreError>> + Send;
 
+    /// The text of the most recent error attempt of job `group_id` (latest `created_at`, then
+    /// highest id): an error code or message the gateway wrote itself, never an upstream body.
+    /// `None` when no attempt failed or the failed one recorded no text.
+    fn last_error(
+        &self,
+        group_id: Ulid,
+    ) -> impl Future<Output = Result<Option<String>, ShadowEvalStoreError>> + Send;
+
+    /// The display name of each leg's target that is not deleted and has one: a key's name, a
+    /// team's name, a user's email. A leg whose target has none is left out.
+    fn target_names(
+        &self,
+        group_id: Ulid,
+    ) -> impl Future<Output = Result<Vec<(ShadowEvalJobId, String)>, ShadowEvalStoreError>> + Send;
+
     /// Stops every active leg of the job; returns how many were stopped.
     fn stop(
         &self,

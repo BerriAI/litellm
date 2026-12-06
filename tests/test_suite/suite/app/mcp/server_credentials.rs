@@ -429,6 +429,7 @@ fn server(owner: Option<OrgId>, auth: UpstreamAuth) -> McpServerRow {
         max_concurrent_requests: None,
         features: Default::default(),
         version: 1,
+        default_price: Some(litellm_domain::money::Money::ZERO),
     }
 }
 

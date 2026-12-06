@@ -1107,7 +1107,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 ## 追加任务：responses_api_deployment（2026-12-06，用户裁定 ruling 69）
 
-### Task 30: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
+### Task 34: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
 
 **Files:**
 - Modify: `crates/domain/src/router/select.rs`（`SelectionInput::origin_target`，在亲和之前、只在通过 ①–④ 的候选中生效）
@@ -1126,16 +1126,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 | 设计条目 | 本计划中的对应 | 归属与说明 |
 |---|---|---|
-| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 30 | P4，ruling 69 |
-| §8.3 连续性域：父 deployment 不越过连续性域 | Task 30 | P4，ruling 69 |
-| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 30 | P4，ruling 69 |
-| 附录 A.3.6 `responses_api_deployment` 行 | Task 30 | P4，ruling 69 |
+| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 34 | P4，ruling 69 |
+| §8.3 连续性域：父 deployment 不越过连续性域 | Task 34 | P4，ruling 69 |
+| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 34 | P4，ruling 69 |
+| 附录 A.3.6 `responses_api_deployment` 行 | Task 34 | P4，ruling 69 |
 
 ### 双向审查结论（ruling 69）
 
-**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 30。
+**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 34。
 
-**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 30 Step 1 都有用例。**反向**：Task 30 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
+**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 34 Step 1 都有用例。**反向**：Task 34 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
 
 ## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
 
@@ -1156,3 +1156,57 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 100 补行）
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 78 与 ruling 101，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 OD-15 条（ruling 23）：passthrough JSONPath `cost` 字段结算是管理员配置的唯一例外，必须受 `max_cost_per_request` 封顶（[用户裁定 2026-12-06：ruling 78]） | Task 25（用量解析器）；`passthrough::config::validate` 的 `ConfigError::ReportedCostUncapped`（已由 ruling 106 改名为 `UsageParserUncapped`），`metered` 按 `max_cost_per_request` 封顶 | 已实现（lane config-deps），待编译验证 |
+| §8.18.9 配置定义的 passthrough：解析器读 `cost` 字段而未声明 `max_cost_per_request` 时写入 422（字段 `max_cost_per_request`），存量行在路由表重载时丢弃（失败关闭）（ruling 78） | Task 24（配置端点、create/patch/reload 同一校验）；测试 `http_identity::admin_passthrough::usage_parser_without_positive_max_cost_is_refused_on_create_and_patch`（ruling 106 改名并扩展；`jsonpath_reads_cost_only_when_the_cost_field_is_configured` 随 `reads_cost` 删除） | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：ruling 76 的管理 API 拒绝保持 422 `validation_failed`（字段 `params.failed_job_billing`）（[协调方按推荐裁定 2026-12-06：ruling 101] ①） | Task 19（`failed_job_billing`）；测试 `app::admin::models_admin::video_deployment_without_failed_job_billing_is_validation_error`、`http_identity::admin_models::video_deployment_without_failed_job_billing_is_refused_on_create_and_patch` | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：通配组 deployment 的适配器提供视频作业端口即视为视频类，必须声明 `failed_job_billing`（失败关闭）（ruling 101 ②） | Task 19；`ProviderDirectory::serves_video`、`litellm_domain::router::policy::check_failed_job_billing`；测试 `domain::router::p4_params::video_deployment_without_failed_job_billing_is_refused_and_any_other_passes` | 已实现（lane config-deps），待编译验证 |
+| ruling 101 末句：kryptering 0.7.0 钉住预发布 `rsa 0.10.0-rc.19` 的未结欠账 | 不在本计划内：属 P6（SAML 引擎，adr_034），由 ruling 109 在 P6 计划立任务 | 不在计划内 |
+
+### 双向审查结论（ruling 78 与 ruling 101 补行）
+
+**核对范围**：设计 §6.4 OD-15 条中 ruling 78 段、§8.18.9 配置定义的 passthrough 条中 ruling 78 段、§8.18.3 D 表 video 行中 ruling 101 段；本计划 Task 19、24、25 与 progress.md 的 config-deps 两节。
+
+**正向**：ruling 78 的两条要求（封顶例外、写入拒绝与重载丢弃）与 ruling 101 的两条要求（422 契约、通配组失败关闭）各有一行并指向实现与测试；ruling 101 的预发布依赖欠账写明归属 P6。**反向**：本节只登记 config-deps lane 已写入的实现，无新增任务，无超范围项。**不匹配清单**：ruling 106（passthrough 任一用量解析器都须声明 `max_cost_per_request > 0`）扩展了 ruling 78，其设计回写与本表补行由负责 §8.18.9 的 lane 完成，本 lane 不改 §8.18.9。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 106，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 配置定义的 passthrough ruling 106 写入校验：任一用量解析器要求 `max_cost_per_request > 0`，缺失或为 0 时 422（字段 `max_cost_per_request`） | `passthrough::config::validate` 的 `ConfigError::UsageParserUncapped`（取代 ruling 78 的 `ReportedCostUncapped`，删除 `JsonUsageSpec::reads_cost`），`admin::passthrough::config_failure` 映射；测试 `http_identity::admin_passthrough::usage_parser_without_positive_max_cost_is_refused_on_create_and_patch` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 存量行：路由表重载时丢弃并记 WARN `passthrough_endpoint_uncapped` | `PassthroughConfigService::reload`；测试 `app::passthrough::config::usage_parser_without_positive_max_cost_is_refused_at_write_and_dropped_at_reload` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 结算：无价或未知模型按上限 `declared`，从不为 0；有价解析不超过上限 | 无代码改动（上限 > 0 后 `Rater` 的 `bound` 与 `max` 即该上限）；测试 `app::passthrough::usage::unpriced_or_unknown_model_parse_settles_declared_at_the_max_cost_never_zero`，既有 `parser_mismatch_does_not_charge_more_than_declared_max_cost` | 已实现，待编译验证 |
+| §6.4 OD-15 ruling 78 段"只读 token 计数的解析器不受此限" | 回写为 ruling 106 作废该句；`app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402` 改为内置 provider 形态的 Unboundable | 已回写 |
+
+### 双向审查结论（ruling 106 补行）
+
+**核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由不在 ruling 106 范围内，由 ruling 114 补行关闭。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 107 与 ruling 113，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 配置定义的 passthrough ruling 107 创建必填：缺失或 null 时 422（字段 `cost_per_request`），不写行，显式 0 免费，`auth = none` 仍须写 0 | `api-http::admin::passthrough::PassthroughCreateBody::draft`（utoipa `required`）、`app::admin::passthrough::cost_unstated`；控制台创建表单 `cost_per_request` 必填；测试 `http_identity::admin_passthrough::endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free` | 已实现，待编译验证 |
+| §9 `passthrough_endpoints` 行 ruling 107/113 DDL：`cost_per_request` `NOT NULL` 且去掉 `DEFAULT 0` | `scripts/schema.sql`（DDL 先行）；测试 `infra_postgres::p4_schema::passthrough_auth_none_is_global_and_credentialless`（未写价格的插入 NOT NULL 违例）；直接写表的测试插入（`server::p4_wiring`、`e2e::drills::rolling`、`infra_postgres::p4_schema`）写明 `cost_per_request`；`.sqlx` 由 slot 重新生成 | 已实现，待编译验证 |
+| §8.18.9 ruling 113 存量：不设 `price_unstated`、读取 WARN、视图字段与 PATCH 守卫（ruling 107 存量条作废） | 无对应代码（有意不实现） | 已回写 |
+
+### 双向审查结论（ruling 107、113 补行）
+
+**核对范围**：本节三行与设计 §8.18.9 ruling 107 条（含 ruling 113 修订）、§9 表 `passthrough_endpoints` 行。**正向**：创建必填、DDL 与"不实现存量标记"各一行。**反向**：改动文件（`scripts/schema.sql`、`app/admin/passthrough.rs`、`api-http/admin/passthrough.rs`、控制台 `models.ts`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 114，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 费用上界 ruling 114 拒绝：每条内置 provider 路由在 deployment 上游模型无价或非 GET 路径不计量时准入前 `PRICE_REQUIRED` 拒绝，不发上游、不取凭证 | `passthrough::provider::priced_model`（从 `cloud_route` 抽出，云路由与其余路由共用）；测试 `app::passthrough::provider::a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_refused_before_anything_is_sent`，既有 `a_cloud_route_the_gateway_cannot_price_or_meter_is_refused_before_anything_is_sent` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 回退定价：响应模型缺失或无价时按 deployment 上游模型定价，从不为 0 | `PassthroughTarget.priced_model`（取代 `CloudRoute.model`），`Rater::new` 回退取它（`mod.rs`、`ws.rs`）；测试 `app::passthrough::provider::a_builtin_route_response_naming_an_unknown_model_settles_at_the_deployment_models_price` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 不变项：有价但推导不出上界时按推理规则（软/无预算 0 预留，硬预算 Unboundable） | 无改动；既有 `app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402`、`app::passthrough::usage::anthropic_request_is_bounded_by_its_own_size_and_max_tokens` | 不变 |
+| 测试夹具 | 内置路由测试的 deployment 改用目录有价模型（`gpt-4o`、`claude-haiku-4-5-20251001`）：`app::passthrough::provider`、`api_http::passthrough_routes`；断言未放宽 | 已改 |
+
+### 双向审查结论（ruling 114 补行）
+
+**核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。

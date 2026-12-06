@@ -597,6 +597,7 @@
   "fields.content": "Document content",
   "fields.description": "Description",
   "fields.display_name": "Display name",
+  "fields.default_cost_per_query": "Default price per tool call (state 0 for a free server)",
   "fields.email": "Email",
   "fields.end_user_cap": "End user cap",
   "fields.forward_headers": "Forwarded headers",
