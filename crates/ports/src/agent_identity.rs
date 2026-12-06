@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use litellm_domain::ids::{AgentId, OrgId};
+use litellm_domain::ids::{AgentId, OrgId, TeamId, UserId};
 use litellm_domain::platform::agent::identity::IdentityBinding;
 use litellm_domain::platform::agent::record::ExecutionMode;
 
@@ -18,6 +18,10 @@ pub struct ManagedAgentRow {
     pub id: AgentId,
     /// `None`: a gateway-wide agent.
     pub owner: Option<OrgId>,
+    /// The team and the user a stored definition belongs to (§8.23.7.1); `None` for a registered
+    /// agent, which belongs to its organization alone.
+    pub owner_team: Option<TeamId>,
+    pub owner_user: Option<UserId>,
     pub enabled: bool,
     pub mode: ExecutionMode,
     pub identity_managed: bool,
