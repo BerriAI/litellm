@@ -711,6 +711,82 @@ def test_a_rejected_gemini_batch_create_registers_nothing():
     assert "batch_id" not in outcome["kwargs"]
 
 
+_CACHED_CONTENTS_CREATE_ROUTE: Final = "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+_CACHED_CONTENTS_CREATE_REPLY: Final = {
+    "name": "cachedContents/abc123",
+    "model": f"models/{_PROBE_MODEL}",
+    "usageMetadata": {"totalTokenCount": 8764},
+    "createTime": "2026-12-01T00:00:00Z",
+    "expireTime": "2026-12-02T00:00:00Z",
+}
+
+
+def _cached_contents_create_outcome(
+    *, reply: Mapping[str, object], method: str = "POST", url_route: str = _CACHED_CONTENTS_CREATE_ROUTE
+) -> tuple[PassThroughEndpointLoggingTypedDict, LiteLLMLoggingObj]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-cached-contents",
+        function_id="fn-cached-contents",
+    )
+    response: Final = httpx.Response(200, json=dict(reply), request=httpx.Request(method, url_route))
+    outcome: Final = GeminiPassthroughLoggingHandler.gemini_passthrough_handler(
+        httpx_response=response,
+        response_body=dict(reply),
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result=response.text,
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        cache_hit=False,
+        request_body={"model": f"models/{_PROBE_MODEL}"},
+    )
+    return outcome, logging_obj
+
+
+def test_cached_contents_create_is_a_tracked_gemini_route():
+    assert PassThroughEndpointLogging().is_gemini_route(_CACHED_CONTENTS_CREATE_ROUTE, "gemini") is True
+
+
+def test_cached_contents_create_bills_creation_tokens_at_the_input_rate(probe_rate_card: None) -> None:
+    outcome, logging_obj = _cached_contents_create_outcome(reply=_CACHED_CONTENTS_CREATE_REPLY)
+    result = outcome["result"]
+
+    assert isinstance(result, litellm.ModelResponse)
+    logging_obj._process_hidden_params_and_response_cost(
+        result, datetime(2026, 1, 1), datetime(2026, 1, 1), build_logging_payload=False
+    )
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (8764, 0, 8764)
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(8764 * _LIST_INPUT_RATE)
+    assert outcome["kwargs"]["model"] == _PROBE_MODEL
+    assert outcome["kwargs"]["custom_llm_provider"] == "gemini"
+
+
+def test_cached_contents_read_is_tracked_but_bills_nothing():
+    read_route: Final = f"{_CACHED_CONTENTS_CREATE_ROUTE}/abc123"
+    assert PassThroughEndpointLogging().is_gemini_route(read_route, "gemini") is True
+    outcome, _ = _cached_contents_create_outcome(
+        reply=_CACHED_CONTENTS_CREATE_REPLY, method="GET", url_route=read_route
+    )
+
+    assert outcome["result"] is None
+    assert "response_cost" not in outcome["kwargs"]
+
+
+def test_cached_contents_create_without_usage_metadata_bills_nothing():
+    assert PassThroughEndpointLogging().is_gemini_route(_CACHED_CONTENTS_CREATE_ROUTE, "gemini") is True
+    reply: Final = {key: value for key, value in _CACHED_CONTENTS_CREATE_REPLY.items() if key != "usageMetadata"}
+    outcome, _ = _cached_contents_create_outcome(reply=reply)
+
+    assert outcome["result"] is None
+    assert "response_cost" not in outcome["kwargs"]
+
+
 def _gemini_tts_wav_base64() -> str:
     buffer: Final = io.BytesIO()
     with wave.open(buffer, "wb") as wav:

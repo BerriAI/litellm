@@ -362,6 +362,7 @@ class PassThroughEndpointLogging:
             "streamGenerateContent",
             "batchGenerateContent",
             "predictLongRunning",
+            "cachedContents",
         ]
 
         # Cursor Cloud Agents
