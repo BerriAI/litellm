@@ -59,6 +59,8 @@ class AmazonDeepSeekR1Config(AmazonLlamaConfig):
             api_key,
             json_mode,
         )
+        if not response.choices:
+            return response
         prompt: Final = cast(str | None, request_data.get("prompt"))
         message_content: Final = cast(str | None, cast(Choices, response.choices[0]).message.get("content"))
         if prompt and prompt.strip().endswith("<think>") and message_content:
