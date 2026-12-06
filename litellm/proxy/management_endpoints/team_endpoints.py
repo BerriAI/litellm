@@ -29,7 +29,6 @@ from typing import (
     NamedTuple,
     NoReturn,
     Protocol,
-    TypeVar,
     cast,
 )
 
@@ -309,8 +308,6 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 
-_DbRecordT = TypeVar("_DbRecordT")
-
 
 class _TeamIdKeyCount(TypedDict):
     team_id: int
@@ -355,12 +352,6 @@ def _reject_invalid_team_budget_alert_emails(
     error: Final = team_max_budget_alert_emails_error(alert_emails, max_budget)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
-
-
-def _as_list(rows: Sequence[_DbRecordT]) -> list[_DbRecordT]:  # mutable-ok: pydantic list[...] fields reject Sequence
-    return cast(  # cast-ok: prisma-client-py find_many returns a list; TableActions only widens it to Sequence
-        "list[_DbRecordT]", rows
-    )
 
 
 class _UserIdRow(Protocol):
@@ -6436,6 +6427,21 @@ async def _get_keys_count_by_team(
     return {row["team_id"]: row.get("_count", {}).get("team_id", 0) for row in grouped if row.get("team_id")}
 
 
+def _key_team_id(key: "prisma_models.LiteLLM_VerificationToken") -> str:
+    return key.team_id or ""
+
+
+async def _get_keys_by_team(
+    prisma_client: PrismaClient,
+    team_ids: Sequence[str],
+) -> "Mapping[str, Sequence[prisma_models.LiteLLM_VerificationToken]]":
+    keys: Final = await find_many_in(_tokens_db(prisma_client), "team_id", team_ids)
+    grouped: Final = {
+        team_id: tuple(group) for team_id, group in itertools.groupby(sorted(keys, key=_key_team_id), key=_key_team_id)
+    }
+    return {team_id: grouped.get(team_id, ()) for team_id in team_ids}
+
+
 def _team_list_budget_model(budget_row: _TeamListBudgetRow | None) -> LiteLLM_BudgetTable | None:
     if budget_row is None:
         return None
@@ -7020,6 +7026,7 @@ async def list_team(
 
     _team_ids: Final = [team.team_id for team in filtered_response]
     returned_tm: Final = await get_all_team_memberships(prisma_client, _team_ids, user_id=user_id)
+    keys_by_team: Final = await _get_keys_by_team(prisma_client, _team_ids)
 
     returned_responses: list[TeamListResponseObject] = []
     for team in filtered_response:
@@ -7029,7 +7036,7 @@ async def list_team(
                 _team_memberships.append(tm)
 
         # add all keys that belong to the team
-        keys = _as_list(await _tokens_db(prisma_client).find_many(where={"team_id": team.team_id}))
+        keys = list(keys_by_team[team.team_id])
 
         try:
             returned_responses.append(
