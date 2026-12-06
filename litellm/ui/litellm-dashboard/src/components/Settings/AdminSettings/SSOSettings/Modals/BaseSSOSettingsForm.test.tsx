@@ -69,6 +69,7 @@ describe("BaseSSOSettingsForm", () => {
 
     renderWithProviders(<Form />);
     await openProviderDropdown();
+    expect(await screen.findByRole("img", { name: "Authentik logo" })).toBeInTheDocument();
     await user().click(await screen.findByText("Authentik", { exact: true }));
 
     const origin = await screen.findByLabelText("Identity Provider URL");
