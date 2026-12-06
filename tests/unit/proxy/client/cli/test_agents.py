@@ -1189,6 +1189,89 @@ class TestCodexModelSync:
 
         assert self._entries(tmp_path)["gpt-5.5"]["service_tiers"] == expected
 
+    @staticmethod
+    def _terra(max_context_window: int | None = 1000000) -> _FakeRun:
+        return _FakeRun(
+            stock=json.dumps({"models": [{**_STOCK_MODELS["gpt-5.6-terra"], "max_context_window": max_context_window}]})
+        )
+
+    @staticmethod
+    def _configured_group(name: str, *limits: int | None) -> dict[str, object]:
+        return {"model_group": name, "max_input_tokens": 922000, "configured_max_input_tokens": list(limits)}
+
+    @pytest.mark.parametrize(
+        ("listed", "limits", "max_context_window", "expected"),
+        [
+            ("gpt-5.6-terra", (922000, 922000), 1000000, 922000),
+            ("terra-long", (922000,), 1000000, 922000),
+            ("gpt-5.6-terra", (922000, 400000), 1000000, 400000),
+            ("gpt-5.6-terra", (922000,), 600000, 600000),
+        ],
+        ids=[
+            "stock_slug",
+            "alias_of_a_stock_model",
+            "smallest_deployment_limit",
+            "capped_at_the_installed_codex_max_context_window",
+        ],
+    )
+    def test_a_name_whose_deployments_set_max_input_tokens_takes_the_window_they_give(
+        self, tmp_path, listed, limits, max_context_window, expected
+    ):
+        self._sync(
+            self._listing(self._row(listed, max_input_tokens=922000)),
+            tmp_path,
+            model_info=self._deployments(self._deployment(listed, "openai/gpt-5.6-terra", max_input_tokens=922000)),
+            groups=(self._configured_group(listed, *limits),),
+            run=self._terra(max_context_window),
+        )
+
+        assert self._entries(tmp_path)[listed]["context_window"] == expected
+
+    @pytest.mark.parametrize(
+        "groups",
+        [
+            ({"model_group": "gpt-5.6-terra", "max_input_tokens": 922000, "configured_max_input_tokens": [None]},),
+            ({"model_group": "gpt-5.6-terra", "max_input_tokens": 922000},),
+            500,
+        ],
+        ids=["no_deployment_sets_one", "proxy_lists_no_configured_limits", "model_group_info_fails"],
+    )
+    def test_a_name_whose_deployments_set_no_max_input_tokens_keeps_the_installed_codex_window(self, tmp_path, groups):
+        self._sync(
+            self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", max_input_tokens=922000)
+            ),
+            groups=groups,
+            run=self._terra(),
+        )
+
+        assert (
+            self._entries(tmp_path)["gpt-5.6-terra"]["context_window"]
+            == _STOCK_MODELS["gpt-5.6-terra"]["context_window"]
+        )
+
+    def test_a_configured_window_needs_no_served_catalog_and_no_extra_request(self, tmp_path):
+        captured, _ = self._sync(
+            self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", max_input_tokens=922000)
+            ),
+            groups=(self._configured_group("gpt-5.6-terra", 922000),),
+            served=_FakeResponse(500),
+            run=self._terra(),
+        )
+
+        assert self._entries(tmp_path)["gpt-5.6-terra"]["context_window"] == 922000
+        assert captured["urls"] == [
+            "http://localhost:4000/v1/models",
+            "http://localhost:4000/v1/model/info",
+            "http://localhost:4000/model_group/info",
+        ]
+        assert captured["warnings"] == []
+
     def test_the_served_catalog_is_asked_for_with_the_installed_codex_version_and_the_key(self, tmp_path):
         captured, _ = self._sync(
             self._listing(self._row("gpt-5.5")),

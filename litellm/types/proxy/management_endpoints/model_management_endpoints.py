@@ -48,6 +48,16 @@ class ModelGroupInfoProxy(ModelGroupInfo):
     custom_metadata: Mapping[str, str | int | float | bool] | None = None
 
 
+class ModelGroupInfoWithConfiguredLimits(ModelGroupInfoProxy):
+    configured_max_input_tokens: tuple[int | None, ...] = Field(
+        description=(
+            "The max_input_tokens each deployment a request to this model group can route to sets in its own "
+            "model_info, null for a deployment that sets none. Unlike max_input_tokens, a limit only the cost map "
+            "gives is left out"
+        ),
+    )
+
+
 class UpdateUsefulLinksRequest(LiteLLMBaseModel):
     # Supports both old format (Dict[str, str]) and new format (Dict[str, Dict[str, Any]])
     # New format: { "displayName": { "url": "...", "index": 0 } }
