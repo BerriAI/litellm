@@ -356,3 +356,80 @@ fn agentic_cli_requests_drop_unsupported_parameters_unless_the_group_or_the_clie
         "the client's own value wins"
     );
 }
+
+async fn insert_agent(
+    pool: &sqlx::PgPool,
+    owner: Option<litellm_domain::ids::OrgId>,
+    name: &str,
+) -> litellm_domain::ids::AgentId {
+    use litellm_infra_postgres::ids::to_uuid;
+    let id = litellm_domain::ids::AgentId::new(ulid::Ulid::new());
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+        to_uuid(id.ulid()),
+        owner.map(|org| to_uuid(org.ulid())),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A.3.13.1 `x-litellm-agent-id` (`Open`): the named agent must be a registered agent the caller's
+/// team may call (§8.23.7, the team's `allowed_agents`), otherwise the call is 403 before any
+/// upstream call; a callable agent is served.
+#[tokio::test]
+async fn an_agent_id_header_naming_an_agent_the_team_may_not_call_is_403_and_reaches_no_upstream()
+{
+    bounded(async {
+        use litellm_infra_postgres::ids::to_uuid;
+        use std::sync::atomic::Ordering;
+        let mut rig = Rig::open("rows_agent_id_header", Setup::default()).await;
+        super::stream::stubbed(&mut rig, "agentic").await;
+        let pool = rig.pg().clone();
+        let callable = insert_agent(&pool, Some(rig.org()), "callable").await;
+        let uncallable = insert_agent(&pool, Some(rig.org()), "uncallable").await;
+        let unknown = litellm_domain::ids::AgentId::new(ulid::Ulid::new());
+        sqlx::query!(
+            "UPDATE teams SET allowed_agents = $2 WHERE id = $1",
+            to_uuid(rig.stack.fx.team.ulid()),
+            &[to_uuid(callable.ulid())]
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (case, agent) in [
+            ("an agent outside the team's list", uncallable.to_string()),
+            ("an agent that is not registered", unknown.to_string()),
+            ("a value that is not an agent id", "agent-1".to_owned()),
+        ] {
+            let refused = rig
+                .call(chat("agentic"), &[("x-litellm-agent-id", agent.as_str())])
+                .await;
+            let error = refused.expect_err(case);
+            assert_eq!(
+                litellm_api_http::error::status_and_code(&error).0,
+                axum::http::StatusCode::FORBIDDEN,
+                "{case}: {error:?}"
+            );
+        }
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            0,
+            "a refused agent id reaches no upstream"
+        );
+        let served = rig
+            .call(
+                chat("agentic"),
+                &[("x-litellm-agent-id", callable.to_string().as_str())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(served.status, 200);
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
