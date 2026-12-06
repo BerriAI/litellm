@@ -1,3 +1,4 @@
+from collections.abc import Mapping, Sequence
 import inspect
 import json
 import os
@@ -63,6 +64,7 @@ _STOCK_REASONING_LEVELS = [
     {"effort": "high", "description": "Greater reasoning depth for complex problems"},
 ]
 
+_STOCK_FAST_TIER = {"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}
 _STOCK_MODELS = {
     "gpt-5.6-terra": {
         "slug": "gpt-5.6-terra",
@@ -84,6 +86,7 @@ _STOCK_MODELS = {
     },
     "gpt-5.5": {
         "slug": "gpt-5.5",
+        "service_tiers": [_STOCK_FAST_TIER],
         "display_name": "GPT-5.5",
         "description": "Frontier model for complex coding, research, and real-world work.",
         "default_reasoning_level": "medium",
@@ -144,23 +147,60 @@ _STOCK_MODELS = {
 _STOCK_CATALOG = json.dumps({"models": list(_STOCK_MODELS.values())})
 
 
+def _generic_tier(identity: str) -> dict[str, str]:
+    return {"id": identity, "name": identity.capitalize(), "description": f"Sends service_tier={identity} upstream"}
+
+
 class _FakeRun:
-    """A `codex` that prints `stock` from a bare `debug models` and answers a catalog override with `returncode`.
+    """A `codex` that prints `stock` from a bare `debug models`, `version` from `--version`, and answers a
+    catalog override with `returncode`.
 
     `stock=None` is a Codex with no `debug models` at all: every call answers with `returncode` and `stderr`.
+    `version=None` is a `--version` that fails, an exception one that cannot run.
     """
 
-    def __init__(self, returncode=0, stderr="", stock=_STOCK_CATALOG):
+    def __init__(self, returncode=0, stderr="", stock=_STOCK_CATALOG, version="codex-cli 0.165.0"):
         self.returncode = returncode
         self.stderr = stderr
         self.stock = stock
+        self.version = version
         self.calls = []
 
     def __call__(self, args, **kwargs):
         self.calls.append((args, kwargs))
+        if self.stock is not None and "--version" in str(args):
+            if isinstance(self.version, Exception):
+                raise self.version
+            if self.version is None:
+                return subprocess.CompletedProcess(args, 2, "", "error: unexpected argument '--version'")
+            return subprocess.CompletedProcess(args, 0, f"{self.version}\n", "")
         if self.stock is not None and "model_catalog_json=" not in str(args):
             return subprocess.CompletedProcess(args, 0, self.stock, "")
         return subprocess.CompletedProcess(args, self.returncode, "", self.stderr)
+
+
+def _routed_get(captured, listing, groups, model_info=None, served=None):
+    """A proxy answering /model_group/info with `groups` (or `groups` as the status it fails with),
+    /v1/model/info with `model_info` and its Codex catalog at /v1/models?client_version=... with `served`
+    (each raised when it is an exception, the catalog an older proxy's plain listing by default) and any
+    other URL with `listing`."""
+
+    def fake_get(url, headers, timeout):
+        captured.setdefault("urls", []).append(url)
+        captured["headers"] = headers
+        if url.endswith("/v1/model/info"):
+            if isinstance(model_info, Exception):
+                raise model_info
+            return model_info if model_info is not None else _FakeResponse(200, {"data": []})
+        if "client_version=" in url and served is not None:
+            if isinstance(served, Exception):
+                raise served
+            return served
+        if not url.endswith("/model_group/info"):
+            return _FakeResponse(200, listing)
+        return _FakeResponse(groups) if isinstance(groups, int) else _FakeResponse(200, {"data": list(groups)})
+
+    return fake_get
 
 
 class _FakeJsonResponse:
@@ -472,20 +512,17 @@ class TestCodexModelSync:
     def _row(model_id, **extra):
         return {"id": model_id, "object": "model", "created": 1, "owned_by": "openai", **extra}
 
-    def _sync(self, listing, codex_home, base_url="http://localhost:4000/", run=None):
-        captured = {}
-
-        def fake_get(url, headers, timeout):
-            captured["url"] = url
-            captured["headers"] = headers
-            return _FakeResponse(200, listing)
-
+    def _sync(
+        self, listing, codex_home, base_url="http://localhost:4000/", run=None, groups=(), model_info=None, served=None
+    ):
+        captured = {"warnings": []}
         result = codex_model_sync_args(
             {"CODEX_HOME": str(codex_home)},
             base_url,
             "sk-key",
-            get=fake_get,
+            get=_routed_get(captured, listing, groups, model_info, served),
             run=_FakeRun() if run is None else run,
+            warn=captured["warnings"].append,
         )
         return captured, result
 
@@ -502,7 +539,7 @@ class TestCodexModelSync:
         listing = self._listing(self._row("gpt-5.5", mode="chat"), self._row("claude-opus-4-7"))
         captured, result = self._sync(listing, tmp_path / "codex")
 
-        assert captured["url"] == "http://localhost:4000/v1/models"
+        assert captured["urls"][0] == "http://localhost:4000/v1/models"
         assert captured["headers"] == {"Authorization": "Bearer sk-key"}
         path = self._catalog_path(result)
         assert path == str(tmp_path / "codex" / "litellm-models.json")
@@ -539,6 +576,303 @@ class TestCodexModelSync:
         entries = self._entries(tmp_path)
         assert entries["gpt-5.4"]["upgrade"] == _STOCK_MODELS["gpt-5.4"]["upgrade"]
         assert [entries["gpt-5.4"]["priority"], entries["gpt-5.6-terra"]["priority"]] == [0, 1]
+
+    @staticmethod
+    def _served(*entries: tuple[str, str, Sequence[Mapping[str, str]]]) -> _FakeResponse:
+        return _FakeResponse(
+            200,
+            {
+                "models": [
+                    {"slug": slug, "display_name": name, "priority": 0, "visibility": "list", "service_tiers": tiers}
+                    for slug, name, tiers in entries
+                ]
+            },
+        )
+
+    @staticmethod
+    def _deployments(*deployments: Mapping[str, object]) -> _FakeResponse:
+        return _FakeResponse(200, {"data": list(deployments)})
+
+    @staticmethod
+    def _deployment(model_name: str, model: str = "openai/gpt-4o-mini", **model_info: object) -> dict[str, object]:
+        return {"model_name": model_name, "litellm_params": {"model": model}, "model_info": model_info}
+
+    @pytest.mark.parametrize(
+        ("listed", "deployment", "expected_hash"),
+        [
+            ("gpt-5.5", {"model_name": "gpt-5.5", "model": "openai/gpt-5.5"}, "gpt-5.5-hash"),
+            ("team-fast-terra", {"model_name": "team-fast-terra", "model": "openai/gpt-5.6-terra"}, None),
+            ("mystery", {"model_name": "mystery", "model": "anthropic/claude-opus-4-7"}, None),
+            (
+                "api-terra",
+                {
+                    "model_name": "model_name_team-1_d1",
+                    "model": "openai/gpt-5.6-terra",
+                    "team_public_model_name": "api-terra",
+                    "team_id": "team-1",
+                },
+                None,
+            ),
+        ],
+        ids=["stock_slug", "alias_of_a_stock_model", "model_codex_does_not_know", "team_public_model_name"],
+    )
+    def test_a_name_the_operator_configured_takes_the_name_and_tiers_the_proxy_serves_this_key(
+        self, tmp_path, listed, deployment, expected_hash
+    ):
+        served_tiers = [_STOCK_FAST_TIER, {"id": "flex", "name": "Cheap", "description": "Half price"}]
+        self._sync(
+            self._listing(self._row(listed), self._row("plain")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment(**deployment, service_tiers=["flex"], display_name="Configured"),
+                self._deployment("plain"),
+            ),
+            served=self._served((listed, "Served", served_tiers), ("plain", "Served Plain", [_generic_tier("flex")])),
+        )
+
+        entries = self._entries(tmp_path)
+        entry = entries[listed]
+        assert (entry.get("comp_hash"), entry["display_name"], entry["service_tiers"]) == (
+            expected_hash,
+            "Served",
+            served_tiers,
+        )
+        assert (entries["plain"]["display_name"], entries["plain"]["service_tiers"]) == ("plain", [])
+
+    @pytest.mark.parametrize(
+        ("model_info", "expected"),
+        [
+            ({"display_name": "Configured"}, ("Served", [_STOCK_FAST_TIER])),
+            ({"service_tiers": ["flex"]}, ("GPT-5.5", [_generic_tier("flex")])),
+        ],
+        ids=["only_the_display_name_is_configured", "only_the_tiers_are_configured"],
+    )
+    def test_a_field_no_deployment_configures_keeps_the_installed_codex_value(self, tmp_path, model_info, expected):
+        self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5", **model_info), self._deployment("gpt-5.5")),
+            served=self._served(("gpt-5.5", "Served", [_generic_tier("flex")])),
+        )
+
+        entry = self._entries(tmp_path)["gpt-5.5"]
+        assert (entry["display_name"], entry["service_tiers"]) == expected
+
+    @pytest.mark.parametrize(
+        "configured",
+        [{"display_name": "Configured"}, {}],
+        ids=["another_name_is_configured", "no_name_the_key_sees_is_configured"],
+    )
+    def test_a_name_with_no_deployment_row_takes_what_the_proxy_serves(self, tmp_path, configured):
+        self._sync(
+            self._listing(self._row("gpt-5.5"), self._row("gpt-5.6-terra"), self._row("my-fast")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-5.5", "openai/gpt-5.5"),
+                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", **configured),
+            ),
+            served=self._served(
+                ("gpt-5.5", "Served", [_generic_tier("flex")]),
+                ("gpt-5.6-terra", "Configured", []),
+                ("my-fast", "My Fast", [_STOCK_FAST_TIER]),
+            ),
+        )
+
+        entries = self._entries(tmp_path)
+        assert (entries["my-fast"]["display_name"], entries["my-fast"]["service_tiers"]) == (
+            "My Fast",
+            [_STOCK_FAST_TIER],
+        )
+        assert (entries["gpt-5.5"]["display_name"], entries["gpt-5.5"]["service_tiers"]) == (
+            "GPT-5.5",
+            [_STOCK_FAST_TIER],
+        )
+
+    def test_a_team_copy_of_a_shared_name_leaves_the_shared_name_on_the_installed_codex_values(self, tmp_path):
+        self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-5.5", "openai/gpt-5.5"),
+                self._deployment(
+                    "model_name_team-1_d1",
+                    "openai/gpt-5.5",
+                    team_id="team-1",
+                    team_public_model_name="gpt-5.5",
+                    display_name="Team",
+                    service_tiers=["flex"],
+                ),
+            ),
+            served=self._served(("gpt-5.5", "Older GPT-5.5", [])),
+        )
+
+        entry = self._entries(tmp_path)["gpt-5.5"]
+        assert (entry["display_name"], entry["service_tiers"]) == ("GPT-5.5", [_STOCK_FAST_TIER])
+
+    @pytest.mark.parametrize(
+        ("configured", "served_tiers", "expected"),
+        [
+            (
+                ["priority", "flex"],
+                [_generic_tier("priority"), _generic_tier("flex")],
+                [_STOCK_FAST_TIER, _generic_tier("flex")],
+            ),
+            ([], [], []),
+        ],
+        ids=["a_tier_the_proxy_names_generically_takes_the_installed_codex_name", "an_empty_list_offers_no_tier"],
+    )
+    def test_configured_tiers_are_named_the_way_the_installed_codex_names_them(
+        self, tmp_path, configured, served_tiers, expected
+    ):
+        self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5", "openai/gpt-5.5", service_tiers=configured)),
+            served=self._served(("gpt-5.5", "GPT-5.5", served_tiers)),
+        )
+
+        assert self._entries(tmp_path)["gpt-5.5"]["service_tiers"] == expected
+
+    @pytest.mark.parametrize(
+        ("other", "expected"),
+        [
+            ((), _STOCK_FAST_TIER),
+            (({"model": "openai/gpt-5.4"},), _generic_tier("priority")),
+            (({"model": "openai/gpt-5.5", "api_base": "https://example.org/v1"},), _generic_tier("priority")),
+        ],
+    )
+    def test_renamed_deployment_resolves_only_its_tier_label(self, tmp_path, other, expected):
+        alias = "renamed-model"
+        deployments = [
+            {"model_name": alias, "litellm_params": params, "model_info": {"service_tiers": ["priority"]}}
+            for params in ({"model": "openai/gpt-5.5"}, *other)
+        ]
+        self._sync(
+            self._listing(self._row(alias)),
+            tmp_path,
+            model_info=self._deployments(*deployments),
+            served=self._served((alias, alias, [_generic_tier("priority")])),
+        )
+        entry = self._entries(tmp_path)[alias]
+        assert entry["service_tiers"] == [expected]
+        assert "comp_hash" not in entry
+        assert entry["base_instructions"] != _STOCK_MODELS["gpt-5.5"]["base_instructions"]
+
+    def test_the_served_catalog_is_asked_for_with_the_installed_codex_version_and_the_key(self, tmp_path):
+        captured, _ = self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5", display_name="Configured")),
+            served=self._served(("gpt-5.5", "Served", [])),
+        )
+
+        assert "http://localhost:4000/v1/models?client_version=0.165.0" in captured["urls"]
+        assert captured["headers"] == {"Authorization": "Bearer sk-key"}
+
+    @pytest.mark.parametrize(
+        ("model_info", "served", "run"),
+        [
+            (_FakeResponse(500), None, None),
+            (requests.ConnectionError("refused"), None, None),
+            (None, _FakeResponse(500), None),
+            (None, requests.ConnectionError("refused"), None),
+            (None, None, None),
+            (None, _FakeResponse(200, {"models": [{"slug": "gpt-5.5"}]}), None),
+            (None, None, _FakeRun(version=None)),
+        ],
+        ids=[
+            "model_info_fails",
+            "model_info_unreachable",
+            "served_catalog_fails",
+            "served_catalog_unreachable",
+            "proxy_serves_no_codex_catalog",
+            "served_catalog_malformed",
+            "codex_version_unreadable",
+        ],
+    )
+    def test_without_a_served_catalog_every_model_keeps_the_installed_codex_name_and_tiers(
+        self, tmp_path, model_info, served, run
+    ):
+        self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=(
+                model_info
+                if model_info is not None
+                else self._deployments(self._deployment("gpt-5.5", service_tiers=["flex"], display_name="Configured"))
+            ),
+            served=served,
+            run=run,
+        )
+
+        entry = self._entries(tmp_path)["gpt-5.5"]
+        assert (entry["display_name"], entry["service_tiers"]) == ("GPT-5.5", [_STOCK_FAST_TIER])
+
+    @pytest.mark.parametrize(
+        ("model_info", "served", "run", "expected"),
+        [
+            ({}, None, None, []),
+            (
+                {"display_name": "Configured"},
+                _FakeResponse(500),
+                None,
+                [
+                    "litellm: Codex keeps its own display names and service tiers: "
+                    "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
+                ],
+            ),
+            (
+                {"display_name": "Configured"},
+                None,
+                _FakeRun(version=None),
+                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+            ),
+        ],
+        ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],
+    )
+    def test_a_configured_name_left_on_the_installed_codex_values_is_reported(
+        self, tmp_path, model_info, served, run, expected
+    ):
+        captured, _ = self._sync(
+            self._listing(self._row("gpt-5.5")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5", **model_info)),
+            served=served,
+            run=run,
+        )
+
+        assert captured["warnings"] == expected
+
+    @pytest.mark.parametrize("run", [None, _FakeRun(version=None)], ids=["older_proxy", "codex_version_unreadable"])
+    def test_an_alias_left_on_the_installed_codex_values_with_nothing_configured_is_not_reported(self, tmp_path, run):
+        captured, result = self._sync(
+            self._listing(self._row("gpt-5.5"), self._row("sol-alias")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5")),
+            run=run,
+        )
+
+        assert isinstance(result, ModelSyncArgs)
+        assert captured["warnings"] == []
+
+    @pytest.mark.parametrize(
+        ("listed", "model_info", "run"),
+        [
+            (("gpt-5.5",), {}, None),
+            (("gpt-5.5",), {"display_name": "Configured"}, _FakeRun(version=None)),
+            (("all-proxy-models", "gpt-5.5"), {}, None),
+        ],
+        ids=["nothing_configured", "codex_version_unreadable", "team_without_a_model_limit"],
+    )
+    def test_the_proxy_is_not_asked_for_its_catalog(self, tmp_path, listed, model_info, run):
+        captured, _ = self._sync(
+            self._listing(*(self._row(model_id) for model_id in listed)),
+            tmp_path,
+            model_info=self._deployments(self._deployment("gpt-5.5", **model_info)),
+            run=run,
+        )
+
+        assert not any("client_version=" in url for url in captured["urls"]), captured["urls"]
 
     def test_stock_catalog_is_decoded_as_utf8_regardless_of_locale(self, tmp_path):
         description = "Modelo equilibrado para el trabajo diario, con acentos y ñ."
@@ -718,6 +1052,7 @@ class TestCodexModelSync:
 
         assert [command for command, _ in run.calls] == [
             ("codex", "debug", "models"),
+            ("codex", "--version"),
             ("codex", "-c", f"model_catalog_json={json.dumps(path)}", "debug", "models"),
         ]
         for _, options in run.calls:
@@ -1668,7 +2003,9 @@ class TestPrepareCodex:
     def test_registers_the_installed_script_as_a_session_scoped_stop_hook(self):
         from litellm.proxy.client.cli.commands.agents import prepare_codex
 
-        args = prepare_codex("http://localhost:4000", "sk-key", {}, install=lambda: "/py /home/me/.litellm/statusline.py")
+        args = prepare_codex(
+            "http://localhost:4000", "sk-key", {}, install=lambda: "/py /home/me/.litellm/statusline.py"
+        )
         assert args == (
             "-c",
             'hooks.Stop=[{hooks=[{type="command",command="/py /home/me/.litellm/statusline.py"}]}]',
@@ -1689,11 +2026,20 @@ class TestPrepareCodex:
 
         warnings = []
         env = {"CODEX_HOME": str(tmp_path)}
-        for body in ('[[hooks.Stop]]\nhooks = [{ type = "command", command = "mine" }]\n', 'hooks.Stop = []\n', "[hooks]\n"):
+        for body in (
+            '[[hooks.Stop]]\nhooks = [{ type = "command", command = "mine" }]\n',
+            "hooks.Stop = []\n",
+            "[hooks]\n",
+        ):
             (tmp_path / "config.toml").write_text(body)
-            assert prepare_codex("http://localhost:4000", "sk", env, install=lambda: "/py /s.py", warn=warnings.append) == ()
+            assert (
+                prepare_codex("http://localhost:4000", "sk", env, install=lambda: "/py /s.py", warn=warnings.append)
+                == ()
+            )
         (tmp_path / "config.toml").write_text('model = "gpt-5.6-sol"\n[projects."/x"]\ntrust_level = "trusted"\n')
-        assert prepare_codex("http://localhost:4000", "sk", env, install=lambda: "/py /s.py", warn=warnings.append) != ()
+        assert (
+            prepare_codex("http://localhost:4000", "sk", env, install=lambda: "/py /s.py", warn=warnings.append) != ()
+        )
         assert len(warnings) == 3 and "already declares hooks" in warnings[0]
 
     def test_a_config_that_cannot_be_read_or_decoded_still_lets_codex_launch(self, tmp_path):
