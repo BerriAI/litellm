@@ -1,7 +1,10 @@
 import asyncio
+import logging
 import os
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from datetime import datetime
+from functools import partial
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -58,6 +61,59 @@ def test_add_function_callback():
 
     manager.add_litellm_callback(test_func)
     assert litellm.callbacks.count(test_func) == 1
+
+
+class _CallableCallback:
+    def __call__(self) -> str:
+        return "callback"
+
+
+@pytest.mark.parametrize(
+    "callback",
+    (
+        pytest.param(_CallableCallback(), id="callable-object"),
+        pytest.param(partial(str, "callback"), id="partial"),
+        pytest.param(str, id="named-function"),
+    ),
+)
+@pytest.mark.parametrize("log_level", (logging.WARNING, logging.DEBUG))
+def test_registering_a_callable_twice_keeps_one_callback(
+    callback: Callable[..., object], log_level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    manager: Final = LoggingCallbackManager()
+    caplog.set_level(log_level, logger="LiteLLM")
+
+    manager.add_litellm_callback(callback)
+    manager.add_litellm_callback(callback)
+
+    assert litellm.callbacks == [callback]
+
+
+@pytest.mark.asyncio
+async def test_repeated_completions_with_an_async_callable_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    class AsyncCallback:
+        async def __call__(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            return None
+
+    callback: Final = AsyncCallback()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    first: Final = await litellm.acompletion(
+        model="openai/gpt-6.2-sol",
+        messages=[{"role": "user", "content": "Reply first"}],
+        mock_response="first",
+    )
+    second: Final = await litellm.acompletion(
+        model="openai/gpt-6.2-sol",
+        messages=[{"role": "user", "content": "Reply second"}],
+        mock_response="second",
+    )
+
+    assert isinstance(first, litellm.ModelResponse)
+    assert isinstance(second, litellm.ModelResponse)
+    assert (first.choices[0].message.content, second.choices[0].message.content) == ("first", "second")
+    assert litellm._async_success_callback == [callback]
 
 
 def test_add_custom_logger(mock_custom_logger):
@@ -190,10 +246,11 @@ async def test_slack_alerting_callback_registration(callback_manager):
     Test that litellm callbacks are correctly registered for slack alerting
     when outage_alerts or region_outage_alerts are enabled
     """
-    from litellm.caching.caching import DualCache
-    from litellm.proxy.utils import ProxyLogging
-    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
     from unittest.mock import patch
+
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy.utils import ProxyLogging
 
     with patch("litellm.integrations.SlackAlerting.slack_alerting.get_async_httpx_client") as mock_http:
         mock_http.return_value = AsyncMock()
