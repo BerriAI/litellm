@@ -307,12 +307,16 @@ class TokenExchangeConfig(HeaderCarrier):
     `audience` (rfc8693 only) is optional and sent only when the operator configured one, since both
     `audience` and `resource` are optional in RFC 8693 and the authorization server applies its own
     default when neither is sent (fabricating one risks `invalid_target`).
+
+    `requested_token_type` (rfc8693 only) is optional in RFC 8693 and sent only when configured, since
+    some token services, such as Google STS, reject an exchange without it.
     """
 
     model_config = ConfigDict(frozen=True)
     kind: Literal[AuthSpecKind.token_exchange] = AuthSpecKind.token_exchange
     profile: Literal["rfc8693", "entra_obo"] = "rfc8693"
     subject_token_type: str = DEFAULT_SUBJECT_TOKEN_TYPE
+    requested_token_type: str | None = None
     token_exchange_endpoint: str | None = None
     audience: str | None = None
     client_id: str | None = None

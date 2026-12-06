@@ -183,6 +183,7 @@ def _token_exchange_spec(server: MCPServer, resource: str) -> ServerSpec:
             header_name=token_header(server),
             profile=profile,
             subject_token_type=server.subject_token_type or DEFAULT_SUBJECT_TOKEN_TYPE,
+            requested_token_type=server.requested_token_type,
             token_exchange_endpoint=endpoint,
             audience=server.audience,
             client_id=server.client_id,
