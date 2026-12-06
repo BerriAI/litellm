@@ -22,6 +22,7 @@ import httpx
 import pytest
 import respx
 from jsonschema import validate
+from openai import OpenAI
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -61,12 +62,15 @@ from litellm.types.router import CredentialLiteLLMParams, GenericLiteLLMParams, 
 from litellm.types.utils import (
     ADDRESSED_RESPONSE_ID_FIELD,
     CallTypes,
+    ChatCompletionMessageToolCall,
     Choices,
     Delta,
     EmbeddingResponse,
+    Function,
     ImageResponse,
     LlmProviders,
     LLMResponseTypes,
+    Message,
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
@@ -10328,3 +10332,66 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
     await async_pre_call_deployment_hook({"model": "gpt-5.4-mini"}, "acompact_responses")
 
     assert hook.seen_call_types == (CallTypes.acompact_responses,)
+
+
+def test_completion_keeps_the_role_and_tool_calls_of_the_callers_messages() -> None:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_1", type="function", function=Function(name="get_weather", arguments='{"city": "Paris"}')
+    )
+    assistant_turn: Final = Message(role="assistant", content=None, tool_calls=[tool_call])
+    roleless_turn: Final = {
+        "content": None,
+        "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+    }
+    roleless_tool_calls: Final = roleless_turn["tool_calls"]
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            assistant_turn,
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
+            roleless_turn,
+            {"role": "tool", "tool_call_id": "call_2", "content": "18C and sunny"},
+        ],
+        mock_response="It is sunny",
+    )
+
+    assert assistant_turn.tool_calls is not None
+    assert assistant_turn.tool_calls[0] is tool_call
+    assert "role" not in roleless_turn
+    assert roleless_turn["tool_calls"] is roleless_tool_calls
+
+
+def test_completion_sends_tool_calls_given_as_a_generator() -> None:
+    sent_bodies: Final = []
+
+    def openai_api(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-5.6",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "It is sunny"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
+        ],
+        client=OpenAI(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(openai_api))),
+    )
+
+    assert sent_bodies[0]["messages"][1]["tool_calls"] == [tool_call]
