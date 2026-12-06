@@ -5752,7 +5752,7 @@ class ProxyLogging:
                     user_api_key_dict=user_api_key_dict,
                     request_data=request_data,
                     guardrail_to_apply=resolved_callback,
-                    buffer_until_moderated_default=(kind == "override"),
+                    buffer_until_moderated_default=(kind == "override" or stream_call_type not in A2A_CALL_TYPES),
                     moderate_each_chunk_default=stream_call_type in A2A_CALL_TYPES,
                 )
             )
