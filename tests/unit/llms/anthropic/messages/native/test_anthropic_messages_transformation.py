@@ -86,6 +86,53 @@ def test_native_response_defaults_stop_sequence_without_changing_other_fields(
     }
 
 
+
+@pytest.mark.parametrize(
+    ("upstream_block", "expected_block"),
+    (
+        pytest.param(
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "thinking", "thinking": "plan", "signature": ""},
+            id="missing_signature",
+        ),
+        pytest.param(
+            {"type": "thinking", "thinking": "plan", "signature": "sig"},
+            {"type": "thinking", "thinking": "plan", "signature": "sig"},
+            id="signature_kept",
+        ),
+        pytest.param({"type": "text", "text": "ok"}, {"type": "text", "text": "ok"}, id="text_untouched"),
+    ),
+)
+def test_native_response_gives_every_thinking_block_a_signature(
+    upstream_block: dict[str, JsonValue], expected_block: dict[str, JsonValue]
+) -> None:
+    upstream: Final[dict[str, JsonValue]] = {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "model": "test-model",
+        "content": [upstream_block, {"type": "text", "text": "answer"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 19, "output_tokens": 42},
+    }
+    logging_obj: Final = Logging(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="test-call",
+        function_id="test-function",
+    )
+
+    response: Final = AnthropicMessagesConfig().transform_anthropic_messages_response(
+        model="test-model", raw_response=httpx.Response(200, json=upstream), logging_obj=logging_obj
+    )
+
+    assert response == {**upstream, "content": [expected_block, {"type": "text", "text": "answer"}]}
+
+
 _EMPTY_SCHEMA: Final[dict[str, object]] = {"type": "object", "properties": {}}
 
 
