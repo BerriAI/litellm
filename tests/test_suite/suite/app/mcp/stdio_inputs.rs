@@ -218,6 +218,7 @@ fn setup(
         max_concurrent_requests: None,
         features: Default::default(),
         version: 1,
+        default_price: Some(litellm_domain::money::Money::ZERO),
     };
     let vars = users
         .iter()

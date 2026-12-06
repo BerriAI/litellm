@@ -30,7 +30,8 @@ use url::Url;
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, json_body};
 use super::mcp_servers::{
-    ServerBody, definition, definition_from_value, idempotent, request_digest, row_view,
+    ServerBody, definition, definition_from_value, idempotent, request_digest, required_price,
+    row_view,
 };
 use super::{count, created, id_reply, no_content, ok, parsed, path_id, query_param, shape};
 
@@ -277,8 +278,11 @@ async fn import<Au: AdminAuthority, S: ServerOpsFlows>(
     let defs = body
         .servers
         .into_iter()
-        .map(definition)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|mut server| {
+            let default_price = required_price(&mut server)?;
+            Ok((definition(server)?, default_price))
+        })
+        .collect::<Result<Vec<_>, AdminError>>()?;
     let report = st.service.import(&caller.actor, defs).await?;
     let reply = report_json(&report);
     Ok(if report.committed {
@@ -604,14 +608,16 @@ async fn save_draft<Au: AdminAuthority, S: ServerOpsFlows>(
     let (parts, body) = request.into_parts();
     let raw: Value = json_body(&parts.headers, body).await?;
     let digest = request_digest(&raw);
-    let body: ServerBody = serde_json::from_value(raw)
+    let mut body: ServerBody = serde_json::from_value(raw)
         .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let default_price = required_price(&mut body)?;
     let server = st
         .service
         .save_draft(
             &caller.actor,
             &id,
             definition(body)?,
+            default_price,
             idempotent(idempotency, digest),
         )
         .await?;

@@ -31,6 +31,7 @@ use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
 use litellm_domain::mcp::variable::Resolved;
+use litellm_domain::money::Money;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_util::secret::SecretValue;
@@ -1700,6 +1701,7 @@ pub trait McpServerRepo: Send + Sync {
 
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
     /// `credentials` are the references the write path checked.
+    /// `default_price` is written as the server's `*` row in `mcp_tool_prices` (ruling 108).
     /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
     /// when the key made a server before, that server's id is returned and nothing is written.
     #[allow(clippy::too_many_arguments)]
@@ -1708,6 +1710,7 @@ pub trait McpServerRepo: Send + Sync {
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Money,
         credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
@@ -1718,13 +1721,15 @@ pub trait McpServerRepo: Send + Sync {
     /// and forwarded headers, visibility, network exposure), the credential references and the
     /// settings (features, timeout, rpm, concurrency) when the stored version is `expected`, and
     /// raises the version and the config version. A default sampling model group the server's owner
-    /// cannot use is `InvalidSettings`.
+    /// cannot use is `InvalidSettings`. A `default_price` replaces the server's `*` price row in
+    /// the same transaction; `None` keeps the row there is (or its absence, ruling 108).
     #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Option<Money>,
         credentials: &ServerCredentialRefs,
         settings: &crate::config::ServerSettings,
         expected_version: u64,

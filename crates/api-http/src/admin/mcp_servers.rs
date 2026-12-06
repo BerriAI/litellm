@@ -13,8 +13,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::mcp::servers::{
-    CredentialEdit, IdempotencyRequest, LinkedClientChange, LinkedClientWrite, McpServerRow,
-    ServerAdminError, ServerCredentialEdits, ServerCredentialRefs, ServerFlows,
+    CredentialEdit, DEFAULT_PRICE_FIELD, IdempotencyRequest, LinkedClientChange, LinkedClientWrite,
+    McpServerRow, ServerAdminError, ServerCredentialEdits, ServerCredentialRefs, ServerFlows,
     ServerSettingsPatch, SigningKeyFlows, SigningKeyView,
 };
 use litellm_domain::ids::{
@@ -26,6 +26,8 @@ use litellm_domain::mcp::server::{
     Visibility,
 };
 use litellm_domain::mcp::variable::VarScope;
+use litellm_domain::money::Money;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -236,6 +238,37 @@ pub(super) struct ServerBody {
     /// Written by an update only; a create, submission or import that carries it is refused.
     #[serde(default)]
     settings: Option<SettingsBody>,
+    /// The server's default per-call price as a decimal string, so no precision is lost (Python
+    /// `mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool
+    /// without its own row. A create, submission, import or draft save must state it (`"0"` for a
+    /// free server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the
+    /// price there is.
+    #[serde(default)]
+    default_cost_per_query: Option<String>,
+}
+
+/// The default price a write states, if any; a value that is not a decimal number is refused
+/// naming the field.
+fn stated_price(body: &mut ServerBody) -> Result<Option<Money>, AdminError> {
+    body.default_cost_per_query
+        .take()
+        .map(|raw| {
+            raw.trim()
+                .parse::<Decimal>()
+                .map(Money::new)
+                .map_err(|_| price_refused())
+        })
+        .transpose()
+}
+
+/// The default price of a write that must state one (ruling 108): a body without it is refused
+/// naming the field.
+pub(super) fn required_price(body: &mut ServerBody) -> Result<Money, AdminError> {
+    stated_price(body)?.ok_or_else(price_refused)
+}
+
+fn price_refused() -> AdminError {
+    ServerAdminError::InvalidSettings(DEFAULT_PRICE_FIELD).into()
 }
 
 /// The linked client a server body names.
@@ -484,6 +517,13 @@ pub struct McpServerView {
     pub timeout_ms: u64,
     pub rpm: Option<u64>,
     pub max_concurrent_requests: Option<u32>,
+    /// The server's default per-call price as a decimal string (its `*` price row); `null` when
+    /// the server states none.
+    pub default_cost_per_query: Option<String>,
+    /// True for a server stored before every server had to state a default price (user ruling
+    /// 2026-12-06, ruling 108): a call of a tool without its own price row is refused with
+    /// `price_missing` until an update or a `*` tool price states one.
+    pub price_unstated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_listing: Option<bool>,
 }
@@ -542,6 +582,8 @@ pub(super) fn row_view(row: &McpServerRow) -> Result<McpServerView, AdminError> 
         timeout_ms: u64::try_from(row.timeout.as_millis()).unwrap_or(u64::MAX),
         rpm: row.rpm,
         max_concurrent_requests: row.max_concurrent_requests,
+        default_cost_per_query: row.default_price.map(|price| price.amount().to_string()),
+        price_unstated: row.default_price.is_none(),
         public_listing: None,
     })
 }
@@ -586,11 +628,13 @@ async fn create_server<Au: AdminAuthority, S: ServerFlows>(
     let mut body: ServerBody = serde_json::from_value(raw)
         .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
     let credentials = credential_refs(&mut body)?;
+    let default_price = required_price(&mut body)?;
     let id = st
         .service
         .create(
             &caller.actor,
             definition(body)?,
+            default_price,
             credentials,
             idempotent(idempotency, digest),
         )
@@ -611,11 +655,13 @@ async fn submit<Au: AdminAuthority, S: ServerFlows>(
     let mut body: ServerBody = serde_json::from_value(raw)
         .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
     let credentials = credential_refs(&mut body)?;
+    let default_price = required_price(&mut body)?;
     let id = st
         .service
         .submit(
             &caller.actor,
             definition(body)?,
+            default_price,
             credentials,
             idempotent(idempotency, digest),
         )
@@ -652,12 +698,14 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
         )?,
         client: body.oauth_client.take().map(linked_client).transpose()?,
     };
+    let default_price = stated_price(&mut body)?;
     let row = st
         .service
         .update(
             &caller.actor,
             id,
             definition(body)?,
+            default_price,
             credentials,
             patch,
             version,

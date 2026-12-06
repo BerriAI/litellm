@@ -628,6 +628,7 @@ fn server(name: &str, org: Option<OrgId>, url: &str) -> Value {
         "url": url,
         "auth": {"kind": "none"},
         "static_headers": {"x-team": CANARY},
+        "default_cost_per_query": "0",
     })
 }
 
@@ -1030,6 +1031,76 @@ async fn import_is_one_transaction_with_per_item_results_and_rolls_back_on_failu
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    w.close().await;
+}
+
+/// User ruling 2026-12-06, ruling 108: every imported server and every saved draft states its
+/// default per-call price; an item without one refuses the whole request naming the field and
+/// writes nothing, and a stated price becomes the server's `*` price row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_item_without_a_default_price_is_refused_naming_the_field() {
+    let w = world("http_mcp_ops_import_price").await;
+    let url = "https://mcp.example.com/mcp";
+    let mut unpriced = server("unpriced", None, url);
+    unpriced
+        .as_object_mut()
+        .unwrap()
+        .remove("default_cost_per_query");
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers:import",
+            "platform",
+            Some(json!({"servers": [server("priced", None, url), unpriced.clone()]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_server_settings");
+    assert_eq!(reply["error"]["details"]["field"], "default_cost_per_query");
+    let count = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM mcp_servers"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "the refused import wrote nothing");
+
+    // A draft saves only with a stated price.
+    let (status, draft) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-drafts",
+            "platform",
+            Some(unpriced.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let save = format!(
+        "/admin/v1/mcp-server-drafts/{}/save",
+        draft["id"].as_str().unwrap()
+    );
+    let (status, reply) = w.call("POST", &save, "platform", Some(unpriced)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["details"]["field"], "default_cost_per_query");
+
+    let mut priced = server("priced", None, url);
+    priced["default_cost_per_query"] = json!("0.02");
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers:import",
+            "platform",
+            Some(json!({"servers": [priced]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let stated: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT p.unit_price::text AS "price!" FROM mcp_tool_prices p
+             JOIN mcp_servers s ON s.id = p.server_id
+            WHERE s.name = 'priced' AND p.tool_name = '*'"#
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(stated, ["0.02"]);
     w.close().await;
 }
 

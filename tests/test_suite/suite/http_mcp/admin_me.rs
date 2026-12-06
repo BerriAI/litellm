@@ -323,6 +323,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: litellm_domain::money::Money,
         _: &litellm_ports::mcp::ServerCredentialRefs,
         _: UserId,
         _: Option<&litellm_ports::mcp_server_ops::PromotedOAuthClient>,
@@ -336,6 +337,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: Option<litellm_domain::money::Money>,
         _: &litellm_ports::mcp::ServerCredentialRefs,
         _: &litellm_ports::config::ServerSettings,
         _: u64,
@@ -393,6 +395,7 @@ fn server_row(name: &str, tweak: impl FnOnce(&mut McpServerRow)) -> McpServerRow
         max_concurrent_requests: None,
         features: Default::default(),
         version: 1,
+        default_price: Some(litellm_domain::money::Money::ZERO),
     };
     tweak(&mut row);
     row
@@ -1974,6 +1977,7 @@ mod pg_adapters {
             },
             row.id,
             &row.def,
+            litellm_domain::money::Money::ZERO,
             &litellm_ports::mcp::ServerCredentialRefs::default(),
             creator,
             None,

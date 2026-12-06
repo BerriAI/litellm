@@ -87,6 +87,7 @@ fn row(name: &str, tweak: impl FnOnce(&mut McpServerDef)) -> McpServerRow {
         max_concurrent_requests: None,
         features: Default::default(),
         version: 1,
+        default_price: Some(litellm_domain::money::Money::ZERO),
     }
 }
 

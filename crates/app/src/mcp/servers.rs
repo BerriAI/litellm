@@ -15,6 +15,7 @@ use litellm_domain::mcp::server::{
     ApprovalStatus, LinkedClientFacts, McpServerDef, ServerInvalid, ServerWriteContext,
     validate_server,
 };
+use litellm_domain::money::Money;
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
 use litellm_ports::config::{ServerFeatures, ServerSettings};
@@ -22,6 +23,7 @@ use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 pub use litellm_ports::mcp::{LinkedClientChange, LinkedClientWrite, ServerCredentialRefs};
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyState};
 use litellm_ports::tenancy::Actor;
+use rust_decimal::Decimal;
 
 use super::server_credentials::{SecretFailure, ServerSecrets, signing_jwk};
 use crate::admin::tenancy::audit_entry;
@@ -114,6 +116,18 @@ impl From<ServerRepoError> for ServerAdminError {
             }
         }
     }
+}
+
+/// The body field a server write states its default per-call price in, by its Python name
+/// (`mcp_server_cost_info.default_cost_per_query`, user ruling 2026-12-06, ruling 108).
+pub const DEFAULT_PRICE_FIELD: &str = "default_cost_per_query";
+
+/// A default per-call price as stated: never negative; an explicit 0.0 is a free server.
+pub(crate) fn stated_default_price(price: Money) -> Result<Money, ServerAdminError> {
+    if price.amount() < Decimal::ZERO {
+        return Err(ServerAdminError::InvalidSettings(DEFAULT_PRICE_FIELD));
+    }
+    Ok(price)
 }
 
 /// The idempotency key of `actor` for a request digest.
@@ -215,6 +229,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         &self,
         actor: &Actor,
         def: McpServerDef,
+        default_price: Money,
         credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
@@ -224,6 +239,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         &self,
         actor: &Actor,
         def: McpServerDef,
+        default_price: Money,
         credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
@@ -235,6 +251,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        default_price: Option<Money>,
         credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
@@ -455,6 +472,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
+        default_price: Money,
         credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
@@ -465,6 +483,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
+        let default_price = stated_default_price(default_price)?;
         let facts = self.usable_refs(actor, &credentials).await?;
         validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
@@ -472,7 +491,16 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
+            .create(
+                &audit,
+                id,
+                &def,
+                default_price,
+                &credentials,
+                by,
+                None,
+                key.as_ref(),
+            )
             .await?)
     }
 
@@ -480,6 +508,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
+        default_price: Money,
         credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
@@ -492,6 +521,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             return Err(ServerAdminError::StdioSubmission);
         }
         def.approval_status = ApprovalStatus::PendingReview;
+        let default_price = stated_default_price(default_price)?;
         let facts = self.usable_refs(actor, &credentials).await?;
         validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
@@ -499,7 +529,16 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
+            .create(
+                &audit,
+                id,
+                &def,
+                default_price,
+                &credentials,
+                by,
+                None,
+                key.as_ref(),
+            )
             .await?)
     }
 
@@ -508,6 +547,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        default_price: Option<Money>,
         credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
@@ -520,6 +560,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
+        let default_price = default_price.map(stated_default_price).transpose()?;
         let stored = current.credential_id;
         if credentials.credential.apply(stored) != stored
             && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
@@ -590,6 +631,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
                 &audit,
                 id,
                 &merged,
+                default_price,
                 &ServerCredentialRefs {
                     credential,
                     variables,

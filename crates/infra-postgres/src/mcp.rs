@@ -15,7 +15,7 @@ use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
-use litellm_domain::mcp::price::{PriceKey, ToolPrice};
+use litellm_domain::mcp::price::{DEFAULT_PRICE_TOOL, PriceKey, ToolPrice};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
     Visibility,
@@ -109,6 +109,7 @@ struct ServerRecord {
     sampling_default_model_group_id: Option<Uuid>,
     retry_read_only: bool,
     version: i64,
+    default_price: Option<rust_decimal::Decimal>,
 }
 
 fn parse_name<T: std::str::FromStr>(
@@ -196,6 +197,12 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         }),
         _ => None,
     };
+    let default_price = r.default_price.map(Money::new);
+    if default_price.is_none() {
+        // A server stored before every server had to state its default price (ruling 108): each
+        // read says so; a call of a tool without its own price row is refused with price_missing.
+        tracing::warn!(server = %r.id, "mcp_server_price_unstated");
+    }
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -253,6 +260,7 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
             retry_read_only: r.retry_read_only,
         },
         version: unsigned("mcp_servers", r.id, r.version)?,
+        default_price,
     })
 }
 
@@ -309,7 +317,9 @@ async fn fetch_servers(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))
           ORDER BY id",
@@ -772,15 +782,20 @@ impl McpRepo {
         }
     }
 
-    /// Inserts a server and bumps the revision of its owner scope in the same transaction.
+    /// Inserts a server with its default per-call price (its `*` price row, ruling 108) and bumps
+    /// the revision of its owner scope in the same transaction.
     pub async fn insert_server(
         &self,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Money,
         created_by: Option<UserId>,
     ) -> Result<(), McpRepoError> {
         let mut tx = self.pool.begin().await.map_err(repo_db)?;
         insert_row(&mut tx, id, def, created_by).await?;
+        crate::mcp_catalog::put_price_row(&mut tx, id, DEFAULT_PRICE_TOOL, default_price)
+            .await
+            .map_err(repo_db)?;
         revision::bump(&mut tx, &scope_of(def.owner_org)).await?;
         tx.commit().await.map_err(repo_db)?;
         Ok(())
@@ -1083,7 +1098,9 @@ pub(crate) async fn fetch_server(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND id = $1",
         to_uuid(id.ulid())
@@ -1115,7 +1132,9 @@ pub(crate) async fn fetch_scope_servers(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1
           ORDER BY name, id",
