@@ -2,21 +2,24 @@
 
 The proxy reads the two catalog files at the release's public tag on GitHub, and falls back to the copy bundled
 with LiteLLM when that fetch fails, the release has no tag (dev builds report 0.0.0) or ``LITELLM_OFFLINE_MODE``
-is on. For a tagged release, when the caller can list models whose every deployment sends its requests to OpenAI
-itself, the proxy also asks OpenAI's Codex catalog endpoint, the one Codex reads, with such a deployment's key, and
-lays OpenAI's entries over the release's for those models, so models OpenAI adds between Codex releases are
-described the way Codex knows them.
+is on. Unless GitHub answers that the release has no tag or ``LITELLM_DISABLE_CODEX_OPENAI_CATALOG`` is on, each
+listed model whose every deployment sends its requests to OpenAI itself also takes OpenAI's Codex catalog, the one
+Codex reads, asked with that model's own key and laid over the release's, so models OpenAI adds between Codex
+releases are described the way Codex knows them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from functools import cache
+from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 from urllib.parse import urlparse
@@ -52,10 +55,13 @@ CODEX_RELEASE_FILE_URL: Final = (
     "https://raw.githubusercontent.com/openai/codex/rust-v{version}/codex-rs/models-manager/{file}"
 )
 CODEX_OPENAI_CATALOG_URL: Final = "https://chatgpt.com/backend-api/codex/models"
+CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS: Final = 3.0
 CODEX_FETCH_TIMEOUT_SECONDS: Final = 2.0
 CODEX_FETCH_FAILURE_TTL_SECONDS: Final = 3600.0
 CODEX_OPENAI_REFRESH_SECONDS: Final = 3600.0
 CODEX_CACHED_VERSIONS: Final = 8
+CODEX_CACHED_OPENAI_CATALOGS: Final = 8
+CODEX_REMEMBERED_OPENAI_KEYS: Final = 256
 CODEX_REMEMBERED_FAILURES: Final = 256
 CODEX_FETCHES_PER_MINUTE: Final = 6
 
@@ -63,6 +69,7 @@ OPENAI_API_HOST: Final = "api.openai.com"
 _FEDRAMP_KEY_PREFIXES: Final = ("sk-proj-fedramp-", "sk-svcacct-fedramp-")
 _BASE_PARAMS: Final = ("api_base", "base_url")
 _RELEASE_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
+_NO_KEYS: Final = MappingProxyType[str, str]({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,13 +81,10 @@ class CodexStock:
     models_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
 
 
-@dataclass(frozen=True, slots=True)
-class CodexOpenAIRoute:
-    """The listed ids whose every deployment sends its requests to api.openai.com, and the key the first of them
-    sends, which asks OpenAI's Codex catalog for the entries only those ids take."""
-
-    api_key: str
-    model_ids: frozenset[str]
+class _Miss(Enum):
+    FAILED = "failed"
+    UNTAGGED = "untagged"
+    PENDING = "pending"
 
 
 _Key = TypeVar("_Key", bound=Hashable)
@@ -96,6 +100,10 @@ class CodexCatalogClient(Protocol):
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> Awaitable[httpx.Response]: ...
+
+
+def is_codex_openai_catalog_disabled() -> bool:
+    return os.getenv("LITELLM_DISABLE_CODEX_OPENAI_CATALOG", "").strip().lower() == "true"
 
 
 @cache
@@ -122,6 +130,10 @@ async def _release_stock(client: CodexCatalogClient, version: str, timeout: floa
     )
 
 
+def _is_untagged(error: Exception) -> bool:
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code == HTTPStatus.NOT_FOUND
+
+
 class _ModelMessages(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -145,9 +157,7 @@ def _without_instructions_copy(model: CodexStockModel) -> CodexStockModel:
     return CodexStockModel.model_validate(model.model_dump(exclude_unset=True, exclude={"base_instructions"}))
 
 
-async def _openai_models(
-    client: CodexCatalogClient, version: str, api_key: str, timeout: float
-) -> Mapping[str, CodexStockModel]:
+async def _openai_catalog_body(client: CodexCatalogClient, version: str, api_key: str, timeout: float) -> bytes:
     response: Final = await asyncio.wait_for(
         client.get(
             CODEX_OPENAI_CATALOG_URL,
@@ -157,7 +167,11 @@ async def _openai_models(
         ),
         timeout,
     )
-    catalog: Final = CodexStockCatalog.model_validate_json(response.raise_for_status().content)
+    return response.raise_for_status().content
+
+
+def _openai_models(body: bytes) -> Mapping[str, CodexStockModel]:
+    catalog: Final = CodexStockCatalog.model_validate_json(body)
     return MappingProxyType({model.slug: _without_instructions_copy(model) for model in catalog.models})
 
 
@@ -165,6 +179,12 @@ async def _openai_models(
 class _Kept(Generic[_Value]):
     value: _Value
     refresh_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Failed:
+    miss: _Miss
+    until: float
 
 
 class _FetchBudget:
@@ -184,9 +204,10 @@ class _FetchBudget:
 class _FetchCache(Generic[_Key, _Value]):
     """Fetched values per key. A value is served until `refresh_after` seconds pass, then served once more while
     one background fetch replaces it; a failed fetch is remembered for `failure_ttl` seconds, the old value staying
-    served meanwhile when there is one. Requests for a key being fetched wait on that fetch, a fetch the budget
-    refuses counts as failed without being remembered, and only the `max_kept` most recently fetched values and
-    the `max_failures` most recent failures are kept, apart, so keys that fail never push out fetched ones."""
+    served meanwhile when there is one. Requests for a key being fetched wait on that fetch until their deadline,
+    a fetch the budget refuses counts as failed without being remembered, and only the `max_kept` most recently
+    fetched values and the `max_failures` most recent failures are kept, apart, so keys that fail never push out
+    fetched ones."""
 
     def __init__(
         self,
@@ -205,74 +226,92 @@ class _FetchCache(Generic[_Key, _Value]):
         self._max_kept: Final = max_kept
         self._max_failures: Final = max_failures
         self._kept: Mapping[_Key, _Kept[_Value]] = MappingProxyType({})
-        self._failed_until: Mapping[_Key, float] = MappingProxyType({})
-        self._in_flight: Mapping[_Key, asyncio.Future[_Value | None]] = MappingProxyType({})
+        self._failed: Mapping[_Key, _Failed] = MappingProxyType({})
+        self._in_flight: Mapping[_Key, asyncio.Future[_Value | _Miss]] = MappingProxyType({})
 
-    async def get(self, key: _Key, fetch: Callable[[], Awaitable[_Value | None]]) -> _Value | None:
+    async def get(self, key: _Key, fetch: Callable[[], Awaitable[_Value | _Miss]], deadline: float) -> _Value | _Miss:
         now: Final = self._clock()
         kept: Final = self._kept.get(key)
         if kept is not None and now < kept.refresh_at:
             return kept.value
-        if kept is None and now < self._failed_until.get(key, float("-inf")):
-            return None
+        failed: Final = self._failed.get(key)
+        if kept is None and failed is not None and now < failed.until:
+            return failed.miss
         pending: Final = self._in_flight.get(key)
         fetching: Final = pending if pending is not None else self._start(key, fetch)
         if kept is not None:
             return kept.value
-        return None if fetching is None else await asyncio.shield(fetching)
+        if fetching is None:
+            return _Miss.FAILED
+        done, _ = await asyncio.wait((fetching,), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        return fetching.result() if done else _Miss.PENDING
 
-    def _start(self, key: _Key, fetch: Callable[[], Awaitable[_Value | None]]) -> asyncio.Future[_Value | None] | None:
+    def forget(self, key: _Key) -> None:
+        self._kept = MappingProxyType({held: kept for held, kept in self._kept.items() if held != key})
+
+    def _start(
+        self, key: _Key, fetch: Callable[[], Awaitable[_Value | _Miss]]
+    ) -> asyncio.Future[_Value | _Miss] | None:
         if not self._budget.take():
             return None
         started: Final = asyncio.ensure_future(self._fetch_and_keep(key, fetch))
         self._in_flight = MappingProxyType({**self._in_flight, key: started})
         return started
 
-    async def _fetch_and_keep(self, key: _Key, fetch: Callable[[], Awaitable[_Value | None]]) -> _Value | None:
+    async def _fetch_and_keep(self, key: _Key, fetch: Callable[[], Awaitable[_Value | _Miss]]) -> _Value | _Miss:
         try:
             fetched: Final = await fetch()
         finally:
             self._in_flight = MappingProxyType({held: task for held, task in self._in_flight.items() if held != key})
         now: Final = self._clock()
-        if fetched is not None:
+        if not isinstance(fetched, _Miss):
             self._kept = _latest(self._kept, key, _Kept(fetched, now + self._refresh_after), self._max_kept)
             return fetched
         kept: Final = self._kept.get(key)
         if kept is not None:
             self._kept = _latest(self._kept, key, _Kept(kept.value, now + self._failure_ttl), self._max_kept)
             return kept.value
-        self._failed_until = _latest(self._failed_until, key, now + self._failure_ttl, self._max_failures)
-        return None
+        self._failed = _latest(self._failed, key, _Failed(fetched, now + self._failure_ttl), self._max_failures)
+        return fetched
 
 
 class CodexCatalogSource:
     """Codex's catalog per release: the release's own from GitHub, else the bundled one, with OpenAI's live
-    entries for the caller's OpenAI key laid over it for the models OpenAI serves.
+    entries laid over it for each listed model OpenAI serves, asked with that model's own key.
 
     A release's catalog is kept for good, OpenAI's for `openai_refresh` seconds per release and key, and a failed
     fetch of either is remembered for `failure_ttl` seconds, so a blocked egress costs one timeout per worker per
-    version per hour. OpenAI is asked only once GitHub has the release, since OpenAI answers any version, so a
-    caller cycling made-up versions never pushes a real release's OpenAI catalog out. A worker starts at most
-    `fetches_per_minute` fetches, serving what it already has past that, so those versions cannot turn every
-    request into upstream requests either."""
+    version per hour. Keys whose catalogs match share one copy, so `max_openai_catalogs` bounds memory while up to
+    `max_openai_keys` release and key pairs stay cached. OpenAI is not asked for a version GitHub has no tag for,
+    since OpenAI answers any version, so a caller cycling made-up versions never pushes a real release's OpenAI
+    catalog out. A worker starts at most `fetches_per_minute` fetches, serving what it already has past that, and a
+    listing waits at most `deadline` seconds for them, serving what has arrived by then while the rest finish into
+    the cache, since Codex gives up on its catalog after five."""
 
     def __init__(
         self,
         client: Callable[[], CodexCatalogClient],
         *,
         offline: Callable[[], bool] = is_offline_mode,
+        openai_disabled: Callable[[], bool] = is_codex_openai_catalog_disabled,
         clock: Callable[[], float] = time.monotonic,
+        deadline: float = CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
         timeout: float = CODEX_FETCH_TIMEOUT_SECONDS,
         failure_ttl: float = CODEX_FETCH_FAILURE_TTL_SECONDS,
         openai_refresh: float = CODEX_OPENAI_REFRESH_SECONDS,
         max_versions: int = CODEX_CACHED_VERSIONS,
+        max_openai_catalogs: int = CODEX_CACHED_OPENAI_CATALOGS,
+        max_openai_keys: int = CODEX_REMEMBERED_OPENAI_KEYS,
         max_failures: int = CODEX_REMEMBERED_FAILURES,
         fetches_per_minute: int = CODEX_FETCHES_PER_MINUTE,
     ) -> None:
         self._client: Final = client
         self._offline: Final = offline
+        self._openai_disabled: Final = openai_disabled
+        self._deadline: Final = deadline
         self._timeout: Final = timeout
         self._failure_ttl: Final = failure_ttl
+        self._max_openai_catalogs: Final = max_openai_catalogs
         budget: Final = _FetchBudget(clock, fetches_per_minute)
         self._releases: Final = _FetchCache[str, CodexStock](
             clock=clock,
@@ -282,38 +321,63 @@ class CodexCatalogSource:
             max_kept=max_versions,
             max_failures=max_failures,
         )
-        self._openai: Final = _FetchCache[tuple[str, str], Mapping[str, CodexStockModel]](
+        self._openai_digests: Final = _FetchCache[tuple[str, str], str](
             clock=clock,
             budget=budget,
             refresh_after=openai_refresh,
             failure_ttl=failure_ttl,
-            max_kept=max_versions,
+            max_kept=max_openai_keys,
             max_failures=max_failures,
         )
+        self._openai_catalogs: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
 
-    async def stock(self, client_version: str, openai: CodexOpenAIRoute | None = None) -> CodexStock:
+    async def stock(self, client_version: str, openai_keys: Mapping[str, str] = _NO_KEYS) -> CodexStock:
+        """`openai_keys` maps each listed id OpenAI serves to the key its deployments send."""
         if self._offline() or _RELEASE_VERSION.fullmatch(client_version) is None:
             return bundled_codex_stock()
-        release: Final = await self._releases.get(client_version, lambda: self._fetch_release(client_version))
-        if release is None:
-            return bundled_codex_stock()
-        if openai is None:
-            return release
-        live: Final = await self._openai_models(client_version, openai.api_key)
-        if live is None:
-            return release
-        over_release: Final = MappingProxyType({**release.models, **live})
+        deadline: Final = asyncio.get_running_loop().time() + self._deadline
+        release: Final = await self._releases.get(client_version, lambda: self._fetch_release(client_version), deadline)
+        match release:
+            case _Miss.UNTAGGED | _Miss.PENDING:
+                return bundled_codex_stock()
+            case _Miss.FAILED:
+                return await self._with_openai(bundled_codex_stock(), client_version, openai_keys, deadline)
+            case CodexStock():
+                return await self._with_openai(release, client_version, openai_keys, deadline)
+
+    async def _with_openai(
+        self, served: CodexStock, version: str, openai_keys: Mapping[str, str], deadline: float
+    ) -> CodexStock:
+        if not openai_keys or self._openai_disabled():
+            return served
+        keys: Final = tuple(dict.fromkeys(openai_keys.values()))
+        live: Final = await asyncio.gather(*(self._openai_models(version, key, deadline) for key in keys))
+        over_served: Final = {
+            key: MappingProxyType({**served.models, **models})
+            for key, models in zip(keys, live, strict=True)
+            if models is not None
+        }
         return CodexStock(
-            models=release.models,
-            instructions=release.instructions,
-            models_by_id=MappingProxyType(dict.fromkeys(openai.model_ids, over_release)),
+            models=served.models,
+            instructions=served.instructions,
+            models_by_id=MappingProxyType(
+                {model_id: over_served[key] for model_id, key in openai_keys.items() if key in over_served}
+            ),
         )
 
-    async def _openai_models(self, version: str, api_key: str) -> Mapping[str, CodexStockModel] | None:
-        key_id: Final = hashlib.sha256(api_key.encode()).hexdigest()
-        return await self._openai.get((version, key_id), lambda: self._fetch_openai(version, api_key))
+    async def _openai_models(self, version: str, api_key: str, deadline: float) -> Mapping[str, CodexStockModel] | None:
+        pair: Final = (version, hashlib.sha256(api_key.encode()).hexdigest())
+        digest: Final = await self._openai_digests.get(pair, lambda: self._fetch_openai(version, api_key), deadline)
+        if isinstance(digest, _Miss):
+            return None
+        kept: Final = self._openai_catalogs.get(digest)
+        if kept is not None:
+            return kept
+        self._openai_digests.forget(pair)
+        refetched: Final = await self._openai_digests.get(pair, lambda: self._fetch_openai(version, api_key), deadline)
+        return None if isinstance(refetched, _Miss) else self._openai_catalogs.get(refetched)
 
-    async def _fetch_release(self, version: str) -> CodexStock | None:
+    async def _fetch_release(self, version: str) -> CodexStock | _Miss:
         try:
             return await _release_stock(self._client(), version, self._timeout)
         except Exception as e:  # noqa: BLE001  # a failed best-effort fetch must never fail the model listing
@@ -325,11 +389,14 @@ class CodexCatalogSource:
                 CODEX_BUNDLED_MODELS_PATH.name,
                 self._failure_ttl,
             )
-            return None
+            return _Miss.UNTAGGED if _is_untagged(e) else _Miss.FAILED
 
-    async def _fetch_openai(self, version: str, api_key: str) -> Mapping[str, CodexStockModel] | None:
+    async def _fetch_openai(self, version: str, api_key: str) -> str | _Miss:
         try:
-            return await _openai_models(self._client(), version, api_key, self._timeout)
+            body: Final = await _openai_catalog_body(self._client(), version, api_key, self._timeout)
+            digest: Final = hashlib.sha256(body).hexdigest()
+            known: Final = self._openai_catalogs.get(digest)
+            models: Final = _openai_models(body) if known is None else known
         except Exception as e:  # noqa: BLE001  # a failed best-effort fetch must never fail the model listing
             verbose_proxy_logger.warning(
                 "Codex %s's model catalog could not be fetched from OpenAI (%s), serving the release's own "
@@ -338,7 +405,9 @@ class CodexCatalogSource:
                 type(e).__name__,
                 self._failure_ttl,
             )
-            return None
+            return _Miss.FAILED
+        self._openai_catalogs = _latest(self._openai_catalogs, digest, models, self._max_openai_catalogs)
+        return digest
 
 
 def _latest(stored: Mapping[_Key, _Value], key: _Key, value: _Value, limit: int) -> Mapping[_Key, _Value]:
@@ -405,27 +474,24 @@ def _openai_keys(deployments: Iterable[DeploymentTypedDict]) -> tuple[str, ...]:
     return sent if len(sent) == len(keys) else ()
 
 
-def codex_catalog_openai_route(
+def codex_catalog_openai_keys(
     llm_router: Router | None, entries: Sequence[tuple[str, str]], team_id: str | None
-) -> CodexOpenAIRoute | None:
-    """The listed ids whose every deployment sends OpenAI a key, read the way the call path reads it, with the
-    first such deployment's key. One deployment sending elsewhere keeps its id off OpenAI's entries, since a request
-    to the id can route to it.
+) -> Mapping[str, str]:
+    """The listed ids whose every deployment sends OpenAI a key, each with its first deployment's key, read the way
+    the call path reads them: through an alias or a wildcard route, then the key. One deployment sending elsewhere
+    keeps its id off OpenAI's entries, since a request to the id can route to it.
 
     A deployment whose requests go anywhere but api.openai.com (its or its credential's `api_base` or `base_url`,
     the global ones the OpenAI handler falls back to, a LiteLLM proxy in between) sends none, and neither does a
     FedRAMP key, which Codex sends to gov.chatgpt.com instead of OpenAI's commercial catalog."""
     if llm_router is None:
-        return None
+        return _NO_KEYS
     registry: Final = llm_router.registry()
-    keys_by_id: Final = tuple(
-        (public_id, _openai_keys(registry.deployments(lookup_id, source="all", team_id=team_id)))
+    keys_by_id: Final = (
+        (public_id, _openai_keys(registry.deployments(lookup_id, source="group", team_id=team_id) or ()))
         for public_id, lookup_id in entries
     )
-    served: Final = tuple((public_id, keys) for public_id, keys in keys_by_id if keys)
-    if not served:
-        return None
-    return CodexOpenAIRoute(api_key=served[0][1][0], model_ids=frozenset(public_id for public_id, _ in served))
+    return MappingProxyType({public_id: keys[0] for public_id, keys in keys_by_id if keys})
 
 
 def _default_client() -> CodexCatalogClient:

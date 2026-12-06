@@ -12,10 +12,9 @@ from litellm.proxy.common_utils.codex_catalog_source import (
     CODEX_OPENAI_CATALOG_URL,
     CODEX_RELEASE_FILE_URL,
     CodexCatalogSource,
-    CodexOpenAIRoute,
     CodexStock,
     bundled_codex_stock,
-    codex_catalog_openai_route,
+    codex_catalog_openai_keys,
 )
 from litellm.proxy.common_utils.codex_model_catalog import CodexStockModel, bundled_codex_models
 from litellm.types.utils import CredentialItem
@@ -70,7 +69,9 @@ class _OpenAI:
         if self.fail is not None:
             return self.fail(request)
         body: Final = self.catalogs.get(key)
-        return httpx.Response(401, json={"detail": "Unauthorized"}) if body is None else httpx.Response(200, content=body)
+        return (
+            httpx.Response(401, json={"detail": "Unauthorized"}) if body is None else httpx.Response(200, content=body)
+        )
 
 
 def _both(github: _GitHub, openai: _OpenAI) -> httpx.MockTransport:
@@ -98,16 +99,21 @@ def _source(
     failure_ttl: float = _TTL,
     openai_refresh: float = _TTL,
     max_versions: int = 8,
+    max_openai_catalogs: int = 8,
     fetches_per_minute: int = 100,
+    deadline: float = 30.0,
 ) -> CodexCatalogSource:
     client: Final = httpx.AsyncClient(transport=_both(github, openai or _OpenAI({})))
     return CodexCatalogSource(
         lambda: client,
         offline=lambda: False,
+        openai_disabled=lambda: False,
         clock=clock or _Clock(),
+        deadline=deadline,
         failure_ttl=failure_ttl,
         openai_refresh=openai_refresh,
         max_versions=max_versions,
+        max_openai_catalogs=max_openai_catalogs,
         fetches_per_minute=fetches_per_minute,
     )
 
@@ -312,8 +318,8 @@ async def _refreshed() -> None:
 _ON_OPENAI: Final = "model-on-openai"
 
 
-def _route(api_key: str) -> CodexOpenAIRoute:
-    return CodexOpenAIRoute(api_key=api_key, model_ids=frozenset({_ON_OPENAI}))
+def _route(api_key: str) -> Mapping[str, str]:
+    return {_ON_OPENAI: api_key}
 
 
 def _on_openai(stock: CodexStock) -> Mapping[str, CodexStockModel]:
@@ -373,6 +379,119 @@ async def test_each_key_gets_its_own_openai_catalog() -> None:
         ["gpt-for-a", "gpt-release-only"],
         ["gpt-for-b", "gpt-release-only"],
     )
+
+
+async def test_a_revoked_key_costs_only_its_own_models_openais_entries() -> None:
+    openai: Final = _OpenAI({"sk-working": _catalog(_entry("gpt-openai-only"))})
+    source: Final = _source(_release_with(_entry("gpt-release-only")), openai=openai)
+
+    stock: Final = await source.stock("0.170.0", {"working-model": "sk-working", "revoked-model": "sk-revoked"})
+
+    assert sorted(stock.models_by_id) == ["working-model"]
+    assert sorted(stock.models_by_id["working-model"]) == ["gpt-openai-only", "gpt-release-only"]
+    assert sorted(openai.asked) == [("0.170.0", "sk-revoked"), ("0.170.0", "sk-working")]
+
+
+@pytest.mark.parametrize("fail", [_unreachable, _server_error], ids=["unreachable", "server-error"])
+async def test_openais_entries_are_laid_over_the_bundled_catalog_when_github_cannot_answer(
+    fail: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    github: Final = _GitHub({"0.170.0": _release_files("gpt-from-0.170.0", "p")}, fail=fail)
+    openai: Final = _OpenAI({"sk-a": _catalog(_entry("gpt-openai-only"))})
+
+    stock: Final = await _source(github, openai=openai).stock("0.170.0", _route("sk-a"))
+
+    assert stock.models is bundled_codex_models()
+    assert set(_on_openai(stock)) == {*bundled_codex_models(), "gpt-openai-only"}
+
+
+async def test_keys_whose_catalogs_match_share_one_kept_copy_past_the_catalog_cap() -> None:
+    same: Final = _catalog(_entry("gpt-openai-only"))
+    openai: Final = _OpenAI({f"sk-{index}": same for index in range(4)})
+    source: Final = _source(_release_with(), openai=openai, max_openai_catalogs=1)
+
+    for _ in range(3):
+        for index in range(4):
+            await source.stock("0.170.0", _route(f"sk-{index}"))
+    served: Final = await source.stock("0.170.0", _route("sk-0"))
+
+    assert list(_on_openai(served)) == ["gpt-openai-only"]
+    assert len(openai.asked) == 4
+
+
+async def test_a_catalog_pushed_out_by_others_is_fetched_again_and_still_served() -> None:
+    openai: Final = _OpenAI({f"sk-{index}": _catalog(_entry(f"gpt-for-{index}")) for index in range(3)})
+    source: Final = _source(_release_with(), openai=openai, max_openai_catalogs=2)
+
+    for index in range(3):
+        await source.stock("0.170.0", _route(f"sk-{index}"))
+    served: Final = await source.stock("0.170.0", _route("sk-0"))
+
+    assert list(_on_openai(served)) == ["gpt-for-0"]
+    assert [key for _, key in openai.asked] == ["sk-0", "sk-1", "sk-2", "sk-0"]
+
+
+def _timed_source(github: _GitHub, openai: _OpenAI, *, github_delay: float, openai_delay: float) -> CodexCatalogSource:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        on_openai: Final = request.url.host == httpx.URL(CODEX_OPENAI_CATALOG_URL).host
+        await asyncio.sleep(openai_delay if on_openai else github_delay)
+        return await (openai.handle(request) if on_openai else github.handle(request))
+
+    client: Final = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return CodexCatalogSource(
+        lambda: client, offline=lambda: False, openai_disabled=lambda: False, clock=_Clock(), deadline=0.05
+    )
+
+
+async def test_a_slow_openai_answer_serves_the_release_by_the_deadline_and_fills_in_for_the_next_listing() -> None:
+    openai: Final = _OpenAI({"sk-a": _catalog(_entry("gpt-openai-only"))})
+    source: Final = _timed_source(_release_with(_entry("gpt-release-only")), openai, github_delay=0.0, openai_delay=0.5)
+
+    first: Final = await asyncio.wait_for(source.stock("0.170.0", _route("sk-a")), timeout=0.4)
+    await _refreshed()
+    second: Final = await source.stock("0.170.0", _route("sk-a"))
+
+    assert (list(_on_openai(first)), sorted(_on_openai(second))) == (
+        ["gpt-release-only"],
+        ["gpt-openai-only", "gpt-release-only"],
+    )
+    assert openai.asked == [("0.170.0", "sk-a")]
+
+
+async def test_a_slow_release_serves_the_bundled_catalog_by_the_deadline_and_fills_in_for_the_next_listing() -> None:
+    github: Final = _release_with(_entry("gpt-release-only"))
+    source: Final = _timed_source(github, _OpenAI({}), github_delay=0.5, openai_delay=0.0)
+
+    first: Final = await asyncio.wait_for(source.stock("0.170.0"), timeout=0.4)
+    await _refreshed()
+    second: Final = await source.stock("0.170.0")
+
+    assert (first, list(second.models)) == (bundled_codex_stock(), ["gpt-release-only"])
+    assert len(github.requested) == 2
+
+
+@pytest.mark.parametrize(
+    ("openai_disabled", "reader_env"),
+    [(None, "true"), (None, " TRUE "), (lambda: True, None)],
+    ids=["env-var", "env-var-padded", "injected"],
+)
+async def test_turning_the_openai_catalog_off_never_sends_a_key_to_openai(
+    monkeypatch: pytest.MonkeyPatch, openai_disabled: Callable[[], bool] | None, reader_env: str | None
+) -> None:
+    if reader_env is not None:
+        monkeypatch.setenv("LITELLM_DISABLE_CODEX_OPENAI_CATALOG", reader_env)
+    github: Final = _release_with(_entry("gpt-release-only"))
+    openai: Final = _OpenAI({"sk-a": _catalog(_entry("gpt-openai-only"))})
+    client: Final = httpx.AsyncClient(transport=_both(github, openai))
+    source: Final = (
+        CodexCatalogSource(lambda: client, offline=lambda: False, clock=_Clock())
+        if openai_disabled is None
+        else CodexCatalogSource(lambda: client, offline=lambda: False, openai_disabled=openai_disabled, clock=_Clock())
+    )
+
+    stock: Final = await source.stock("0.170.0", _route("sk-a"))
+
+    assert (list(_on_openai(stock)), openai.asked) == (["gpt-release-only"], [])
 
 
 @pytest.mark.parametrize(
@@ -492,11 +611,8 @@ def _listed(count: int, start: int = 0) -> list[tuple[str, str]]:
     return [(f"catalog-model-{index}", f"catalog-model-{index}") for index in range(start, count)]
 
 
-def _openai_key(
-    llm_router: litellm.Router | None, entries: list[tuple[str, str]], team_id: str | None
-) -> str | None:
-    route: Final = codex_catalog_openai_route(llm_router, entries, team_id)
-    return None if route is None else route.api_key
+def _keys(llm_router: litellm.Router | None, entries: list[tuple[str, str]]) -> Mapping[str, str]:
+    return dict(codex_catalog_openai_keys(llm_router, entries, None))
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -513,14 +629,12 @@ def test_only_models_whose_every_deployment_goes_to_openai_take_openais_entries(
     )
     listed: Final = [(name, name) for name in ("foreign-sol", "mixed-sol", "gpt-6.2-sol", "gpt-5.5")]
 
-    assert codex_catalog_openai_route(router, listed, None) == CodexOpenAIRoute(
-        api_key="sk-openai", model_ids=frozenset({"gpt-6.2-sol", "gpt-5.5"})
-    )
-    assert codex_catalog_openai_route(router, listed[:2], None) is None
+    assert _keys(router, listed) == {"gpt-6.2-sol": "sk-openai", "gpt-5.5": "sk-second"}
+    assert _keys(router, listed[:2]) == {}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
-def test_the_key_is_the_first_listed_openai_deployments_and_the_environments_only_for_a_keyless_one(
+def test_each_model_takes_its_own_deployments_key_and_the_environments_only_when_keyless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
@@ -532,10 +646,35 @@ def test_the_key_is_the_first_listed_openai_deployments_and_the_environments_onl
         {"model": "openai/gpt-5.5"},
     )
 
-    assert _openai_key(router, _listed(4), None) == "sk-from-secret-ref"
-    assert _openai_key(router, _listed(1), None) is None
-    assert _openai_key(router, _listed(4, start=3), None) == "sk-from-env"
-    assert _openai_key(None, _listed(4), None) is None
+    assert _keys(router, _listed(4)) == {
+        "catalog-model-1": "sk-from-secret-ref",
+        "catalog-model-2": "sk-second-openai",
+        "catalog-model-3": "sk-from-env",
+    }
+    assert _keys(router, _listed(4)[::-1]) == _keys(router, _listed(4))
+    assert _keys(None, _listed(4)) == {}
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+def test_a_model_reached_through_an_alias_or_a_wildcard_route_takes_the_key_its_requests_send() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-6.2-sol", "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-sol"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}},
+            {
+                "model_name": "internal/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_key": "sk-internal",
+                    "api_base": "https://inference.internal.example/v1",
+                },
+            },
+        ],
+        model_group_alias={"codex-sol": "gpt-6.2-sol"},
+    )
+    listed: Final = [(name, name) for name in ("codex-sol", "openai/gpt-6.2-sol", "internal/gpt-6.2-sol")]
+
+    assert _keys(router, listed) == {"codex-sol": "sk-sol", "openai/gpt-6.2-sol": "sk-wildcard"}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -544,7 +683,7 @@ def test_a_keyless_deployment_sends_the_global_key_the_call_path_would(monkeypat
     monkeypatch.setattr(litellm, "openai_key", "sk-litellm-openai-key")
     router: Final = _router_with({"model": "openai/gpt-5.5"})
 
-    assert _openai_key(router, _listed(1), None) == "sk-litellm-openai-key"
+    assert _keys(router, _listed(1)) == {"catalog-model-0": "sk-litellm-openai-key"}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -555,8 +694,7 @@ def test_a_bare_openai_model_name_supplies_its_key_and_a_bare_name_of_another_pr
         {"model": "gpt-5.5", "api_key": "sk-bare-openai"},
     )
 
-    assert _openai_key(router, _listed(2), None) is None
-    assert _openai_key(router, _listed(3), None) == "sk-bare-openai"
+    assert _keys(router, _listed(3)) == {"catalog-model-2": "sk-bare-openai"}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -576,13 +714,12 @@ def test_a_key_for_another_server_or_a_redirected_environment_never_goes_to_open
         {"model": "openai/gpt-5.5", "api_key": "sk-real-openai", "api_base": "https://api.openai.com/v1"},
     )
 
-    assert _openai_key(router, _listed(4), None) is None
-    assert _openai_key(router, _listed(5), None) == "sk-real-openai"
+    assert _keys(router, _listed(5)) == {"catalog-model-4": "sk-real-openai"}
     monkeypatch.delenv("OPENAI_BASE_URL")
     monkeypatch.setattr(litellm, "api_base", "https://llm-gateway.internal.example/v1")
-    assert _openai_key(router, _listed(2), None) is None
+    assert _keys(router, _listed(2)) == {}
     monkeypatch.setattr(litellm, "api_base", None)
-    assert _openai_key(router, _listed(2), None) == "sk-through-the-gateway"
+    assert _keys(router, _listed(2)) == {"catalog-model-1": "sk-through-the-gateway"}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -597,8 +734,7 @@ def test_a_fedramp_or_oidc_key_never_goes_to_openais_catalog(monkeypatch: pytest
         {"model": "openai/gpt-5.5", "api_key": "sk-commercial"},
     )
 
-    assert _openai_key(router, _listed(4), None) is None
-    assert _openai_key(router, _listed(5), None) == "sk-commercial"
+    assert _keys(router, _listed(5)) == {"catalog-model-4": "sk-commercial"}
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -625,9 +761,10 @@ def test_a_named_credential_fills_only_what_the_deployment_leaves_unset(monkeypa
         {"model": "openai/gpt-5.5", "litellm_credential_name": "openai-org"},
     )
 
-    assert _openai_key(router, _listed(3), None) is None
-    assert _openai_key(router, _listed(4), None) == "sk-own-over-org"
-    assert _openai_key(router, _listed(5, start=4), None) == "sk-org-credential"
+    assert _keys(router, _listed(5)) == {
+        "catalog-model-3": "sk-own-over-org",
+        "catalog-model-4": "sk-org-credential",
+    }
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
@@ -637,7 +774,6 @@ def test_a_deployment_sent_through_a_litellm_proxy_keeps_its_key_from_openai(mon
         {"model": "openai/gpt-5.5", "api_key": "sk-plain-openai"},
     )
 
-    assert _openai_key(router, _listed(1), None) is None
-    assert _openai_key(router, _listed(2), None) == "sk-plain-openai"
+    assert _keys(router, _listed(2)) == {"catalog-model-1": "sk-plain-openai"}
     monkeypatch.setenv("USE_LITELLM_PROXY", "True")
-    assert _openai_key(router, _listed(2), None) is None
+    assert _keys(router, _listed(2)) == {}

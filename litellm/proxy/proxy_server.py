@@ -588,7 +588,7 @@ from litellm.proxy.common_utils.callback_lifecycle import (
     setup_proxy_callbacks,
 )
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
-from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_openai_route, codex_catalog_source
+from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_openai_keys, codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
@@ -13135,10 +13135,10 @@ async def model_list(
 
         admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
         if client_version is not None:
-            admin_openai_route: Final = await asyncio.to_thread(
-                codex_catalog_openai_route, llm_router, admin_entries, team_id or user_api_key_dict.team_id
+            admin_openai_keys: Final = await asyncio.to_thread(
+                codex_catalog_openai_keys, llm_router, admin_entries, team_id or user_api_key_dict.team_id
             )
-            admin_codex_stock: Final = await codex_catalog_source.stock(client_version, admin_openai_route)
+            admin_codex_stock: Final = await codex_catalog_source.stock(client_version, admin_openai_keys)
             return Response(
                 content=await asyncio.to_thread(
                     codex_model_list_body,
@@ -13188,10 +13188,10 @@ async def model_list(
     entries: Final = key_listing.entries
     labels: Final = key_listing.labels
     if client_version is not None:
-        openai_route: Final = await asyncio.to_thread(
-            codex_catalog_openai_route, llm_router, entries, team_id or user_api_key_dict.team_id
+        openai_keys: Final = await asyncio.to_thread(
+            codex_catalog_openai_keys, llm_router, entries, team_id or user_api_key_dict.team_id
         )
-        codex_stock: Final = await codex_catalog_source.stock(client_version, openai_route)
+        codex_stock: Final = await codex_catalog_source.stock(client_version, openai_keys)
         return Response(
             content=await asyncio.to_thread(
                 codex_model_list_body,

@@ -653,8 +653,8 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
     client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
 ) -> None:
     """Both listing paths ask OpenAI's Codex catalog with the key the caller's OpenAI deployment sends, so a model
-    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one, while the same
-    model served by another server keeps the generic entry."""
+    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one, under an alias
+    too, while the same model served by another server keeps the generic entry."""
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
@@ -672,13 +672,15 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
                     "api_base": "https://inference.internal.example/v1",
                 },
             },
-        ]
+        ],
+        model_group_alias={"codex-sol": "gpt-6.2-sol"},
     )
     asked: Final[list[str]] = []
     openai_entry: Final = {
         **bundled_codex_models()["gpt-5.5"].model_dump(mode="json", exclude_unset=True),
         "slug": "gpt-6.2-sol",
         "display_name": "Sol from OpenAI",
+        "description": "Described by OpenAI",
     }
 
     release_files: Final = {
@@ -706,9 +708,10 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
     with auth_as():
         response: Final = client.get("/v1/models", params={**params, "client_version": "0.166.0"})
 
-    assert {model["slug"]: model["display_name"] for model in response.json()["models"]} == {
-        "gpt-6.2-sol": "Sol from OpenAI",
-        "foreign-sol": "foreign-sol",
+    assert {model["slug"]: (model["display_name"], model["description"]) for model in response.json()["models"]} == {
+        "gpt-6.2-sol": ("Sol from OpenAI", "Described by OpenAI"),
+        "codex-sol": ("codex-sol", "Described by OpenAI"),
+        "foreign-sol": ("foreign-sol", None),
     }
     assert asked == ["Bearer sk-listing-openai"]
 
