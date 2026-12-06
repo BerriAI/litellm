@@ -29,7 +29,7 @@
     "teamsError": "无法加载你的团队。",
     "codex": "将 config.toml 合并到 ~/.codex/config.toml，并将 LITELLM_API_KEY 设置为此范围的虚拟密钥。",
     "codexDesktop": "将 config.toml 合并到 ~/.codex/config.toml，在 ~/.codex/.env 中设置 LITELLM_API_KEY 并重启应用。",
-    "claudeCode": "将 settings.json 合并到 ~/.claude/settings.json。在启动 Claude Code 前，将 ANTHROPIC_AUTH_TOKEN 设置为此范围的虚拟密钥。 在当前会话中取消设置已有的 ANTHROPIC_API_KEY。",
+    "claudeCode": "将 settings.json 合并到 ~/.claude/settings.json。在启动 Claude Code 前，将 ANTHROPIC_AUTH_TOKEN 设置为此范围的虚拟密钥。 在当前会话中取消设置已有的 ANTHROPIC_API_KEY。 合并前，请仅移除之前从此页面复制到 modelSettings 下的 autoCompactWindow 值，保留其他模型设置。",
     "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。 Claude Desktop 会从此列表中选择兼容的模型。",
     "catalogHint": "此快照适用于 Codex 0.166.0。请移除已有的 model_catalog_json 设置以启用实时发现。其他版本请使用实时发现。如需使用快照，请保存文件，并在 config.toml 顶部将 model_catalog_json 设为其绝对路径。",
     "client": "客户端"
