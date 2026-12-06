@@ -1458,105 +1458,286 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("location_env", "location", "host", "regional"),
+        ("location_env", "retrieve_kwargs", "location", "host", "regional"),
         [
-            ({"VERTEXAI_LOCATION": "us-central1"}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
-            ({"VERTEXAI_LOCATION": "global"}, "global", "https://aiplatform.googleapis.com", False),
-            ({"VERTEX_LOCATION": "global"}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
+            (
+                {"VERTEXAI_LOCATION": "us-central1"},
+                {},
+                "us-central1",
+                "https://us-central1-aiplatform.googleapis.com",
+                True,
+            ),
+            ({"VERTEXAI_LOCATION": "global"}, {}, "global", "https://aiplatform.googleapis.com", False),
+            ({"VERTEX_LOCATION": "global"}, {}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
+            (
+                {"VERTEX_LOCATION": "global"},
+                {"model": "vertex_ai/fake-regional-batch-model"},
+                "us-central1",
+                "https://us-central1-aiplatform.googleapis.com",
+                True,
+            ),
+            ({}, {"vertex_ai_location": "global"}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
         ],
     )
-    async def test_a_finished_vertex_batch_retrieved_without_a_model_is_billed_in_the_region_it_was_read_from(
+    async def test_a_finished_vertex_batch_is_billed_in_the_region_it_was_read_from(
         self,
         monkeypatch: pytest.MonkeyPatch,
         respx_mock: respx.MockRouter,
         location_env: Mapping[str, str],
+        retrieve_kwargs: Mapping[str, str],
         location: str,
         host: str,
         regional: bool,
     ) -> None:
-        from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, location_env)
+        _mock_finished_vertex_batch(respx_mock, host, location, (_gemini_row("fake-regional-batch-model", 7, 1),))
 
-        batch_model: Final = {
-            "litellm_provider": "vertex_ai-language-models",
-            "mode": "chat",
-            "input_cost_per_token": 1e-06,
-            "output_cost_per_token": 4e-06,
-            "input_cost_per_token_batches": 5e-07,
-            "output_cost_per_token_batches": 2e-06,
-            "regional_endpoint_uplift_multiplier": 1.5,
-        }
-        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-        monkeypatch.setattr(
-            litellm,
-            "model_cost",
-            {**get_model_cost_map(url=""), "vertex_ai/fake-regional-batch-model": batch_model},
+        await litellm.aretrieve_batch(
+            batch_id="4813534165486010368", custom_llm_provider="vertex_ai", **retrieve_kwargs
         )
-        monkeypatch.setattr(litellm, "vertex_location", None)
-        monkeypatch.setenv("VERTEXAI_PROJECT", "mock-project")
-        monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
-        monkeypatch.delenv("VERTEX_LOCATION", raising=False)
-        for name, value in location_env.items():
-            monkeypatch.setenv(name, value)
-        monkeypatch.setenv("GCS_BUCKET_NAME", "qa-bucket")
-        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-        monkeypatch.setattr(
-            "google.auth.default",
-            lambda *args, **kwargs: (MagicMock(token="mock-token", valid=True, expiry=None), "mock-project"),
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        uplift: Final = _FAKE_REGIONAL_BATCH_MODEL["regional_endpoint_uplift_multiplier"] if regional else 1.0
+        assert logged["response_cost"] == pytest.approx(_batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 7, 1) * uplift)
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        assert payload["total_tokens"] == 8
+        assert payload["model"] == retrieve_kwargs.get("model", "fake-regional-batch-model")
+
+    @pytest.mark.asyncio
+    async def test_reading_a_finished_vertex_batch_again_bills_it_the_same_without_downloading_its_output_again(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "global"})
+        output_route: Final = _mock_finished_vertex_batch(
+            respx_mock, "https://aiplatform.googleapis.com", "global", (_gemini_row("fake-regional-batch-model", 7, 1),)
         )
-        recorder: Final = _BatchSpendRecorder()
-        monkeypatch.setattr(litellm, "callbacks", [])
-        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
-        respx_mock.get(
-            f"{host}/v1/projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368"
-        ).mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "name": f"projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368",
-                    "model": "publishers/google/models/fake-regional-batch-model",
-                    "inputConfig": {
-                        "gcsSource": {
-                            "uris": ["gs://qa-bucket/litellm-vertex-files/in.jsonl"]
-                        },
-                        "instancesFormat": "jsonl",
-                    },
-                    "outputInfo": {"gcsOutputDirectory": "gs://qa-bucket/litellm-vertex-files/prediction-model-1"},
-                    "state": "JOB_STATE_SUCCEEDED",
-                    "createTime": "2026-12-05T01:16:13.000Z",
-                },
-            )
+
+        await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
+        first: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
+        second: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+        assert output_route.call_count == 1
+        assert first["response_cost"] == second["response_cost"] == pytest.approx(
+            _batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 7, 1)
         )
-        respx_mock.get(
-            "https://storage.googleapis.com/storage/v1/b/qa-bucket/o"
-            "/litellm-vertex-files%2Fprediction-model-1%2Fpredictions.jsonl",
-            params={"alt": "media"},
-        ).mock(
-            return_value=httpx.Response(
-                200,
-                content=json.dumps(
-                    {
-                        "request": {"contents": [{"role": "user", "parts": [{"text": "Say hello in one word."}]}]},
-                        "response": {
-                            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}],
-                            "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 1, "totalTokenCount": 8},
-                            "modelVersion": "fake-regional-batch-model",
-                        },
-                    }
-                ).encode(),
-            )
+        assert cast(StandardLoggingPayload, second["standard_logging_object"])["model"] == "fake-regional-batch-model"
+
+    @pytest.mark.asyncio
+    async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_no_model(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "global"})
+        _mock_finished_vertex_batch(
+            respx_mock,
+            "https://aiplatform.googleapis.com",
+            "global",
+            (_gemini_row("fake-regional-batch-model", 7, 1), _gemini_row("fake-other-batch-model", 3, 2)),
         )
 
         await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
 
         logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
-        uplift: Final = batch_model["regional_endpoint_uplift_multiplier"] if regional else 1.0
-        expected_cost: Final = (
-            7 * batch_model["input_cost_per_token_batches"] + 1 * batch_model["output_cost_per_token_batches"]
-        ) * uplift
-        assert logged["response_cost"] == pytest.approx(expected_cost)
         payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
-        assert payload["total_tokens"] == 8
-        assert payload["model"] == "fake-regional-batch-model"
+        assert payload["total_tokens"] == 13
+        assert logged["response_cost"] == pytest.approx(
+            _batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 7, 1) + _batch_cost(_FAKE_OTHER_BATCH_MODEL, 3, 2)
+        )
+        assert payload["model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_vertex_batch_retrieved_with_a_model_keeps_that_model_over_the_batch_output_model(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "global"})
+        _mock_finished_vertex_batch(
+            respx_mock, "https://aiplatform.googleapis.com", "global", (_gemini_row("fake-other-batch-model", 7, 1),)
+        )
+
+        await litellm.aretrieve_batch(
+            batch_id="4813534165486010368",
+            custom_llm_provider="vertex_ai",
+            model="vertex_ai/fake-regional-batch-model",
+        )
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        assert logged["response_cost"] == pytest.approx(_batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 7, 1))
+        assert payload["model"] == "vertex_ai/fake-regional-batch-model"
+
+    @pytest.mark.asyncio
+    async def test_an_openai_batch_retrieved_without_a_model_is_billed_under_no_model(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {})
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        respx_mock.get("https://api.openai.com/v1/batches/batch_abc123").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "batch_abc123",
+                    "object": "batch",
+                    "endpoint": "/v1/chat/completions",
+                    "input_file_id": "file-in",
+                    "completion_window": "24h",
+                    "status": "completed",
+                    "output_file_id": "file-out",
+                    "created_at": 1764896173,
+                    "request_counts": {"total": 1, "completed": 1, "failed": 0},
+                },
+            )
+        )
+        respx_mock.get("https://api.openai.com/v1/files/file-out/content").mock(
+            return_value=httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "id": "batch_req_1",
+                        "custom_id": "r1",
+                        "response": {
+                            "status_code": 200,
+                            "request_id": "req_1",
+                            "body": {
+                                "id": "chatcmpl-1",
+                                "object": "chat.completion",
+                                "created": 1764896173,
+                                "model": "fake-openai-batch-model",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": "Hello"},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                                "usage": {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8},
+                            },
+                        },
+                        "error": None,
+                    }
+                ).encode(),
+            )
+        )
+
+        await litellm.aretrieve_batch(batch_id="batch_abc123", custom_llm_provider="openai")
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        assert logged["response_cost"] == pytest.approx(_batch_cost(_FAKE_OPENAI_BATCH_MODEL, 7, 1))
+        assert payload["model"] == ""
+
+
+_FAKE_REGIONAL_BATCH_MODEL: Final = MappingProxyType(
+    {
+        "litellm_provider": "vertex_ai-language-models",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 4e-06,
+        "input_cost_per_token_batches": 5e-07,
+        "output_cost_per_token_batches": 2e-06,
+        "regional_endpoint_uplift_multiplier": 1.5,
+    }
+)
+_FAKE_OTHER_BATCH_MODEL: Final = MappingProxyType(
+    {
+        "litellm_provider": "vertex_ai-language-models",
+        "mode": "chat",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 8e-06,
+        "input_cost_per_token_batches": 1e-06,
+        "output_cost_per_token_batches": 4e-06,
+    }
+)
+_FAKE_OPENAI_BATCH_MODEL: Final = MappingProxyType(
+    {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 4e-06,
+        "input_cost_per_token_batches": 5e-07,
+        "output_cost_per_token_batches": 2e-06,
+    }
+)
+
+
+def _batch_cost(model: Mapping[str, object], prompt_tokens: int, completion_tokens: int) -> float:
+    return prompt_tokens * cast(float, model["input_cost_per_token_batches"]) + completion_tokens * cast(
+        float, model["output_cost_per_token_batches"]
+    )
+
+
+def _use_vertex_batch_test_env(
+    monkeypatch: pytest.MonkeyPatch, location_env: Mapping[str, str]
+) -> "_BatchSpendRecorder":
+    from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **get_model_cost_map(url=""),
+            "vertex_ai/fake-regional-batch-model": dict(_FAKE_REGIONAL_BATCH_MODEL),
+            "vertex_ai/fake-other-batch-model": dict(_FAKE_OTHER_BATCH_MODEL),
+            "fake-openai-batch-model": dict(_FAKE_OPENAI_BATCH_MODEL),
+        },
+    )
+    monkeypatch.setattr(litellm, "vertex_location", None)
+    monkeypatch.setenv("VERTEXAI_PROJECT", "mock-project")
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    for name, value in location_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "qa-bucket")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        "google.auth.default",
+        lambda *args, **kwargs: (MagicMock(token="mock-token", valid=True, expiry=None), "mock-project"),
+    )
+    recorder: Final = _BatchSpendRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    return recorder
+
+
+def _gemini_row(model_version: str, prompt_tokens: int, completion_tokens: int) -> Mapping[str, object]:
+    return {
+        "request": {"contents": [{"role": "user", "parts": [{"text": "Say hello in one word."}]}]},
+        "response": {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": prompt_tokens,
+                "candidatesTokenCount": completion_tokens,
+                "totalTokenCount": prompt_tokens + completion_tokens,
+            },
+            "modelVersion": model_version,
+        },
+    }
+
+
+def _mock_finished_vertex_batch(
+    respx_mock: respx.MockRouter, host: str, location: str, rows: Sequence[Mapping[str, object]]
+) -> respx.Route:
+    respx_mock.get(f"{host}/v1/projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "name": f"projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368",
+                "model": "publishers/google/models/fake-regional-batch-model",
+                "inputConfig": {
+                    "gcsSource": {"uris": ["gs://qa-bucket/litellm-vertex-files/in.jsonl"]},
+                    "instancesFormat": "jsonl",
+                },
+                "outputInfo": {"gcsOutputDirectory": "gs://qa-bucket/litellm-vertex-files/prediction-model-1"},
+                "state": "JOB_STATE_SUCCEEDED",
+                "createTime": "2026-12-05T01:16:13.000Z",
+            },
+        )
+    )
+    return respx_mock.get(
+        "https://storage.googleapis.com/storage/v1/b/qa-bucket/o"
+        "/litellm-vertex-files%2Fprediction-model-1%2Fpredictions.jsonl",
+        params={"alt": "media"},
+    ).mock(return_value=httpx.Response(200, content="\n".join(json.dumps(row) for row in rows).encode()))
 
 
 class _BatchSpendRecorder(CustomLogger):
@@ -1571,7 +1752,8 @@ class _BatchSpendRecorder(CustomLogger):
         start_time: datetime.datetime,
         end_time: datetime.datetime,
     ) -> None:
-        self.logged.put_nowait(kwargs)
+        if kwargs.get("call_type") == CallTypes.aretrieve_batch.value:
+            self.logged.put_nowait(kwargs)
 
 
 class TestRetrieveBatchPricesOnlyFinalBatches:
