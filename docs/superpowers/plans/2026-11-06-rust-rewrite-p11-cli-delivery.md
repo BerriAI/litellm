@@ -859,6 +859,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - [ ] **Step 1: 写失败测试**：`xtask::release_check::versions_across_artifacts_agree`（构造一份不一致的版本组合，断言失败）、`deploy::release::cliff_config_exists_and_workflow_pins_git_cliff_by_version_and_checksum`、`deploy::release::adr_records_every_open_decision_outcome`（ADR 含 OD-1 至 OD-17 的最终状态小节）。
 - [ ] **Step 2 至 5**：标准步骤，Commit `chore(release): check version agreement and generate release notes`，第二个提交 `docs(adr): record the delivery and release decisions`。
 
+**[实现期回写 2026-12-06，lane test-debt]** `deploy::release::adr_records_every_open_decision_outcome` 已写（`tests/test_suite/suite/deploy/release.rs`，新文件）：`adr_044` 的 Decision 与"未裁定"两节必须逐个出现 OD-1 至 OD-17（整号匹配，`OD-1` 不算在 `OD-10` 里）。原 ADR 缺 OD-16 的结果（只在 Context 提到 `adr_045`），已在 Decision 补一条（方案 C，整体推迟）。**provider 版本仍为 `None`（`xtask/src/release_check.rs` 的 `collect_versions`）**：本任务只写"provider 版本"须一致，没有指定来源；树内没有 provider 版本的权威来源，`clients/terraform-provider-litellm/main.go` 是 `var version = "dev"`，真实版本由 goreleaser 在发布时从 tag 注入（`.goreleaser.yaml` 的 `-X main.version={{ .Version }}`）。按指令不猜数字，记为待用户裁定。`deploy::release::cliff_config_exists_and_workflow_pins_git_cliff_by_version_and_checksum` 仍未写：发布工作流随 CI 推迟（OD-1，E-OD1-1）。
+
 ---
 
 ### Task 43: P11 阶段收尾验证、欠账登记与设计回写
