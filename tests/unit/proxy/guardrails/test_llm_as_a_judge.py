@@ -468,6 +468,71 @@ def test_client_supplied_judge_origin_does_not_bypass_enforcing_hooks(event_type
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("overall_score, blocked", [(100.0, False), (10.0, True)], ids=["passes", "blocks"])
+async def test_default_on_judge_does_not_judge_its_own_judge_call(
+    monkeypatch: pytest.MonkeyPatch, overall_score: float, blocked: bool
+):
+    """A default_on pre_call judge whose judge deployment lists `guardrails: []` must not
+    run again on its own judge call (#55581), and must still enforce on the client request."""
+    from litellm import Router
+
+    verdict: Final = json.dumps(_make_verdict_response(overall_score))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "main-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "sk-test",
+                    "mock_response": "hi",
+                    "guardrails": [],
+                },
+            },
+            {
+                "model_name": "judge-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "sk-test",
+                    "mock_response": verdict,
+                    "guardrails": [],
+                },
+            },
+        ]
+    )
+    guardrails: Final = [
+        _make_guardrail(
+            guardrail_name=name,
+            judge_model="judge-model",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            router_provider=lambda: router,
+        )
+        for name in ("first_judge", "second_judge")
+    ]
+    monkeypatch.setattr(litellm, "callbacks", list(guardrails))
+    judge_calls: Final[list[str]] = []
+    for guardrail in guardrails:
+        run_judge: Final = guardrail._run_judge
+
+        async def recording_run_judge(*args, _run_judge=run_judge, _name=guardrail.guardrail_name, **kwargs):
+            judge_calls.append(_name)
+            assert len(judge_calls) <= len(guardrails), f"judge recursed: {judge_calls}"
+            return await _run_judge(*args, **kwargs)
+
+        monkeypatch.setattr(guardrail, "_run_judge", recording_run_judge)
+
+    request: Final = router.acompletion(model="main-model", messages=[{"role": "user", "content": "hello"}])
+    if blocked:
+        with pytest.raises(HTTPException) as exc_info:
+            await request
+        assert exc_info.value.status_code == 422
+        assert judge_calls == ["first_judge"]
+    else:
+        assert (await request).choices[0].message.content == "hi"
+        assert judge_calls == ["first_judge", "second_judge"]
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_response_prompt_unchanged():
     router: Final = _judge_router(90.0)
     guardrail: Final = _make_guardrail(router_provider=lambda: router)

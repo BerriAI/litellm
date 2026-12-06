@@ -1,6 +1,7 @@
 """LLM-as-a-Judge guardrail: uses an LLM to score requests or responses against weighted criteria."""
 
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Literal, Optional, TypeVar
@@ -67,6 +68,10 @@ _LIFECYCLE_HOOKS: Final[MappingProxyType[JudgeInputType, tuple[GuardrailEventHoo
 )
 
 _VALID_ON_FAILURE: Final = frozenset({"block", "log"})
+
+# Set while this process awaits a judge call. Unlike the origin stamp in the call's
+# metadata, a client cannot set it, so enforcing hooks can trust it.
+_INSIDE_JUDGE_CALL: Final[ContextVar[bool]] = ContextVar("llm_as_a_judge_inside_judge_call", default=False)
 
 _JUDGE_CALL_METADATA: Final = MappingProxyType(
     {INTERNAL_CALL_ORIGIN_METADATA_KEY: LLM_AS_A_JUDGE_GUARDRAIL_CALL_ORIGIN}
@@ -228,7 +233,7 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
         return [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call, GuardrailEventHooks.post_call]
 
     def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
-        if _is_logged_judge_call(data, event_type):
+        if _INSIDE_JUDGE_CALL.get() or _is_logged_judge_call(data, event_type):
             return False
         return super().should_run_guardrail(data, event_type)
 
@@ -245,14 +250,18 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
                 "content": _build_judge_prompt(self.criteria, messages, text_under_review, input_type),
             },
         ]
-        response: Final = await judge_acompletion(
-            self._router_provider(),
-            self.judge_model,
-            judge_messages,
-            response_format={"type": "json_object"},
-            temperature=0,
-            metadata=dict(_JUDGE_CALL_METADATA),
-        )
+        inside_judge_call: Final = _INSIDE_JUDGE_CALL.set(True)
+        try:
+            response: Final = await judge_acompletion(
+                self._router_provider(),
+                self.judge_model,
+                judge_messages,
+                response_format={"type": "json_object"},
+                temperature=0,
+                metadata=dict(_JUDGE_CALL_METADATA),
+            )
+        finally:
+            _INSIDE_JUDGE_CALL.reset(inside_judge_call)
         raw: Final = response.choices[0].message.content or "{}"
         return _parse_judge_verdict(raw)
 
