@@ -229,6 +229,78 @@ async fn retention_drops_only_partitions_older_than_the_policy_and_never_the_def
     )));
 }
 
+/// Design A.3.10 #3 (`cleanup_old_spend_logs`): the health-check records are cleaned by their
+/// retention (`RequestLogRetention::health_days`, 90 by default). A month partition of
+/// `deployment_health_checks` that ended before the cutoff is dropped with its rows; the month
+/// that holds today's checks, and the DEFAULT partition, stay with theirs.
+#[tokio::test]
+async fn health_check_partitions_past_their_retention_are_dropped_and_the_current_month_keeps_its_records()
+ {
+    let r = rig("rl_jobs_health_retention").await;
+    let utc = jiff::tz::TimeZone::UTC;
+    let this_month = Timestamp::now().to_zoned(utc.clone()).date().first_of_month();
+    let old_month = this_month.checked_sub(jiff::Span::new().months(5)).unwrap();
+    for month in [old_month, this_month] {
+        let start = month.to_zoned(utc.clone()).unwrap().timestamp();
+        let end = month
+            .checked_add(jiff::Span::new().months(1))
+            .unwrap()
+            .to_zoned(utc.clone())
+            .unwrap()
+            .timestamp();
+        sqlx::query(&format!(
+            "CREATE TABLE deployment_health_checks_p{} PARTITION OF deployment_health_checks \
+             FOR VALUES FROM ('{start}') TO ('{end}')",
+            month.strftime("%Y%m"),
+        ))
+        .execute(&r.pool)
+        .await
+        .unwrap();
+        // One check recorded inside the month (its 2nd day, so it is inside the range).
+        sqlx::query(&format!(
+            "INSERT INTO deployment_health_checks (check_id, deployment_id, checked_at, source, status) \
+             VALUES ('{}', '{}', '{}'::timestamptz + interval '1 day', 'probe', 'healthy')",
+            to_uuid(Ulid::new()),
+            to_uuid(Ulid::new()),
+            start
+        ))
+        .execute(&r.pool)
+        .await
+        .unwrap();
+    }
+    let job = RequestLogRetentionJob {
+        repo: PgPartitionMaintenance::new(
+            &r.pools,
+            Duration::from_millis(500),
+            std::sync::Arc::new(UlidGen),
+        ),
+        clock: Now,
+        retention: RequestLogRetention::default(),
+    };
+    let lease = lease(&r, &job).await;
+    job.run_once(&lease).await.unwrap();
+    let names = sqlx::query_scalar::<_, String>(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+          WHERE i.inhparent = 'deployment_health_checks'::regclass ORDER BY 1",
+    )
+    .fetch_all(&r.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        names,
+        vec![
+            "deployment_health_checks_default".to_owned(),
+            format!("deployment_health_checks_p{}", this_month.strftime("%Y%m")),
+        ],
+        "the month five months back is past the 90-day retention"
+    );
+    let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_health_checks")
+        .fetch_one(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1, "only the current month's health check is kept");
+}
+
 #[tokio::test]
 async fn org_short_retention_deletes_in_batches_without_touching_other_orgs() {
     let r = rig("rl_jobs_short").await;

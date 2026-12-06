@@ -251,6 +251,51 @@ async fn retention_job_keeps_a_comparison_that_still_has_observations() {
     .await;
 }
 
+/// Design A.3.10 #3 and §8.23.12 (Telemetry): the table `telemetry_reports` (id,
+/// window_start, window_end, report JSONB, created_at) is cleaned by its retention in the same
+/// daily "导出产物清理" job as the baseline rows. Written to that contract: the schema has no
+/// `telemetry_reports` table and `PlatformRetention` no telemetry retention (design §8.16 says so),
+/// so the inserts below fail until the table and its purge exist. The SQL is unchecked because the
+/// table is absent from `scripts/schema.sql`, so `query!` could not compile.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones() {
+    bounded(async {
+        let h = harness("platform_retention_telemetry").await;
+        let fresh = to_uuid(Ulid::new());
+        for (id, days) in [(to_uuid(Ulid::new()), 60), (fresh, 1)] {
+            let at = h.days_ago(days).as_second();
+            sqlx::query(
+                "INSERT INTO telemetry_reports (id, window_start, window_end, report, created_at)
+                 VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 second',
+                         timestamptz 'epoch' + $2::bigint * interval '1 second',
+                         '{\"schema_version\": 1}'::jsonb,
+                         timestamptz 'epoch' + $2::bigint * interval '1 second')",
+            )
+            .bind(id)
+            .bind(at)
+            .execute(&h.pool)
+            .await
+            .expect("telemetry_reports exists (design §8.23.12); code gap until it is added");
+        }
+        let lease = h.elect(1).await;
+
+        h.job().run_once(&lease).await.unwrap();
+
+        let left = sqlx::query_scalar::<_, Uuid>("SELECT id FROM telemetry_reports")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            left,
+            vec![fresh],
+            "the report past its retention is gone, the fresh one stays"
+        );
+        h.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_deposed_leader_removes_nothing() {
     bounded(async {
