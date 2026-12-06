@@ -693,7 +693,6 @@ model LiteLLM_MCPUserEnvVars {
   updated_at DateTime @default(now()) @updatedAt
 
   @@unique([user_id, server_id])
-  @@index([user_id])
   @@index([server_id])
 }
 
@@ -1131,8 +1130,6 @@ model LiteLLM_DailyUserSpend {
 
   @@unique([user_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
-  @@index([user_id, date])
-  @@index([api_key])
   @@index([api_key, date])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1179,7 +1176,6 @@ model LiteLLM_DailyGlobalSpend {
   updated_at          DateTime @updatedAt
 
   @@unique([date, model, model_group, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
-  @@index([date])
 }
 
 // Track daily organization spend metrics per model and key
@@ -1215,7 +1211,6 @@ model LiteLLM_DailyOrganizationSpend {
 
   @@unique([organization_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
-  @@index([organization_id, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1299,7 +1294,6 @@ model LiteLLM_DailyEndUserSpend {
   updated_at          DateTime @updatedAt
   @@unique([end_user_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
-  @@index([end_user_id, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1338,7 +1332,6 @@ model LiteLLM_DailyAgentSpend {
   updated_at          DateTime @updatedAt
   @@unique([agent_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
-  @@index([agent_id, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1381,7 +1374,6 @@ model LiteLLM_DailyTeamSpend {
 
   @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, user_id, ai_tool], map: "LiteLLM_DailyTeamSpend_dimensions_key")
   @@index([date])
-  @@index([team_id, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1422,7 +1414,6 @@ model LiteLLM_DailyTagSpend {
 
   @@unique([tag, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
   @@index([date])
-  @@index([tag, date])
   @@index([api_key])
   @@index([model])
   @@index([mcp_namespaced_tool_name])
@@ -1494,7 +1485,6 @@ model LiteLLM_ManagedFileTable {
   updated_at DateTime @updatedAt
   updated_by String?
 
-  @@index([unified_file_id])
   @@index([flat_model_file_ids], type: Gin)
   @@index([team_id, created_at(sort: Desc)])
   @@index([created_by, created_at(sort: Desc)])
@@ -1519,8 +1509,6 @@ model LiteLLM_ManagedObjectTable { // for batches or finetuning jobs which use t
   updated_at DateTime @updatedAt
   updated_by String?
 
-  @@index([unified_object_id])
-  @@index([model_object_id])
   @@index([team_id, created_at(sort: Desc)])
 }
 
@@ -1544,7 +1532,6 @@ model LiteLLM_ManagedVectorStoreTable {
   updated_at DateTime @updatedAt
   updated_by String?
 
-  @@index([unified_resource_id])
   @@index([team_id, created_at(sort: Desc)])
 }
 
@@ -1598,7 +1585,6 @@ model LiteLLM_DailyGuardrailMetrics {
 
   @@id([guardrail_id, date])
   @@index([date])
-  @@index([guardrail_id])
 }
 
 // Daily guardrail billable usage units (one row per guardrail/day/team/key/unit type)
@@ -1633,7 +1619,6 @@ model LiteLLM_DailyPolicyMetrics {
 
   @@id([policy_id, date])
   @@index([date])
-  @@index([policy_id])
 }
 
 // Index for fast "last N logs for guardrail/policy" from SpendLogs
@@ -1690,7 +1675,6 @@ model LiteLLM_DailyModelUsage {
   updated_at          DateTime @updatedAt
 
   @@id([date, model_group, model, custom_llm_provider, task_type])
-  @@index([date])
   @@index([model_group])
 }
 
@@ -1711,7 +1695,6 @@ model LiteLLM_DailyGatewayRequests {
   updated_at          DateTime @updatedAt
 
   @@id([date, category, route])
-  @@index([date])
 }
 
 model LiteLLM_DailyGatewayFailedRequests {
@@ -1724,7 +1707,6 @@ model LiteLLM_DailyGatewayFailedRequests {
   updated_at      DateTime @updatedAt
 
   @@id([date, category, route, status_code])
-  @@index([date])
 }
 
 model LiteLLM_DailyRequestErrors {
@@ -1739,7 +1721,6 @@ model LiteLLM_DailyRequestErrors {
   updated_at      DateTime @updatedAt
 
   @@id([date, api_key, team_id, user_id, model_group, status_code])
-  @@index([date])
 }
 
 // Prompt table for storing prompt configurations
@@ -1756,7 +1737,6 @@ model LiteLLM_PromptTable {
 
   @@unique([prompt_id, version, environment])
   @@index([prompt_id, environment])
-  @@index([prompt_id])
 }
 
 model LiteLLM_HealthCheckTable {
@@ -2335,7 +2315,6 @@ model LiteLLM_WorkflowRun {
   messages LiteLLM_WorkflowMessage[]
 
   @@index([workflow_type, status])
-  @@index([session_id])
   @@index([created_at])
   @@index([created_by])
 }
@@ -2359,7 +2338,6 @@ model LiteLLM_WorkflowEvent {
   run LiteLLM_WorkflowRun @relation(fields: [run_id], references: [run_id])
 
   @@unique([run_id, sequence_number])
-  @@index([run_id])
 }
 
 // Conversation inbox/outbox — full message content, separate from the durable
@@ -2377,7 +2355,6 @@ model LiteLLM_WorkflowMessage {
   run LiteLLM_WorkflowRun @relation(fields: [run_id], references: [run_id])
 
   @@unique([run_id, sequence_number])
-  @@index([run_id])
 }
 
 // Pending billing settlements for background interactions, keyed by the
