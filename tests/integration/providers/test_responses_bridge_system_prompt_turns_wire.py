@@ -71,12 +71,6 @@ _DEPLOYMENTS: Final = (
         id="azure_ai",
     ),
     pytest.param(
-        _Deployment(
-            "bedrock/global.openai.gpt-6.2-sol", "synthetic-runtime-key", aws_region_name="us-east-1", mode="responses"
-        ),
-        id="bedrock_runtime",
-    ),
-    pytest.param(
         _Deployment("bedrock_mantle/openai.gpt-6.2-sol", "synthetic-mantle-key", aws_region_name="us-east-1"),
         id="bedrock_mantle",
     ),
@@ -233,6 +227,20 @@ def test_system_prompt_leads_the_input_on_every_turn_of_a_bridged_conversation(
 
     for sent in upstream:
         _assert_system_prompt_leads_the_input(sent, prompt)
+    _assert_each_turn_extends_the_last(upstream)
+
+
+@pytest.mark.parametrize("stream", _STREAMS)
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+def test_bedrock_runtime_system_prompt_leads_each_turn(gateway: Gateway, endpoint: Endpoint, stream: bool) -> None:
+    deployment: Final = _Deployment(
+        "bedrock/global.openai.gpt-6.2-sol", "synthetic-runtime-key", aws_region_name="us-east-1", mode="responses"
+    )
+    conversation: Final = _Conversation(endpoint=endpoint, marker=uuid.uuid4().hex, stream=stream)
+    upstream: Final = _converse(gateway, deployment, conversation)
+
+    for sent in upstream:
+        _assert_system_prompt_leads_the_input(sent, conversation.system_prompt)
     _assert_each_turn_extends_the_last(upstream)
 
 
