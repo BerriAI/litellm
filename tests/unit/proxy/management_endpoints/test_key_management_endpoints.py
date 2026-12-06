@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import os
 from collections.abc import Mapping
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -10481,6 +10482,54 @@ async def test_reencrypt_credentials_for_aes_migration_keeps_environment_variabl
         "ROTATION_TEST_ENCRYPTED": "stored-encrypted",
         "ROTATION_TEST_PLAINTEXT": "stored-plaintext",
         "ROTATION_TEST_UNDER_ANOTHER_KEY": under_another_key,
+    }
+
+
+@pytest.mark.asyncio
+async def test_reencrypt_credentials_for_aes_migration_reencrypts_every_stored_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+    from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "old-master-key-for-test")
+    names: Final = ("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "NO_PROXY", "ROTATION_TEST_ORDINARY")
+    for name in names:
+        monkeypatch.setenv(name, "restored-by-monkeypatch")
+        monkeypatch.delenv(name)
+    prisma_client: Final = AsyncMock()
+    prisma_client.db = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_config.update = AsyncMock()
+    prisma_client.writer_db.litellm_config.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                param_name="environment_variables",
+                param_value={name: encrypt_value_helper(f"stored-{name}") for name in names},
+            )
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", ProxyConfig())
+
+    await reencrypt_credentials_for_aes_migration(
+        prisma_client=prisma_client,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="<API_KEY>"),
+        current_master_key="old-master-key-for-test",
+        new_master_key="new-master-key-for-test",
+    )
+
+    stored: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    assert {name: decrypt_if_encrypted_with(value, "new-master-key-for-test") for name, value in stored.items()} == {
+        name: f"stored-{name}" for name in names
+    }
+    assert {name: os.environ.get(name) for name in names} == {
+        "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES": None,
+        "NO_PROXY": "stored-NO_PROXY",
+        "ROTATION_TEST_ORDINARY": "stored-ROTATION_TEST_ORDINARY",
     }
 
 

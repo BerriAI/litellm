@@ -10382,6 +10382,56 @@ def test_update_config_environment_variables_encrypted_before_write(
         restore()
 
 
+@pytest.mark.parametrize(
+    "requested_key",
+    ["GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "google_external_account_allow_executables"],
+)
+def test_update_config_refuses_the_executable_allowance_before_writing(
+    _update_config_setup: Callable[..., tuple[TestClient, _FakePrismaClient, Callable[[], None]]],
+    requested_key: str,
+) -> None:
+    client, prisma, restore = _update_config_setup(initial_rows={"environment_variables": {"FOO": "enc:bar"}})
+    try:
+        resp: Final = client.post(
+            "/config/update",
+            json={
+                "general_settings": {"store_prompts_in_spend_logs": True},
+                "environment_variables": {"OTHER_KEY": "value", "LOGNAME": "value", requested_key: "CHECKED_VALUE"},
+            },
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "error": {
+                "message": f"{requested_key} cannot be set through config updates. "
+                "Set it in the proxy's environment instead.",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "400",
+            }
+        }
+        assert prisma.db.litellm_config.upsert_calls == []
+        assert prisma.db.litellm_config.rows == {"environment_variables": {"FOO": "enc:bar"}}
+    finally:
+        restore()
+
+
+@pytest.mark.parametrize(
+    "requested_key", ["LOGNAME", "NO_PROXY", "MY_HOME", "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES_NOTE"]
+)
+def test_update_config_stores_every_other_environment_variable(
+    _update_config_setup: Callable[..., tuple[TestClient, _FakePrismaClient, Callable[[], None]]],
+    requested_key: str,
+) -> None:
+    client, prisma, restore = _update_config_setup()
+    try:
+        resp: Final = client.post("/config/update", json={"environment_variables": {requested_key: "CHECKED_VALUE"}})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"message": "Config updated successfully"}
+        assert prisma.db.litellm_config.rows["environment_variables"] == {requested_key: "enc:CHECKED_VALUE"}
+    finally:
+        restore()
+
+
 def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
     _update_config_setup,
 ):

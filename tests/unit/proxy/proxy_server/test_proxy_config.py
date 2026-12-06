@@ -4466,6 +4466,89 @@ def test_ProxyConfig__decrypt_and_set_db_env_variables_warns_once_about_the_igno
     assert sum("Ignoring LITELLM_ENABLE_MCP_STDIO stored in the database" in m for m in caplog.messages) == 1
 
 
+_EXECUTABLE_ALLOWANCE: Final = "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+
+
+@pytest.mark.parametrize(
+    "stored_key",
+    [_EXECUTABLE_ALLOWANCE, _EXECUTABLE_ALLOWANCE.lower(), "Google_External_Account_Allow_Executables"],
+)
+def test_ProxyConfig__db_environment_reload_skips_the_executable_allowance_and_applies_the_rest(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "reload-test-salt")
+    for name in (stored_key, stored_key.upper(), stored_key.lower(), "KEY_X", "NO_PROXY"):
+        monkeypatch.setenv(name, "restored-by-monkeypatch")
+        monkeypatch.delenv(name)
+    pc: Final = ProxyConfig()
+    pc._apply_db_environment_variables(
+        {
+            stored_key: encrypt_value_helper("CHECKED_VALUE"),
+            "KEY_X": encrypt_value_helper("x"),
+            "NO_PROXY": encrypt_value_helper("internal.local"),
+        },
+        revision=None,
+        environment_before_db={},
+        read=1,
+    )
+    assert [os.environ.get(stored_key), os.environ.get(stored_key.upper())] == [None, None]
+    assert (os.environ.get("KEY_X"), os.environ.get("NO_PROXY")) == ("x", "internal.local")
+    assert set(pc.environment_variables.resolved()) == {"KEY_X", "NO_PROXY"}
+
+
+@pytest.mark.parametrize("stored_key", ["LOGNAME", "logname", "NO_PROXY"])
+def test_ProxyConfig__db_environment_reload_applies_the_other_listed_keys(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    for name in (stored_key, stored_key.upper()):
+        monkeypatch.setenv(name, "restored-by-monkeypatch")
+        monkeypatch.delenv(name)
+    ProxyConfig()._apply_db_environment_variables(
+        {stored_key: "CHECKED_VALUE"}, revision=None, environment_before_db={}, read=1
+    )
+    assert os.environ.get(stored_key.upper()) == "CHECKED_VALUE"
+
+
+@pytest.mark.parametrize("stored_key", [_EXECUTABLE_ALLOWANCE, _EXECUTABLE_ALLOWANCE.lower()])
+def test_ProxyConfig__db_environment_reload_keeps_the_value_set_in_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str
+) -> None:
+    monkeypatch.delenv(stored_key, raising=False)
+    monkeypatch.setenv(_EXECUTABLE_ALLOWANCE, "1")
+    ProxyConfig()._apply_db_environment_variables(
+        {stored_key: "0"}, revision=None, environment_before_db={}, read=1
+    )
+    assert os.environ[_EXECUTABLE_ALLOWANCE] == "1"
+
+
+def test_ProxyConfig__db_environment_reload_warns_once_per_skipped_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv(_EXECUTABLE_ALLOWANCE, raising=False)
+    monkeypatch.delenv(_EXECUTABLE_ALLOWANCE.lower(), raising=False)
+    pc: Final = ProxyConfig()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for read in range(1, 4):
+            pc._apply_db_environment_variables(
+                {_EXECUTABLE_ALLOWANCE: "1", _EXECUTABLE_ALLOWANCE.lower(): "1"},
+                revision=None,
+                environment_before_db={},
+                read=read,
+            )
+    assert [m for m in caplog.messages if "stored in the database" in m] == [
+        f"Ignoring {_EXECUTABLE_ALLOWANCE} stored in the database. Set it in the proxy's environment instead"
+    ]
+
+
+def test_ProxyConfig__load_environment_variables_applies_the_executable_allowance_from_the_config_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_EXECUTABLE_ALLOWANCE, "restored-by-monkeypatch")
+    monkeypatch.delenv(_EXECUTABLE_ALLOWANCE)
+    ProxyConfig()._load_environment_variables({"environment_variables": {_EXECUTABLE_ALLOWANCE: "1"}})
+    assert os.environ.get(_EXECUTABLE_ALLOWANCE) == "1"
+
+
 @pytest.mark.parametrize("config_key", ["LITELLM_ENABLE_MCP_STDIO", "litellm_enable_mcp_stdio"])
 def test_ProxyConfig__load_environment_variables_cannot_enable_mcp_stdio(monkeypatch, config_key):
     monkeypatch.delenv("LITELLM_ENABLE_MCP_STDIO", raising=False)
