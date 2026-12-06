@@ -5,7 +5,6 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1701,12 +1700,8 @@ def _hyphen_runs_longest_first(name: str) -> Iterator[str]:
         )
 
 
-_HYPHEN_SPELLED_VERSION: Final = re.compile(r"(?<=[A-Za-z]-)(\d{1,2})-(\d{1,2})(?=-|$)")
-
-
 def _openai_catalog_family(name: str) -> str | None:
-    spellings: Final = (name, _HYPHEN_SPELLED_VERSION.sub(r"\1.\2", name, count=1))
-    runs: Final = chain.from_iterable(map(_hyphen_runs_longest_first, spellings))
+    runs: Final = _hyphen_runs_longest_first(name)
     return next((run for run in runs if OpenAIGPTConfig.is_openai_catalog_model(run)), None)
 
 
@@ -1811,15 +1806,18 @@ def _judge_reasoning(
 
 
 def without_dropped_reasoning_fields(
-    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning"
+    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
 ) -> Mapping[str, object]:
     requested: Final = as_str_mapping(fields.get(key))
     if requested is None:
         return fields
+    names: Final = frozenset({"reasoning", key, sent_as})
     rest: Final = {name: value for name, value in fields.items() if name != key}
-    if "reasoning" in dropped:
+    if not names.isdisjoint(dropped):
         return rest
-    kept: Final = {field: value for field, value in requested.items() if f"reasoning.{field}" not in dropped}
+    kept: Final = {
+        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
+    }
     if len(kept) == len(requested):
         return fields
     return {**rest, key: kept} if kept else rest
