@@ -63,6 +63,7 @@ from litellm.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.llms.base_llm.base_utils import BaseTokenCounter
     from litellm.router import Router
     from litellm.types.utils import TokenCountResponse
 
@@ -205,6 +206,7 @@ from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
     DynamicPromptManagementParamLiteral,
+    ModelInfo,
     ModelResponseStream,
     ProviderRoutingHints,
     RawRequestTypedDict,
@@ -10305,6 +10307,31 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import (  # noqa: 
 ########## Token Counting API ##########
 
 
+def _hidden_chat_prompt_tokens(model_info: ModelInfo, tools: Sequence[Mapping[str, object]] | None) -> int | None:
+    from litellm.litellm_core_utils.token_counter import sends_function_tools
+
+    tool_framing: Final = model_info.get("token_count_tool_framing") if sends_function_tools(tools) else None
+    return tool_framing if tool_framing is not None else model_info.get("token_count_framing")
+
+
+def _cost_map_hidden_chat_prompt_tokens(model: str, tools: Sequence[Mapping[str, object]] | None) -> int | None:
+    try:
+        return _hidden_chat_prompt_tokens(litellm.get_model_info(model), tools)
+    except Exception:  # noqa: BLE001  # get_model_info raises bare exceptions for unknown models
+        return None
+
+
+def _provider_token_counter(model: str, custom_llm_provider: str) -> "BaseTokenCounter | None":
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        return ProviderConfigManager.get_provider_token_counter(model=model, provider=LlmProviders(custom_llm_provider))
+    except Exception as e:  # noqa: BLE001  # a provider config that cannot load counts with the local estimate
+        verbose_logger.debug("No provider token counter for model=%s: %s", model, e)
+        return None
+
+
 async def acount_tokens(
     model: str,
     messages: list[dict[str, object]] | None = None,
@@ -10331,8 +10358,7 @@ async def acount_tokens(
         TokenCountResponse with total_tokens and metadata
     """
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-    from litellm.types.utils import LlmProviders, TokenCountResponse
-    from litellm.utils import ProviderConfigManager
+    from litellm.types.utils import TokenCountResponse
 
     # Determine provider from model string
     (
@@ -10361,13 +10387,17 @@ async def acount_tokens(
         }
     }
 
-    # Try to get provider-specific token counter
+    token_counter_instance: Final = _provider_token_counter(model, custom_llm_provider)
+    added_framing: Final = (
+        0
+        if token_counter_instance is None or token_counter_instance.includes_framing
+        else _cost_map_hidden_chat_prompt_tokens(model, tools)
+    )
     try:
-        token_counter_instance: Final = ProviderConfigManager.get_provider_token_counter(
-            model=model, provider=LlmProviders(custom_llm_provider)
-        )
-        if token_counter_instance is not None and token_counter_instance.should_use_token_counting_api(
-            custom_llm_provider
+        if (
+            token_counter_instance is not None
+            and added_framing is not None
+            and token_counter_instance.should_use_token_counting_api(custom_llm_provider)
         ):
             result: Final = await token_counter_instance.count_tokens(
                 model_to_use=resolved_model,
@@ -10380,7 +10410,7 @@ async def acount_tokens(
                 messages_format="openai",
             )
             if result is not None and not result.error:
-                return result
+                return result.model_copy(update={"total_tokens": result.total_tokens + added_framing})
     except Exception as e:
         verbose_logger.debug("Provider token counting failed for model=%s, falling back to local: %s", model, e)
 
@@ -10395,7 +10425,7 @@ async def acount_tokens(
     )
 
     return TokenCountResponse(
-        total_tokens=local_count,
+        total_tokens=local_count + (added_framing or 0),
         request_model=model,
         model_used=resolved_model,
         tokenizer_type="local_tokenizer",

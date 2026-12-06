@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
@@ -11,8 +12,10 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericStreamingChunk
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3559,6 +3562,19 @@ def test_handle_exception_on_proxy_preserves_status_code():
     assert int(result.code) == 429, f"Expected 429, got {result.code}"
 
 
+def test_handle_exception_on_proxy_answers_only_the_proxys_call_id_when_the_raised_error_carries_one():
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    raised: Final = HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+    )
+
+    assert handle_exception_on_proxy(raised, "proxy-call-id").headers == {
+        "Retry-After": "3",
+        "x-litellm-call-id": "proxy-call-id",
+    }
+
+
 def test_handle_exception_on_proxy_defaults_to_500_for_unknown_exceptions():
     """
     Generic exceptions with no status_code should still return 500.
@@ -3923,6 +3939,7 @@ class _SpendRows(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[tuple[str, int, int, float]] = []
+        self.failure_errors: list[tuple[str | None, str | None]] = []
 
     def _row(self, status: str, kwargs: dict) -> tuple[str, int, int, float]:
         payload: Final = kwargs["standard_logging_object"]
@@ -3933,6 +3950,8 @@ class _SpendRows(CustomLogger):
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         self.rows.append(self._row("failure", kwargs))
+        error: Final = kwargs["standard_logging_object"].get("error_information") or {}
+        self.failure_errors.append((error.get("error_code"), error.get("error_class")))
 
 
 def _refused_stream_logging_obj(spend_rows: _SpendRows):
@@ -4119,10 +4138,12 @@ async def _bridged_stream_refused_after(
     frames_read: int,
     provider_holds_after: int,
     served_as: str,
+    provider_close_error: Exception | None = None,
 ) -> tuple[list[tuple[str, int, int, float]], bool]:
     """Streams a native /v1/messages answer through a post-call hook that refuses it after reading ``frames_read``
     frames, the provider holding its stream open after ``provider_holds_after``. ``served_as`` picks the bare byte stream the Rust bridge hands the proxy, or that byte stream
-    wrapped as the bridge's public stream. Returns the spend rows and whether the provider stream was closed."""
+    wrapped as the bridge's public stream, and ``provider_close_error`` is raised by the provider stream when it is
+    closed. Returns the spend rows and whether the provider stream was closed."""
     from litellm.caching.caching import DualCache
     from litellm.llms.anthropic.messages.native.streaming_iterator import AnthropicMessagesStreamingResponse
     from litellm.proxy.utils import ProxyLogging
@@ -4155,6 +4176,8 @@ async def _bridged_stream_refused_after(
                 yield frame
         finally:
             provider_closed.set()
+            if provider_close_error is not None:
+                raise provider_close_error
 
     provider_stream: Final = provider()
     served: Final = {
@@ -4176,6 +4199,594 @@ async def _bridged_stream_refused_after(
 
 
 @pytest.mark.asyncio
+async def test_refused_messages_stream_still_bills_its_failure_when_the_client_disconnects_while_it_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for _ in response:
+                pass
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    masking_started: Final = asyncio.Event()
+    masking_released: Final = asyncio.Event()
+
+    class SlowLogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masking_started.set()
+            await masking_released.wait()
+            return kwargs, result
+
+    masking: Final = SlowLogMasking(
+        guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook()])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [masking])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+
+    async def provider() -> AsyncIterator[bytes]:
+        for frame in _native_messages_sse(input_tokens=30, output_tokens=20):
+            yield frame
+
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=provider(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    async def read_all() -> list[object]:
+        return [chunk async for chunk in relayed]
+
+    client: Final = asyncio.ensure_future(read_all())
+    await asyncio.wait_for(masking_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    masking_released.set()
+    for _ in range(100):
+        if spend_rows.rows:
+            break
+        await asyncio.sleep(0.05)
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+
+
+def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows) -> Logging:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="refused-chat-stream",
+        function_id="refused-chat-stream",
+        dynamic_async_success_callbacks=[spend_rows],
+        dynamic_async_failure_callbacks=[spend_rows],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"api_base": "", "custom_llm_provider": "openai"},
+        custom_llm_provider="openai",
+    )
+
+    async def run_parked(*parked: object) -> None:
+        return None
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    return logging_obj
+
+
+class _DeferredChatProviderStream:
+    """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release."""
+
+    def __init__(self, logging_obj: Logging) -> None:
+        self.logging_obj = logging_obj
+        self.chunks: list[object] = []
+
+    def __aiter__(self) -> AsyncIterator[object]:
+        return self._stream()
+
+    async def _stream(self) -> AsyncIterator[object]:
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
+
+        for content in ("Call ", "212-555-0187"):
+            chunk = ModelResponseStream(
+                id="chatcmpl-refused",
+                model="gpt-4o-mini",
+                choices=[StreamingChoices(index=0, delta=Delta(content=content))],
+            )
+            self.chunks.append(chunk)
+            yield chunk
+        self.logging_obj._deferred_stream_complete_args = (
+            litellm.ModelResponse(
+                model="gpt-4o-mini",
+                choices=[{"index": 0, "message": {"role": "assistant", "content": "Call 212-555-0187"}}],
+                usage=Usage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
+            ),
+            False,
+        )
+
+
+class _UnassemblableChatProviderStream(_DeferredChatProviderStream):
+    """Also keeps a chunk the chunk builder cannot assemble, so billing what the stream sent fails."""
+
+    async def _stream(self) -> AsyncIterator[object]:
+        async for chunk in super()._stream():
+            self.chunks.append("chatcmpl-unassemblable")
+            yield chunk
+
+
+def _relayed_chat_stream(
+    logging_obj: Logging,
+    user_api_key_dict: UserAPIKeyAuth,
+    provider_stream_type: type[_DeferredChatProviderStream] = _DeferredChatProviderStream,
+) -> AsyncIterator[object]:
+    from litellm.proxy import proxy_server
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    return proxy_server.async_data_generator(
+        provider_stream_type(logging_obj),
+        user_api_key_dict,
+        {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj},
+        Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
+    )
+
+
+async def _read_all(stream: AsyncIterator[object]) -> list[object]:
+    return [chunk async for chunk in stream]
+
+
+async def _eventually(condition: Callable[[], bool]) -> None:
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_refused_chat_stream_bills_only_its_failure_when_the_client_disconnects_while_it_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+    masking_started: Final = asyncio.Event()
+    masking_released: Final = asyncio.Event()
+
+    class SlowLogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masking_started.set()
+            await masking_released.wait()
+            return kwargs, result
+
+    masking: Final = SlowLogMasking(
+        guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook()])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [masking])
+    spend_rows: Final = _SpendRows()
+    relayed: Final = _relayed_chat_stream(
+        _deferred_chat_stream_logging_obj(spend_rows),
+        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(masking_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    masking_released.set()
+    await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    monkeypatch.setattr(litellm, "callbacks", [BlockingHook()])
+    spend_rows: Final = _SpendRows()
+    events: Final = await _read_all(
+        _relayed_chat_stream(
+            _deferred_chat_stream_logging_obj(spend_rows),
+            UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+            _UnassemblableChatProviderStream,
+        )
+    )
+    await _eventually(lambda: bool(spend_rows.failure_errors))
+
+    assert "Violated content safety policy" in str(events[-2])
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    failure_started: Final = asyncio.Event()
+    failure_released: Final = asyncio.Event()
+
+    class SlowSpendRows(_SpendRows):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            failure_started.set()
+            await failure_released.wait()
+            await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    monkeypatch.setattr(litellm, "callbacks", [BlockingHook()])
+    spend_rows: Final = SlowSpendRows()
+    relayed: Final = _relayed_chat_stream(
+        _deferred_chat_stream_logging_obj(spend_rows),
+        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(failure_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    failure_released.set()
+    await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
+    _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
+    assert streamed_tokens > 0
+    assert streamed_cost > 0
+
+
+class _PricedChatProvider(litellm.CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: Final = asyncio.Event()
+
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncIterator[GenericStreamingChunk]:
+        try:
+            for text in ("Call ", "212-", "555-", "0187"):
+                yield {
+                    "text": text,
+                    "is_finished": False,
+                    "finish_reason": None,
+                    "usage": None,
+                    "index": 0,
+                    "tool_use": None,
+                }
+            yield {
+                "text": "",
+                "is_finished": True,
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 40, "completion_tokens": 300, "total_tokens": 340},
+                "index": 0,
+                "tool_use": None,
+            }
+        finally:
+            self.closed.set()
+
+
+async def _priced_chat_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: _PricedChatProvider,
+    callbacks: list[CustomLogger],
+    drained_on_disconnect: bool,
+) -> AsyncIterator[object]:
+    from litellm.proxy import common_request_processing, proxy_server
+
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "priced", "custom_handler": provider}])
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    if drained_on_disconnect:
+        monkeypatch.setattr(
+            common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset({"priced"})
+        )
+    response: Final = await litellm.acompletion(
+        model="priced/m",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        input_cost_per_token=1e-6,
+        output_cost_per_token=4e-6,
+    )
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    return proxy_server.async_data_generator(
+        response,
+        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+        {"model": "priced/m", "litellm_logging_obj": response.logging_obj},
+        Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BlockingAtTheEnd(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    spend_rows: Final = _SpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, _PricedChatProvider(), [BlockingAtTheEnd(), spend_rows], drained_on_disconnect=False
+    )
+    await _read_all(relayed)
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log_masking: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+
+    class PiiBlockAtTheEnd(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER")
+
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            if not success_log_masking.is_set():
+                success_log_masking.set()
+                await success_log_released.wait()
+            return kwargs, result
+
+    spend_rows: Final = _SpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, _PricedChatProvider(), [PiiBlockAtTheEnd(), spend_rows], drained_on_disconnect=False
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(success_log_masking.wait(), timeout=10)
+    await asyncio.wait((client,), timeout=1)
+    success_log_released.set()
+    await client
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
+async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    failure_started: Final = asyncio.Event()
+    failure_released: Final = asyncio.Event()
+
+    class SlowSpendRows(_SpendRows):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            failure_started.set()
+            await failure_released.wait()
+            await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    provider: Final = _PricedChatProvider()
+    spend_rows: Final = SlowSpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, provider, [BlockingHook(), spend_rows], drained_on_disconnect=True
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(failure_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    failure_released.set()
+    await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
+    await _eventually(provider.closed.is_set)
+    await asyncio.sleep(0.2)
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
+
+
+@pytest.mark.asyncio
+async def test_refused_chat_stream_bills_its_failure_once_when_the_client_disconnects_before_the_refusal_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+
+    refusal_raised: Final = asyncio.Event()
+
+    class WithholdingRefusal(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for _ in response:
+                pass
+            refusal_raised.set()
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    reservation_settled_before_the_failure_report: Final[list[bool]] = []
+
+    class FailureHookRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            reservation_settled_before_the_failure_report.append(
+                user_api_key_dict.budget_reservation.get("finalized") is True
+            )
+
+    monkeypatch.setattr(litellm, "callbacks", [WithholdingRefusal(), FailureHookRecorder()])
+    spend_rows: Final = _SpendRows()
+    relayed: Final = _relayed_chat_stream(
+        _deferred_chat_stream_logging_obj(spend_rows),
+        UserAPIKeyAuth(
+            api_key="sk-1",
+            request_route="/chat/completions",
+            budget_reservation={"reserved_cost": 0.01, "input_cost": 0.0001, "entries": []},
+        ),
+    )
+    counting_released: Final = threading.Event()
+    counts_in_flight: Final = [
+        asyncio.ensure_future(offload_token_count(counting_released.wait)())
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    ]
+    try:
+        client: Final = asyncio.ensure_future(_read_all(relayed))
+        await asyncio.wait_for(refusal_raised.wait(), timeout=10)
+        await asyncio.sleep(0.1)
+        client.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client
+    finally:
+        counting_released.set()
+        await asyncio.gather(*counts_in_flight)
+    await _eventually(lambda: bool(spend_rows.rows and reservation_settled_before_the_failure_report))
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
+    assert reservation_settled_before_the_failure_report == [False]
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_log_masking_guardrail_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for _ in response:
+                pass
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    masked_by: Final[list[str | None]] = []
+
+    class UnreachableLogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            raise ConnectionError("masking service unreachable")
+
+    class LogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masked_by.append(self.guardrail_name)
+            return kwargs, result
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook()])
+    monkeypatch.setattr(
+        litellm,
+        "_async_failure_callback",
+        [
+            UnreachableLogMasking(
+                guardrail_name="unreachable-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+            ),
+            LogMasking(guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True),
+        ],
+    )
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+
+    async def provider() -> AsyncIterator[bytes]:
+        for frame in _native_messages_sse(input_tokens=30, output_tokens=20):
+            yield frame
+
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=provider(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+    _ = [chunk async for chunk in relayed]
+    for _ in range(100):
+        if spend_rows.rows:
+            break
+        await asyncio.sleep(0.05)
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+    assert masked_by == ["log-masking"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("served_as", ["rust_bridge_byte_stream", "rust_bridge_public_stream"])
 async def test_refused_messages_stream_closes_the_provider_stream_still_sending(monkeypatch, served_as):
     rows, provider_closed = await asyncio.wait_for(
@@ -4186,3 +4797,220 @@ async def test_refused_messages_stream_closes_the_provider_stream_still_sending(
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+@pytest.mark.asyncio
+async def test_refused_rust_bridged_messages_stream_still_bills_its_failure_when_closing_the_provider_stream_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows, provider_closed = await asyncio.wait_for(
+        _bridged_stream_refused_after(
+            monkeypatch,
+            frames_read=4,
+            provider_holds_after=4,
+            served_as="rust_bridge_byte_stream",
+            provider_close_error=ConnectionResetError("provider reset the connection"),
+        ),
+        timeout=10,
+    )
+
+    assert provider_closed
+    assert [row[:2] for row in rows] == [("failure", 30)]
+    assert rows[0][3] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_as", ["rust_bridge_byte_stream", "rust_bridge_public_stream"])
+@pytest.mark.parametrize(
+    "provider_close_seconds", [pytest.param(0.0, id="quick-close"), pytest.param(0.5, id="close-outlasts-worker-timeout")]
+)
+async def test_refused_messages_stream_still_bills_its_failure_when_the_client_disconnects_during_the_close(
+    monkeypatch: pytest.MonkeyPatch,
+    served_as: str,
+    provider_close_seconds: float,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.llms.anthropic.messages.native.streaming_iterator import AnthropicMessagesStreamingResponse
+    from litellm.proxy.utils import ProxyLogging
+
+    short_timeout_worker: Final = logging_worker.LoggingWorker(timeout=0.2)
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", short_timeout_worker)
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == 4:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    failure_hooks: Final[list[str]] = []
+
+    class FailureHookRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failure_hooks.append(type(original_exception).__name__)
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    client: Final[list[asyncio.Task[object]]] = []
+
+    async def provider() -> AsyncIterator[bytes]:
+        try:
+            for sent, frame in enumerate(_native_messages_sse(input_tokens=30, output_tokens=20)):
+                if sent == 4:
+                    await asyncio.Event().wait()
+                yield frame
+        finally:
+            client[0].cancel()
+            await asyncio.sleep(provider_close_seconds)
+
+    provider_stream: Final = provider()
+    served: Final = {
+        "rust_bridge_byte_stream": lambda: provider_stream,
+        "rust_bridge_public_stream": lambda: AnthropicMessagesStreamingResponse(
+            completion_stream=provider_stream, hidden_params={}
+        ),
+    }[served_as]()
+    guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=served,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
+    )
+
+    async def read_all() -> list[object]:
+        return [chunk async for chunk in guarded]
+
+    client.append(asyncio.ensure_future(read_all()))
+    with pytest.raises(asyncio.CancelledError):
+        await client[0]
+    for _ in range(100):
+        if spend_rows.rows and failure_hooks:
+            break
+        await asyncio.sleep(0.05)
+    await short_timeout_worker.stop()
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+    assert failure_hooks == ["BlockedPiiEntityError"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider_failures_after_the_hangup",
+    [pytest.param((), id="provider-quiet"), pytest.param((ConnectionResetError("reset"),), id="provider-fails")],
+)
+async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_failures_after_the_hangup: tuple[Exception, ...],
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == 4:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    failure_hooks: Final[list[str]] = []
+    reservation_settled_before_the_failure_report: Final[list[bool]] = []
+
+    class FailureHookRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failure_hooks.append(type(original_exception).__name__)
+            reservation_settled_before_the_failure_report.append(
+                user_api_key_dict.budget_reservation.get("finalized") is True
+            )
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    request_data: Final = {"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="sk-1",
+        request_route="/v1/messages",
+        budget_reservation={"reserved_cost": 0.01, "input_cost": 0.0001, "entries": []},
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_detached_stream_failure_hook(
+        logging_obj, user_api_key_dict, proxy_logging
+    )
+    client: Final[list[asyncio.Task[object]]] = []
+
+    async def provider() -> AsyncIterator[bytes]:
+        try:
+            for sent, frame in enumerate(_native_messages_sse(input_tokens=30, output_tokens=20)):
+                if sent == 4:
+                    await asyncio.Event().wait()
+                yield frame
+        finally:
+            client[0].cancel()
+            await asyncio.sleep(0.2)
+
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=provider(),
+        user_api_key_dict=user_api_key_dict,
+        request_data=request_data,
+        proxy_logging_obj=proxy_logging,
+    )
+
+    async def read_all() -> list[object]:
+        return [chunk async for chunk in relayed]
+
+    client.append(asyncio.ensure_future(read_all()))
+    with pytest.raises(asyncio.CancelledError):
+        await client[0]
+    for failure in provider_failures_after_the_hangup:
+        await logging_obj.report_detached_stream_failure(failure)
+    for _ in range(100):
+        if "BlockedPiiEntityError" in failure_hooks and spend_rows.rows:
+            break
+        await asyncio.sleep(0.05)
+    await worker.stop()
+
+    assert failure_hooks == ["BlockedPiiEntityError"]
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+    assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
+    assert reservation_settled_before_the_failure_report == [False], (
+        "the failure report settles the reservation at the row's cost, so a hangup must not settle it at input cost first"
+    )
