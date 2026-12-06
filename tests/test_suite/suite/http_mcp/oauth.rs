@@ -1377,6 +1377,166 @@ async fn a_server_that_is_not_bridged_keeps_the_aggregate_connection_flow() {
     assert!(reply.headers.get("set-cookie").is_some());
 }
 
+/// The served form of the legacy `POST /v1/mcp/server/{server_id}/oauth-user-credential`
+/// (appendix A.2 g14, design 8.10.12 and 8.11.5): the user's own OAuth credential for a server is
+/// obtained through the connection flow, `POST /authorize/connect` sending the browser to the
+/// server's authorization server and `GET /callback` storing the credential from its answer. The
+/// upstream authorization server is the `Upstream` script (vendor boundary).
+#[tokio::test]
+async fn connect_and_callback_store_the_users_own_server_credential_only_for_the_flow_that_started_it()
+ {
+    let user = UserId::new(Ulid::new());
+    let (app, rig) = app_over_teams(
+        rig(),
+        BASE,
+        100,
+        &[],
+        LoggedIn(user),
+        None,
+        vec![team("platform")],
+    );
+    let server = McpServerId::new(Ulid::new());
+    rig.upstream.needs.lock().unwrap().push(server);
+    let client = register_client(&app).await;
+    let started = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", &client),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    let cookie = flow_cookie_header(&started);
+    let page = call(
+        &app,
+        "GET",
+        "/authorize/flow",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    let html = String::from_utf8_lossy(&page.raw).into_owned();
+    assert!(html.contains("/authorize/connect"), "{html}");
+    assert!(html.contains(&server.to_string()), "{html}");
+    assert!(html.contains("needs authorization"), "{html}");
+
+    let connect_form = |server: &str| {
+        (
+            "application/x-www-form-urlencoded",
+            format!("csrf=c&server={server}"),
+        )
+    };
+    // Without the flow handle, without a server, or for a server the flow does not list, the
+    // connection is refused and the upstream is never asked to start.
+    let no_handle = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[SESSION],
+        Some(connect_form(&server.to_string())),
+    )
+    .await;
+    assert_eq!(no_handle.status, StatusCode::FORBIDDEN);
+    let no_server = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(("application/x-www-form-urlencoded", "csrf=c".to_owned())),
+    )
+    .await;
+    assert_eq!(no_server.status, StatusCode::BAD_REQUEST);
+    let unlisted = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(connect_form(&McpServerId::new(Ulid::new()).to_string())),
+    )
+    .await;
+    assert_eq!(unlisted.status, StatusCode::FORBIDDEN);
+    assert!(rig.upstream.started.lock().unwrap().is_empty());
+
+    // The flow's own server: the browser goes to the upstream with a state the gateway parked.
+    let connected = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(connect_form(&server.to_string())),
+    )
+    .await;
+    assert_eq!(connected.status, StatusCode::SEE_OTHER, "{}", connected.body);
+    let upstream = location(&connected);
+    assert_eq!(upstream.host_str(), Some("idp.example.test"));
+    let state = query(&upstream, "state").unwrap();
+    assert_eq!(
+        *rig.upstream.started.lock().unwrap(),
+        [(server, state.clone())]
+    );
+
+    // The callback stores nothing without the session, nor for a state this flow never started.
+    let callback = format!("/callback?code=upstream-code&state={state}");
+    let stranger = get(&app, &callback).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+    let forged = call(
+        &app,
+        "GET",
+        "/callback?code=upstream-code&state=up-state-forged",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(forged.status, StatusCode::BAD_REQUEST);
+    assert!(rig.upstream.completed.lock().unwrap().is_empty());
+
+    // The upstream's answer for the parked state stores the user's credential and returns the
+    // browser to the connection page, which now shows the server connected.
+    let back = call(
+        &app,
+        "GET",
+        &callback,
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    assert_eq!(location(&back).path(), "/authorize/flow");
+    assert_eq!(*rig.upstream.completed.lock().unwrap(), [server]);
+    let page = call(
+        &app,
+        "GET",
+        "/authorize/flow",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    let html = String::from_utf8_lossy(&page.raw).into_owned();
+    assert!(html.contains("(connected)"), "{html}");
+
+    // The state is spent: a replayed callback stores nothing more.
+    let replay = call(
+        &app,
+        "GET",
+        &callback,
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.upstream.completed.lock().unwrap().len(), 1);
+}
+
 // ---------------------------------------------------------------------------------------------
 // ID-JAG and token exchange over the real routes, with the identity provider played by a script.
 
