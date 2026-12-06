@@ -175,6 +175,10 @@ def _is_chat_completion_cached_dict(cached_result: Mapping[str, object]) -> bool
     return "choices" in cached_result
 
 
+def is_anthropic_message_cached_dict(cached_result: Mapping[str, object]) -> bool:
+    return cached_result.get("type") == "message" and not _is_chat_completion_cached_dict(cached_result)
+
+
 _SSE_EVENT_DATA: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -568,6 +572,11 @@ class LLMCachingHandler:
                     args=args,
                     stored_model_prefix=read.model_prefix,
                 )
+                if cached_result is None:
+                    verbose_logger.debug(
+                        "LiteLLM Cache: cached response has the wrong shape for this call, treating it as a miss"
+                    )
+                    return CachingHandlerResponse(cached_result=None)
                 if not _should_defer_streaming_cache_hit_callbacks(cached_result=cached_result):
                     # LOG SUCCESS
                     self._async_log_cache_hit_on_callbacks(
@@ -712,6 +721,7 @@ class LLMCachingHandler:
                     args,
                 )
             )
+            new_kwargs["call_type"] = self.original_function.__name__
             if new_kwargs.get("metadata") is None:
                 new_kwargs.pop("metadata", None)
             if _cache_reads_disabled(new_kwargs):
@@ -761,6 +771,11 @@ class LLMCachingHandler:
                         args=args,
                         stored_model_prefix=_stored_model_prefix(cached_result),
                     )
+                    if converted_result is None:
+                        verbose_logger.debug(
+                            "LiteLLM Cache: cached response has the wrong shape for this call, treating it as a miss"
+                        )
+                        return CachingHandlerResponse(cached_result=None)
 
                     # LOG SUCCESS
                     cache_hit: Final = True
@@ -810,9 +825,11 @@ class LLMCachingHandler:
         if cache is None or self.preset_cache_key is not None or cache.should_use_cache(**call_kwargs) is not True:
             return
         try:
-            self.preset_cache_key = _request_cache_key(call_kwargs) or cache.get_cache_key(
-                **{key: value for key, value in call_kwargs.items() if key != "cache_key"}
-            )
+            keyed_kwargs: Final = {
+                **{key: value for key, value in call_kwargs.items() if key != "cache_key"},
+                "call_type": self.original_function.__name__,
+            }
+            self.preset_cache_key = _request_cache_key(call_kwargs) or cache.get_cache_key(**keyed_kwargs)
         except Exception as key_error:  # noqa: BLE001  # like Cache.get_cache, an unkeyable request is just not cached
             verbose_logger.debug("LiteLLM Cache: could not compute the cache key: %s", key_error)
 
@@ -1197,6 +1214,7 @@ class LLMCachingHandler:
                 args,
             )
         )
+        new_kwargs["call_type"] = self.original_function.__name__
         if new_kwargs.get("metadata") is None:
             new_kwargs.pop("metadata", None)
         model_value: Final = new_kwargs.get("model")
@@ -1301,6 +1319,8 @@ class LLMCachingHandler:
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
         ):
+            if is_anthropic_message_cached_dict(cached_result):
+                return None
             if _stream_replay_requested(kwargs):
                 cached_result = self._convert_cached_stream_response(
                     cached_result=cached_result,
@@ -1371,6 +1391,8 @@ class LLMCachingHandler:
                 logging_obj=logging_obj,
                 kwargs=kwargs,
             )
+            if cached_result is None:
+                return None
         elif (call_type == "aresponses" or call_type == "responses") and isinstance(cached_result, dict):
             use_chat_completion_cache: Final = _is_chat_completion_cached_dict(cached_result)
             if use_chat_completion_cache:
@@ -1501,6 +1523,7 @@ class LLMCachingHandler:
                 args,
             )
         )
+        new_kwargs["call_type"] = original_function.__name__
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(new_kwargs)
         new_kwargs["parent_otel_span"] = parent_otel_span
         # [OPTIONAL] ADD TO CACHE
@@ -1562,6 +1585,7 @@ class LLMCachingHandler:
                 args,
             )
         )
+        new_kwargs["call_type"] = self.original_function.__name__
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):

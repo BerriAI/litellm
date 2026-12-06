@@ -63,6 +63,28 @@ from .s3_cache import S3Cache
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
+_DISTINCT_RESPONSE_CACHE_SURFACES: Final = MappingProxyType(
+    {
+        "anthropic_messages": "anthropic_messages",
+        "aanthropic_messages": "anthropic_messages",
+        "embedding": "embedding",
+        "aembedding": "embedding",
+        "text_completion": "text_completion",
+        "atext_completion": "text_completion",
+        "transcription": "transcription",
+        "atranscription": "transcription",
+        "rerank": "rerank",
+        "arerank": "rerank",
+    }
+)
+
+
+def _response_cache_surface(call_type: object) -> str | None:
+    if not isinstance(call_type, str):
+        return None
+    return _DISTINCT_RESPONSE_CACHE_SURFACES.get(call_type)
+
+
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     {
         "continuation_token",
@@ -776,7 +798,7 @@ class Cache:
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
         for param in kwargs:
-            if param in scope_excluded_params:
+            if param == "call_type" or param in scope_excluded_params:
                 continue
             if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
@@ -793,6 +815,9 @@ class Cache:
                 yield param, forwarded
 
     def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
+        surface: Final = _response_cache_surface(kwargs.get("call_type"))
+        if surface is not None:
+            yield f"call_type: {surface}"
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "

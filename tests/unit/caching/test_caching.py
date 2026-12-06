@@ -25,26 +25,27 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext
 from pydantic import BaseModel, ConfigDict
 
 import litellm
-from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 import litellm.caching.redis_cache as redis_cache_module
+from litellm import CustomLLM, acompletion, aembedding, aresponses, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
 from litellm.constants import (
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
     CALLER_MESSAGE_COUNT_KEY,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
-from litellm.caching.dual_cache import DualCache
-from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.messages.native.handler import anthropic_messages
 from litellm.types.caching import (
     DEFAULT_CACHING_SUPPORTED_CALL_TYPES,
+    EMBEDDING_CACHE_FORMAT_VERSION,
     CachingSupportedCallTypes,
     CallerMessageCount,
-    EMBEDDING_CACHE_FORMAT_VERSION,
     LiteLLMCacheType,
     SemanticCacheScope,
 )
@@ -390,6 +391,153 @@ def test_exact_cache_key_includes_anthropic_messages_params(anthropic_param):
     messages = [{"role": "user", "content": "which greek letter?"}]
     baseline = cache.get_cache_key(model="claude-sonnet-4-5", messages=messages)
     assert baseline != cache.get_cache_key(model="claude-sonnet-4-5", messages=messages, **anthropic_param)
+
+
+def test_cache_key_keeps_chat_and_responses_together_and_separates_messages() -> None:
+    """Chat completions and the responses bridge share a key. Messages store a different body, so they must not."""
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 64,
+    }
+    chat: Final = cache.get_cache_key(**request, call_type="acompletion")
+    sync_chat: Final = cache.get_cache_key(**request, call_type="completion")
+    responses: Final = cache.get_cache_key(**request, call_type="aresponses")
+    sync_responses: Final = cache.get_cache_key(**request, call_type="responses")
+    untouched: Final = cache.get_cache_key(**request)
+    messages: Final = cache.get_cache_key(**request, call_type="anthropic_messages")
+    async_messages: Final = cache.get_cache_key(**request, call_type="aanthropic_messages")
+    embedding: Final = cache.get_cache_key(**request, call_type="embedding")
+    async_embedding: Final = cache.get_cache_key(**request, call_type="aembedding")
+
+    assert chat == sync_chat == responses == sync_responses == untouched
+    assert messages == async_messages
+    assert embedding == async_embedding
+    assert messages != chat
+    assert embedding != chat
+
+
+_CROSS_SURFACE_MESSAGES: Final = [{"role": "user", "content": "hello"}]
+_CROSS_SURFACE_MODEL: Final = "anthropic/claude-sonnet-4-5"
+
+
+def _message_text(result: object) -> object:
+    if not isinstance(result, Mapping):
+        return None
+    content: Final = result.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    block: Final = content[0]
+    if not isinstance(block, Mapping):
+        return None
+    return block.get("text")
+
+
+async def _cross_surface_completion(mock: str, cache_key: str | None = None) -> litellm.ModelResponse:
+    result: Final = await acompletion(
+        max_tokens=64,
+        messages=_CROSS_SURFACE_MESSAGES,
+        model=_CROSS_SURFACE_MODEL,
+        stream=False,
+        mock_response=mock,
+        caching=True,
+        **({} if cache_key is None else {"cache_key": cache_key}),
+    )
+    assert isinstance(result, litellm.ModelResponse), result
+    return result
+
+
+async def _cross_surface_messages(mock: str, cache_key: str | None = None) -> Mapping[str, object]:
+    result: Final = await anthropic_messages(
+        max_tokens=64,
+        messages=_CROSS_SURFACE_MESSAGES,
+        model=_CROSS_SURFACE_MODEL,
+        stream=False,
+        mock_response=mock,
+        caching=True,
+        api_key="fake-key",
+        **({} if cache_key is None else {"cache_key": cache_key}),
+    )
+    assert isinstance(result, Mapping), result
+    return result
+
+
+@pytest.mark.asyncio
+async def test_messages_call_does_not_replay_a_chat_completion_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    await _cross_surface_completion("from chat completions")
+    await _await_cache_writes()
+
+    replayed: Final = await _cross_surface_messages("from messages")
+
+    assert replayed.get("type") == "message"
+    assert _message_text(replayed) == "from messages"
+    assert replayed.get("object") != "chat.completion"
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_does_not_replay_an_anthropic_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    await _cross_surface_messages("from messages")
+    await _await_cache_writes()
+
+    replayed: Final = await _cross_surface_completion("from chat completions")
+
+    assert replayed.object == "chat.completion"
+    assert replayed.choices[0].message.content == "from chat completions"
+
+
+@pytest.mark.asyncio
+async def test_same_surface_cache_hits_still_replay_completions_and_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    await _cross_surface_completion("from chat completions")
+    await _await_cache_writes()
+    second_chat: Final = await _cross_surface_completion("a different completion")
+    await _cross_surface_messages("from messages")
+    await _await_cache_writes()
+    second_message: Final = await _cross_surface_messages("a different message")
+
+    assert second_chat.choices[0].message.content == "from chat completions"
+    assert _message_text(second_message) == "from messages"
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_key_does_not_return_the_other_surfaces_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    await _cross_surface_completion("from chat completions", cache_key="shared-slot")
+    await _await_cache_writes()
+
+    replayed: Final = await _cross_surface_messages("from messages", cache_key="shared-slot")
+
+    assert replayed.get("type") == "message"
+    assert _message_text(replayed) == "from messages"
+
+    await _await_cache_writes()
+    chat_again: Final = await _cross_surface_completion("from chat completions again", cache_key="shared-slot")
+    assert chat_again.choices[0].message.content == "from chat completions again"
+
+
+@pytest.mark.asyncio
+async def test_responses_bridge_still_replays_a_chat_completion_under_the_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    await _cross_surface_completion("from chat completions", cache_key="bridge-slot")
+    await _await_cache_writes()
+
+    replayed: Final = await aresponses(
+        model=_CROSS_SURFACE_MODEL,
+        input="hello",
+        mock_response="from responses",
+        caching=True,
+        cache_key="bridge-slot",
+    )
+
+    assert isinstance(replayed, litellm.ModelResponse), replayed
+    assert replayed.choices[0].message.content == "from chat completions"
 
 
 @pytest.mark.parametrize(
