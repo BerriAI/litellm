@@ -1502,6 +1502,67 @@ async fn token_rules() {
     .await;
 }
 
+/// Ruling 134 matrix rows for `ScimGuard`: the guard state and its reset are the provider owner's
+/// (`Read`/`Write(ScimGuard)` at the provider's scope); another scope, a read-only platform role on
+/// a reset and a team administrator are refused before the guard is read or reset.
+#[tokio::test]
+async fn scim_guard_state_and_reset_are_refused_outside_the_providers_owner() {
+    bounded(async {
+        let rig = Rig::new("scim_guard_authz").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider().await;
+        let platform = rig.platform_provider().await;
+        let org_admin = session(rig.fx.owner, at(Role::OrgAdmin, RoleScope::Org(rig.org())));
+        let viewer = session(rig.fx.owner, at(Role::PlatformViewer, RoleScope::Platform));
+
+        assert!(
+            rig.scim.guard_state(&org_admin, provider).await.is_ok(),
+            "an org admin reads its own provider's guard"
+        );
+        assert!(
+            rig.scim.guard_state(&viewer, provider).await.is_ok(),
+            "platform_viewer reads every guard"
+        );
+        assert_eq!(
+            rig.scim
+                .guard_state(&org_admin, platform)
+                .await
+                .unwrap_err(),
+            ScimAdminError::Forbidden
+        );
+        assert_eq!(
+            rig.scim
+                .reset_guard(&org_admin, platform)
+                .await
+                .unwrap_err(),
+            ScimAdminError::Forbidden
+        );
+        assert_eq!(
+            rig.scim.reset_guard(&viewer, provider).await.unwrap_err(),
+            ScimAdminError::Forbidden
+        );
+        assert_eq!(
+            rig.scim
+                .guard_state(&rig.fx.admin, provider)
+                .await
+                .unwrap_err(),
+            ScimAdminError::Forbidden
+        );
+        assert_eq!(
+            rig.scim
+                .reset_guard(&rig.fx.admin, provider)
+                .await
+                .unwrap_err(),
+            ScimAdminError::Forbidden
+        );
+        assert!(
+            rig.scim.reset_guard(&org_admin, provider).await.is_ok(),
+            "the owner's org admin resets it"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn token_allowlist_layers_intersect_with_platform_and_org_layers() {
     bounded(async {
