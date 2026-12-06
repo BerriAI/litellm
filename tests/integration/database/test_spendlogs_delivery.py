@@ -15,6 +15,7 @@ from prisma import Prisma
 
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
+    DeliveryBatchResult,
     DeliveryProjection,
     LedgerTransaction,
 )
@@ -323,6 +324,45 @@ async def test_a_lock_held_on_one_team_leaves_only_that_teams_deliveries_for_a_l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [0, 1], ids=["split-by-team", "retry-singly"])
+async def test_slots_taken_after_rollback_defer_all_known_rows_without_more_transactions(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    attempts: int,
+) -> None:
+    _team_totals(delivery_database, ("a", "b", "c"))
+    _insert(delivery_database, tuple(_row(name) for name in ("a-1", "a-2", "b-1", "c-1")))
+    delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = %s', (attempts,))
+    transactions: Final = count(1)
+
+    class CompetingDatabase:
+        def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
+            if next(transactions) == 2:
+                for slot in (1, 2):
+                    assert delivery_database.execute(
+                        """SELECT pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, %s::integer)""",
+                        (slot,),
+                    ).fetchone() == (True,)
+            return delivery_client.tx(timeout=timeout)
+
+    with _teams_locked_elsewhere(delivery_database, ("a",)), delivery_database.transaction():
+        repository: Final = AccountingDeliveryRepository(CompetingDatabase())
+        first: Final = await asyncio.wait_for(
+            repository.apply_pending(_charge_teams, lock_group=_team, retry_batch_size=4), timeout=10
+        )
+
+    assert (first.applied, first.failed, first.deferred, first.error) == (0, 0, 4, "DrainSlotsBusy")
+    assert next(transactions) == 3, "one batch transaction and one slot probe after rollback"
+    assert delivery_database.execute(
+        'SELECT DISTINCT state::text, attempts FROM "LiteLLM_SpendLogDelivery"'
+    ).fetchall() == [("pending", attempts)]
+    assert (
+        await AccountingDeliveryRepository(delivery_client).apply_pending(_charge_teams, retry_batch_size=4)
+    ).applied == 4
+    assert delivery_database.execute("SELECT SUM(spend) FROM team_totals").fetchone() == (2.0,)
+
+
+@pytest.mark.asyncio
 async def test_a_deferred_batch_steps_aside_so_newer_deliveries_apply_on_the_next_call(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
@@ -453,11 +493,11 @@ async def delivery_client(delivery_database: psycopg.Connection[tuple[object, ..
 
 
 @pytest.mark.asyncio
-async def test_two_workers_claim_disjoint_rows_and_apply_once(
+async def test_two_workers_apply_in_parallel_and_the_third_leaves_its_batch_pending(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
 ) -> None:
-    _insert(delivery_database, (_row("first"), _row("second")))
+    _insert(delivery_database, (_row("first"), _row("second"), _row("third")))
     entered: Final[asyncio.Queue[str]] = asyncio.Queue()
     release: Final = asyncio.Event()
 
@@ -465,23 +505,29 @@ async def test_two_workers_claim_disjoint_rows_and_apply_once(
         assert len(rows) == 1
         await entered.put(str(rows[0].row["request_id"]))
         await release.wait()
+        await charge(transaction, rows)
+
+    async def charge(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
         await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
 
     repository: Final = AccountingDeliveryRepository(delivery_client)
     first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
-    first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
     second: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
     try:
+        first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
         second_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
         assert first_id != second_id
+        skipped: Final = await asyncio.wait_for(repository.apply_pending(charge, batch_size=1), timeout=10)
+        assert skipped == DeliveryBatchResult()
     finally:
         release.set()
         results: Final = await asyncio.gather(first, second)
     assert sum(result.applied for result in results) == 2
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+    assert (await repository.apply_pending(charge, batch_size=1)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
     assert delivery_database.execute(
         "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
-    ).fetchone() == (2,)
+    ).fetchone() == (3,)
 
 
 @pytest.mark.asyncio
