@@ -76,11 +76,14 @@ impl<R> Prepared<R> {
     }
 }
 
-/// The parent a call continues, as the admission transaction must lock it.
+/// The parent a call continues, as the admission transaction must lock it, and the deployment that
+/// served it: the router tries that deployment first (appendix A.3.6 `responses_api_deployment`).
+/// It is read only from a parent the caller passed the visibility checks for.
 #[derive(Clone)]
 pub struct ParentLink {
     pub id: ResponseId,
     pub viewer: Viewer,
+    pub origin: Option<DeploymentId>,
 }
 
 /// The request fields the response repeats back (§8.15: this request's own metadata and store,
@@ -238,7 +241,11 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
             let mut items = expand_history(&*responses.store, &row, input).await?;
             continuity = check_history(svc, p, &mut items).await?;
             req.input = Some(Input::Items(items));
-            let link = ParentLink { id: row.id, viewer };
+            let link = ParentLink {
+                id: row.id,
+                viewer,
+                origin: row.origin_deployment,
+            };
             (Some(link), depth, history_hashes(&row), fresh)
         }
     };

@@ -505,6 +505,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             protocol: E::PROTOCOL,
             controls: &f.routing,
             continuity: f.continuity.clone(),
+            origin: f
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.parent.as_ref())
+                .and_then(|parent| parent.origin),
             affinity: self.affinity_for(f, target.group),
             estimated_tokens: f.input.uncached.saturating_add(
                 self.output_cap_for(f, target)

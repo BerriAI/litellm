@@ -88,6 +88,11 @@ pub struct RouteRequest<'a> {
     pub protocol: Protocol,
     pub controls: &'a RoutingControls,
     pub continuity: Option<ContinuityDomain>,
+    /// The deployment that served the stored parent Response this request continues (§8.15,
+    /// appendix A.3.6 `responses_api_deployment`), read only after the parent passed its
+    /// visibility checks. It is tried first when it is a candidate of this group that passes
+    /// every filter, and otherwise ignored: it never widens the group or the continuity domain.
+    pub origin: Option<DeploymentId>,
     pub affinity: Option<AffinityKey>,
     pub estimated_tokens: u64,
     /// The request-wide budget that retries, fallbacks and continuity waits share.
@@ -374,6 +379,7 @@ impl Router {
             continuity: attempt.continuity.clone(),
             region: ctx.req.region.clone(),
             estimated_tokens: ctx.req.estimated_tokens,
+            origin_target: ctx.req.origin,
             affinity_target: ctx.affinity_target,
             strategy: ctx.settings.routing.strategy,
             lar1_target: lar1_target(ctx),
@@ -421,6 +427,9 @@ impl Router {
         if probe && !self.take_probe(candidate, ctx.settings).await {
             attempt.lost_probe.insert(deployment);
             return Ok(None);
+        }
+        if ctx.req.origin == Some(deployment) {
+            tracing::debug!(%deployment, group = %ctx.req.group.group, "routed to the deployment of the parent response");
         }
         self.remember_affinity(ctx, deployment).await;
         Ok(Some(RouteDecision {

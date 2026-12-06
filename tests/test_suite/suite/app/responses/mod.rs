@@ -43,7 +43,7 @@ use super::keys::{body, request};
 use crate::app::admission::e2e::Setup;
 
 pub(super) const MODEL: &str = "resp-model";
-const PRICED_MODEL: &str = "gpt-4o";
+pub(super) const PRICED_MODEL: &str = "gpt-4o";
 
 pub(super) struct World {
     pub(super) rig: Rig,

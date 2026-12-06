@@ -42,6 +42,7 @@ pub(super) fn input(candidates: Vec<CandidateFacts>, strategy: Strategy) -> Sele
         continuity: None,
         region: None,
         estimated_tokens: 0,
+        origin_target: None,
         affinity_target: None,
         strategy,
         lar1_target: None,
@@ -115,6 +116,76 @@ fn order_is_fixed() {
             filtered: Vec::new(),
         }
     );
+}
+
+/// Appendix A.3.6 `responses_api_deployment`: the parent Response's deployment comes before
+/// affinity and the strategy when it passes ①–④, and is ignored (affinity then applies) when it
+/// is cooling, outside the continuity domain or not a candidate at all.
+#[test]
+fn origin_target_comes_before_affinity_only_when_it_passes_every_filter() {
+    let busy_origin = CandidateFacts {
+        in_flight: 50,
+        ..cand(1)
+    };
+    let origin_first = SelectionInput {
+        origin_target: Some(dep(1)),
+        affinity_target: Some(dep(2)),
+        ..input(vec![busy_origin, cand(2), cand(3)], Strategy::LeastBusy)
+    };
+    assert_eq!(
+        select(&origin_first, 0),
+        Selection::Chosen {
+            deployment: dep(1),
+            affinity_hit: false,
+            filtered: Vec::new(),
+        }
+    );
+
+    let cooling_origin = SelectionInput {
+        origin_target: Some(dep(1)),
+        affinity_target: Some(dep(2)),
+        ..input(
+            vec![cooling(1, 9_000), cand(2), cand(3)],
+            Strategy::LeastBusy,
+        )
+    };
+    assert_eq!(
+        select(&cooling_origin, 0),
+        Selection::Chosen {
+            deployment: dep(2),
+            affinity_hit: true,
+            filtered: vec![(dep(1), FilterReason::CoolingDown { retry_at_ms: 9_000 })],
+        }
+    );
+
+    let foreign_origin = SelectionInput {
+        origin_target: Some(dep(1)),
+        continuity: Some(ContinuityDomain::Credential(cred(7))),
+        ..input(
+            vec![
+                cand(1),
+                CandidateFacts {
+                    credential: Some(cred(7)),
+                    ..cand(2)
+                },
+            ],
+            Strategy::LeastBusy,
+        )
+    };
+    assert_eq!(chosen(&select(&foreign_origin, 0)), Some(dep(2)));
+
+    let absent_origin = SelectionInput {
+        origin_target: Some(dep(9)),
+        ..input(vec![cand(1), cand(2)], Strategy::LeastBusy)
+    };
+    assert!(matches!(
+        select(&absent_origin, 0),
+        Selection::Chosen {
+            affinity_hit: false,
+            ..
+        }
+    ));
+    assert!(chosen(&select(&absent_origin, 0)).is_some_and(|d| d != dep(9)));
 }
 
 #[test]

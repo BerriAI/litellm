@@ -322,6 +322,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             protocol: Protocol::Chat,
             controls: &controls,
             continuity: None,
+            origin: None,
             affinity: None,
             estimated_tokens: 0,
             budget: RequestBudget {
