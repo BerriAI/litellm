@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
@@ -2515,7 +2516,7 @@ class TestBatchCostAttribution:
         assert metadata["tags"] == ["env:prod"]
 
     @staticmethod
-    def _with_projects(prisma, aliases):
+    def _with_projects(prisma: MagicMock, aliases: Mapping[str, str]) -> MagicMock:
         from types import SimpleNamespace
 
         prisma.db.litellm_projecttable.find_unique = AsyncMock(
@@ -2530,12 +2531,12 @@ class TestBatchCostAttribution:
         """A row from before the project column bills the project its creating key is on."""
         from types import SimpleNamespace
 
-        prisma = self._with_projects(
+        prisma: Final = self._with_projects(
             self._prisma(key_row=SimpleNamespace(key_alias="prod-key", project_id="project-1")),
             {"project-1": "Project One"},
         )
 
-        metadata = await self._instance(prisma=prisma).batch_metadata(self._job(), "batch-1")
+        metadata: Final = await self._instance(prisma=prisma).batch_metadata(self._job(), "batch-1")
 
         assert metadata["user_api_key_project_id"] == "project-1"
         assert metadata["user_api_key_project_alias"] == "Project One"
@@ -2544,9 +2545,9 @@ class TestBatchCostAttribution:
     async def test_metadata_carries_the_project_a_keyless_creator_had_at_create(self):
         """A JWT or custom auth creator has no key row, so the project stored on the row at
         create is the only way the cost event can bill that project."""
-        prisma = self._with_projects(self._prisma(), {"project-1": "Project One"})
+        prisma: Final = self._with_projects(self._prisma(), {"project-1": "Project One"})
 
-        metadata = await self._instance(prisma=prisma).batch_metadata(
+        metadata: Final = await self._instance(prisma=prisma).batch_metadata(
             self._job(api_key="hashed-jwt-alice", project_id="project-1"), "batch-1"
         )
 
@@ -2559,12 +2560,14 @@ class TestBatchCostAttribution:
         even when the key moved to another project before the batch finished."""
         from types import SimpleNamespace
 
-        prisma = self._with_projects(
+        prisma: Final = self._with_projects(
             self._prisma(key_row=SimpleNamespace(key_alias="prod-key", project_id="project-2")),
             {"project-1": "Project One", "project-2": "Project Two"},
         )
 
-        metadata = await self._instance(prisma=prisma).batch_metadata(self._job(project_id="project-1"), "batch-1")
+        metadata: Final = await self._instance(prisma=prisma).batch_metadata(
+            self._job(project_id="project-1"), "batch-1"
+        )
 
         assert metadata["user_api_key_project_id"] == "project-1"
         assert metadata["user_api_key_project_alias"] == "Project One"
@@ -2572,10 +2575,10 @@ class TestBatchCostAttribution:
     @pytest.mark.asyncio
     async def test_project_lookup_failure_still_bills_the_project(self):
         """A failed alias lookup costs the alias only, never the project the spend is billed to."""
-        prisma = self._prisma()
+        prisma: Final = self._prisma()
         prisma.db.litellm_projecttable.find_unique = AsyncMock(side_effect=Exception("db down"))
 
-        metadata = await self._instance(prisma=prisma).batch_metadata(
+        metadata: Final = await self._instance(prisma=prisma).batch_metadata(
             self._job(api_key="hashed-jwt-alice", project_id="project-1"), "batch-1"
         )
 
