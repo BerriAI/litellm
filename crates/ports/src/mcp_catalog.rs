@@ -76,9 +76,12 @@ pub trait GrantAdminRepo: Send + Sync {
         id: GrantId,
     ) -> impl Future<Output = Result<Option<GrantRow>, CatalogRepoError>> + Send;
 
-    /// Grants of the three MCP resource kinds, narrowed by the resource and/or the grantee org.
+    /// Grants of the three MCP resource kinds inside `reach` (every grant, or those whose grantee
+    /// or resource belongs to one of its organizations), narrowed by the resource and/or the
+    /// grantee org.
     fn list(
         &self,
+        reach: &crate::platform::AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<GrantRow>, CatalogRepoError>> + Send;

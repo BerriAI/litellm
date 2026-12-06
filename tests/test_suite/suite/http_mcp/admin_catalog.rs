@@ -645,11 +645,26 @@ async fn grant_resource_columns_exactly_one_target() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "the same grant twice");
 
-    // A list needs a narrowing; an organization administrator reads its organization's grants.
-    let (status, _) = w
+    // A list without a narrowing returns the caller's visible grants (I44): every grant for the
+    // platform, the organization's own for its administrator, none of another organization's.
+    let (status, listed) = w
         .call("GET", "/admin/v1/mcp-grants", "platform", None)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-grants", &w.org_admin(w.org_a), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-grants", &w.org_admin(w.org_b), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"].as_array().unwrap().is_empty(),
+        "org B never lists org A's grant: {listed}"
+    );
     let (status, listed) = w
         .call(
             "GET",

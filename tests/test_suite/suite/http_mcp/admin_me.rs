@@ -522,12 +522,21 @@ impl GrantAdminRepo for Grants {
 
     async fn list(
         &self,
+        reach: &litellm_ports::platform::AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        let reached = |grant: &GrantRow| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                orgs.contains(&grant.grantee_org)
+                    || grant.resource_owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
         Ok(self
             .0
             .iter()
+            .filter(|grant| reached(grant))
             .filter(|grant| resource.is_none_or(|wanted| grant.resource == wanted))
             .filter(|grant| grantee_org.is_none_or(|org| grant.grantee_org == org))
             .copied()

@@ -17,6 +17,7 @@ use litellm_ports::mcp_catalog::{
     SeenMcpTool, StoredPermissions, SubjectDirectory, SubjectInfo, SubjectRef, ToolOverrideRow,
     ToolPolicy, ToolPolicyRow, ToolPriceRepo, ToolPriceRow, ToolRegistryRepo, ToolRow, ToolSpend,
 };
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::mcp::{permission_set, scope_of};
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::revision;
 use crate::tenancy::{Audited, write_audit_details};
@@ -162,6 +164,9 @@ struct GrantFilter {
     toolset: Option<Uuid>,
     group: Option<Uuid>,
     grantee_org: Option<Uuid>,
+    /// The visible scope: every grant, or those whose grantee or resource belongs to `orgs`.
+    all: bool,
+    orgs: Vec<Uuid>,
 }
 
 async fn fetch_grants(
@@ -186,12 +191,16 @@ async fn fetch_grants(
               AND ($3::uuid IS NULL OR g.mcp_toolset_id = $3)
               AND ($4::uuid IS NULL OR g.access_group_id = $4)
               AND ($5::uuid IS NULL OR COALESCE(g.org_id, t.org_id, p.org_id) = $5)
+              AND ($6 OR COALESCE(g.org_id, t.org_id, p.org_id) = ANY($7)
+                   OR COALESCE(s.owner_org, ts.owner_org, ag.owner_org) = ANY($7))
             ORDER BY g.id"#,
         filter.id,
         filter.server,
         filter.toolset,
         filter.group,
-        filter.grantee_org
+        filter.grantee_org,
+        filter.all,
+        &filter.orgs
     )
     .fetch_all(conn)
     .await
@@ -295,17 +304,23 @@ impl GrantAdminRepo for PgMcpCatalogRepo {
             toolset: None,
             group: None,
             grantee_org: None,
+            all: true,
+            orgs: Vec::new(),
         };
         Ok(fetch_grants(&mut conn, filter).await?.into_iter().next())
     }
 
     async fn list(
         &self,
+        reach: &AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        let (all, orgs) = reach_params(reach);
         let mut conn = self.pool.acquire().await.map_err(db)?;
         let filter = GrantFilter {
+            all,
+            orgs,
             id: None,
             server: match resource {
                 Some(GrantResource::Server(id)) => Some(to_uuid(id.ulid())),
@@ -407,6 +422,8 @@ impl GrantAdminRepo for PgMcpCatalogRepo {
             toolset: None,
             group: None,
             grantee_org: None,
+            all: true,
+            orgs: Vec::new(),
         };
         let row = fetch_grants(&mut tx, filter)
             .await?

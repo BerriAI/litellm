@@ -28,6 +28,7 @@ use litellm_ports::mcp::{
     UserVariableStore,
 };
 use litellm_ports::mcp_catalog::{GrantAdminRepo, GrantResource};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 
@@ -365,7 +366,7 @@ where
         let grantees = self.grantees(user).await?;
         let grants = self
             .grants
-            .list(None, Some(user.org))
+            .list(&AdminReach::Orgs(vec![user.org]), None, Some(user.org))
             .await
             .map_err(|error| {
                 tracing::error!(%error, "mcp_visible_grants_unavailable");

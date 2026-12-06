@@ -15,6 +15,7 @@ use litellm_ports::mcp_catalog::{CatalogRepoError, GrantAdminRepo};
 pub use litellm_ports::mcp_catalog::{GrantResource, GrantRow};
 use litellm_ports::tenancy::Actor;
 
+use super::servers::admin_list_reach;
 use crate::admin::tenancy::audit_entry;
 use crate::platform::{acting_user, allowed};
 
@@ -70,8 +71,8 @@ impl From<CatalogRepoError> for CatalogAdminError {
 }
 
 pub trait GrantFlows: Send + Sync + 'static {
-    /// Grants narrowed by the granted resource and/or the grantee's organization; at least one
-    /// narrowing is required.
+    /// The grants of the caller's visible scope, narrowed by the granted resource and/or the
+    /// grantee's organization when they are named.
     fn list(
         &self,
         actor: &Actor,
@@ -111,28 +112,24 @@ impl<R: GrantAdminRepo + 'static, G: IdGen + 'static> GrantFlows for GrantServic
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogAdminError> {
-        if resource.is_none() && grantee_org.is_none() {
-            return Err(CatalogAdminError::Invalid);
-        }
-        let read = Action::Read(AdminResource::McpGrants);
-        let by_resource = match resource {
-            Some(resource) => {
-                let owner = self
-                    .repo
-                    .resource_owner(resource)
-                    .await?
-                    .ok_or(CatalogAdminError::NotFound)?;
-                allowed(actor, read, owner)
+        // The visible scope of grants (`admin_reach`) bounds the rows in the query; the resource
+        // and the grantee organization only narrow inside it. An organization reader of a global
+        // resource sees its own organization's grants of it.
+        let reach = admin_list_reach(actor, AdminResource::McpGrants, grantee_org)
+            .ok_or(CatalogAdminError::Forbidden)?;
+        if let Some(resource) = resource {
+            let owner = self
+                .repo
+                .resource_owner(resource)
+                .await?
+                .ok_or(CatalogAdminError::NotFound)?;
+            // Another organization's resource is as absent as a missing one.
+            let read = Action::Read(AdminResource::McpGrants);
+            if owner.is_some_and(|org| !allowed(actor, read, Some(org))) {
+                return Err(CatalogAdminError::NotFound);
             }
-            None => false,
-        };
-        let by_org = grantee_org.is_some_and(|org| allowed(actor, read, Some(org)));
-        if !by_resource && !by_org {
-            return Err(CatalogAdminError::Forbidden);
         }
-        // An administrator who may read only its own organization's grants of a global resource
-        // passes `grantee_org`, which narrows the rows to those.
-        Ok(self.repo.list(resource, grantee_org).await?)
+        Ok(self.repo.list(&reach, resource, grantee_org).await?)
     }
 
     async fn create(
