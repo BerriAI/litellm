@@ -26,7 +26,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoint_for_wire,
@@ -81,6 +81,14 @@ _JSON_ARRAY: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS: Final = frozenset({"auto", "default"})
 _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES: Final = frozenset({"auto"})
+
+
+def _declared_effort_none(row: object) -> bool | None:
+    match as_str_mapping(row):
+        case {"supports_none_reasoning_effort": bool(declared)}:
+            return declared
+        case _:
+            return None
 
 
 def _prompt_cache_breakpoint_as_sent_or_none(marker: object) -> object:
@@ -380,8 +388,15 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
             or self._is_undeclared_daybreak(model)
         )
 
+    def _row_refuses_effort_none(self, model: str) -> bool:
+        rows: Final = model_cost_table.published()
+        declared: Final = (_declared_effort_none(rows.get(key)) for key in self._model_map_row_keys(model))
+        return next((flag for flag in declared if flag is not None), None) is False
+
     def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
-        return self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        return not self._row_refuses_effort_none(model) and (
+            self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        )
 
     def map_openai_params(
         self,

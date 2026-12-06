@@ -269,7 +269,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         )
 
     def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
-        return (
+        return not bedrock_reasoning_effort_disabled(model=model, effort="none") and (
             self._is_undeclared_daybreak(model)
             or super()._allows_effort_none(model, follows_gpt_5_rule)
             or self._openai_base_model_allows_effort_none(model)
