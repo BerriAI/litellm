@@ -180,6 +180,7 @@ class FalAIJobSettlement:
         headers: Final = {"Authorization": authorization}
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint).client
         pending_registration = register_before_poll  # rebind-ok: stop registering once the creator is durable
+        unexpected_failure_seen = False  # rebind-ok: allow one more poll before giving up on an unexpected HTTP error
         try:
             for interval in background_cost_poll_intervals(5.0, 60.0, _POLL_TIMEOUT):
                 await asyncio.sleep(interval)
@@ -192,22 +193,25 @@ class FalAIJobSettlement:
                 elif isinstance(await self._creators.renew_lease(creator.response_id, lease), CreatorGone):
                     return
                 try:
-                    status = await client.get(
+                    response = await client.get(
                         _append_path(url, "status"), headers=headers, timeout=10, follow_redirects=False
                     )
-                    if _retriable(status):
-                        continue
-                    if not status.is_success:
-                        break
-                    if _RESPONSE.validate_json(status.content).get("status") != "COMPLETED":
-                        continue
-                    async with client.stream("GET", url, headers=headers, timeout=10, follow_redirects=False) as result:
-                        if _retriable(result):
+                    if response.is_success:
+                        if _RESPONSE.validate_json(response.content).get("status") != "COMPLETED":
                             continue
-                        if not result.is_success:
-                            break
-                        if await self._settle(creator, result.headers):
-                            return
+                        async with client.stream(
+                            "GET", url, headers=headers, timeout=10, follow_redirects=False
+                        ) as result:
+                            if result.is_success:
+                                if await self._settle(creator, result.headers):
+                                    return
+                                continue
+                            response = result
+                    if _retriable(response):
+                        continue
+                    if unexpected_failure_seen:
+                        break
+                    unexpected_failure_seen = True
                 except (httpx.HTTPError, ValidationError):
                     continue
             await self._creators.renew_lease(creator.response_id, _now() + timedelta(seconds=_POLL_TIMEOUT))

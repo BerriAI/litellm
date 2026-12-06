@@ -3,6 +3,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from typing import Final
 
 import pytest
@@ -25,13 +26,16 @@ _UPSTREAM_BODY: Final = {
 _EXPECTED_SPEND: Final = 0.35
 
 
-@pytest.mark.parametrize("settle_by", ("poll", "concurrent_reads", "retry_after_failed_write"))
+@pytest.mark.parametrize(
+    "settle_by", ("poll", "poll_after_status_404", "poll_after_result_404", "concurrent_reads", "retry_after_failed_write")
+)
 def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_path: Path, settle_by: str) -> None:
     model: Final = "kandinsky/image-sr/v2"
     job_id: Final = str(uuid.uuid4())
     result_path: Final = f"/kandinsky/image-sr/requests/{job_id}"
     rate: Final = 0.001
     units: Final = 3
+    sent_not_found: Final = Event()
 
     def respond(request: Request) -> Reply:
         assert request.headers["authorization"] == "Key synthetic-fal-key"
@@ -40,9 +44,15 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
             assert json.loads(request.body) == _REQUEST_BODY
             return Reply(body=json.dumps({"request_id": job_id, "status": "IN_QUEUE"}).encode())
         if request.target == f"{result_path}/status":
-            status = "COMPLETED" if settle_by == "poll" else "IN_QUEUE"
+            if settle_by == "poll_after_status_404" and not sent_not_found.is_set():
+                sent_not_found.set()
+                return Reply(status=404)
+            status = "COMPLETED" if settle_by.startswith("poll") else "IN_QUEUE"
             return Reply(body=json.dumps({"status": status}).encode())
         assert request.target == result_path
+        if settle_by == "poll_after_result_404" and not sent_not_found.is_set():
+            sent_not_found.set()
+            return Reply(status=404)
         return Reply(
             body=b'{"image":{"url":"https://example.com/result.png"}}', headers={"x-fal-billable-units": str(units)}
         )
@@ -100,8 +110,9 @@ def test_billable_units_settle_once_to_the_submitting_key(gateway: Gateway, tmp_
             assert isinstance(spend, (int, float))
             return float(spend)
 
-        if settle_by == "poll":
+        if settle_by.startswith("poll"):
             eventually(costs, lambda rows: len(rows) == 2, seconds=30)
+            assert sent_not_found.is_set() == (settle_by != "poll")
         if settle_by == "retry_after_failed_write":
             assert candidate.database_url is not None
             write_rows(
