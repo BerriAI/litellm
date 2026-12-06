@@ -5,7 +5,7 @@
 method = "POST"
 path = "/admin/v1/passthrough-endpoints"
 headers = { idempotency-key = "closure-pt-create" }
-body = { org_id = "${org}", path = "/closure/echo", target = "https://upstream.example.test/api" }
+body = { org_id = "${org}", path = "/closure/echo", target = "https://upstream.example.test/api", cost_per_request = "0" }
 status = 201
 audit_rows = 1
 capture = { pt_endpoint = "id", pt_etag = "@etag" }

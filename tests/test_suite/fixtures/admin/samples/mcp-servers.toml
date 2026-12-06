@@ -168,7 +168,7 @@ audit_rows = 1
 method = "POST"
 path = "/admin/v1/mcp-servers"
 caller = "platform"
-body = { name = "mcpsrv_signer", transport = "http", url = "https://mcp.example.test/signer", auth = { kind = "jwt_signer", issuer = "https://gw.example.test", audience = "upstream", ttl_secs = 60 }, credential_id = "${mcpsrv_signing_a}" }
+body = { name = "mcpsrv_signer", transport = "http", url = "https://mcp.example.test/signer", auth = { kind = "jwt_signer", issuer = "https://gw.example.test", audience = "upstream", ttl_secs = 60 }, credential_id = "${mcpsrv_signing_a}", default_cost_per_query = "0" }
 status = 201
 audit_rows = 1
 capture = { mcpsrv_signer = "id" }
