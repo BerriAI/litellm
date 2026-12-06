@@ -1210,3 +1210,21 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 114 补行）
 
 **核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 123、ruling 125 与 ruling 100 的 Gemini 方言，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 白名单 ruling 123 前置：引擎先拒绝后计数，被拒帧不转发、不计入窗口，会话保持 | `session::engine` 客户端帧处理（`refuse_client` 移到计数之前）、`session::SessionEndpoint::refuse_client` 文档；测试 `app::session::realtime::realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：OpenAI Realtime 事件类型闭集与逐层字段白名单（拒绝 mcp 工具与 item、`prompt`、自定义音色、URL 图片） | `session::realtime::{REALTIME_EVENTS, Shape, refused_field, realtime_refusal}`、`RealtimeEndpoint::refuse_client`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist`、`realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`response.create` 输出上限超过 deployment 上限拒绝（ruling 100 补齐） | `session::realtime::realtime_refusal`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：GA `audio.input.turn_detection` 也改写为 `create_response = false` | `RealtimeEndpoint::rewrite_client`（`TURN_DETECTION_PATHS`）；测试 `app::session::realtime::a_ga_turn_detection_in_a_session_update_still_leaves_responses_to_the_gateway` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`session.model` 改写为 deployment 上游模型 | `infra_providers_openai::realtime::pin_session_model`；测试 `infra_providers::openai_responses_realtime::a_session_update_naming_another_model_goes_upstream_with_the_deployment_model` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini Live 恰好一条已知消息、逐层字段白名单、内容与工具走 generateContent 闸门 | `session::realtime::{LIVE_MESSAGES, live_refusal}`、`GeminiLiveEndpoint::refuse_client`、`inference::gemini_native::reject_live_pointers`（`inference::media_gate::is_data_url` 改为 `pub(crate)`）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist`、`gemini_live_unknown_frame_or_setup_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini `maxOutputTokens` 超过上限拒帧不收紧（重审 I7，ruling 100） | `GeminiLiveEndpoint::{refuse_client, rewrite_client}`（删除 `.min(cap)`）；测试 `app::session::realtime::gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ③：`client_secrets`、`transcription_sessions` 请求体白名单，准入前 400 | `session::realtime::helper_body_refusal`、`session::helpers::RealtimeHelpers::named`；测试 `api_http::realtime_routes::realtime_client_secret_unknown_session_key_is_refused`，既有 `helper_bodies_are_judged_as_the_one_document_the_upstream_reads` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 125：短期密钥寿命超出 `10 ..= max(max_call_seconds, 10)` 准入前 400，不截断 | `session::helpers::{check_key_lifetime, key_seconds, constrain}`（删除 `clamp_number`）；测试 `api_http::realtime_routes::a_short_lived_key_outside_the_longest_call_is_refused_not_shortened`，既有 `short_lived_key_requests_are_refused_unless_unambiguous_and_bounded`（请求体寿命改为 60） | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 123、125 补行）
+
+**核对范围**：本节九行与设计 §8.18.5.5"客户端帧与 helper 请求体白名单"条（① ② ③ 与 ruling 125 句）。**正向**：前置规则、OpenAI 白名单、`response.create` 上限、GA turn detection、模型改写、Gemini 白名单、Gemini 上限、helper 白名单、密钥寿命各一行。**反向**：改动文件（`app/session/{realtime,engine,helpers,mod}.rs`、`app/inference/{gemini_native,media_gate,mod}.rs`、`infra-providers-openai/src/realtime.rs` 与上述测试）都追溯到上表。`infra-providers-google/src/live.rs` 未改：`pin_model` 已把 `setup.model` 固定为 deployment 模型，其余字段由 app 层白名单把关。**不匹配清单**：无。
