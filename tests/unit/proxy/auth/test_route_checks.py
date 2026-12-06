@@ -9,6 +9,8 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
+import litellm
+from litellm.llms.custom_llm import CustomLLM
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
@@ -22,6 +24,7 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.utils import custom_llm_setup
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -5417,3 +5420,202 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+_PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS: Final = (
+    ("POST", "/litellm_proxy/v1/batches"),
+    ("GET", "/hosted_vllm/v1/batches/batch_qa"),
+    ("POST", "/xai/v1/batches/batch_qa/cancel"),
+    ("POST", "/hosted_vllm/v1/files"),
+    ("GET", "/deepseek/v1/files/file-qa"),
+    ("GET", "/manus/v1/files/file-qa/content"),
+    ("DELETE", "/hosted_vllm/v1/files/file-qa"),
+    ("GET", "/watsonx/v1/files"),
+    ("POST", "/watsonx/v1/batches"),
+)
+
+
+@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
+def test_a_plain_virtual_key_can_call_provider_prefixed_batch_and_file_routes(method: str, route: str) -> None:
+    request: Final = Request({"type": "http", "method": method, "query_string": b""})
+
+    assert _is_api_route_allowed(
+        route=route, request=request, request_data={}, valid_token=UserAPIKeyAuth(token="plain-key")
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"), (*_PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS, ("POST", "/openai/v1/batches"))
+)
+def test_admin_only_routes_cover_the_same_batch_and_file_call_under_a_provider_prefix(
+    method: str, route: str
+) -> None:
+    unprefixed_route: Final = "/" + route.removeprefix("/").partition("/")[2]
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"admin_only_routes": [unprefixed_route]}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        pytest.raises(HTTPException) as denied,
+    ):
+        _is_api_route_allowed(
+            route=route,
+            request=Request({"type": "http", "method": method, "query_string": b""}),
+            request_data={},
+            valid_token=UserAPIKeyAuth(token="plain-key"),
+        )
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("allowed_route", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
+@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
+def test_a_route_group_key_can_call_provider_prefixed_batch_and_file_routes(
+    method: str, route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=[allowed_route])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=route, valid_token=valid_token, request=_mock_request(method)
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [("POST", "/openai/v1/files"), ("POST", "/anthropic/v1/batches"), ("GET", "/vllm/v1/files/file-qa")],
+)
+def test_a_pass_through_wildcard_key_keeps_its_provider_batch_and_file_routes(method: str, route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="wildcard-key", allowed_routes=["passthrough_routes_wildcard"])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=route, valid_token=valid_token, request=_mock_request(method)
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("PATCH", "/openai/v1/batches"),
+        ("DELETE", "/openai/v1/batches/batch-x"),
+        ("POST", "/openai/v1/files/file-x"),
+        ("PATCH", "/anthropic/v1/files/file-x"),
+        ("PATCH", "/watsonx/v1/files/file-x"),
+    ],
+)
+def test_a_route_group_key_gets_no_pass_through_call_the_batch_and_file_handlers_do_not_serve(
+    method: str, route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=["openai_routes"])
+
+    with pytest.raises(HTTPException) as denied:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=_mock_request(method))
+
+    assert denied.value.status_code == 403
+
+
+def test_a_custom_providers_batch_and_file_paths_count_as_known_provider_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "qa-custom-llm", "custom_handler": CustomLLM()}])
+    custom_llm_setup()
+
+    RouteChecks.require_known_provider(provider="qa-custom-llm")
+    assert RouteChecks.is_llm_api_route(route="/qa-custom-llm/v1/files")
+
+
+def _role_route_answer(user_role: LitellmUserRoles, method: str, route: str) -> bool | int:
+    try:
+        return _is_api_route_allowed(
+            route=route,
+            request=Request({"type": "http", "method": method, "query_string": b""}),
+            request_data={},
+            valid_token=UserAPIKeyAuth(user_id="user", user_role=user_role),
+            user_obj=LiteLLM_UserTable(user_id="user", user_role=user_role.value),
+        )
+    except HTTPException as e:
+        return e.status_code
+
+
+@pytest.mark.parametrize(
+    "user_role",
+    [
+        LitellmUserRoles.INTERNAL_USER,
+        LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+    ],
+)
+@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
+def test_user_roles_get_the_same_answer_with_and_without_the_provider_prefix(
+    method: str, route: str, user_role: LitellmUserRoles
+) -> None:
+    unprefixed_route: Final = "/" + route.removeprefix("/").partition("/")[2]
+
+    assert _role_route_answer(user_role=user_role, method=method, route=route) == _role_route_answer(
+        user_role=user_role, method=method, route=unprefixed_route
+    )
+
+
+_ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS: Final = (
+    ("DELETE", "/credentials/v1/batches"),
+    ("PATCH", "/credentials/v1/files/shared-azure"),
+    ("DELETE", "/credentials/v1/files/shared-azure/content"),
+    ("PATCH", "/credentials/v1/batches/shared-azure/cancel"),
+)
+
+
+@pytest.mark.parametrize("allowed_route", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
+@pytest.mark.parametrize(("method", "route"), _ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS)
+def test_a_route_group_key_cannot_reach_admin_routes_shaped_like_provider_batch_and_file_paths(
+    method: str, route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=[allowed_route])
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_mock_request(method)
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    (
+        ("GET", "/openai_passthrough/v1/files"),
+        ("GET", "/openai_passthrough/v1/batches"),
+        ("DELETE", "/openai_passthrough/v1/files/file-qa"),
+        ("GET", "/openai_passthrough/v1/files/file-qa/content"),
+        ("POST", "/openai_passthrough/v1/batches/batch_qa/cancel"),
+    ),
+)
+def test_an_openai_routes_key_cannot_reach_the_openai_pass_through_on_batch_and_file_paths(
+    method: str, route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="openai-routes-key", allowed_routes=["openai_routes"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_mock_request(method)
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    (
+        ("POST", "/hosted_vllm/nested/v1/batches"),
+        ("POST", "/hosted_vllm/v1/batches_extra"),
+        ("POST", "/hosted_vllm/v2/files"),
+        ("POST", "/not_a_provider/v1/files"),
+        *_ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS,
+    ),
+)
+def test_paths_that_are_not_a_known_providers_batch_or_file_route_stay_admin_only(method: str, route: str) -> None:
+    request: Final = Request({"type": "http", "method": method, "query_string": b""})
+
+    with pytest.raises(Exception, match="Only proxy admin can be used"):
+        _is_api_route_allowed(
+            route=route, request=request, request_data={}, valid_token=UserAPIKeyAuth(token="plain-key")
+        )

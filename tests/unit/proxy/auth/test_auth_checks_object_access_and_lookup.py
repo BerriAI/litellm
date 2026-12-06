@@ -79,6 +79,8 @@ from litellm.proxy.auth.auth_checks import (
     _get_team_db_check,
     _log_budget_lookup_failure,
     _tag_max_budget_check,
+    _enforce_user_param_check,
+    _reject_clientside_metadata_tags_check,
     agent_model_grants,
     can_object_call_model,
     check_end_user_budget,
@@ -11954,6 +11956,49 @@ def test_route_skips_budget_checks_marks_only_spend_free_routes() -> None:
     assert route_skips_budget_checks(route="/health") is False
     assert route_skips_budget_checks(route="/v1/chat/completions") is False
     assert route_skips_budget_checks(route="/queue/chat/completions") is False
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/litellm_proxy/v1/batches", "/hosted_vllm/v1/batches/batch_qa/cancel", "/xai/v1/files", "/manus/v1/files/f"],
+)
+def test_provider_prefixed_batch_and_file_routes_keep_budget_checks(route: str) -> None:
+    assert route_skips_budget_checks(route=route) is False
+
+
+@pytest.mark.parametrize("route", ["/hosted_vllm/nested/v1/batches", "/hosted_vllm/v1/batches_extra"])
+def test_routes_outside_the_batch_and_file_handlers_still_skip_budget_checks(route: str) -> None:
+    assert route_skips_budget_checks(route=route) is True
+
+
+_BARE_AND_PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES: Final = (
+    "/v1/batches",
+    "/litellm_proxy/v1/batches",
+    "/xai/v1/batches/batch_qa/cancel",
+    "/v1/files",
+    "/hosted_vllm/v1/files",
+)
+
+
+@pytest.mark.parametrize("route", _BARE_AND_PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
+def test_reject_clientside_metadata_tags_applies_to_provider_prefixed_batch_and_file_routes(route: str) -> None:
+    with pytest.raises(ProxyException, match=r"Client-side 'metadata\.tags' not allowed"):
+        _reject_clientside_metadata_tags_check(
+            general_settings={"reject_clientside_metadata_tags": True},
+            request_body={"metadata": {"tags": ["team:qa"]}},
+            route=route,
+        )
+
+
+@pytest.mark.parametrize("route", _BARE_AND_PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
+def test_enforce_user_param_applies_to_provider_prefixed_batch_and_file_routes(route: str) -> None:
+    with pytest.raises(Exception, match="'user' param not passed in"):
+        _enforce_user_param_check(
+            general_settings={"enforce_user_param": True},
+            request=Request({"type": "http", "method": "POST", "query_string": b"", "headers": []}),
+            request_body={"input_file_id": "file-qa"},
+            route=route,
+        )
 
 
 @pytest.mark.parametrize(

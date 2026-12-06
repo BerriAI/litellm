@@ -54,6 +54,7 @@ from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileLi
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     litellm_executed_provider_of,
@@ -666,7 +667,7 @@ async def _upload_purpose(
 
 @router.post(
     "/{provider}/v1/files",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["files"],
 )
 @router.post(
@@ -1081,7 +1082,7 @@ async def create_file(
 
 @router.get(
     "/{provider}/v1/files/{file_id:path}/content",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["files"],
 )
 @router.get(
@@ -1391,7 +1392,7 @@ async def get_file_content(
 
 @router.get(
     "/{provider}/v1/files/{file_id:path}",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["files"],
 )
 @router.get(
@@ -1590,7 +1591,7 @@ async def get_file(
 
 @router.delete(
     "/{provider}/v1/files/{file_id:path}",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["files"],
 )
 @router.delete(
@@ -2006,7 +2007,7 @@ async def _listed_files(
 
 @router.get(
     "/{provider}/v1/files",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["files"],
 )
 @router.get(

@@ -4,9 +4,13 @@ from typing import Final, cast
 
 from fastapi import HTTPException, Request, status
 
+import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
     UI_TEAM_ID,
     CommonProxyErrors,
     KeyManagementRoutes,
@@ -30,6 +34,8 @@ from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_is_org_admin,
 )
+
+_JSON_PROVIDERS: Final = frozenset(JSONProviderRegistry.list_providers())
 
 # Management write routes denied to PROXY_ADMIN_VIEW_ONLY. Adding a new write
 # endpoint to a management router REQUIRES adding it here too — the surrounding
@@ -204,11 +210,20 @@ class RouteChecks:
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
+            routes_in_groups: Final = (
+                route,
+                RouteChecks._route_without_known_provider_prefix(
+                    route=route, method=RouteChecks.get_request_method(request=request)
+                ),
+            )
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
-                        route=route,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                    if any(
+                        RouteChecks.check_route_access(
+                            route=route_in_groups,
+                            allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        )
+                        for route_in_groups in routes_in_groups
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -368,6 +383,7 @@ class RouteChecks:
         # Check user has defined custom admin routes
         RouteChecks.custom_admin_only_route_check(
             route=route,
+            method=RouteChecks.get_request_method(request=request),
         )
 
         if RouteChecks.is_auth_enforced_pass_through_route(
@@ -466,7 +482,7 @@ class RouteChecks:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 
     @staticmethod
-    def custom_admin_only_route_check(route: str):
+    def custom_admin_only_route_check(route: str, method: str | None = None):
         from litellm.proxy.proxy_server import general_settings, premium_user
 
         if "admin_only_routes" in general_settings:
@@ -476,7 +492,13 @@ class RouteChecks:
                     CommonProxyErrors.not_premium_user.value,
                 )
                 return
-            if route in general_settings["admin_only_routes"]:
+            if any(
+                route_as_listed in general_settings["admin_only_routes"]
+                for route_as_listed in (
+                    route,
+                    RouteChecks._route_without_known_provider_prefix(route=route, method=method),
+                )
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"user not allowed to access this route. Route={route} is an admin only route",
@@ -507,6 +529,33 @@ class RouteChecks:
     @staticmethod
     def runs_inference_checks(route: str) -> bool:
         return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
+
+    @staticmethod
+    def _is_known_provider(provider: str) -> bool:
+        return provider in _JSON_PROVIDERS or provider in litellm.provider_list
+
+    @staticmethod
+    def _is_known_provider_batch_or_file_route(route: str) -> bool:
+        return RouteChecks._is_known_provider(provider=route.removeprefix("/").partition("/")[0]) and any(
+            RouteChecks._route_matches_pattern(route=route, pattern=template)
+            for template in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
+        )
+
+    @staticmethod
+    def _route_without_known_provider_prefix(route: str, method: str | None) -> str:
+        provider, _, route_after_provider = route.removeprefix("/").partition("/")
+        served_by_batch_or_file_handler: Final = any(
+            method in methods and RouteChecks._route_matches_pattern(route=route, pattern=template)
+            for template, methods in PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS.items()
+        )
+        if not served_by_batch_or_file_handler or not RouteChecks._is_known_provider(provider=provider):
+            return route
+        return f"/{route_after_provider}"
+
+    @staticmethod
+    def require_known_provider(provider: str) -> None:
+        if not RouteChecks._is_known_provider(provider=provider):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown provider: {provider}")
 
     @staticmethod
     def is_llm_api_route(route: str) -> bool:
@@ -552,6 +601,9 @@ class RouteChecks:
             if RouteChecks.is_wildcard_pattern(pattern=openai_route):
                 if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=openai_route):
                     return True
+
+        if RouteChecks._is_known_provider_batch_or_file_route(route=route):
+            return True
 
         # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"
         for google_route in LiteLLMRoutes.google_routes.value:
@@ -795,6 +847,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if RouteChecks._route_without_known_provider_prefix(route=route, method=method) != route:
+            return False
         if is_proxy_credential_pass_through_route(route):
             return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)

@@ -237,6 +237,17 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
+PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS: Final = MappingProxyType(
+    {
+        "/{provider}/v1/batches": frozenset(("GET", "POST")),
+        "/{provider}/v1/batches/{batch_id:path}": frozenset(("GET",)),
+        "/{provider}/v1/batches/{batch_id:path}/cancel": frozenset(("POST",)),
+        "/{provider}/v1/files": frozenset(("GET", "POST")),
+        "/{provider}/v1/files/{file_id:path}": frozenset(("GET", "DELETE")),
+        "/{provider}/v1/files/{file_id:path}/content": frozenset(("GET",)),
+    }
+)
+PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES: Final = tuple(PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS)
 
 
 class LiteLLMRoutes(enum.Enum):
