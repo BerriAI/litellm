@@ -1,5 +1,5 @@
 use jiff::Timestamp;
-use litellm_domain::ids::{McpServerId, ModelGroupId};
+use litellm_domain::ids::{McpServerId, McpToolId, ModelGroupId};
 use litellm_domain::limits::*;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -551,4 +551,23 @@ fn a_resource_budget_of_the_parent_needs_a_matching_entry_that_is_no_larger() {
         ..LimitPolicy::default()
     };
     assert!(!other_resource.within(&parent));
+}
+
+#[test]
+fn owner_scope_covers_every_operation_and_resource_scope_covers_its_own_and_child_operations() {
+    let server = ResourceRef::McpServer(McpServerId::new(Ulid::from_parts(1_793_491_200_000, 7)));
+    let tool = ResourceRef::McpTool(McpToolId::new(Ulid::from_parts(1_793_491_200_000, 8)));
+    let owner = LimitScope::owner(ScopeKind::Team, "t");
+    assert!(owner.covers(mg(1), None));
+    assert!(owner.covers(tool, Some(server)));
+
+    let on_server = owner.clone().with_resource(server);
+    assert!(on_server.covers(server, None));
+    assert!(on_server.covers(tool, Some(server)));
+    assert!(!on_server.covers(tool, None));
+    assert!(!on_server.covers(mg(1), Some(mg(2))));
+
+    let on_tool = owner.with_resource(tool);
+    assert!(on_tool.covers(tool, Some(server)));
+    assert!(!on_tool.covers(server, None));
 }

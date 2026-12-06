@@ -285,7 +285,10 @@ async fn scrub_rollups(
                 AND (($1::uuid IS NOT NULL AND (user_id = $1
                         OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1)))
                      OR ($2::uuid IS NOT NULL AND end_user_id = $2))
-              RETURNING *),
+              RETURNING day, org_id, team_id, project_id, key_id, user_id, end_user_id, agent_id,
+                        served_group_id, provider, deployment_id, route_family, http_status, cache_hit,
+                        client_kind, requests, errors, sampled_logs, duration_ms_sum, ttft_ms_sum, ttft_count,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens),
            renamed AS (
              SELECT day, org_id, team_id, project_id,
                     CASE WHEN key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $1) THEN NULL ELSE key_id END AS key_id,

@@ -789,7 +789,7 @@ impl AnalyticsQuery for PgAnalytics {
                   WHERE r.scope_type = 'membership' AND r.period_type = 'day'
                     AND r.period_start >= $3::text::date AND r.period_start < $4::text::date
                   GROUP BY m.user_id),
-               page AS (SELECT * FROM g ORDER BY cost DESC, user_id LIMIT $5 OFFSET $6)
+               page AS (SELECT user_id, requests, input, output, reads, writes, cost FROM g ORDER BY cost DESC, user_id LIMIT $5 OFFSET $6)
                SELECT (SELECT count(*) FROM g)::bigint AS "total!",
                       page.user_id AS "user_id?", page.requests AS "requests?",
                       page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
@@ -847,7 +847,7 @@ impl AnalyticsQuery for PgAnalytics {
                              OR (r.user_id = $7 AND r.team_id = ANY($8)))
                         AND ($9::text IS NULL OR u.email ILIKE $9 ESCAPE '\')
                       GROUP BY r.user_id, u.email),
-                   page AS (SELECT * FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
+                   page AS (SELECT id, label, requests FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
                    SELECT (SELECT count(*) FROM g)::bigint AS "total!", page.id AS "id?",
                           page.label AS "label?", page.requests AS "requests?"
                      FROM (SELECT 1) AS one LEFT JOIN page ON true
@@ -879,7 +879,7 @@ impl AnalyticsQuery for PgAnalytics {
                              OR (r.user_id = $7 AND r.team_id = ANY($8)))
                         AND ($9::text IS NULL OR e.external_id ILIKE $9 ESCAPE '\')
                       GROUP BY r.end_user_id, e.external_id),
-                   page AS (SELECT * FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
+                   page AS (SELECT id, label, requests FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
                    SELECT (SELECT count(*) FROM g)::bigint AS "total!", page.id AS "id?",
                           page.label AS "label?", page.requests AS "requests?"
                      FROM (SELECT 1) AS one LEFT JOIN page ON true
@@ -1098,7 +1098,7 @@ async fn key_rollup_totals(
                     AND period_start >= $2::text::date AND period_start < $3::text::date
                     AND ($4::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $4))
                   GROUP BY scope_id),
-               page AS (SELECT * FROM g ORDER BY cost DESC, scope_id LIMIT $5 OFFSET $6)
+               page AS (SELECT scope_id, requests, input, output, reads, writes, cost FROM g ORDER BY cost DESC, scope_id LIMIT $5 OFFSET $6)
                SELECT (SELECT count(*) FROM g)::bigint AS "total!",
                       page.scope_id AS "scope_id?", page.requests AS "requests?",
                       page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
@@ -1175,7 +1175,7 @@ async fn end_user_key_totals(
                         + COALESCE((u->>'cache_write_12h')::bigint, 0))::bigint AS writes,
                     COALESCE(sum(cost), 0) AS cost
                FROM e GROUP BY key_id),
-           page AS (SELECT * FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)
+           page AS (SELECT key_id, requests, input, output, reads, writes, cost FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)
            SELECT (SELECT count(*) FROM g)::bigint AS "total!",
                   page.key_id AS "key_id?", page.requests AS "requests?",
                   page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
@@ -1259,7 +1259,7 @@ async fn agent_key_totals(
                         + COALESCE((u->>'cache_write_12h')::bigint, 0))::bigint AS writes,
                     COALESCE(sum(cost), 0) AS cost
                FROM e GROUP BY key_id),
-           page AS (SELECT * FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)
+           page AS (SELECT key_id, requests, input, output, reads, writes, cost FROM g ORDER BY cost DESC, key_id LIMIT $12 OFFSET $13)
            SELECT (SELECT count(*) FROM g)::bigint AS "total!",
                   page.key_id AS "key_id?", page.requests AS "requests?",
                   page.input AS "input?", page.output AS "output?", page.reads AS "reads?",

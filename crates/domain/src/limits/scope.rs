@@ -72,6 +72,15 @@ impl LimitScope {
             ..self
         }
     }
+
+    /// Whether this scope's account counts an operation on `resource` whose parent resource is
+    /// `parent`: an owner scope counts every operation, a resource scope the operations on its
+    /// own resource and the operations whose parent resource it is, so a budget on an MCP server
+    /// counts the calls of the server's tools (§8.2 covers rule, §8.10.8, user ruling 35).
+    pub fn covers(&self, resource: ResourceRef, parent: Option<ResourceRef>) -> bool {
+        self.resource
+            .is_none_or(|own| own == resource || parent == Some(own))
+    }
 }
 
 impl fmt::Display for LimitScope {

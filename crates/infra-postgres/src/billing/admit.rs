@@ -24,7 +24,7 @@ use litellm_domain::state::async_job::{
 };
 use litellm_ports::billing::{
     AdmissionBatch, AdmitError, Admitted, AdmittedOp, BillingError, BudgetScope, Lease,
-    OperationKey, OperationSpec, PeriodAnchor,
+    OperationKey, PeriodAnchor,
 };
 use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
@@ -114,17 +114,6 @@ impl OpColumns {
     }
 }
 
-/// Whether an account of `scope` counts `op`: an owner budget counts every operation, a
-/// resource budget the operations on its own resource and the operations whose parent resource
-/// it is, so a budget on an MCP server counts the calls of the server's tools (§8.2 covers rule,
-/// §8.10.8, user ruling 35).
-pub(super) fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
-    scope
-        .scope
-        .resource
-        .is_none_or(|resource| resource == op.resource || op.parent_resource == Some(resource))
-}
-
 /// A budget scope and the billable operations of the batch it covers: their positions in the
 /// batch and the sum of their bounds.
 struct Coverage<'a> {
@@ -149,7 +138,10 @@ fn validate(b: &AdmissionBatch) -> Result<Vec<Coverage<'_>>, AdmitError> {
             .ops
             .iter()
             .enumerate()
-            .filter(|(_, op)| op.charge.counts_toward_budget() && covers(scope, op))
+            .filter(|(_, op)| {
+                op.charge.counts_toward_budget()
+                    && scope.scope.covers(op.resource, op.parent_resource)
+            })
             .map(|(i, _)| i)
             .collect();
         if ops.is_empty() {

@@ -184,11 +184,34 @@ impl PgPartitionMaintenance {
     /// for `t`, without a lease: the start-up `ensure` that runs before an instance takes traffic
     /// (E-T12-1). It only creates, and `litellm_ensure_partitions` serializes it with a leader's
     /// run on the table's advisory lock, so it needs no fence. `BEGIN` + `lock_timeout` + the
-    /// partition function. Returns how many were created.
+    /// partition function. Returns how many were created. Its span
+    /// (`partitions.ensure_unfenced_txn`) records the same statement counts and lock hold time as
+    /// the leader's transactions.
     pub async fn ensure_unfenced(&self, t: PartitionedTable, ahead: i32) -> Result<i32, DbError> {
+        let span = txn_span!("partitions.ensure_unfenced_txn");
+        let mut n = Statements::default();
+        let result = self
+            .unfenced_ddl(t, ahead, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    /// `BEGIN` + `lock_timeout` + the partition function.
+    async fn unfenced_ddl(
+        &self,
+        t: PartitionedTable,
+        ahead: i32,
+        n: &mut Statements,
+    ) -> Result<i32, DbError> {
+        n.sent();
         let mut tx = self.pool.begin().await?;
+        n.sent();
         set_lock_timeout(&mut tx, &self.lock_timeout).await?;
+        n.sent_lock();
         let created = ensure(&mut tx, t, ahead).await?;
+        n.lock_acquired();
         tx.commit().await?;
         Ok(created)
     }

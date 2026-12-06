@@ -256,7 +256,8 @@ break_glass = false
 
 [billing]
 # Lease of a dispatched billing operation; renewed every lease_ttl / 5 by its gateway. It must
-# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`) and
+# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`), must
+# not exceed retention.reconciliation_sla (`lease_ttl_above_reconciliation_sla`) and
 # should far exceed the time from admission to dispatch: until dispatch nothing renews it, and an
 # expired reservation is cancelled by recovery (the request then fails closed).
 lease_ttl = "600s"
@@ -288,8 +289,8 @@ refresh = "10s"
 [billing.retention]
 # spend_events detail retention, in whole months (1 to 1200).
 spend_events = "13 months"
-# Reconciliation SLA; final operations are archived 2 × lease_ttl + reconciliation_sla after
-# they end (the tombstone fence).
+# Reconciliation SLA, at most 1200 months; final operations are archived
+# 2 × lease_ttl + reconciliation_sla after they end (the tombstone fence).
 reconciliation_sla = "30d"
 # Optional size cap of spend_events: the oldest months are dropped while it is exceeded, never
 # the current month, a month with open operations, or the previous month within month_margin of
