@@ -1354,11 +1354,28 @@ def bedrock_runtime_chat_completions_is_default(model: str) -> bool:
 def bedrock_rejects_stop_sequences(model: str) -> bool:
     """Whether AWS refuses stop sequences for this model on every Bedrock route.
 
-    Grok and GPT 5.6 and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions
-    alike with ``This model doesn't support the stopSequences field`` (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1
-    checked live on 2026-10-09), so litellm drops ``stop`` for them instead of forwarding it to a 400.
+    A price-map row declares it with ``supports_stop_sequences: false`` (Amazon Ergo answers ``stopSequences``
+    with ``This model doesn't support the stopSequences field``, checked live on 2026-12-02). Grok and GPT 5.6
+    and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions alike with the same
+    error (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1 checked live on 2026-10-09) and stay a family check for rows
+    that do not declare it. litellm drops ``stop`` for these models instead of forwarding it to a 400.
     """
+    if any(
+        entry is not None and entry.get("supports_stop_sequences") is False
+        for entry in _bedrock_price_map_entries(model)
+    ):
+        return True
     return _bedrock_runtime_chat_completions_default_family(model)
+
+
+def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
+    """Whether Converse takes this model's effort as ``additionalModelRequestFields.reasoning.effort``.
+
+    Data-driven from the price-map ``supports_bedrock_converse_reasoning_effort_block`` flag. Amazon Ergo reads its
+    effort only there and answers 200 to the Anthropic ``thinking`` field while ignoring it (checked live on
+    2026-12-02), so without the flag every effort level was a no-op.
+    """
+    return _bedrock_price_map_flag(model, "supports_bedrock_converse_reasoning_effort_block")
 
 
 def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
