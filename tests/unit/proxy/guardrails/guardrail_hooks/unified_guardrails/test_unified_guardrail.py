@@ -1220,6 +1220,73 @@ class TestStreamingTransform:
         assert payload["error"]["message"] == "stream_transform_underflow"
         assert payload["id"] == "req-1"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("detail", "message", "data"),
+        [
+            pytest.param(
+                {"error": {"message": "Prompt blocked by policy", "category": "policy"}, "guardrail_name": "g"},
+                "Prompt blocked by policy",
+                {"category": "policy", "guardrail_name": "g"},
+                id="nested-object-with-message",
+            ),
+            pytest.param(
+                {
+                    "error": {
+                        "error": False,
+                        "errors": [],
+                        "message": "Prompt blocked by policy",
+                        "category": "policy",
+                    },
+                    "guardrail_name": "g",
+                },
+                "Prompt blocked by policy",
+                {"errors": [], "category": "policy", "guardrail_name": "g"},
+                id="nested-object-with-its-own-error-flag",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="top-level-field-kept-on-a-key-clash",
+            ),
+            pytest.param(
+                {"error": {"category": "policy"}, "guardrail_name": "g"},
+                "{'error': {'category': 'policy'}, 'guardrail_name': 'g'}",
+                {"category": "policy", "guardrail_name": "g"},
+                id="nested-object-without-message",
+            ),
+            pytest.param(
+                {"error": 7, "guardrail_name": "g"},
+                "{'error': 7, 'guardrail_name': 'g'}",
+                {"guardrail_name": "g"},
+                id="non-string-error",
+            ),
+            pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
+        ],
+    )
+    async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
+        self, detail: dict[str, object], message: str, data: dict[str, object]
+    ):
+        """JSON-RPC requires a string `message`. A nested error object gives its own message, and its other
+        fields move into `data` next to the top-level ones, which keep their values on a clash. Otherwise a
+        string `error` or `message` is used, and any other shape falls back to the detail's text."""
+        exc = unified_module.HTTPException(status_code=400, detail=detail)
+
+        emitted = [
+            item
+            async for item in UnifiedLLMGuardrails().emit_streaming_http_error(
+                exc,
+                call_type=CallTypes.asend_message.value,
+                responses_so_far=[{"id": "req-1"}],
+                request_data={},
+            )
+        ]
+
+        assert emitted == [
+            {"jsonrpc": "2.0", "id": "req-1", "error": {"code": -32000, "message": message, "data": data}}
+        ]
+
     def test_final_chunk_preserves_per_choice_finish_reason(self):
         """The final flush must carry each choice's own finish_reason, not
         choices[0]'s, for n > 1 (e.g. "stop" vs "length")."""
