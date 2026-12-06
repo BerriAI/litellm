@@ -1759,6 +1759,13 @@
 | 附录 A.2 余项 | policies（删全部版本、validate）、evals cancel、provider 前缀 batches | admin-routes-leftovers 车道 | 语义待用户确认项见进度台账本车道一节 |
 | §8.25.1 公开端点、§8.11.9 `ui-settings`（console-fixes 2026-12-06，P1-4） | 品牌（theme 限 light/dark、logo、favicon、banner）在 console 生效；导航两列表（`nav_visibility`、`page_access`）经 `GET /admin/v1/me` 的 `navigation` 返回并在 console 生效（裁定 82、83）；落地页按 `page_access` 选第一个打开的页面 | console-fixes 车道（不编号） | 用例 `console::pages_shell::*` 八个新例、`http_identity::admin_settings::me_carries_the_page_lists_that_bind_the_caller_and_none_bind_a_ui_settings_writer`、`http_identity::admin_settings::ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set`、`domain::settings::each_namespace_rejects_unknown_fields_and_validates_bounds` |
 | §8.25.2 B `guardrails-monitor`（裁定 4，P2-13） | 评估设置的浏览器存储按登录用户分键 | console-fixes 车道 | 用例 `pages_usage::evaluation_settings_saved_by_one_user_are_not_read_by_another_user_of_the_browser` |
+| §8.11 总述"列表的可见范围只有一处来源"（visible-scope-sweep 2026-12-06，审计 I36–I74） | 管理列表与 get 的范围只取 `visible_scope`（`admin_reach`、`reached_orgs`），在查询里收窄；删除 5 处 `actor_orgs` 副本与 `list_all` 加内存过滤 | visible-scope-sweep 车道（不编号） | 用例见进度台账本车道一节 |
+| §8.11.5 MCP 列表（I41–I47）、§8.10.23 | servers、toolsets、openapi specs、grants、sessions 与 `me` 视图按可见范围读取 | visible-scope-sweep 车道 | 归属 P7，本车道只改授权与范围 |
+| §8.11.9 alerting（I68–I72） | 告警历史与通道、路由、静默、检测器设置按可见范围读取 | visible-scope-sweep 车道 | 归属 P8 |
+| §8.11.8 `system/egress-ips`（I76，协调方裁定） | 改为 `system:read` | visible-scope-sweep 车道 | 矩阵行与 403 用例 |
+| §8.10.16 默认价格（I75，协调方裁定，裁定 108、116） | 声明或改变 server 默认价格要求 `mcp-tool-prices` 写 | visible-scope-sweep 车道 | 归属 P7；矩阵行 |
+| §8.23.7 `GET /v1/agents`（裁定 124，I73）、agent identity（I36） | 列表与 A2A card 同一可达规则；identity 读与 agent 读同一目标 | visible-scope-sweep 车道 | 归属 P9 |
+| §8.23.6 harness session 读取（I74） | `owns_or_administers` | visible-scope-sweep 车道 | 归属 P9 |
 
 **反向（任务 → 设计条目）。** 无超范围任务。
 
@@ -1777,6 +1784,7 @@
 | 46、47、48 | §8.12、§4.1、路线图"阶段收尾"，设计 ADR-040 |
 | admin-routes-leftovers 车道（2026-12-05） | §8.17.4、§8.19.5、§8.23.17（裁定 53），§8.18.3 C，§8.26.5（含裁定 67 的 end_user/customer 拆分），附录 A.2 对应行 |
 | agent-definitions 车道（2026-12-05，裁定 63 之后） | §8.26.5（裁定 67 的 agent key 拆分，主表"§8.26.5（裁定 67，agent）"行） |
+| visible-scope-sweep 车道（2026-12-06，审计 I36–I76、裁定 124） | §8.11 总述"列表的可见范围只有一处来源"、§8.11.5、§8.11.8 `system/egress-ips`、§8.11.9、§8.10.16、§8.23.6、§8.23.7（主表对应 7 行） |
 
 **页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
 
