@@ -1526,12 +1526,12 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("successful_rows", "failed_rows", "expected_pricings"),
-        [(600, 400, 1), (600, 401, 2)],
-        ids=["at_the_row_limit_is_priced_once", "over_the_row_limit_is_priced_on_every_read"],
+        ("successful_rows", "failed_rows"),
+        [(600, 400), (20000, 1)],
+        ids=["small_batch", "twenty_thousand_rows"],
     )
-    async def test_a_finished_batch_is_kept_for_the_next_read_only_up_to_the_row_limit(
-        self, successful_rows: int, failed_rows: int, expected_pricings: int
+    async def test_a_finished_batch_of_any_size_is_priced_once_per_process(
+        self, successful_rows: int, failed_rows: int
     ) -> None:
         from litellm.batches.batch_utils import BatchCostUsageResult
 
@@ -1545,10 +1545,10 @@ class TestRetrieveBatchCostPassesModelIdentity:
             )
         )
 
-        first: Final = await finished_batch_cost("row-limit-batch", price)
-        second: Final = await finished_batch_cost("row-limit-batch", price)
+        first: Final = await finished_batch_cost("finished-batch", price)
+        second: Final = await finished_batch_cost("finished-batch", price)
 
-        assert price.await_count == expected_pricings
+        assert price.await_count == 1
         assert first == second
 
     @pytest.mark.asyncio
