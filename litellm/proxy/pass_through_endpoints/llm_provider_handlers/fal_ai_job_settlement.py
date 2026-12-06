@@ -75,10 +75,10 @@ class FalAIJobSettlement:
     def __init__(self) -> None:
         self._creators: Final = PrismaBackgroundResponseCreatorStore()
         self._active: Final[dict[str, asyncio.Task[None]]] = {}  # mutable-ok: retains the worker's active polling tasks
-        self._submitting: Final[set[object]] = set()  # mutable-ok: tracks requests with a reserved poll slot
+        self._reserved: Final[set[object]] = set()  # mutable-ok: tracks tasks holding a reserved poll slot
 
     def _at_capacity(self) -> bool:
-        return len(self._submitting) + len(self._active) >= _MAX_ACTIVE_POLLS
+        return len(self._reserved) + len(self._active) >= _MAX_ACTIVE_POLLS
 
     @asynccontextmanager
     async def admit_submit(self) -> "AsyncGenerator[None, None]":
@@ -88,11 +88,11 @@ class FalAIJobSettlement:
             raise HTTPException(status_code=503, detail="Fal job settlement is at capacity")
         # Reserve a recovery task before forwarding a request Fal could accept.
         request_task: Final = asyncio.current_task()
-        self._submitting.add(request_task)
+        self._reserved.add(request_task)
         try:
             yield
         finally:
-            self._submitting.discard(request_task)
+            self._reserved.discard(request_task)
 
     async def observe(self, response: httpx.Response, body: object, logging_obj: Logging, start_time: datetime) -> None:
         if not response.is_success:
@@ -165,8 +165,8 @@ class FalAIJobSettlement:
         register_before_poll: bool = False,
     ) -> None:
         request_id: Final = creator.response_id
-        # The submit and its observer run in the same task. Transfer its slot to polling.
-        self._submitting.discard(asyncio.current_task())
+        # Transfer the caller's reserved slot to polling.
+        self._reserved.discard(asyncio.current_task())
         if request_id in self._active or self._at_capacity():
             return
         task: Final = asyncio.create_task(self._poll(creator, authorization, register_before_poll=register_before_poll))
@@ -189,8 +189,6 @@ class FalAIJobSettlement:
                     if registered is None:
                         continue
                     pending_registration = False
-                    if registered == 0:
-                        continue
                 elif isinstance(await self._creators.renew_lease(creator.response_id, lease), CreatorGone):
                     return
                 try:
@@ -255,6 +253,7 @@ class FalAIJobSettlement:
     async def _sweep(self) -> None:
         from ..llm_passthrough_endpoints import passthrough_endpoint_router
 
+        sweep_task: Final = asyncio.current_task()
         while True:
             try:
                 now = _now()
@@ -272,9 +271,13 @@ class FalAIJobSettlement:
                             and _queue_endpoint(_result_url(creator))
                             and _REQUEST_ID.fullmatch(creator.response_id)
                             and creator.response_id not in self._active
-                            and await self._creators.take_lease(creator.response_id, now, now + _LEASE)
                         ):
-                            self._start(creator, f"Key {credential}")
+                            self._reserved.add(sweep_task)
+                            try:
+                                if await self._creators.take_lease(creator.response_id, now, now + _LEASE):
+                                    self._start(creator, f"Key {credential}")
+                            finally:
+                                self._reserved.discard(sweep_task)
             except Exception:  # noqa: BLE001  # let the next sweep retry after a failed iteration
                 verbose_proxy_logger.exception("Could not resume Fal job polling")
             await asyncio.sleep(_SWEEP_INTERVAL)
