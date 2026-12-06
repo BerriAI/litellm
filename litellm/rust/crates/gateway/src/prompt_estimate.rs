@@ -19,6 +19,9 @@
 //! - Media carried as bytes or by reference is [`MEDIA_TOKENS`] each, since no tokenizer reads
 //!   it. The proxy sizes an image by its dimensions and a PDF by its pages
 //! - Tools the counter does not read are counted as the text of their JSON
+//! - A block the route takes out before a provider sees it ([`Prompt::leaves_out`]) is not
+//!   counted. The proxy counts the encrypted reasoning it wrapped unless
+//!   `encrypted_content_affinity` took it out first
 //! - The encoding is always [`ENCODING`]. The proxy counts an OpenAI deployment on its own
 //!   encoding
 //!
@@ -138,6 +141,7 @@ fn content(sent: Option<Recognized<SentContent>>) -> (Value, usize) {
         Some(Recognized::Known(SentContent::Blocks(blocks))) => {
             let (read, media): (Vec<Value>, Vec<usize>) = blocks
                 .iter()
+                .filter(|block| !Prompt::leaves_out(block))
                 .map(|block| match to_counted(block) {
                     Counted::Read(block) => (block.clone(), 0),
                     Counted::Estimated { text, media } => {
@@ -273,6 +277,19 @@ mod tests {
         #[case] proxy: i64,
     ) {
         assert_eq!(estimate(body), Some(proxy));
+    }
+
+    #[rstest]
+    #[case::thinking(json!({"type": "thinking", "thinking": "hmm ".repeat(200), "signature": "litellm_encrypted_reasoning:gAAAA"}))]
+    #[case::redacted_thinking(json!({"type": "redacted_thinking", "data": "litellm_encrypted_reasoning:gAAAA"}))]
+    fn reasoning_the_route_takes_out_before_the_provider_is_not_counted(#[case] wrapped: Value) {
+        let turn = |blocks: Value| json!({"messages": [{"role": "assistant", "content": blocks}]});
+        let text = json!({"type": "text", "text": "ok"});
+
+        assert_eq!(
+            estimate(turn(json!([wrapped, text]))),
+            estimate(turn(json!([text])))
+        );
     }
 
     #[rstest]

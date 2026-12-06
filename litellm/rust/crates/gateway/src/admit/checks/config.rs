@@ -302,6 +302,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
+        return_raw_model_name,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
@@ -350,6 +351,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         on: [
             background_health_checks,
             cancel_on_disconnect,
+            return_raw_model_name,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
@@ -753,6 +755,10 @@ mod tests {
         "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
         "litellm_settings.model_group_settings"
     )]
+    #[case::the_raw_model_name_opt_out(
+        "general_settings:\n  return_raw_model_name: true\n",
+        "general_settings.return_raw_model_name"
+    )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
         "litellm_settings.modify_params"
@@ -879,7 +885,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (
