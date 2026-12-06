@@ -166,7 +166,6 @@ pub enum AdminResource {
     McpStdioSpecs,
     McpToolsets,
     McpGrants,
-    McpSubmissions,
     McpSessions,
     McpUserCredentials,
     McpPermissions,
@@ -491,6 +490,11 @@ fn self_service_allows(
             own && matches!(caller, Caller::Session { .. })
         }
         Action::ManageOwnMcpCredential => own,
+        // Design §8.11.1 `oauth-clients` scope M: every user lists and revokes the grants it gave
+        // the gateway's authorization server itself (ruling 137).
+        Action::Read(AdminResource::OauthClients) | Action::Write(AdminResource::OauthClients) => {
+            own
+        }
         Action::Inference
         | Action::Mcp
         | Action::Read(_)
@@ -698,11 +702,15 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpOpenapiSpecs
         | AdminResource::McpToolsets
         | AdminResource::McpGrants
-        | AdminResource::McpSubmissions
         | AdminResource::McpSessions
         | AdminResource::McpUserCredentials
         | AdminResource::McpPermissions
         | AdminResource::McpToolPrices
+        // An organization's own MCP settings override (§8.10.23); the platform document takes the
+        // platform Target, so it stays platform-only (ruling 137).
+        | AdminResource::McpSettings
+        // The tools of the organization's own servers and their policies (§8.11.5 scope O).
+        | AdminResource::Tools
         | AdminResource::Integrations
         | AdminResource::Agents
         | AdminResource::ClaudeCodePlugins
@@ -745,9 +753,7 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::DeploymentIdentity
         | AdminResource::GatedConfigs
         | AdminResource::McpStdioSpecs
-        | AdminResource::McpSettings
         | AdminResource::McpCatalog
-        | AdminResource::Tools
         | AdminResource::OauthClients
         | AdminResource::SandboxInstances
         | AdminResource::UiPlugins
@@ -885,6 +891,9 @@ fn org_admin_allows(action: &Action) -> bool {
                         | AdminResource::RequestLogs
                         | AdminResource::Organizations
                         | AdminResource::GatedConfigs
+                        // The built-in MCP catalog is read-only and global; an org admin reads it
+                        // through the visible scope (§8.10.23, ruling 137), never writes it.
+                        | AdminResource::McpCatalog
                 )
         }
         Action::Write(AdminResource::McpUserCredentials) => false,
@@ -950,6 +959,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 // The search tools its team can see, callable fields only (§8.23.26,
                 // [用户裁定 2026-12-06：ruling 86]); writing them stays with the organization.
                 | AdminResource::SearchTools
+                // The tools of its team's organization and its own team's overrides (§8.11.5
+                // scope T, ruling 137): only a target with its team reaches it.
+                | AdminResource::Tools
         ),
         Action::Write(r) => matches!(
             r,
@@ -960,6 +972,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Integrations
                 | AdminResource::VectorStores
                 | AdminResource::Agents
+                // Its own team's tool overrides (§8.11.5 scope T); a tool's own policy takes a
+                // Target without a team, so it stays with the organization.
+                | AdminResource::Tools
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).

@@ -1015,13 +1015,7 @@ fn mcp_stdio_manage_is_platform_admin_only() {
             "{at:?}"
         );
     }
-    for r in [
-        R::McpSettings,
-        R::McpCatalog,
-        R::Tools,
-        R::OauthClients,
-        R::SandboxInstances,
-    ] {
+    for r in [R::McpCatalog, R::OauthClients, R::SandboxInstances] {
         for at in EVERYWHERE {
             assert_eq!(
                 roles_at(Action::Write(r), at),
@@ -1030,6 +1024,80 @@ fn mcp_stdio_manage_is_platform_admin_only() {
             );
         }
     }
+}
+
+#[test]
+fn mcp_settings_override_is_read_and_written_by_its_own_org_admin_only() {
+    for at in [At::OwnOrg, At::OwnTeam] {
+        assert_eq!(
+            roles_at(Action::Write(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::OrgAdmin],
+            "{at:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Read(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer, Who::OrgAdmin],
+            "{at:?}"
+        );
+    }
+    for at in [At::Platform, At::OtherOrg] {
+        assert_eq!(
+            roles_at(Action::Write(R::McpSettings), at),
+            vec![Who::PlatformAdmin],
+            "{at:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Read(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer],
+            "{at:?}"
+        );
+    }
+}
+
+#[test]
+fn mcp_catalog_is_read_by_an_org_admin_in_its_own_organization_only() {
+    for at in [At::OwnOrg, At::OwnTeam] {
+        assert_eq!(
+            roles_at(Action::Read(R::McpCatalog), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer, Who::OrgAdmin],
+            "{at:?}"
+        );
+    }
+    for at in [At::Platform, At::OtherOrg] {
+        assert_eq!(
+            roles_at(Action::Read(R::McpCatalog), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer],
+            "{at:?}"
+        );
+    }
+}
+
+#[test]
+fn tools_are_written_by_the_owning_org_admin_and_by_a_team_admin_at_its_own_team_only() {
+    let w = Action::Write(R::Tools);
+    assert_eq!(roles_at(w, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(w, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(
+        roles_at(w, At::OwnTeam),
+        vec![Who::PlatformAdmin, Who::OrgAdmin, Who::TeamAdmin]
+    );
+    assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(Action::Read(R::Tools), At::OwnTeam),
+        vec![
+            Who::PlatformAdmin,
+            Who::PlatformViewer,
+            Who::OrgAdmin,
+            Who::TeamAdmin
+        ]
+    );
+    assert_eq!(
+        roles_at(Action::Read(R::Tools), At::OtherOrg),
+        vec![Who::PlatformAdmin, Who::PlatformViewer]
+    );
 }
 
 #[test]
@@ -1046,7 +1114,6 @@ fn openapi_spec_manage_follows_server_ownership() {
         R::McpGrants,
         R::McpPermissions,
         R::McpToolPrices,
-        R::McpSubmissions,
     ] {
         assert_eq!(
             roles_at(Action::Write(r), At::OwnOrg),
@@ -1256,6 +1323,37 @@ fn every_authenticated_user_manages_their_own_mcp_credentials() {
         grants: vec![],
     };
     assert_eq!(authorize(&master, &a, &mine), NOT_PERMITTED);
+}
+
+#[test]
+fn every_user_lists_and_revokes_its_own_oauth_grants_and_only_a_platform_admin_anothers() {
+    let mine = Target {
+        owner_user: Some(user(ME)),
+        ..Target::default()
+    };
+    let theirs = Target {
+        owner_user: Some(user(OTHER)),
+        ..Target::default()
+    };
+    for a in [Action::Read(R::OauthClients), Action::Write(R::OauthClients)] {
+        assert_eq!(authorize(&session(vec![]), &a, &mine), ALLOW, "{a:?}");
+        assert_eq!(
+            authorize(&session(vec![]), &a, &theirs),
+            NOT_PERMITTED,
+            "{a:?}"
+        );
+        let theirs_allowed: Vec<Who> = EVERYONE
+            .into_iter()
+            .filter(|who| authorize(&as_role(*who), &a, &theirs) == ALLOW)
+            .collect();
+        assert_eq!(theirs_allowed, vec![Who::PlatformAdmin], "{a:?}");
+        let key = api_key(&[KeyScope::AdminRead], Some(user(ME)), vec![]);
+        let expected = match a {
+            Action::Read(_) => ALLOW,
+            _ => missing(KeyScope::AdminWrite),
+        };
+        assert_eq!(authorize(&key, &a, &mine), expected, "{a:?}");
+    }
 }
 
 fn gateway_token(scopes: &BTreeSet<OAuthScope>) -> Subject {

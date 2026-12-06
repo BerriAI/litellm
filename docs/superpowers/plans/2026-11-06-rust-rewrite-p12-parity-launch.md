@@ -1313,3 +1313,19 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §8.11 平台级资源 | `ProviderSpecs`、`Cache`、`JobRuns` 行 | 同上 |
 
 **双向审查结论**：核对范围为 ruling 134、`feature/caps-refuse` 的 `MATRIX_ROW_PENDING`（42 项）、`crates/domain/src/authz.rs` 的 `role_allows`、`org_manages`、`within_owner_ceiling`、`org_admin_provider_allows`、`self_service_allows`，以及各用例构造 Target 的位置。正向：40 个变体各有行，`McpToolPrices`、`System` 不在本 lane。反向：两个提交只改矩阵 toml、矩阵用例与 scim 用例，全部追溯到上表。不匹配项（规则窄于设计，未改行为，见 progress 本 lane 发现）：§8.10.23 `mcp-settings` 组织覆盖与 `mcp-catalog` 的 org_admin 读、§8.11.5 `tools` 的 O、T 作用域、§8.11.1 `oauth-clients` 的 M 作用域与路由缺失；`McpSubmissions` 变体无用例使用。结论：本 lane 范围内双向无未处理项，上述发现交协调方裁定。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 137，lane authz-design-alignment）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。ruling 137 对 lane authz-matrix-rows 的发现 F1 至 F5 裁定：规则按设计边界放宽或删除，每个放宽的 allow 格旁边加 deny 格，每条边界一个拒绝用例。设计回写见 §8.10.23 表后、§8.11.1 表后（`oauth-clients` 接口契约）、§8.11.5 表后。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.10.23 `mcp-server-submissions` RBAC（`mcp_server:submit` / `mcp_submission:review`） | F1：删除无用例检查的 `AdminResource::McpSubmissions`、权限名 `mcp_submissions:*`、矩阵行与 `domain::authz_identity` 中的引用；提交与审批继续用 `Action::McpSubmit`、`McpReviewSubmission` | Task 7 补丁（ruling 137 F1） |
+| §8.10.23 `mcp-settings`（`org_admin` 组织覆盖） | F3：`McpSettings` 进入 `org_manages`；`app::mcp::settings` 的组织覆盖读写以该组织为 Target，平台文档保持平台 Target；矩阵行 own_org allow、other_org 与 platform deny；用例 `app::mcp::settings::an_org_admin_reads_and_narrows_its_own_organizations_override`、`app::mcp::settings::an_org_admin_is_refused_the_platform_document_and_another_organizations_override`、`http_mcp::admin_me::settings_org_admin_writes_its_own_override_and_is_refused_the_platform_and_other_orgs`、`domain::authz_identity::mcp_settings_override_is_read_and_written_by_its_own_org_admin_only` | Task 7 补丁（ruling 137 F3） |
+| §8.10.23 `mcp-catalog/*`（`platform_viewer`/`org_admin` 及以上） | F4：`org_admin_allows` 读 `McpCatalog`；`app::mcp::embedded_catalog` 以 `visible_scope` 判定读者；矩阵行 own_org read allow、write deny、other_org deny、project_admin deny；用例 `http_mcp::admin_me::catalogs_are_read_by_platform_viewers_and_org_admins_and_refused_to_team_roles`、`domain::authz_identity::mcp_catalog_is_read_by_an_org_admin_in_its_own_organization_only` | Task 7 补丁（ruling 137 F4） |
+| §8.11.5 `tools`（P；O；T 本团队覆盖） | F5：`Tools` 进入 `org_manages`，`team_admin_allows` 读写 `Tools`；`app::mcp::tool_registry` 的列表、详情与覆盖写以 `tools` 的 `visible_scope` 加团队所属组织判定，覆盖写改用 `tools:write`；矩阵行 O、T 的 allow 与相邻 deny；用例 `http_mcp::admin_catalog::team_admin_reads_its_organizations_tools_with_only_its_own_team_overrides`、`domain::authz_identity::tools_are_written_by_the_owning_org_admin_and_by_a_team_admin_at_its_own_team_only` | Task 7 补丁（ruling 137 F5；含 cherry-pick 的 visible-scope-sweep `7e017ff8b21`） |
+| §8.11.1 `oauth-clients`（`oauth_clients:read/write`，P；M） | F2：契约写回设计；`self_service_allows` 让调用方读写自己的授权；`app::oauth::grants::OAuthClientAdmin`、端口 `GrantAdminRepo::revoke_audited`、`PgGrants` 实现（审计与吊销同一事务）；路由 `GET /admin/v1/oauth-clients`、`DELETE /admin/v1/oauth-clients/{grant_id}`（`TABLE_ROUTES`）；矩阵行；用例 `app::oauth::refresh::oauth_grants_are_listed_and_revoked_by_their_user_and_a_platform_admin_only`、`domain::authz_identity::every_user_lists_and_revokes_its_own_oauth_grants_and_only_a_platform_admin_anothers`；`http_identity::admin_me` 无角色用户的权限名清单增加 `oauth_clients:read/write` | Task 7 补丁（ruling 137 F2） |
+
+**双向审查结论**：核对范围为 ruling 137 的 F1 至 F5、设计 §8.10.23、§8.11.1、§8.11.5 的 RBAC 与作用域列、`crates/domain/src/authz.rs` 的 `org_manages`、`org_admin_allows`、`team_admin_allows`、`self_service_allows`，以及 `app::mcp::{settings, embedded_catalog, tool_registry}`、`app::oauth::grants` 构造 Target 的位置。正向：五项各有任务与拒绝用例。反向：本 lane 的提交只改上表列出的规则、用例、路由、端口与测试，外加设计回写与本节，全部追溯到上表。不匹配项：无。偏差记录：F5 的覆盖写入者从 `keys:write` 改为 `tools:write`，`project_admin` 与 key 持有者不再能写工具覆盖（设计无 M、project 作用域，按边界收窄）；F4 中 `platform_viewer` 原本已可读，未改。结论：双向无未处理项。

@@ -1,7 +1,8 @@
 //! Settings of semantic tool discovery (design §8.10.11): the platform document and the override
-//! of each organization. Only a platform administrator writes them. An override can only narrow
-//! the platform setting, and what an organization runs under is its override clamped by the
-//! platform setting as it stands now.
+//! of each organization. Only a platform administrator writes the platform document; an
+//! organization's override is also its own organization administrator's (§8.10.23, ruling 137).
+//! An override can only narrow the platform setting, and what an organization runs under is its
+//! override clamped by the platform setting as it stands now.
 
 use std::future::Future;
 
@@ -218,8 +219,9 @@ fn merged(
     Ok(Value::Object(doc))
 }
 
-fn permit(actor: &Actor, action: Action) -> Result<(), SettingsError> {
-    if allowed(actor, action, None) {
+/// `org = None` is the platform document, `Some` that organization's override.
+fn permit(actor: &Actor, action: Action, org: Option<OrgId>) -> Result<(), SettingsError> {
+    if allowed(actor, action, org) {
         Ok(())
     } else {
         Err(SettingsError::Forbidden)
@@ -228,7 +230,7 @@ fn permit(actor: &Actor, action: Action) -> Result<(), SettingsError> {
 
 impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SettingsFlows for SettingsService<R, G> {
     async fn platform(&self, actor: &Actor) -> Result<PlatformSemanticSettings, SettingsError> {
-        permit(actor, Action::Read(AdminResource::McpSettings))?;
+        permit(actor, Action::Read(AdminResource::McpSettings), None)?;
         self.read_platform().await
     }
 
@@ -238,7 +240,7 @@ impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SettingsFlows for Setting
         settings: SemanticFilterSettings,
         expected: Option<u64>,
     ) -> Result<PlatformSemanticSettings, SettingsError> {
-        permit(actor, Action::Write(AdminResource::McpSettings))?;
+        permit(actor, Action::Write(AdminResource::McpSettings), None)?;
         settings.validate().map_err(SettingsError::Invalid)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let current = self.repo.get(None).await?;
@@ -251,7 +253,7 @@ impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SettingsFlows for Setting
     }
 
     async fn org(&self, actor: &Actor, org: OrgId) -> Result<OrgSemanticSettings, SettingsError> {
-        permit(actor, Action::Read(AdminResource::McpSettings))?;
+        permit(actor, Action::Read(AdminResource::McpSettings), Some(org))?;
         let platform = self.read_platform().await?;
         Ok(Self::view_of(
             &platform.settings,
@@ -266,7 +268,7 @@ impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SettingsFlows for Setting
         over: SemanticFilterOverride,
         expected: Option<u64>,
     ) -> Result<OrgSemanticSettings, SettingsError> {
-        permit(actor, Action::Write(AdminResource::McpSettings))?;
+        permit(actor, Action::Write(AdminResource::McpSettings), Some(org))?;
         let platform = self.read_platform().await?;
         platform
             .settings
@@ -441,7 +443,7 @@ impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SectionFlows for Settings
         section: Section,
         org: Option<OrgId>,
     ) -> Result<SectionView, SettingsError> {
-        permit(actor, Action::Read(AdminResource::McpSettings))?;
+        permit(actor, Action::Read(AdminResource::McpSettings), org)?;
         let platform_doc = self.repo.get(None).await?;
         let platform = self.platform_value(section, platform_doc.as_ref())?;
         let Some(org) = org else {
@@ -473,7 +475,7 @@ impl<R: McpSettingsRepo + 'static, G: IdGen + 'static> SectionFlows for Settings
         value: Value,
         expected: Option<u64>,
     ) -> Result<SectionView, SettingsError> {
-        permit(actor, Action::Write(AdminResource::McpSettings))?;
+        permit(actor, Action::Write(AdminResource::McpSettings), org)?;
         let platform_doc = self.repo.get(None).await?;
         let platform = self.platform_value(section, platform_doc.as_ref())?;
         let (value, effective) = match (org, section) {

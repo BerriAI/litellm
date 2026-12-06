@@ -2874,6 +2874,11 @@ MCP 的表（`mcp_servers`、`mcp_server_health`、`mcp_stdio_specs`、`mcp_open
 
 数据面（非 `/admin/v1`）：§8.10.5 的 MCP 传输路由、`/mcp-rest/tools/list|call`、`/registry.json`、`/public/mcp_hub`、§8.10.12 的 OAuth 与 `/.well-known/*` 端点。
 
+**[协调方按推荐裁定 2026-12-06：ruling 137] 本表 RBAC 列的落地边界**：
+- `mcp-server-submissions` 不设独立的管理资源：提交走 `Action::McpSubmit`，审批走 `Action::McpReviewSubmission`；曾经存在而无用例检查的 `AdminResource::McpSubmissions` 及其权限名 `mcp_submissions:*`、矩阵行一并删除。
+- `mcp-settings`：平台文档（`/admin/v1/mcp-settings/*`）以平台 Target 判定，只有 `platform_admin` 写、平台读角色读；组织覆盖（`/admin/v1/organizations/{id}/mcp-settings/*`，以及语义过滤的组织覆盖）以该组织为 Target，`org_admin` 读写本组织的覆盖，其他组织的覆盖与平台文档对它返回 403；公共目录开关只在平台文档，组织路径上为 404。覆盖仍只能收窄平台设置（§8.10.11），与写入者无关。
+- `mcp-catalog/discover`、`mcp-catalog/openapi`：内置目录是全局只读数据，读者由可见范围（`visible_scope`，SSOT）判定：可见范围为平台或至少一个组织（`platform_viewer`、`org_admin` 及以上）可读，只有 team、project 角色或只能看自己对象的调用方返回 403；平台以下无人写。
+
 ### 8.11 管理 API（api-http::admin）
 
 - 前缀 `/admin/v1`。资源清单按能力域列在 §8.11.1–§8.11.9（MCP、授权、身份、集成与告警、平台功能的详细资源表分别在 §8.10.23、§8.17.15、§8.21.14、§8.22.6、§8.23.26），其中包括 `bootstrap`（§8.1）、`budget-balances`（当前周期各作用域的 settled、reserved、adjustments、hard/soft limit，member 可看自己的作用域）、`billing-operations`（查询与 `resolve`，§8.7.1）、`catalog-versions`（查看、激活、回退）、`job-runs`、`audit-logs`。每个资源在 §6.2 的 RBAC 中有对应权限。
@@ -2915,6 +2920,12 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `oauth-clients` | list、revoke（查看与吊销 CLI 与 MCP 客户端在 §8.10.12 授权服务器上的授权，表 `oauth_clients`、`oauth_grants`） | `oauth_clients:read/write` | P；M（只限自己的授权） | — |
 | 身份资源（§8.21.14） | `identity-providers`（含 `role-mappings`、`scim-tokens`、`scim-guard`、`scim-group-links`、`test`、`debug-login`、`jwks/refresh`；kind 覆盖 OIDC、SAML、SCIM、JWT、OAuth2 introspection、oauth2-proxy、认证 webhook）、`org-email-domains`、`jwt-key-mappings`、`user-identities`、`platform-settings/auth`（平台 IP 白名单、密码策略、登录限流、会话）、`organizations/{id}/auth-policy`、`sessions` | 见 §8.21.12 | P；O（组织级） | 见 §8.21.2 |
 | `invitations` | list、update、revoke、`POST invitations/{id}/resend`（换新链接并重投，限流类别 `Expensive`）；create 在 P8 邮件通道就绪前不暴露（§8.23.23）；领取走 `/onboarding/*`，没有 `/auth/v1/invitations/{token}`（§8.21.14）；已登录的现有账户用 `POST me/invitations/accept` 加入（只加成员关系，不建用户、不改密码；邮箱须等于当次 SSO 断言且 `email_verified` 为真的邮箱，本地密码账户不可；角色上限按邀请者当时的角色重新校验；OD-5，P10 Task 15） | `invitations:write` | P；O；T | — |
+
+**`oauth-clients` 接口契约 [协调方按推荐裁定 2026-12-06：ruling 137]**（本表只给出操作名，契约在此补齐；没有 Python 对应物，授权服务器是重写新增，§8.10.12）：
+- 一项是一个 grant 家族（`oauth_grants` 中 `id = family_id` 的首行，吊销作用于整个家族）。授权目标（Target）是该家族的所属用户（`owner_user`），不属于任何组织：`platform_admin` 读写任何用户的授权；每个调用方（任何角色，含无角色的会话；key 与外部调用方仍先过 `admin:read` / `admin:write` scope 门）读写自己的授权（M，自助）；`platform_viewer` 与凭证类资源一样不读他人的授权；组织与团队角色够不到他人的授权。
+- `GET /admin/v1/oauth-clients[?user=<user id>]`：不带 `user` 列调用方自己的授权，带 `user` 列该用户的授权（不是自己时只有 `platform_admin` 允许，否则 403）；没有用户身份的调用方（master key）必须带 `user`，否则 400。回复 `{"items": [{"id", "client_id", "kind": "mcp"|"cli", "scopes": [..], "created_at", "revoked"}]}`，按创建时间排序；单个用户的授权数量有界，不分页。回复不含任何 token 或 token 哈希。
+- `DELETE /admin/v1/oauth-clients/{grant_id}`：吊销整个家族（之后的 access token 与 refresh token 立即失效，§8.10.12 每次使用都读家族），回复 204；对已吊销的家族重复吊销同样 204。家族不存在或调用方无权吊销都回 404（不对他人的授权做存在性预言）。每次吊销与审计行 `oauth_grant.revoke`（`target_kind = oauth_grant`，`details.user` 为所属用户）在同一事务写入。
+- 路由经 `TABLE_ROUTES` 进入管理文档（标签 `oauth-clients`，`OauthGrantsReply`、`OauthGrantView`）；用例 `app::oauth::grants::OAuthClientAdmin`，端口 `GrantRepo::{list, get}` 与 `GrantAdminRepo::revoke_audited`。
 
 #### 8.11.2 租户与成员（`app::admin::tenancy`）
 
@@ -2976,6 +2987,8 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 |---|---|---|---|---|
 | MCP 全部资源（§8.10.23） | `mcp-servers`、`mcp-server-drafts`、`mcp-server-submissions`、`mcp-stdio-specs`、`mcp-openapi-specs`、`mcp-toolsets`、`mcp-permissions`、`mcp-tool-prices`、`mcp-sessions`、`mcp-settings`、`mcp-catalog/*`、`mcp-tools`、`me/mcp-*`、`network/client-ip`、`sandbox-instances` | 见 §8.10.7 | P；O；M（本人凭证） | 见 §8.17.4 |
 | `tools` | 工具注册表（MCP 来源工具以 `mcp_tools` 为身份，函数工具由请求中的工具定义登记）：list、get、`policy`（GET/PUT：allow、deny、require_approval，存 `tool_policies`）、`overrides`（按 key/team，CRUD） | `tools:read/write` | P；O；T（本团队覆盖） | — |
+
+**`tools` 的 P；O；T 落地 [协调方按推荐裁定 2026-12-06：ruling 137]**：工具以其 server 所属组织为 Target（全局 server 的工具为平台 Target），覆盖以其 key 或 team 的作用域为 Target。P：平台角色读全部工具，`platform_admin` 写；O：`org_admin` 读写本组织 server 的工具、策略与覆盖，全局工具的策略仍只属平台；T：`team_admin` 只被带有本团队的 Target 够到，所以它列出并读取本团队所属组织的工具，详情里只看到本团队及本团队 key 的覆盖，读写本团队的覆盖，不能设置工具本身的策略、不能读工具的花费。列表与详情的可见范围取自 `tools` 的 `visible_scope`（SSOT）加上调用方各团队所属的组织，列表在查询中过滤。覆盖的写入者为能在该 key 或 team 的作用域写 `tools` 的角色（平台、该组织的 `org_admin`、该团队的 `team_admin`），不再借用 `keys:write`，因此 `project_admin` 与 key 的持有者不再能写工具覆盖（设计没有给 M 或 project 作用域）。对调用方不可见的组织工具，读取与覆盖写入一律 404；全局工具仍可由有权的组织或团队管理员为自己的 key、team 写覆盖（不读工具本身）。
 
 #### 8.11.6 Guardrail、策略与 Prompt（`app::guardrails`、`app::policy`、`app::prompts`）
 

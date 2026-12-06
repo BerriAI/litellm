@@ -970,11 +970,11 @@ rows = [
   ["viewer", "own_team", "GatedConfigs", "read", "deny"],
   ["billing_admin", "platform", "GatedConfigs", "read", "deny"],
 
-  # MCP openapi specs, toolsets, grants, submissions and permissions (design 8.10.7, 8.10.23: manage
+  # MCP openapi specs, toolsets, grants and permissions (design 8.10.7, 8.10.23: manage
   # capabilities, platform_admin for global rows, org_admin for its organization's; Target org = the
   # row's owner_org). McpPermissions: a key subject's rows take the key's Target, the others the
-  # subject's org, team or project (app::mcp::permissions). McpSubmissions is checked by no use case
-  # today: submitting is McpSubmit and reviewing McpReviewSubmission
+  # subject's org, team or project (app::mcp::permissions). Submissions have no resource: submitting
+  # is McpSubmit and reviewing McpReviewSubmission (ruling 137)
   ["platform_admin", "platform", "McpOpenapiSpecs", "write", "allow"],
   ["platform_admin", "other_org", "McpOpenapiSpecs", "write", "allow"],
   ["platform_viewer", "platform", "McpOpenapiSpecs", "read", "allow"],
@@ -1017,18 +1017,6 @@ rows = [
   ["member", "own_object", "McpGrants", "write", "deny"],
   ["viewer", "own_team", "McpGrants", "read", "deny"],
   ["billing_admin", "platform", "McpGrants", "read", "deny"],
-  ["platform_admin", "platform", "McpSubmissions", "write", "allow"],
-  ["platform_viewer", "platform", "McpSubmissions", "read", "allow"],
-  ["platform_viewer", "platform", "McpSubmissions", "write", "deny"],
-  ["org_admin", "own_org", "McpSubmissions", "read", "allow"],
-  ["org_admin", "own_org", "McpSubmissions", "write", "allow"],
-  ["org_admin", "other_org", "McpSubmissions", "write", "deny"],
-  ["org_admin", "platform", "McpSubmissions", "write", "deny"],
-  ["team_admin", "own_team", "McpSubmissions", "read", "deny"],
-  ["team_admin", "own_team", "McpSubmissions", "write", "deny"],
-  ["member", "own_object", "McpSubmissions", "write", "deny"],
-  ["viewer", "own_team", "McpSubmissions", "read", "deny"],
-  ["billing_admin", "platform", "McpSubmissions", "read", "deny"],
   ["platform_admin", "platform", "McpPermissions", "write", "allow"],
   ["platform_admin", "other_org", "McpPermissions", "write", "allow"],
   ["platform_viewer", "platform", "McpPermissions", "read", "allow"],
@@ -1083,10 +1071,16 @@ rows = [
   ["billing_admin", "platform", "McpUserCredentials", "read", "deny"],
 
   # platform-only management resources (platform Target in every use case): MCP stdio specs (design
-  # 8.10.7 mcp_stdio:manage), MCP settings (8.10.23; the organization override also takes the
-  # platform Target today), the embedded MCP catalog (8.10.23), the tool registry (8.11.5; an
-  # org_admin reaches a tool of its own server through McpServers), provider specs, cache and job
-  # runs (8.11 platform-wide). platform_admin writes, platform_viewer reads, nobody else
+  # 8.10.7 mcp_stdio:manage), provider specs, cache and job runs (8.11 platform-wide).
+  # platform_admin writes, platform_viewer reads, nobody else. The tool registry (8.11.5 tools P;O;T,
+  # ruling 137): a tool takes its owner organization's Target (a global tool the platform Target),
+  # an override the Target of its key or team; team_admin is reached only by a Target carrying its
+  # team, so it reads and writes its own team's overrides and never a tool's own policy. MCP
+  # settings (8.10.23, ruling 137):
+  # the platform document takes the platform Target, an organization's override that
+  # organization's Target, so its org_admin reads and writes it. The embedded MCP catalog
+  # (8.10.23 platform_viewer/org_admin and above, ruling 137) is read by whoever visible_scope
+  # gives the platform or an organization; nobody writes it
   ["platform_admin", "platform", "McpStdioSpecs", "write", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "read", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "write", "deny"],
@@ -1102,7 +1096,11 @@ rows = [
   ["platform_viewer", "platform", "McpSettings", "write", "deny"],
   ["org_admin", "platform", "McpSettings", "read", "deny"],
   ["org_admin", "platform", "McpSettings", "write", "deny"],
-  ["org_admin", "own_org", "McpSettings", "write", "deny"],
+  ["org_admin", "own_org", "McpSettings", "read", "allow"],
+  ["org_admin", "own_org", "McpSettings", "write", "allow"],
+  ["org_admin", "other_org", "McpSettings", "read", "deny"],
+  ["org_admin", "other_org", "McpSettings", "write", "deny"],
+  ["team_admin", "own_team", "McpSettings", "read", "deny"],
   ["team_admin", "own_team", "McpSettings", "write", "deny"],
   ["member", "own_object", "McpSettings", "read", "deny"],
   ["viewer", "own_team", "McpSettings", "read", "deny"],
@@ -1111,20 +1109,37 @@ rows = [
   ["platform_viewer", "platform", "McpCatalog", "read", "allow"],
   ["platform_viewer", "platform", "McpCatalog", "write", "deny"],
   ["org_admin", "platform", "McpCatalog", "read", "deny"],
-  ["org_admin", "own_org", "McpCatalog", "read", "deny"],
+  ["org_admin", "own_org", "McpCatalog", "read", "allow"],
+  ["org_admin", "own_org", "McpCatalog", "write", "deny"],
+  ["org_admin", "other_org", "McpCatalog", "read", "deny"],
   ["team_admin", "own_team", "McpCatalog", "read", "deny"],
+  ["project_admin", "own_project", "McpCatalog", "read", "deny"],
   ["member", "own_object", "McpCatalog", "read", "deny"],
   ["viewer", "own_team", "McpCatalog", "read", "deny"],
   ["billing_admin", "platform", "McpCatalog", "read", "deny"],
   ["platform_admin", "platform", "Tools", "write", "allow"],
+  ["platform_admin", "other_org", "Tools", "write", "allow"],
   ["platform_viewer", "platform", "Tools", "read", "allow"],
   ["platform_viewer", "platform", "Tools", "write", "deny"],
   ["org_admin", "platform", "Tools", "read", "deny"],
   ["org_admin", "platform", "Tools", "write", "deny"],
-  ["org_admin", "own_org", "Tools", "write", "deny"],
-  ["team_admin", "own_team", "Tools", "write", "deny"],
+  ["org_admin", "own_org", "Tools", "read", "allow"],
+  ["org_admin", "own_org", "Tools", "write", "allow"],
+  ["org_admin", "other_org", "Tools", "read", "deny"],
+  ["org_admin", "other_org", "Tools", "write", "deny"],
+  ["team_admin", "own_team", "Tools", "read", "allow"],
+  ["team_admin", "own_team", "Tools", "write", "allow"],
+  ["team_admin", "own_org", "Tools", "read", "deny"],
+  ["team_admin", "own_org", "Tools", "write", "deny"],
+  ["team_admin", "other_team_same_org", "Tools", "read", "deny"],
+  ["team_admin", "other_team_same_org", "Tools", "write", "deny"],
+  ["team_admin", "other_org", "Tools", "read", "deny"],
+  ["team_admin", "platform", "Tools", "write", "deny"],
+  ["project_admin", "own_project", "Tools", "write", "deny"],
   ["member", "own_object", "Tools", "read", "deny"],
+  ["member", "own_object", "Tools", "write", "deny"],
   ["viewer", "own_team", "Tools", "read", "deny"],
+  ["viewer", "own_team", "Tools", "write", "deny"],
   ["billing_admin", "platform", "Tools", "read", "deny"],
   ["platform_admin", "platform", "ProviderSpecs", "write", "allow"],
   ["platform_viewer", "platform", "ProviderSpecs", "read", "allow"],
@@ -1154,18 +1169,29 @@ rows = [
   ["viewer", "own_team", "JobRuns", "read", "deny"],
   ["billing_admin", "platform", "JobRuns", "read", "deny"],
 
-  # oauth clients (design 8.11.1 oauth_clients:read/write P;M own grants): no use case checks this
-  # resource yet; the rule gives platform_admin alone, platform_viewer is excluded like the other
-  # credential-bearing resources, and a member's own grants are not reachable through it
+  # oauth clients (design 8.11.1 oauth_clients:read/write P;M own grants, ruling 137;
+  # app::oauth::grants::OAuthClientAdmin): a grant family's Target is its owner user and no
+  # organization. platform_admin reads and revokes any user's; every caller its own (self-service,
+  # whatever its role); platform_viewer is excluded from other users' grants like the other
+  # credential-bearing resources; no organization or team role reaches another user's
   ["platform_admin", "platform", "OauthClients", "read", "allow"],
   ["platform_admin", "platform", "OauthClients", "write", "allow"],
+  ["platform_admin", "other_object", "OauthClients", "write", "allow"],
   ["platform_viewer", "platform", "OauthClients", "read", "deny"],
+  ["platform_viewer", "other_object", "OauthClients", "read", "deny"],
+  ["platform_viewer", "own_object", "OauthClients", "read", "allow"],
   ["org_admin", "own_org", "OauthClients", "read", "deny"],
   ["org_admin", "own_org", "OauthClients", "write", "deny"],
+  ["org_admin", "own_org_owner_org_only", "OauthClients", "read", "deny"],
+  ["org_admin", "own_org_owner_org_only", "OauthClients", "write", "deny"],
   ["team_admin", "own_team", "OauthClients", "read", "deny"],
-  ["member", "own_object", "OauthClients", "read", "deny"],
-  ["member", "own_object", "OauthClients", "write", "deny"],
+  ["team_admin", "other_object", "OauthClients", "write", "deny"],
+  ["member", "own_object", "OauthClients", "read", "allow"],
+  ["member", "own_object", "OauthClients", "write", "allow"],
+  ["member", "other_object", "OauthClients", "read", "deny"],
+  ["member", "other_object", "OauthClients", "write", "deny"],
   ["viewer", "own_team", "OauthClients", "read", "deny"],
+  ["viewer", "own_object", "OauthClients", "write", "allow"],
   ["billing_admin", "platform", "OauthClients", "read", "deny"],
 
   # end users, access groups, grants and tenant defaults (design 8.11.2: end_users P;O, access_groups

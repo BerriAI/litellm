@@ -48,6 +48,7 @@ pub mod me;
 pub mod members;
 pub mod memories;
 pub mod models;
+pub mod oauth_clients;
 pub mod openapi;
 pub mod organizations;
 pub mod paging;

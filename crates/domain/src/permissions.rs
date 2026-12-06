@@ -73,7 +73,6 @@ resource_names! {
     McpStdioSpecs => "mcp_stdio_specs",
     McpToolsets => "mcp_toolsets",
     McpGrants => "mcp_grants",
-    McpSubmissions => "mcp_submissions",
     McpSessions => "mcp_sessions",
     McpUserCredentials => "mcp_user_credentials",
     McpPermissions => "mcp_permissions",
