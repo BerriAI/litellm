@@ -13,7 +13,8 @@ use ::xtask::release::{
     check_cleanup_attestation, check_drill_records, check_skipped, check_test_args, child_command,
     cutover, drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
     live_skip_findings, load_live_debts, parity_stage, parse_live_debts, path_has_python, plan,
-    preconditions, remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
+    post_cutover_check, preconditions, remove_stale_skipped, sdk_lock_versions,
+    workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -254,6 +255,30 @@ fn artifacts_with_an_invalid_source_tip_are_refused() {
 }
 
 #[test]
+fn records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale() {
+    let dir = repo("release_tip_after_version_bump");
+    let before_bump = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    );
+    let rc_tip = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"1.0.0\"\n",
+    );
+    commit(&dir, "docs/release/drills/2027-01-20.toml", "drill");
+    commit(
+        &dir,
+        "docs/bench/results/2027-01-21/verdict.toml",
+        "verdict",
+    );
+    let head = commit(&dir, "docs/release/cleanup-attestation.toml", "attested");
+    assert!(tip_valid(&dir, &rc_tip, &head).unwrap());
+    assert!(!tip_valid(&dir, &before_bump, &head).unwrap());
+}
+
+#[test]
 fn dirty_tree_is_refused_in_cutover_profile() {
     let dir = repo("release_dirty_tree");
     commit(&dir, "crates/a/src/lib.rs", "one");
@@ -396,9 +421,9 @@ mod cutover_state {
 
     #[test]
     fn cutover_profile_fails_while_any_row_is_open() {
-        let green = cutover(&all_stages_ok(), &[], true, true);
+        let green = cutover(&all_stages_ok(), &[], true);
         assert!(green.all_green(), "{:?}", green.failing());
-        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true);
         assert!(!open.no_open_rows);
         assert_eq!(open.failing(), ["no_open_rows"]);
         let mut stages = all_stages_ok();
@@ -407,7 +432,7 @@ mod cutover_state {
                 s.ok = false;
             }
         }
-        let parity_failed = cutover(&stages, &[], true, true);
+        let parity_failed = cutover(&stages, &[], true);
         assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
     }
 
@@ -425,30 +450,42 @@ mod cutover_state {
         ] {
             let mut stages = all_stages_ok();
             stages.retain(|s| s.stage != failing_stage);
-            let state = cutover(&stages, &[], true, true);
+            let state = cutover(&stages, &[], true);
             assert_eq!(state.failing(), [condition], "{failing_stage:?}");
         }
-        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(cutover(&[], &[], true).failing().len(), 8);
         assert_eq!(
-            cutover(&all_stages_ok(), &[], false, true).failing(),
+            cutover(&all_stages_ok(), &[], false).failing(),
             ["version_ga"]
-        );
-        assert_eq!(
-            cutover(&all_stages_ok(), &[], true, false).failing(),
-            ["cleanup_attested"]
         );
     }
 
     #[test]
-    fn cutover_profile_fails_without_a_cleanup_attestation() {
+    fn cutover_conditions_do_not_include_the_cleanup_attestation() {
+        let green = cutover(&all_stages_ok(), &[], true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        assert!(
+            green
+                .items()
+                .iter()
+                .all(|(name, _)| *name != "cleanup_attested")
+        );
+    }
+
+    #[test]
+    fn post_cutover_check_blocks_without_a_complete_cleanup_attestation() {
         assert!(check_cleanup_attestation(ATTESTED).is_ok());
         assert!(check_cleanup_attestation("").is_err());
         assert!(check_cleanup_attestation("expected = []\n").is_err());
-        let shipped =
-            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
-                .unwrap();
-        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        let err = post_cutover_check(&workspace_root())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no environment has been attested"), "{err}");
+        let root = dist_dir("release_post_cutover_check").unwrap();
+        assert!(post_cutover_check(&root).is_err(), "no attestation file");
+        std::fs::create_dir_all(root.join("docs/release")).unwrap();
+        std::fs::write(root.join("docs/release/cleanup-attestation.toml"), ATTESTED).unwrap();
+        post_cutover_check(&root).unwrap();
     }
 
     #[test]
@@ -507,16 +544,18 @@ mod cutover_state {
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
         assert!(json["cutover"].is_null());
-        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], false));
         write_report(&report, &dir).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 9);
         assert_eq!(json["cutover"]["no_open_rows"], false);
-        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["version_ga"], false);
+        assert!(json["cutover"].get("cleanup_attested").is_none());
         assert_eq!(json["cutover"]["gates_green"], true);
         let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
-        assert!(markdown.contains("- cleanup_attested: FAILED"));
+        assert!(markdown.contains("- version_ga: FAILED"));
+        assert!(!markdown.contains("cleanup_attested"));
     }
 }
 

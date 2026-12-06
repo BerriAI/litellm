@@ -236,7 +236,9 @@ pub struct Report {
     pub cutover: Option<Cutover>,
 }
 
-/// The ten cutover conditions of the go-live checklist, computed from one `release-gate` run.
+/// The nine cutover conditions of the go-live checklist, computed from one `release-gate` run. The
+/// Python cleanup attestation is not one of them: it is a post-cutover fact, checked by
+/// `post_cutover_check` after T-0 (design section 13, ruling 90).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cutover {
     pub gates_green: bool,
@@ -248,7 +250,6 @@ pub struct Cutover {
     pub live_debts_cleared: bool,
     pub python_free_path: bool,
     pub version_ga: bool,
-    pub cleanup_attested: bool,
 }
 
 const GATE_STAGES: [Stage; 5] = [
@@ -264,12 +265,7 @@ fn stage_ok(stages: &[StageResult], stage: Stage) -> bool {
 }
 
 /// A stage that did not run counts as not ok.
-pub fn cutover(
-    stages: &[StageResult],
-    open_rows: &[String],
-    version_ga: bool,
-    cleanup_attested: bool,
-) -> Cutover {
+pub fn cutover(stages: &[StageResult], open_rows: &[String], version_ga: bool) -> Cutover {
     Cutover {
         gates_green: GATE_STAGES.iter().all(|stage| stage_ok(stages, *stage)),
         no_open_rows: open_rows.is_empty() && stage_ok(stages, Stage::Parity),
@@ -281,12 +277,11 @@ pub fn cutover(
         python_free_path: stage_ok(stages, Stage::Preconditions)
             && stage_ok(stages, Stage::ImageScan),
         version_ga,
-        cleanup_attested,
     }
 }
 
 impl Cutover {
-    pub fn items(&self) -> [(&'static str, bool); 10] {
+    pub fn items(&self) -> [(&'static str, bool); 9] {
         [
             ("gates_green", self.gates_green),
             ("no_open_rows", self.no_open_rows),
@@ -297,7 +292,6 @@ impl Cutover {
             ("live_debts_cleared", self.live_debts_cleared),
             ("python_free_path", self.python_free_path),
             ("version_ga", self.version_ga),
-            ("cleanup_attested", self.cleanup_attested),
         ]
     }
 
@@ -408,7 +402,7 @@ pub fn check_cleanup_attestation(text: &str) -> Result<(), XtaskError> {
     }
 }
 
-fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
+fn cutover_inputs(ctx: &Context) -> (bool, Vec<String>) {
     let mut problems = Vec::new();
     let version_ga = std::fs::read_to_string(ctx.root.join(ROOT_MANIFEST))
         .map_err(XtaskError::from)
@@ -417,13 +411,16 @@ fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
             problems.push(err.to_string());
             false
         });
-    let cleanup = std::fs::read_to_string(ctx.root.join(CLEANUP_ATTESTATION_PATH))
-        .map_err(XtaskError::from)
-        .and_then(|text| check_cleanup_attestation(&text));
-    if let Err(err) = &cleanup {
-        problems.push(err.to_string());
-    }
-    (version_ga, cleanup.is_ok(), problems)
+    (version_ga, problems)
+}
+
+/// The post-cutover check, run after T-0 (design section 13 "cleanup", ruling 90): the cleanup
+/// attestation under `root` must be complete before the launch is closed. It is not a cutover
+/// condition, because the attestation can only be written once the Python instances are gone.
+pub fn post_cutover_check(root: &Path) -> Result<(), XtaskError> {
+    check_cleanup_attestation(&std::fs::read_to_string(
+        root.join(CLEANUP_ATTESTATION_PATH),
+    )?)
 }
 
 fn profile_name(profile: Profile) -> &'static str {
@@ -1307,9 +1304,9 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                         .then(|| run_dir.join(SKIPPED_FILE))
                         .as_deref(),
                 )?;
-                let (version_ga, attested, problems) = cutover_inputs(ctx);
+                let (version_ga, problems) = cutover_inputs(ctx);
                 let state = (ctx.profile == Profile::Cutover)
-                    .then(|| cutover(&stages, &open_rows, version_ga, attested));
+                    .then(|| cutover(&stages, &open_rows, version_ga));
                 let report = assemble_report(
                     ctx,
                     started_at,

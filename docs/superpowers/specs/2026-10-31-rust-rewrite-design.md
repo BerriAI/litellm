@@ -7805,6 +7805,8 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 
 **清理**：上线后环境中不保留任何 Python LiteLLM 实例、镜像、部署配置与运维脚本（§2.4）。
 
+- **[用户裁定 2026-12-06：ruling 90] 版本号与清理核验的时点**：（1）版本号升到 1.0.0（`litellm-client`、CLI 与服务端同步）在冻结发布候选源码 tip 之前提交，该提交即发布候选 tip；基准、三项必需演练、预发演练与 `release-gate --profile cutover` 都在这个 tip 上产生记录，其后只改产物路径，记录保持有效（源码 tip 有效性规则不放宽，不同 tip 上的记录仍判过期）；（2）Python 清理核验（`docs/release/cleanup-attestation.toml`）移出切换门禁：它只能在 Python 实例停掉之后填写，改由 T-0 之后运行的 `xtask post-cutover-check` 校验，未通过即阻断"上线收尾"，不再是 `release-gate --profile cutover` 的条件（切换条件由十项减为九项）。
+
 **上线 runbook** 明确"不可回头点"（客户端切到新入口）与中止判据：在不可回头点之前发现门禁未满足即中止上线，这不属于"回退到 Python"。
 
 **长连接与发布**：滚动发布时按连接类型排空：普通流在 `shutdown_grace` 内完成；realtime WebSocket 与 Responses WebSocket 断开时按 §8.18.5.4 结算，客户端按协议重连；MCP 会话以 `Last-Event-ID` 续传（§8.10.5）；background Responses 在 `shutdown_grace` 内继续执行，到期仍未完成的主动取消上游并按 `PartialEvidence` 结算、状态 `failed`（`gateway_shutdown`），上游流不可迁移，因此不做跨实例接管（§8.18.4.1）；异步作业的轮询由其他实例继续（§8.18.6.3）。

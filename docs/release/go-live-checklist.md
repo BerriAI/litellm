@@ -12,7 +12,7 @@ Draft. The parity freeze is 2026-12-31 and the cut-over day is 2027-01-29 (rulin
 6. Benchmarks G1 to G9 are conforming and pass three times. Evidence is `bench_conforming` true.
 7. Every artifact is valid for the source tip. Evidence is `artifacts_valid` true.
 8. No live acceptance debt remains. This includes the Keycloak and Ollama cases. Evidence is `live_debts_cleared` true.
-9. The versions follow the GA rule. Evidence is `version_ga` true.
+9. The versions follow the GA rule. Evidence is `version_ga` true. [用户裁定 2026-12-06：ruling 90] The bump to 1.0.0 is committed before the release candidate tip is frozen, so the benchmark, drill and rehearsal records are made on the 1.0.0 tip.
 
 ## Environment and people
 
@@ -33,4 +33,4 @@ Draft. The parity freeze is 2026-12-31 and the cut-over day is 2027-01-29 (rulin
 
 19. On-call mode ran for 14 days with the on-call thresholds, and the end of the period is recorded.
 20. The break-glass credential was rotated and no `master_key` audit row exists after the rotation.
-21. The cleanup attestation is complete for every environment. Evidence is `cleanup_attested` true.
+21. The cleanup attestation is complete for every environment. Evidence is `xtask post-cutover-check` exiting 0, run after T-0; the launch is not closed before it passes. [用户裁定 2026-12-06：ruling 90] It is not a release-gate field.

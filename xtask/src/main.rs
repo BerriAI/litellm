@@ -34,7 +34,7 @@ use xtask::parity::cli::{
     report_json as parity_report_json, run as run_parity,
 };
 use xtask::parity::gate::Profile;
-use xtask::release::{Context as ReleaseContext, load_live_debts, run_gate};
+use xtask::release::{Context as ReleaseContext, load_live_debts, post_cutover_check, run_gate};
 use xtask::release_check::{
     ClientMajor, api_path_major, check_changelog, check_client_major, check_versions,
     collect_versions, fill_formula, parse_checksums, verify_formula,
@@ -81,6 +81,7 @@ fn main() -> ExitCode {
         Some("strict-scan") => strict_scan_command(args.get(1..).unwrap_or_default()),
         Some("release-gate") => release_gate_command(args.get(1..).unwrap_or_default()),
         Some("live-debts") => live_debts_command(args.get(1..).unwrap_or_default()),
+        Some("post-cutover-check") => post_cutover_check_command(args.get(1..).unwrap_or_default()),
         Some("coverage-gate") => coverage_gate_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
@@ -922,6 +923,27 @@ fn release_gate_command(flags: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("xtask release-gate: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+const POST_CUTOVER_CHECK_USAGE: &str = "usage: xtask post-cutover-check";
+
+/// `post-cutover-check`: run after T-0; fails until the cleanup attestation is complete, which blocks
+/// the "launch closed" step of the cutover runbook (design section 13, ruling 90).
+fn post_cutover_check_command(flags: &[String]) -> ExitCode {
+    if !flags.is_empty() {
+        eprintln!("{POST_CUTOVER_CHECK_USAGE}");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| post_cutover_check(&root)) {
+        Ok(()) => {
+            println!("cleanup attestation complete");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("xtask post-cutover-check: {err}");
             ExitCode::from(1)
         }
     }

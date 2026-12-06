@@ -792,7 +792,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: runbook 章节与顺序。T-90 至 T-0 的准备：对等冻结、录制窗口、基准环境、演练。"新旧并行"只指上线窗口内的两件事：试用中的 Python 实例在窗口内停止，以及内部灰度期间的租户只在新系统使用（设计 §13 门禁 5）。数据迁移：无（D9）。新系统建组织、团队、模型、凭证与授权文件的方法按 P10、P11 交付的 CLI 与 Terraform provider，runbook 只引用其命令。`db init` 只在空库运行，Helm `db-init` Job 只首次安装运行，升级不运行 DDL。**不可回头点**：客户端切到新入口。其前的中止判据：`xtask release-gate --profile cutover` 任一阶段失败、预发演练失败、灰度期出现未决 operation 积压、G9 失败。其后的回滚只有 Rust 内三层（D8）。值守模式按 OD-8。切换后清理：不保留任何 Python LiteLLM 实例、镜像、部署配置与运维脚本（设计 §13"清理"），`cleanup-attestation.toml` 记录每个环境的核对日期与核对人，`xtask zero-python` 与镜像扫描（P11 Task 34 的 `xtask zero-python --image <tar>`，tar 来自 P11 的构建产物，不需要容器运行时）在报告里留证。
 - 权限与审计（Review Focus 6）：每个特权步骤写明执行角色（`platform_admin`、`billing_admin`、运维）与审计验证命令，master key 只作 break-glass，切换后轮换并记审计。runbook 里每条命令都以真实路径为准（`/health/live`、`/health/ready`、`/health/backlog`、`/health/drain`、`GET /admin/v1/billing-operations?state=uncertain`、`POST /admin/v1/billing-operations/{id}/resolve`）。
-- `release::Cutover { pub gates_green: bool, pub no_open_rows: bool, pub artifacts_valid: bool, pub replay_fresh: bool, pub bench_conforming: bool, pub drills_recorded: bool, pub live_debts_cleared: bool, pub python_free_path: bool, pub version_ga: bool, pub cleanup_attested: bool }`，由 `release-gate --profile cutover` 计算，go-live 清单里这些项直接引用其输出。
+- `release::Cutover { pub gates_green: bool, pub no_open_rows: bool, pub artifacts_valid: bool, pub replay_fresh: bool, pub bench_conforming: bool, pub drills_recorded: bool, pub live_debts_cleared: bool, pub python_free_path: bool, pub version_ga: bool, pub cleanup_attested: bool }`，由 `release-gate --profile cutover` 计算，go-live 清单里这些项直接引用其输出。**[用户裁定 2026-12-06：ruling 90]** `cleanup_attested` 已移出 `Cutover`（九项），清理核验改由切换后的 `release::post_cutover_check` 与 `xtask post-cutover-check` 承担；用例 `release::cutover_profile_fails_without_a_cleanup_attestation` 由 `xtask::release::cutover_state::cutover_conditions_do_not_include_the_cleanup_attestation` 与 `xtask::release::cutover_state::post_cutover_check_blocks_without_a_complete_cleanup_attestation` 取代。
 
 - [x] **Step 1: 写失败测试**：`release::cutover_profile_fails_while_any_row_is_open`、`release::cutover_profile_fails_without_a_cleanup_attestation`、`e2e::drills::rehearsal_privileged_steps_leave_audit_rows`（预发或本机 `ServerProcess` 上执行 runbook 中的特权步骤序列：建组织、签发 key、`resolve` 一个 uncertain，断言每步在 `audit_log` 有行，`audit_log` 表见 `scripts/schema.sql`）。
 - [x] **Step 2: 运行确认失败，实现 `Cutover` 与用例，运行确认通过**。
@@ -813,7 +813,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Files:**
 - Modify: `docs/release/cleanup-attestation.toml`、`docs/release/cutover-runbook.md`
 
-- [ ] **Step 1**：`cleanup-attestation.toml` 的记录形态：`[[environment]] name`、`checked_by`、`checked_at`、`python_instances = 0`、`python_images = 0`、`python_deploy_configs = 0`、`python_ops_scripts = 0`。`release-gate --profile cutover` 要求每个已知环境一条。
+- [ ] **Step 1**：`cleanup-attestation.toml` 的记录形态：`[[environment]] name`、`checked_by`、`checked_at`、`python_instances = 0`、`python_images = 0`、`python_deploy_configs = 0`、`python_ops_scripts = 0`。`release-gate --profile cutover` 要求每个已知环境一条。**[用户裁定 2026-12-06：ruling 90]** 改为 T-0 之后的 `xtask post-cutover-check` 要求每个已知环境一条，未通过即阻断上线收尾；不再是 `release-gate --profile cutover` 的条件。
 - [ ] **Step 2**：该任务在切换后执行，设计 §13 的"清理"是上线的收尾。切换前只交付文件骨架与检查。
 - [ ] **Step 3: 提交** `docs(release): add the post-cutover cleanup attestation`（骨架部分随 Task 39 提交，本任务只在切换后追加记录）。
 
@@ -828,7 +828,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Produces: GA 时 `litellm-client`、`litellm-cli` 与 server 同步为 `1.0.0`。`release-gate --profile cutover` 在 Preconditions 里要求 `release-check` 不再打印"0.y.z 预发布"提示，即版本已切换。
 
 - [ ] **Step 1: 写失败测试**：`release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。
-- [ ] **Step 2: 运行确认失败，切换版本，运行确认通过**（过滤 `release::cutover_precondition`，`xtask release-check` 与 `xtask deps` 各运行一次）。版本切换在 `rc` 报告之后、`cutover` 之前完成，属于源码改动，故其后需要重新运行 `release-gate`（D10）。
+- [ ] **Step 2: 运行确认失败，切换版本，运行确认通过**（过滤 `release::cutover_precondition`，`xtask release-check` 与 `xtask deps` 各运行一次）。版本切换在 `rc` 报告之后、`cutover` 之前完成，属于源码改动，故其后需要重新运行 `release-gate`（D10）。**[用户裁定 2026-12-06：ruling 90]** 版本切换在冻结发布候选 tip 之前提交，该提交即发布候选 tip；基准、演练、预发演练与 cutover 门禁都在其上产生记录，源码 tip 有效性规则不变（用例 `xtask::release::records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale`）。
 - [ ] **Step 3: 提交** `chore(release): bump the client, cli and server to 1.0.0 for ga`。
 
 ### Task 40b: [运行] 登记册欠账清偿（用户已决定切换前必须补验，不接受"没装"作为不适用）
@@ -917,6 +917,8 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §13 门禁 3 | 严格发布模式全部通过，含压测、SDK 契约与故障注入 | 8、21、23、24、31 至 36、40b |
 | §11 Provider 与发布门禁（live-debt-gate 回写 2026-12-06） | skip 行 id 等于 libtest id（`test_id!()` 派生）；live skip 无欠账行或 id 不在测试清单即阻断（rc 与 cutover） | 8、40b（`live_skip_findings`，`live_debts.toml` 208 条） |
 | §13 门禁 3（live-debt-gate 回写 2026-12-06） | 基准裁决须恰含 G1–G9 全部门槛（g6a、g6b、g6c 与 g6 聚合），缺少、重复或未知即不通过 | 8、21（`Verdict::gate_set_problems`、`bench_verdicts_stage`） |
+| §13 清理（[用户裁定 2026-12-06：ruling 90]） | 清理核验移出切换门禁，T-0 之后由 `post-cutover-check` 校验并阻断上线收尾 | 39（`Cutover` 九项）、41（`post_cutover_check`） |
+| §13 上线（[用户裁定 2026-12-06：ruling 90]） | 1.0.0 版本号在冻结发布候选 tip 之前提交，记录在该 tip 上产生且保持有效 | 39b、40b |
 | §13 门禁 4 | 离线回放加有状态族预发演练 | 25 至 29 |
 | §13 门禁 5 | 全部组织、模型、凭证、授权文件就绪，内部灰度 | 39（runbook 与清单）、5（`rc` 档） |
 | §13 对等基线冻结 | 基线 `a713ed6bab`，冻结日 | 1（基线提交核对）、29（排期）、OD-7 |
