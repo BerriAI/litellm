@@ -29,6 +29,7 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
   const { field: logoUrl } = useController({ control, name: "logoUrl" });
   const { field: logoUrlDark } = useController({ control, name: "logoUrlDark" });
   const { field: faviconUrl } = useController({ control, name: "faviconUrl" });
+  const { field: cliPlatformName } = useController({ control, name: "cliPlatformName" });
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -183,6 +184,13 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
               }}
             />
             <p className="mt-1 text-xs text-muted-foreground">{t("uiTheme.settings.faviconUrl.hint")}</p>
+          </div>
+          <div>
+            <Label htmlFor="ui-theme-cli-platform-name" className="mb-2">
+              {t("uiTheme.settings.cliPlatformName.label")}
+            </Label>
+            <Input id="ui-theme-cli-platform-name" {...cliPlatformName} />
+            <p className="mt-1 text-xs text-muted-foreground">{t("uiTheme.settings.cliPlatformName.hint")}</p>
           </div>
           <div className="flex gap-3 pt-4">
             <Button onClick={handleSave} disabled={loading}>
