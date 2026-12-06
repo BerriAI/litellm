@@ -148,20 +148,26 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 1500;
-    const retryUntil = Date.now() + 120_000;
-    const check = () =>
+    const fastChecksUntil = Date.now() + 120_000;
+    const check = () => {
+      if (document.hidden && Date.now() >= fastChecksUntil) {
+        timer = setTimeout(check, 60_000);
+        return;
+      }
       void lensWorkspaceAvailability(gatewayUrl("/lens/ui/"), { accessToken, headerName }, controller.signal).then(
         (availability) => {
           if (controller.signal.aborted) return;
-          if (availability.state === "unavailable" && Date.now() + delay <= retryUntil) {
-            setWorkspace({ state: "reconnecting" });
-            timer = setTimeout(check, delay);
+          if (availability.state === "unavailable") {
+            const prolonged = Date.now() >= fastChecksUntil;
+            setWorkspace(prolonged ? availability : { state: "reconnecting" });
+            timer = setTimeout(check, prolonged ? 60_000 : delay);
             delay = Math.min(delay * 2, 15_000);
           } else {
             setWorkspace(availability);
           }
         },
       );
+    };
     check();
     return () => {
       controller.abort();

@@ -384,6 +384,30 @@ it("reconnects after a longer service restart and stops probing once the frame o
   }
 });
 
+it("explains a prolonged outage and opens Lens when the service recovers", async () => {
+  vi.useFakeTimers();
+  try {
+    network.mockImplementation(async () => new Response(null, { status: 503 }));
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(135_000));
+    expect(screen.getByText(/check Lens service health and logs/)).toBeVisible();
+    const attempts = network.mock.calls.length;
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(network).toHaveBeenCalledTimes(attempts);
+    hidden.mockRestore();
+    ready();
+    await act(() => vi.advanceTimersByTimeAsync(45_000));
+    expect(network).toHaveBeenCalledTimes(attempts);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(network).toHaveBeenCalledTimes(attempts + 2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["UI probe", "service check"])("can retry a failed %s without reloading the dashboard", async (step) => {
   if (step === "service check") network.mockResolvedValueOnce(ui());
   network
