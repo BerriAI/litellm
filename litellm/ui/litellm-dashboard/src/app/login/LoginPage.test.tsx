@@ -1,13 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import LoginPage from "./LoginPage";
+import { toast } from "@/lib/toast";
 
 const mockPush = vi.fn();
 const mockReplace = vi.fn();
 const mockAssignDocument = vi.fn();
 const mockReplaceDocument = vi.fn();
 const mockMutate = vi.fn();
+const mockSelectWorker = vi.fn();
+const mockDisconnectFromWorker = vi.fn();
+let mockWorkers: { worker_id: string; name: string; url: string }[] = [];
 
 vi.mock("next/navigation", () => ({
   useRouter: vi.fn(() => ({
@@ -34,6 +39,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
   return {
     ...actual,
     getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
+    switchToWorkerUrl: vi.fn(),
     exchangeLoginCode: vi.fn(),
   };
 });
@@ -49,18 +55,18 @@ vi.mock("@/app/(dashboard)/hooks/login/useLogin", () => ({
 vi.mock("@/hooks/useWorker", () => ({
   useWorker: vi.fn(() => ({
     isControlPlane: false,
-    workers: [],
+    workers: mockWorkers,
     selectedWorkerId: null,
     selectedWorker: null,
-    selectWorker: vi.fn(),
-    disconnectFromWorker: vi.fn(),
+    selectWorker: mockSelectWorker,
+    disconnectFromWorker: mockDisconnectFromWorker,
   })),
 }));
 
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import { getCookieFromDocument } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
-import { exchangeLoginCode } from "@/components/networking";
+import { exchangeLoginCode, switchToWorkerUrl } from "@/components/networking";
 
 const createQueryClient = () =>
   new QueryClient({
@@ -491,6 +497,237 @@ describe("LoginPage", () => {
 
       expect(document.cookie).not.toContain("token=attacker.jwt.value");
       expect(mockReplaceDocument).not.toHaveBeenCalledWith("/ui/?login=success");
+    });
+  });
+
+  describe("worker SSO and binding", () => {
+    const setLoginSearch = (search: string) => {
+      Object.defineProperty(window, "location", {
+        value: {
+          ...originalLocation,
+          pathname: "/ui/login",
+          search,
+          href: `http://localhost:3000/ui/login${search}`,
+          assign: mockAssignDocument,
+          replace: mockReplaceDocument,
+        },
+        writable: true,
+        configurable: true,
+      });
+    };
+
+    beforeEach(() => {
+      sessionStorage.clear();
+      mockWorkers = [];
+      mockSelectWorker.mockImplementation((id: string) => {
+        const worker = mockWorkers.find((entry) => entry.worker_id === id);
+        if (!worker) return;
+        sessionStorage.setItem("litellm_selected_worker_id", id);
+        sessionStorage.setItem("litellm_worker_url", worker.url);
+        switchToWorkerUrl(worker.url);
+      });
+      (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+      (isJwtExpired as ReturnType<typeof vi.fn>).mockReturnValue(true);
+      setLoginSearch("");
+    });
+
+    it("does not exchange an SSO code when the selected worker URL changed during sign-in", async () => {
+      const replaceState = vi.spyOn(window.history, "replaceState");
+      sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+      sessionStorage.setItem("litellm_worker_url", "https://old-worker.example");
+      mockWorkers = [{ worker_id: "worker-a", name: "Worker A", url: "https://worker.example" }];
+      (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+        data: { is_control_plane: true, workers: mockWorkers, sso_configured: true },
+        isLoading: false,
+      });
+      setLoginSearch("?login=success&code=test-code");
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByRole("button", { name: "Login with SSO" })).toBeVisible();
+      expect(mockDisconnectFromWorker).toHaveBeenCalled();
+      expect(replaceState).toHaveBeenCalledWith(null, "", "/ui/login?login=success");
+      expect(exchangeLoginCode).not.toHaveBeenCalled();
+    });
+
+    it("keeps a worker SSO code for retry when discovery fails", async () => {
+      const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+      sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+      sessionStorage.setItem("litellm_worker_url", "https://worker.example");
+      vi.mocked(useUIConfig).mockReturnValue({ data: undefined, isLoading: false, isError: true } as ReturnType<
+        typeof useUIConfig
+      >);
+      vi.mocked(exchangeLoginCode).mockReturnValueOnce(Promise.withResolvers<string>().promise);
+      setLoginSearch("?login=success&code=test-code");
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      expect(exchangeLoginCode).not.toHaveBeenCalled();
+      expect(await screen.findByRole("heading", { name: "Login" })).toBeVisible();
+      expect(showError).toHaveBeenCalledWith("Service Unavailable");
+      expect(window.location.search).toBe("?login=success&code=test-code");
+      expect(mockDisconnectFromWorker).not.toHaveBeenCalled();
+    });
+
+    it("blocks password login to the control plane when worker discovery fails with a stored worker", async () => {
+      const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+      sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+      sessionStorage.setItem("litellm_worker_url", "https://worker.example");
+      vi.mocked(useUIConfig).mockReturnValue({ data: undefined, isLoading: false, isError: true } as ReturnType<
+        typeof useUIConfig
+      >);
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByRole("button", { name: "Login" })).toBeDisabled();
+      fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+      fireEvent.submit(screen.getByLabelText("Password"));
+
+      await waitFor(() => expect(showError).toHaveBeenCalledWith("Service Unavailable"));
+      expect(mockMutate).not.toHaveBeenCalled();
+    });
+
+    it("still exchanges a non-worker SSO code when discovery fails", async () => {
+      vi.mocked(useUIConfig).mockReturnValue({ data: undefined, isLoading: false, isError: true } as ReturnType<
+        typeof useUIConfig
+      >);
+      vi.mocked(exchangeLoginCode).mockReturnValueOnce(Promise.withResolvers<string>().promise);
+      setLoginSearch("?login=success&code=standalone-code");
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => expect(exchangeLoginCode).toHaveBeenCalledExactlyOnceWith("standalone-code", null));
+    });
+
+    it("exchanges an SSO code on a control plane when no worker is selected", async () => {
+      const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+      mockWorkers = [{ worker_id: "worker-a", name: "Worker A", url: "https://worker.example" }];
+      (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+        data: { is_control_plane: true, workers: mockWorkers, sso_configured: true },
+        isLoading: false,
+      });
+      vi.mocked(exchangeLoginCode).mockReturnValueOnce(Promise.withResolvers<string>().promise);
+      setLoginSearch("?login=success&code=cp-code");
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => expect(exchangeLoginCode).toHaveBeenCalledExactlyOnceWith("cp-code", null));
+      expect(mockDisconnectFromWorker).not.toHaveBeenCalled();
+      expect(showError).not.toHaveBeenCalled();
+    });
+
+    it("rejects an SSO code on a control plane when a worker param has no stored worker binding", async () => {
+      const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+      mockWorkers = [{ worker_id: "worker-a", name: "Worker A", url: "https://worker.example" }];
+      (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+        data: { is_control_plane: true, workers: mockWorkers, sso_configured: true },
+        isLoading: false,
+      });
+      setLoginSearch("?worker=worker-a&code=worker-code");
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByRole("button", { name: "Login with SSO" })).toBeVisible();
+      expect(mockDisconnectFromWorker).toHaveBeenCalled();
+      expect(showError).toHaveBeenCalledWith("Service Unavailable");
+      expect(exchangeLoginCode).not.toHaveBeenCalled();
+    });
+
+    it("exchanges a one-time SSO code only once when uiConfig updates while the exchange is in flight", async () => {
+      const queryClient = createQueryClient();
+      const deferred = Promise.withResolvers<string>();
+      mockWorkers = [{ worker_id: "worker-a", name: "Worker A", url: "https://worker.example" }];
+      sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+      sessionStorage.setItem("litellm_worker_url", "https://worker.example");
+      vi.mocked(useUIConfig).mockReturnValue({
+        data: { is_control_plane: true, workers: mockWorkers, sso_configured: true },
+        isLoading: false,
+      } as ReturnType<typeof useUIConfig>);
+      vi.mocked(exchangeLoginCode).mockReturnValueOnce(deferred.promise);
+      setLoginSearch("?login=success&code=once-code");
+
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+      await waitFor(() =>
+        expect(exchangeLoginCode).toHaveBeenCalledExactlyOnceWith("once-code", "https://worker.example"),
+      );
+
+      vi.mocked(useUIConfig).mockReturnValue({
+        data: { is_control_plane: true, workers: [...mockWorkers], sso_configured: true },
+        isLoading: false,
+      } as ReturnType<typeof useUIConfig>);
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      expect(exchangeLoginCode).toHaveBeenCalledTimes(1);
+      expect(mockDisconnectFromWorker).not.toHaveBeenCalled();
+    });
+
+    it("reauthenticates to the saved worker from login without a worker parameter", async () => {
+      const user = userEvent.setup();
+      const url = "https://worker.example";
+      mockWorkers = [{ worker_id: "worker-a", name: "Worker A", url }];
+      sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+      sessionStorage.setItem("litellm_worker_url", url);
+      vi.mocked(useUIConfig).mockReturnValue({
+        data: { is_control_plane: true, workers: mockWorkers },
+        isLoading: false,
+      } as ReturnType<typeof useUIConfig>);
+
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.change(await screen.findByLabelText("Username"), { target: { value: "admin" } });
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+      await user.click(screen.getByRole("button", { name: "Login" }));
+
+      expect(mockMutate.mock.calls[0][0]).toStrictEqual({
+        username: "admin",
+        password: "test-password",
+        useV3: true,
+      });
+      expect(switchToWorkerUrl).toHaveBeenCalledWith(url);
     });
   });
 });

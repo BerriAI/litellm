@@ -136,6 +136,27 @@ describe("cookieUtils", () => {
   });
 
   describe("storeLoginToken", () => {
+    it("does not expose a worker token in cookies or when a different worker is active", () => {
+      document.cookie = "token=control-plane-token; path=/";
+      sessionStorage.setItem("litellm_selected_worker_id", "a");
+      sessionStorage.setItem("litellm_worker_url", "https://a.example");
+      storeLoginToken("worker-a-token", { id: "a", url: "https://a.example" });
+      expect(getCookie("token")).toBe("worker-a-token");
+      expect(document.cookie).toBe("token=control-plane-token");
+
+      sessionStorage.setItem("litellm_worker_url", "https://b.example");
+      expect(getCookie("token")).toBeNull();
+    });
+
+    it("ignores a late login response for another worker registered at the same URL", () => {
+      const url = "https://worker.example";
+      sessionStorage.setItem("litellm_selected_worker_id", "b");
+      sessionStorage.setItem("litellm_worker_url", url);
+      storeLoginToken("worker-a-token", { id: "a", url });
+      expect(getCookie("token")).toBeNull();
+      expect(sessionStorage.getItem("litellm_worker_sessions")).toBeNull();
+    });
+
     it("should store the token in sessionStorage", () => {
       storeLoginToken("my-jwt-token");
       expect(sessionStorage.getItem("token")).toBe("my-jwt-token");

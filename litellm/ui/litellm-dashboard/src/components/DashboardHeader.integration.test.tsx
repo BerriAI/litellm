@@ -1,10 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginModeProvider } from "@/contexts/PluginModeContext";
 import { CommandPaletteProvider } from "@/components/CommandPalette/CommandPaletteProvider";
 import { DashboardHeader } from "./DashboardHeader";
+import { getProxyBaseUrl, switchToWorkerUrl } from "./networking";
+import { getCookie, storeLoginToken } from "@/utils/cookieUtils";
+import { toast } from "@/lib/toast";
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/ui/logs",
@@ -30,6 +33,21 @@ const performanceAlert = {
 let openAlerts = [performanceAlert];
 let rejectAlerts = false;
 let rejectDeprecations = false;
+let workerStatus = 200;
+let workerUserId = "example-admin";
+let workerUserRole: string | undefined;
+let registryStatus = 200;
+let workerError: Error | undefined;
+const workerRequests: [string, string | null][] = [];
+const assign = vi.fn();
+const workerA = "http://primary.test";
+const workerB = "http://backup.test";
+let registeredWorkerA = workerA;
+const jwt = (key: string, claims?: { user_id?: string; user_role?: string }) =>
+  `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ key, user_id: "example-admin", ...claims }))}.signature`;
+const keyA = "key-a";
+const tokenA = jwt(keyA);
+const tokenB = jwt("key-b");
 
 beforeEach(() => {
   role = "proxy_admin";
@@ -38,12 +56,30 @@ beforeEach(() => {
   rejectAlerts = false;
   rejectDeprecations = false;
   localStorage.clear();
+  sessionStorage.clear();
+  workerStatus = 200;
+  workerUserId = "example-admin";
+  workerUserRole = undefined;
+  registryStatus = 200;
+  workerError = undefined;
+  registeredWorkerA = workerA;
+  workerRequests.length = 0;
+  assign.mockClear();
+  vi.stubGlobal("location", { ...window.location, assign });
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url.endsWith("/management/v1/users/me")) {
-        return Response.json({ user_id: "example-admin", user_role: role });
+        if (/^http:\/\/(primary|backup|old-primary)\.test/.test(url) && init) {
+          workerRequests.push([url, new Headers(init.headers).get("authorization")]);
+          if (workerError) throw workerError;
+          if (workerStatus !== 200) return Response.json({}, { status: workerStatus });
+        }
+        return Response.json({ user_id: workerUserId, user_role: workerUserRole ?? role });
+      }
+      if (url.endsWith("/session/logout")) {
+        workerRequests.push([url, new Headers(init?.headers).get("authorization")]);
       }
       if (url.endsWith("/alerts/monitoring")) {
         const monitoring = {
@@ -66,12 +102,13 @@ beforeEach(() => {
       }
       if (url.endsWith("/get/ui_settings")) return Response.json({ values: {} });
       if (url.endsWith("/litellm/.well-known/litellm-ui-config")) {
+        if (registryStatus !== 200) return Response.json({}, { status: registryStatus });
         const config = {
           server_root_path: "",
           proxy_base_url: "",
           is_control_plane: true,
           workers: [
-            { worker_id: "primary", name: "Primary worker", url: "http://primary.test" },
+            { worker_id: "primary", name: "Primary worker", url: registeredWorkerA },
             { worker_id: "backup", name: "Backup worker", url: "http://backup.test" },
           ],
         };
@@ -98,14 +135,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  switchToWorkerUrl(null);
   vi.unstubAllGlobals();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 function renderHeader(accessToken: string | null = null) {
   const user = userEvent.setup();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const mounted = render(
     <QueryClientProvider client={client}>
       <PluginModeProvider accessToken="test-session">
         <CommandPaletteProvider>
@@ -114,7 +154,7 @@ function renderHeader(accessToken: string | null = null) {
       </PluginModeProvider>
     </QueryClientProvider>,
   );
-  return { user, client };
+  return { user, client, unmount: mounted.unmount };
 }
 
 describe("dashboard header controls", () => {
@@ -155,14 +195,180 @@ describe("dashboard header controls", () => {
   });
 
   it("allows filtering and selecting a worker", async () => {
-    localStorage.setItem("litellm_selected_worker_id", "primary");
+    sessionStorage.setItem("litellm_selected_worker_id", "primary");
     const { user } = renderHeader();
     const worker = await screen.findByRole("combobox", { name: "Worker" });
     await user.clear(worker);
     await user.type(worker, "Backup");
     await user.click(await screen.findByRole("option", { name: "Backup worker" }));
-    expect(localStorage.getItem("litellm_selected_worker_id")).toBeNull();
+    expect(sessionStorage.getItem("litellm_selected_worker_id")).toBeNull();
   });
+
+  it("returns to A without login after a first visit to B, without sending either credential to the other worker", async () => {
+    sessionStorage.setItem("litellm_selected_worker_id", "primary");
+    switchToWorkerUrl(workerA);
+    storeLoginToken(tokenA, { id: "primary", url: workerA });
+    const a = renderHeader();
+    await a.user.click(await screen.findByRole("combobox", { name: "Worker" }));
+    await a.user.click(await screen.findByRole("option", { name: "Backup worker" }));
+    expect(assign).toHaveBeenCalledWith("/ui/login/?worker=backup");
+    expect(workerRequests).toEqual([]);
+    expect(getCookie("token")).toBe(tokenA);
+    a.unmount();
+
+    sessionStorage.setItem("litellm_selected_worker_id", "backup");
+    switchToWorkerUrl(workerB);
+    storeLoginToken(tokenB, { id: "backup", url: workerB });
+    const b = renderHeader();
+    await b.user.click(await screen.findByRole("combobox", { name: "Worker" }));
+    await b.user.click(await screen.findByRole("option", { name: "Primary worker" }));
+    await waitFor(() => expect(assign).toHaveBeenLastCalledWith("/ui/"));
+    expect(workerRequests).toEqual([[`${workerA}/management/v1/users/me`, `Bearer ${keyA}`]]);
+    expect(getProxyBaseUrl()).toBe(workerB);
+    expect(getCookie("token")).toBe(tokenB);
+    expect(sessionStorage.getItem("litellm_selected_worker_id")).toBe("primary");
+    expect(sessionStorage.getItem("litellm_worker_url")).toBe(workerA);
+    switchToWorkerUrl(workerA);
+    expect(getCookie("token")).toBe(tokenA);
+  });
+
+  it.each([
+    { registeredUrl: "http://new-primary.test", status: 200, expectedRequests: [] },
+    {
+      registeredUrl: workerA,
+      status: 401,
+      expectedRequests: [[`${workerA}/management/v1/users/me`, `Bearer ${keyA}`]],
+    },
+  ])(
+    "returns to login when A's URL has changed or A rejects the credential ($status)",
+    async ({ registeredUrl, status, expectedRequests }) => {
+      workerStatus = status;
+      sessionStorage.setItem("litellm_worker_sessions", JSON.stringify({ primary: { url: workerA, token: tokenA } }));
+      sessionStorage.setItem("litellm_selected_worker_id", "backup");
+      switchToWorkerUrl(workerB);
+      storeLoginToken(tokenB, { id: "backup", url: workerB });
+      const b = renderHeader();
+      await b.user.click(await screen.findByRole("combobox", { name: "Worker" }));
+      registeredWorkerA = registeredUrl;
+      await b.user.click(await screen.findByRole("option", { name: "Primary worker" }));
+      await waitFor(() => expect(assign).toHaveBeenCalledWith("/ui/login/?worker=primary"));
+      expect(workerRequests).toEqual(expectedRequests);
+      expect(sessionStorage.getItem("litellm_selected_worker_id")).toBeNull();
+      expect(JSON.parse(sessionStorage.getItem("litellm_worker_sessions") ?? "{}")).toEqual({
+        backup: { url: workerB, token: tokenB },
+      });
+    },
+  );
+
+  it("reuses saved worker sessions without AbortSignal.timeout", async () => {
+    vi.stubGlobal("AbortSignal", Object.defineProperty(class extends AbortSignal {}, "timeout", { value: undefined }));
+    sessionStorage.setItem("litellm_selected_worker_id", "backup");
+    switchToWorkerUrl(workerB);
+    sessionStorage.setItem("litellm_worker_sessions", JSON.stringify({ primary: { url: workerA, token: tokenA } }));
+    const { user } = renderHeader();
+
+    await user.click(await screen.findByRole("combobox", { name: "Worker" }));
+    await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/ui/"));
+    expect(workerRequests).toEqual([[`${workerA}/management/v1/users/me`, `Bearer ${keyA}`]]);
+  });
+
+  it("reopens a saved proxy_admin session when PROXY_ADMIN_ID differs from default_user_id", async () => {
+    const adminTokenA = jwt("key-a", { user_id: "default_user_id", user_role: "proxy_admin" });
+    workerUserId = "custom-proxy-admin";
+    workerUserRole = "proxy_admin";
+    sessionStorage.setItem("litellm_selected_worker_id", "backup");
+    switchToWorkerUrl(workerB);
+    sessionStorage.setItem(
+      "litellm_worker_sessions",
+      JSON.stringify({ primary: { url: workerA, token: adminTokenA } }),
+    );
+    const { user } = renderHeader();
+
+    await user.click(await screen.findByRole("combobox", { name: "Worker" }));
+    await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/ui/"));
+    expect(workerRequests).toEqual([[`${workerA}/management/v1/users/me`, `Bearer ${keyA}`]]);
+  });
+
+  it("rejects as unavailable when /management/v1/users/me returns a different non-admin identity", async () => {
+    const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+    const viewerTokenA = jwt("key-a", { user_id: "default_user_id", user_role: "proxy_admin" });
+    workerUserId = "other-user";
+    workerUserRole = "internal_user";
+    sessionStorage.setItem("litellm_selected_worker_id", "backup");
+    switchToWorkerUrl(workerB);
+    sessionStorage.setItem(
+      "litellm_worker_sessions",
+      JSON.stringify({ primary: { url: workerA, token: viewerTokenA }, backup: { url: workerB, token: tokenB } }),
+    );
+    const { user } = renderHeader();
+
+    await user.click(await screen.findByRole("combobox", { name: "Worker" }));
+    await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("Service Unavailable"));
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("stays on the current worker when it is selected while a switch is pending", async () => {
+    sessionStorage.setItem("litellm_selected_worker_id", "backup");
+    switchToWorkerUrl(workerB);
+    sessionStorage.setItem(
+      "litellm_worker_sessions",
+      JSON.stringify({ primary: { url: workerA, token: tokenA }, backup: { url: workerB, token: tokenB } }),
+    );
+    const validation = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const fetchOriginal = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== `${workerA}/management/v1/users/me`) return fetchOriginal(input, init);
+      started.resolve();
+      return validation.promise;
+    });
+    const { user } = renderHeader();
+    const selector = await screen.findByRole("combobox", { name: "Worker" });
+    await user.click(selector);
+    await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+    await started.promise;
+    await user.click(selector);
+    await user.click(await screen.findByRole("option", { name: "Backup worker" }));
+    await act(async () => validation.resolve(Response.json({ user_id: "example-admin" })));
+
+    expect(selector).toHaveValue("Backup worker");
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it.each(["registry", "worker", "network", "timeout"])(
+    "keeps both sessions and the current binding on a transient %s error",
+    async (failure) => {
+      const showError = vi.spyOn(toast, "error").mockImplementation(() => undefined);
+      const sessions = { primary: { url: workerA, token: tokenA }, backup: { url: workerB, token: tokenB } };
+      sessionStorage.setItem("litellm_worker_sessions", JSON.stringify(sessions));
+      sessionStorage.setItem("litellm_selected_worker_id", "backup");
+      switchToWorkerUrl(workerB);
+      const { user } = renderHeader();
+      await user.click(await screen.findByRole("combobox", { name: "Worker" }));
+      if (failure === "registry") registryStatus = 503;
+      if (failure === "worker") workerStatus = 503;
+      if (failure === "network") workerError = new TypeError("Network error");
+      if (failure === "timeout") workerError = new DOMException("Timed out", "AbortError");
+      await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+
+      await waitFor(() => expect(showError).toHaveBeenCalledWith("Service Unavailable"));
+      expect(assign).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("litellm_worker_sessions")).toBe(JSON.stringify(sessions));
+      expect(sessionStorage.getItem("litellm_selected_worker_id")).toBe("backup");
+      expect(sessionStorage.getItem("litellm_worker_url")).toBe(workerB);
+      expect(getProxyBaseUrl()).toBe(workerB);
+      expect(getCookie("token")).toBe(tokenB);
+      expect(workerRequests).toEqual(
+        failure === "registry" ? [] : [[`${workerA}/management/v1/users/me`, `Bearer ${keyA}`]],
+      );
+    },
+  );
 });
 
 describe("header performance notifications", () => {
@@ -226,4 +432,21 @@ describe("header performance notifications", () => {
     expect(screen.queryByRole("link", { name: /Spend on Research/ })).not.toBeInTheDocument();
     client.clear();
   });
+});
+
+it("requires login when clicking the current worker discovers an address change", async () => {
+  sessionStorage.setItem("litellm_selected_worker_id", "primary");
+  switchToWorkerUrl(workerA);
+  storeLoginToken(tokenA, { id: "primary", url: workerA });
+  const { user } = renderHeader();
+  await user.click(await screen.findByRole("combobox", { name: "Worker" }));
+  registeredWorkerA = "http://new-primary.test";
+  await user.click(await screen.findByRole("option", { name: "Primary worker" }));
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/ui/login/?worker=primary"));
+  expect(sessionStorage.getItem("litellm_worker_url")).toBeNull();
+  expect(sessionStorage.getItem("litellm_worker_sessions")).toBeNull();
+  expect(getCookie("token")).toBeNull();
+  expect(getProxyBaseUrl()).not.toBe(workerA);
+  expect(workerRequests).toEqual([]);
 });
