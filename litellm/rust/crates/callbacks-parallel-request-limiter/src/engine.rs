@@ -13,6 +13,7 @@ use litellm_redis_store::{
         Increment, Kind, Local, RateLimits, Scope, WindowCount,
     },
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     descriptor::{Declared, Descriptor, ITPM_KEYS, Limits, OTPM_KEYS},
@@ -78,6 +79,19 @@ struct Refund {
     counter: Counter,
     window_start: String,
     increment: i64,
+}
+
+/// Position returned by an RPM increment in the request's arrival window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpmCharge {
+    pub key: String,
+    pub value: String,
+    pub used: i64,
+}
+
+pub(crate) enum WindowCheck<'a> {
+    Read,
+    Increment(Option<&'a mut Vec<RpmCharge>>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -440,6 +454,31 @@ impl Engine {
         skip_parallel_check: bool,
         ctx: Ctx<'_>,
     ) -> Result<Response, Unverifiable> {
+        self.check_windows(
+            descriptors,
+            if read_only {
+                WindowCheck::Read
+            } else {
+                WindowCheck::Increment(None)
+            },
+            skip_tpm_check,
+            parallel_slot_id,
+            skip_parallel_check,
+            ctx,
+        )
+        .await
+    }
+
+    pub(crate) async fn check_windows(
+        &self,
+        descriptors: &[Descriptor],
+        check: WindowCheck<'_>,
+        skip_tpm_check: bool,
+        parallel_slot_id: Option<&str>,
+        skip_parallel_check: bool,
+        ctx: Ctx<'_>,
+    ) -> Result<Response, Unverifiable> {
+        let read_only = matches!(check, WindowCheck::Read);
         let now = self.now();
         let now_int = now.trunc() as i64;
         let Collected {
@@ -483,6 +522,18 @@ impl Engine {
             windowed = Self::over_limit_list(&counters, &states, &metas, read_only);
             if windowed.is_over() {
                 return Ok(windowed);
+            }
+            if let WindowCheck::Increment(Some(charges)) = check {
+                charges.extend(counters.iter().zip(&states).filter_map(|(counter, state)| {
+                    if counter.kind != Kind::Requests {
+                        return None;
+                    }
+                    Some(RpmCharge {
+                        key: counter.scope.descriptor.clone(),
+                        value: counter.scope.value.clone(),
+                        used: state.count?,
+                    })
+                }));
             }
         }
         if gauges.is_empty() || skip_parallel_check {

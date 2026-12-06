@@ -179,6 +179,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     is_url_elicitation_required,
     to_gateway_tool,
 )
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, mcp_rpm_step
 from litellm.proxy.mcp_server.sampling_handler import (
     MCP_SAMPLING_AVAILABLE,
 )
@@ -6584,6 +6585,7 @@ class MCPServerManager:
         mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
         oauth2_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        mcp_rpm_admission: McpRpmAdmission | None = None,
     ) -> dict[str, Any]:
         """
         Run pre-call checks and guardrail hooks for an MCP tool call.
@@ -6736,11 +6738,13 @@ class MCPServerManager:
 
         try:
             # Use standard pre_call_hook
-            modified_data: Final = await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=checked_auth,
-                data=synthetic_llm_data,
-                call_type=CallTypes.call_mcp_tool.value,
-            )
+            charges: Final = mcp_rpm_admission.take() if mcp_rpm_admission is not None else None
+            with mcp_rpm_step(charges, synthetic_llm_data):
+                modified_data: Final = await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=checked_auth,
+                    data=synthetic_llm_data,
+                    call_type=CallTypes.call_mcp_tool.value,
+                )
             await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server)
             if modified_data:
                 # Convert response back to MCP format and apply modifications
@@ -7521,6 +7525,7 @@ class MCPServerManager:
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
         *,
+        mcp_rpm_admission: McpRpmAdmission | None = None,
         guardrail_auth: UserAPIKeyAuth | None = None,
         catalog_auth_header: str | None | EllipsisType = ...,
         listed_tool: MCPTool | None | EllipsisType = ...,
@@ -7581,6 +7586,7 @@ class MCPServerManager:
             user_api_key_auth=user_api_key_auth,
             proxy_logging_obj=proxy_logging_obj,
             server=mcp_server,
+            mcp_rpm_admission=mcp_rpm_admission,
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
             guardrail_context=guardrail_context,

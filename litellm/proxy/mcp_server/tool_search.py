@@ -38,6 +38,7 @@ from litellm.proxy.common_utils.semantic_text_index import (
     router_embedder,
 )
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission
 from litellm.types.mcp import MCPToolSearchSettings
 
 if TYPE_CHECKING:
@@ -700,6 +701,7 @@ async def handle_mcp_proxy_tool(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     resolved_tool: Tool | None | EllipsisType = ...,
+    mcp_rpm_admission: McpRpmAdmission | None = None,
 ) -> CallToolResult:
     from fastapi import HTTPException
 
@@ -796,6 +798,7 @@ async def handle_mcp_proxy_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         litellm_logging_obj=litellm_logging_obj,
+        mcp_rpm_admission=mcp_rpm_admission,
         incoming_bearer_token=incoming_bearer_token,
         guardrail_auth=guardrail_auth,
     )
@@ -817,6 +820,7 @@ async def handle_mcp_tool_call(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     flatten_url_elicitation: bool = False,
+    mcp_rpm_admission: McpRpmAdmission | None = None,
 ) -> CallToolResult:
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
@@ -856,6 +860,7 @@ async def handle_mcp_tool_call(
         raw_headers=raw_headers,
         client_ip=client_ip,
         litellm_logging_obj=litellm_logging_obj,
+        mcp_rpm_admission=mcp_rpm_admission,
         requested_server_id=requested_server_id,
         guardrail_context=guardrail_context,
         guardrail_auth=guardrail_auth,

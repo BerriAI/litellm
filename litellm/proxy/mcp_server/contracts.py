@@ -12,6 +12,7 @@ from pydantic import SecretStr
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission
 from litellm.proxy.mcp_server.tool_outcome import WireCompat
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -145,6 +146,7 @@ class AuthorizedToolCall:
     host_progress_callback: ProgressCallback | None
     guardrail_context: Mapping[str, object] | None
     logging_data: ToolCallLoggingData
+    mcp_rpm_admission: McpRpmAdmission | None = None
     guardrail_auth: UserAPIKeyAuth | None = None
     input_responses: InputResponses | None = None
     request_state: str | None = None

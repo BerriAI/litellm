@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    engine::{Ctx, Unverifiable},
+    engine::{Ctx, RpmCharge, Unverifiable},
     estimate::{self, EstimateRequest, Out},
     limiter::{Estimate, ParallelRequestLimiter, PreCallFacts},
     refusal,
@@ -83,6 +83,16 @@ pub struct PreciseInputTokens {}
 impl HostCall for PreciseInputTokens {
     const NAME: &'static str = "precise_input_tokens";
     type Reply = Tokens;
+}
+
+#[derive(Serialize)]
+struct RecordMcpRpm {
+    charges: Vec<RpmCharge>,
+}
+
+impl HostCall for RecordMcpRpm {
+    const NAME: &'static str = "record_mcp_rpm";
+    type Reply = ();
 }
 
 pub struct Reservation<'a> {
@@ -236,12 +246,20 @@ impl ParallelRequestLimiter {
         facts: PreCallFacts,
         ctx: Ctx<'_>,
         reservation: Reservation<'_>,
+        record_mcp_rpm: bool,
     ) -> Result<Option<Abort>, CallbackError> {
+        let host = reservation.host;
+        let mut charges = record_mcp_rpm.then(Vec::new);
         match self
-            .admit_hosted(state, held, facts, ctx, reservation)
+            .admit_hosted(state, held, facts, ctx, reservation, charges.as_mut())
             .await
         {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                if let Some(charges) = charges.filter(|charges| !charges.is_empty()) {
+                    host.call(RecordMcpRpm { charges }).await?;
+                }
+                Ok(None)
+            }
             Err(Stop::Refused(abort)) => Ok(Some(*abort)),
             Err(Stop::Raised(error)) => Err(error),
         }
@@ -254,8 +272,9 @@ impl ParallelRequestLimiter {
         facts: PreCallFacts,
         ctx: Ctx<'_>,
         reservation: Reservation<'_>,
+        charges: Option<&mut Vec<RpmCharge>>,
     ) -> Result<(), Stop> {
-        stop_on_abort(self.first_pass(state, &facts, ctx).await?)?;
+        stop_on_abort(self.first_pass(state, &facts, ctx, charges).await?)?;
         if !state.stash().first_pass_admitted {
             return Ok(());
         }

@@ -30,7 +30,6 @@ from litellm.integrations.custom_logger_v2.rust import (
     register_abort_error,
     verdict,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.total_deadline import total_timeout_held
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
@@ -60,6 +59,7 @@ from litellm.proxy.hooks.rate_limiter_utils import (
     resolve_llm_provider_for_rate_limit,
     valid_io_limit,
 )
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, RpmCharge, current_mcp_rpm_step
 from litellm.rust_bridge.execution import drive
 from litellm.types.integrations.custom_logger_v2 import Record
 from litellm.types.utils import MCP_GUARDRAIL_CALL_TYPES, CallTypes, Usage
@@ -92,6 +92,7 @@ UNVERIFIABLE_KIND: Final = "rate_limit_unverifiable"
 PTU_SHARE_EXCEEDED_KIND: Final = "ptu_share_exceeded"
 BATCH_RATE_LIMITED_KIND: Final = "batch_rate_limit"
 PYTHON_ERROR_KIND: Final = "python_error"
+_RPM_CHARGES: Final = TypeAdapter(tuple[RpmCharge, ...])
 _HEADERS: Final = TypeAdapter(list[tuple[str, str]])
 _SCOPES: Final = TypeAdapter(tuple[BatchEnqueuedTokenScope, ...])
 _RESERVATION: Final = TypeAdapter(BatchEnqueuedTokenReservation)
@@ -431,11 +432,11 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             and self.bridge.holds_parallel_slot(shared)
         ):
             stash.parallel_slot_reused_at = current_time(limiter)
-        mcp_logger: Final = data.get("litellm_logging_obj") if call_type == CallTypes.call_mcp_tool.value else None
-        call_id: Final = _call_id(data)
+        mcp_step: Final = current_mcp_rpm_step() if call_type == CallTypes.call_mcp_tool.value else None
         common: Final = {
-            "call_id": call_id,
-            "admitted_mcp_rpm": stash.take_mcp_rpm_admission(mcp_logger) if mcp_logger is not None else (),
+            "call_id": _call_id(data),
+            "record_mcp_rpm": isinstance(mcp_step, McpRpmAdmission),
+            "admitted_mcp_rpm": mcp_step if isinstance(mcp_step, tuple) else (),
             # A nested call without an id keeps the outer request's identity, which the native holds already.
             "identity": request_identity(data) or (None if shared is not None else uuid.uuid4().hex),
             "nested": shared is not None,
@@ -463,7 +464,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         stash.call_type = call_type
         stash.native_state = state
         try:
-            outcome: Final = await self._hosted(
+            return await self._hosted(
                 reads,
                 view,
                 ctx,
@@ -474,17 +475,12 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
                 },
                 state,
-                _PreCallHost(limiter, data, ctx, auth),
+                _PreCallHost(limiter, data, ctx, auth, mcp_step if isinstance(mcp_step, McpRpmAdmission) else None),
             )
         finally:
             self._stash_descriptors(stash, state, ceiling)
             stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
             mirror_rate_limit_response(self.bridge, state)
-        # The MCP envelope and its dispatch share a server-created logger. Independent calls may share a call ID.
-        is_outer_request: Final = shared is None and call_id is not None
-        if is_outer_request and isinstance(mcp_logger, Logging) and not isinstance(outcome, Abort):
-            stash.remember_mcp_rpm_admission(mcp_logger)
-        return outcome
 
     async def _hosted(
         self,
@@ -540,7 +536,7 @@ def _streamless(execution: object, head: object) -> object:
 
 
 class _PreCallHost:
-    __slots__ = ("auth", "call_type", "data", "limiter", "model", "team_id")
+    __slots__ = ("auth", "call_type", "data", "limiter", "mcp_admission", "model", "team_id")
 
     def __init__(
         self,
@@ -548,13 +544,19 @@ class _PreCallHost:
         data: dict[str, object],  # mutable-ok: the output cap is written into the request body
         ctx: CallContext[object],
         auth: UserAPIKeyAuth | None,
+        mcp_admission: McpRpmAdmission | None = None,
     ) -> None:
+        self.mcp_admission: Final = mcp_admission
         self.limiter: Final = limiter
         self.data: Final = data
         self.call_type: Final = ctx.call.kind.call_type if ctx.call is not None else ""
         self.model: Final = ctx.call.target.model if ctx.call is not None and ctx.call.target.model else None
         self.auth: Final = auth
         self.team_id: Final = None if auth is None else auth.team_id
+
+    def record_mcp_rpm(self, request: Mapping[str, object]) -> None:
+        if self.mcp_admission is not None:
+            self.mcp_admission.charges = _RPM_CHARGES.validate_python(request["charges"])
 
     def configured_output_tokens(self, request: Mapping[str, object]) -> int | None:
         from litellm.proxy.auth.auth_utils import get_estimated_output_tokens
