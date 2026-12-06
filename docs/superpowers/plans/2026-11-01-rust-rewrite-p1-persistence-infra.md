@@ -1359,7 +1359,7 @@ loop:
 - [ ] **Step 1: 写失败测试**（键前缀用 `TestRedis::prefix()`）：
   - `scoped_keys_follow_keyspace_and_share_hash_tag`：`scoped("rl", "key", "01J", &["60"])` = `<prefix>rl:{key:01J}:60`；与 `conc` 键 `hash_tag` 相同。
   - `multi_key_script_with_different_tags_is_rejected_before_send`：`CrossSlot`，且服务器 `INFO commandstats` 中 `cmdstat_evalsha` 调用次数不变。
-  - `evalsha_reloads_after_script_flush`：执行一次 → `SCRIPT FLUSH` → 再执行成功、结果相同。
+  - `evalsha_reloads_after_script_flush`：执行一次 → `SCRIPT FLUSH` → 再执行成功、结果相同。（用例已改名为 `infra_redis::client::evalsha_reloads_unknown_script_and_returns_the_same_result`）[closure-docs 2026-12-06，复审 2026-12-06c T15]
   - `reconnects_after_client_kill`：`CLIENT KILL ID <id>`（`CLIENT ID` 取得）→ 下一次 `ping` 在 5s 内成功。
   - `unreachable_redis_reports_down_without_blocking`：URL 指向已关闭的本地端口 → `connect_lazy` 立即返回、`status()` 1s 内为 `Down`、`ping` → `Err(Down)`。
   - `cluster_keys_with_same_tag_land_in_one_slot`（live，`LITELLM_TEST_REDIS_CLUSTER_URLS`）：`CLUSTER KEYSLOT` 对同 tag 的 3 个键相同；脚本在集群上执行成功。

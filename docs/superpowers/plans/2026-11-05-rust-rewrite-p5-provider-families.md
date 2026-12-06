@@ -905,7 +905,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 **Interfaces:** Consumes Task 9、9b、9c、19a。Produces 端点：dashscope 与 qwen_ai_platform、qwencloud 的 rerank、img、imgedit、tts，edenai 的 img、stt、tts，minimax 的 tts，tencent 的 img、imgedit，cometapi、modelscope 的 img，openrouter 的 img、imgedit，deepinfra、huggingface、nvidia_nim、hosted_vllm 的 rerank，ovhcloud 与 hosted_vllm 的 stt，hosted_vllm 与 litellm_proxy 的 imgedit 与 img。
 
 - [ ] **Step 1: 核对并写失败测试**：逐端点判定 OpenAI 形或非 OpenAI 形并写入台账 `note`，用例 `d_services_every_declared_endpoint_has_a_spec_service_or_a_native_impl`（缺落点必须失败）、`d_services_requests_match_declared_paths_and_auth`（`FaultProxy` 捕获）、`d_services_hard_budget_without_evidence_is_unboundable`、`dashscope_async_task_header_is_declared_static`、`d_services_urls_go_through_url_policy`。live：`e2e::p5_d_services_live::*`。
-- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_services infra_postgres::catalog`，期望 PASS。
+- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_services infra_postgres::catalog`（`p5_d_services` 模块不存在，本任务用例在 `infra_providers::vendor_media_services` 与 `infra_providers::rerank_services`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add call-shape services for the quirk providers`。
 
 #### Task 33c: D 批资源、作业与实时服务
@@ -914,7 +914,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 **Interfaces:** Consumes Task 10、19a，P4 Task 4 的 `VideoProvider`、`FilesProvider`、`RealtimeProvider`，Task 19 的 `failed_job_billing`。
 
 - [ ] **Step 1: 核对并写失败测试**：`d_resources_every_declared_endpoint_has_a_spec_service_or_a_native_impl`、`video_failed_billing_follows_the_deployment_declaration`、`files_upload_and_download_stream_without_buffering`、`meta_realtime_turn_usage_is_read_per_turn`、`job_refs_and_resource_ids_never_appear_in_debug_or_logs`。live：`e2e::p5_d_resources_live::*`。
-- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_resources infra_postgres::catalog`，期望 PASS。
+- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_resources infra_postgres::catalog`（`p5_d_resources` 模块不存在，本任务用例在 `infra_providers::video_tasks`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add job, resource and realtime services for the quirk providers`。
 
 ---
@@ -1144,7 +1144,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 1: 核对并写失败测试**：BT-M 通用用例（`g6`），另加 `g6_collection_names_are_validated_before_use`（含注入字符串与路径穿越，改坏版本：拼接未校验名称必须失败）、`valkey_connection_target_goes_through_the_address_policy`（含解析后指向内网、IPv4 映射 IPv6，改坏版本：只检查主机名必须失败）、`vector_search_result_count_and_size_are_capped`、`sidecar_url_goes_through_url_policy`、`vector_store_is_pinned_to_a_single_deployment`、`opensearch_basic_and_sigv4_are_selected_by_credential_kind`、`opensearch_and_s3_vectors_hosts_are_derived_from_validated_region_or_url_policy`、`valkey_commands_are_restricted_to_an_allowlist`（只放行向量检索所需的命令，`FLUSH*`、`CONFIG`、`EVAL`、`KEYS` 等被拒，改坏版本：放行任意命令必须失败）、`ragflow_vector_store_calls_use_the_ragflow_credential_only`。live：`e2e::p5_g6_live::*`（milvus、mongodb、pg_vector、valkey、opensearch 为 T0，s3_vectors 为 T2）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 创建 crate、实现与装配，台账更新。**
-- [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_g6`，`xtask deps` 单独运行，期望 PASS。
+- [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_g6`（`p5_g6` 模块不存在，本任务用例在 `infra_providers::vector_store_search`，如 `valkey_address_outside_the_deployment_policy_is_refused_before_connecting`、`a_result_count_outside_one_to_fifty_is_refused_not_clamped`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，`xtask deps` 单独运行，期望 PASS。
 - [ ] **Step 5: 提交** `feat(vector): add the g6 vector store providers`。
 
 ---
