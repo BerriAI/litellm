@@ -1,6 +1,6 @@
 from asyncio import to_thread
 from collections.abc import AsyncIterator, Mapping, MutableMapping, Sequence
-from typing import ClassVar, Final
+from typing import ClassVar, Final, TypeAlias
 
 import httpx
 from pydantic import TypeAdapter
@@ -41,9 +41,12 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
     AnthropicMessagesRequest,
+    AnthropicResponseContentBlockText,
+    AnthropicResponseContentBlockToolUse,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
+    AnthropicResponseContentBlock,
 )
 from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
 from litellm.types.router import GenericLiteLLMParams
@@ -119,6 +122,26 @@ def _ensure_stop_sequence(response: AnthropicMessagesResponse) -> AnthropicMessa
     if "stop_sequence" not in response:
         response["stop_sequence"] = None  # rebind-ok: normalize the request-owned response in place
     return response
+
+
+_ResponseBlock: TypeAlias = (
+    AnthropicResponseContentBlock | AnthropicResponseContentBlockText | AnthropicResponseContentBlockToolUse
+)
+
+
+def _signed_thinking_block(block: _ResponseBlock) -> _ResponseBlock:
+    match block:
+        case {"type": "thinking"} if "signature" not in block:
+            return {**block, "signature": ""}
+        case _:
+            return block
+
+
+def _ensure_thinking_signatures(response: AnthropicMessagesResponse) -> AnthropicMessagesResponse:
+    content: Final = response.get("content")
+    if not content:
+        return response
+    return {**response, "content": [_signed_thinking_block(block) for block in content]}
 
 
 _MESSAGES_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
@@ -971,7 +994,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         response: Final = AnthropicMessagesResponse(
             **_AnthropicMessagesResponseFields(**keyword_arguments(raw_response_json, AnthropicMessagesResponse))
         )
-        return _ensure_stop_sequence(response)
+        return _ensure_thinking_signatures(_ensure_stop_sequence(response))
 
     def get_async_streaming_response_iterator(
         self,
