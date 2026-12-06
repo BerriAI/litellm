@@ -84,6 +84,10 @@ ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_session_id_idx"
     RENAME TO "LiteLLM_SpendLogs_partitioned_session_id_idx";
 ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx"
     RENAME TO "LiteLLM_SpendLogs_partitioned_api_key_startTime_idx";
+ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_team_id_startTime_idx"
+    RENAME TO "LiteLLM_SpendLogs_partitioned_team_id_startTime_idx";
+ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_organization_id_startTime_idx"
+    RENAME TO "LiteLLM_SpendLogs_partitioned_organization_id_startTime_idx";
 
 CREATE TABLE "LiteLLM_SpendLogs" (
     LIKE "LiteLLM_SpendLogs_partitioned" INCLUDING DEFAULTS INCLUDING GENERATED
@@ -106,6 +110,12 @@ CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx"
 
 CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx"
     ON "LiteLLM_SpendLogs" ("api_key", "startTime");
+
+CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_team_id_startTime_idx"
+    ON "LiteLLM_SpendLogs" ("team_id", "startTime");
+
+CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_organization_id_startTime_idx"
+    ON "LiteLLM_SpendLogs" ("organization_id", "startTime");
 
 -- Preserve view OIDs so views of these views keep working without recreation.
 DO $$

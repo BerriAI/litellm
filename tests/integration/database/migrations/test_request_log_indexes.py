@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -52,6 +52,7 @@ requires_db: Final = pytest.mark.skipif(
 REPO: Final = Path(__file__).resolve().parents[4]
 PACKAGE: Final = REPO / "litellm" / "proxy-extras" / "litellm_proxy_extras"
 PARTITION_SCRIPT: Final = REPO / "litellm/scripts" / "db" / "partition_spend_logs.sql"
+UNPARTITION_SCRIPT: Final = PARTITION_SCRIPT.with_name("unpartition_spend_logs.sql")
 END_USER_RESTRICTED_QUERY: Final = (
     REPO / "litellm/rust/crates/repositories/src/end_user/queries/find_restricted_end_user_ids.sql"
 ).read_text()
@@ -443,7 +444,8 @@ def test_a_database_that_applied_the_original_migration_files_sees_no_pending_mi
     assert _migration_job(use_v2_resolver) is True
 
     assert _ledger(scratch_database) == before
-    assert _index_oids(scratch_database) == oids
+    after: Final = _index_oids(scratch_database)
+    assert {name: after.get(name) for name in oids} == oids
 
 
 @requires_db
@@ -2015,3 +2017,79 @@ def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_in
             (API_KEY_INDEX, CALL_ID_INDEX),
         ).fetchall()
     assert sorted(valid) == sorted([(API_KEY_INDEX, True), (CALL_ID_INDEX, True)])
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexCatalogRow:
+    name: str
+    table: str
+    valid: bool
+    columns: Sequence[str]
+
+
+def _catalog_columns(database_url: str, names: tuple[str, ...]) -> Mapping[str, tuple[str, bool, tuple[str, ...]]]:
+    with psycopg.connect(database_url) as conn, conn.cursor(row_factory=class_row(_IndexCatalogRow)) as cursor:
+        rows: Final = cursor.execute(
+            'SELECT c.relname AS name, t.relname AS "table", i.indisvalid AS valid, '
+            "(SELECT array_agg(a.attname::text ORDER BY k.ord) "
+            "FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord) "
+            "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) AS columns "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "WHERE c.relname = ANY(%s)",
+            (list(names),),
+        ).fetchall()
+    return MappingProxyType({row.name: (row.table, row.valid, tuple(row.columns)) for row in rows})
+
+
+@requires_db
+def test_team_and_organization_spend_log_indexes_survive_partition_and_unpartition(scratch_database: str) -> None:
+    expected: Final = MappingProxyType(
+        {
+            "LiteLLM_SpendLogs_team_id_startTime_idx": ("LiteLLM_SpendLogs", True, ("team_id", "startTime")),
+            "LiteLLM_SpendLogs_organization_id_startTime_idx": (
+                "LiteLLM_SpendLogs",
+                True,
+                ("organization_id", "startTime"),
+            ),
+        }
+    )
+    names: Final = tuple(expected)
+
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+    assert _catalog_columns(scratch_database, names) == expected
+
+    plain_oids: Final = _index_oids(scratch_database)
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+    assert _index_oids(scratch_database) == plain_oids
+
+    _partition_spend_logs(scratch_database)
+    assert (
+        _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_team_id_startTime_idx") == "LiteLLM_SpendLogs_legacy"
+    )
+    assert (
+        _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_organization_id_startTime_idx")
+        == "LiteLLM_SpendLogs_legacy"
+    )
+    _assert_index_covers_every_partition(
+        scratch_database, "LiteLLM_SpendLogs_team_id_startTime_idx", "team_id_startTime_idx"
+    )
+    _assert_index_covers_every_partition(
+        scratch_database, "LiteLLM_SpendLogs_organization_id_startTime_idx", "organization_id_startTime_idx"
+    )
+    partitioned_oids: Final = _index_oids(scratch_database)
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+    assert {name: _index_oids(scratch_database).get(name) for name in names} == {
+        name: partitioned_oids[name] for name in names
+    }
+
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(UNPARTITION_SCRIPT.read_bytes())
+
+    assert _catalog_columns(scratch_database, names) == expected
+    restored_oids: Final = _index_oids(scratch_database)
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+    assert {name: _index_oids(scratch_database).get(name) for name in names} == {
+        name: restored_oids[name] for name in names
+    }
