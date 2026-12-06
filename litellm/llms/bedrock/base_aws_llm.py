@@ -1657,7 +1657,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", aws_region_name)
+            sigv4: Final = SigV4Auth(
+                credentials, "bedrock", self._parse_aws_region_from_url(endpoint_url) or aws_region_name
+            )
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
