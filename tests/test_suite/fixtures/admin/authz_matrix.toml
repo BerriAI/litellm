@@ -63,6 +63,11 @@ rows = [
   ["team_admin", "own_team", "Projects", "write", "allow"],
   ["team_admin", "own_team", "Projects", "read", "allow"],
   ["team_admin", "own_team", "Keys", "write", "allow"],
+  # another team's or organization's keys are out of reach (grant_reaches; tests app::keys)
+  ["team_admin", "other_team_same_org", "Keys", "read", "deny"],
+  ["team_admin", "other_team_same_org", "Keys", "write", "deny"],
+  ["team_admin", "other_org", "Keys", "read", "deny"],
+  ["team_admin", "other_org", "Keys", "write", "deny"],
   ["team_admin", "other_team_same_org", "Projects", "write", "deny"],
   ["team_admin", "own_org", "Projects", "write", "deny"],
   ["team_admin", "own_team", "Settings", "write", "deny"],
