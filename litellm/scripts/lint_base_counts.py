@@ -130,19 +130,19 @@ def validated_counts(data: object) -> Counts | None:
     if not isinstance(counts, dict):
         return None
     if not all(
-        isinstance(code, str) and isinstance(total, int) and not isinstance(total, bool)
+        isinstance(code, str) and isinstance(total, int) and not isinstance(total, bool) and total >= 0
         for code, total in counts.items()
     ):
         return None
     return counts
 
 
-def load_cached_counts(path: Path) -> Counts | None:
+def load_cached_counts(path: Path, base_point: str) -> Counts | None:
     try:
-        data: Final = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        raw: Final = path.read_bytes()
+    except OSError:
         return None
-    return validated_counts(data)
+    return counts_for_base(_parsed_json(raw), base_point)
 
 
 def scratch_path(path: Path) -> Path:
@@ -281,7 +281,7 @@ def base_counts_cached(
     CI already published for the merge-base are fetched before the expensive
     local base scan; a fetch miss of any kind computes locally."""
     directory: Final = default_cache_dir() if cache_dir is None else cache_dir
-    cached: Final = load_cached_counts(directory / checker.cache_file_name(base_point))
+    cached: Final = load_cached_counts(directory / checker.cache_file_name(base_point), base_point)
     if cached is not None:
         return cached
     fetched: Final = fetch(checker, base_point)

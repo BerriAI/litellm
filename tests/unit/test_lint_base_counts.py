@@ -91,7 +91,7 @@ def test_checkers_with_the_same_fingerprints_never_share_a_name() -> None:
 def test_cached_counts_round_trip(tmp_path: Path) -> None:
     path: Final = counts.store_counts(tmp_path, _CHECKER, "abc123", {"reportAny": 3, "reportCall": 1})
     assert path == tmp_path / _CHECKER.cache_file_name("abc123")
-    assert counts.load_cached_counts(path) == {"reportAny": 3, "reportCall": 1}
+    assert counts.load_cached_counts(path, "abc123") == {"reportAny": 3, "reportCall": 1}
 
 
 @pytest.mark.parametrize(
@@ -101,15 +101,15 @@ def test_cached_counts_round_trip(tmp_path: Path) -> None:
         "{not json",
         json.dumps(["counts"]),
         json.dumps({"base_point": "abc"}),
-        json.dumps({"counts": {"reportAny": "three"}}),
-        json.dumps({"counts": {"reportAny": True}}),
+        json.dumps({"base_point": "abc123", "counts": {"reportAny": "three"}}),
+        json.dumps({"base_point": "abc123", "counts": {"reportAny": True}}),
     ],
 )
 def test_missing_corrupt_or_misshapen_cache_reads_as_none(tmp_path: Path, content: str | None) -> None:
     path: Final = tmp_path / "cache.json"
     if content is not None:
         path.write_text(content)
-    assert counts.load_cached_counts(path) is None
+    assert counts.load_cached_counts(path, "abc123") is None
 
 
 def test_scratch_is_invisible_to_the_prune_glob() -> None:
@@ -122,14 +122,14 @@ def test_store_prune_spares_a_concurrent_runs_in_flight_scratch(tmp_path: Path) 
     foreign.write_text("{}")
     mine: Final = counts.store_counts(tmp_path, _CHECKER, "mine", {"reportAny": 1})
     assert foreign.exists()
-    assert counts.load_cached_counts(mine) == {"reportAny": 1}
+    assert counts.load_cached_counts(mine, "mine") == {"reportAny": 1}
 
 
 def test_store_keeps_a_concurrent_worktrees_entry_for_another_branch_point(tmp_path: Path) -> None:
     old: Final = counts.store_counts(tmp_path, _CHECKER, "old", {"reportAny": 1})
     new: Final = counts.store_counts(tmp_path, _CHECKER, "new", {"reportAny": 2})
-    assert counts.load_cached_counts(old) == {"reportAny": 1}
-    assert counts.load_cached_counts(new) == {"reportAny": 2}
+    assert counts.load_cached_counts(old, "old") == {"reportAny": 1}
+    assert counts.load_cached_counts(new, "new") == {"reportAny": 2}
 
 
 def test_store_evicts_only_the_oldest_entries_beyond_the_cap(tmp_path: Path) -> None:
@@ -142,14 +142,14 @@ def test_store_evicts_only_the_oldest_entries_beyond_the_cap(tmp_path: Path) -> 
     newest: Final = counts.store_counts(tmp_path, _CHECKER, "newest", {"reportAny": 99})
     assert not aged[0].exists()
     assert all(path.exists() for path in aged[1:])
-    assert counts.load_cached_counts(newest) == {"reportAny": 99}
+    assert counts.load_cached_counts(newest, "newest") == {"reportAny": 99}
 
 
 def test_store_never_evicts_the_entry_it_just_wrote_even_on_mtime_ties(tmp_path: Path) -> None:
     for index in range(counts.CACHE_KEEP_ENTRIES + 2):
         os.utime(counts.store_counts(tmp_path, _CHECKER, f"base{index}", {"reportAny": 1}), (9_999_999_999,) * 2)
     mine: Final = counts.store_counts(tmp_path, _CHECKER, "mine", {"reportAny": 2})
-    assert counts.load_cached_counts(mine) == {"reportAny": 2}
+    assert counts.load_cached_counts(mine, "mine") == {"reportAny": 2}
     assert len(list(tmp_path.glob(_CHECKER.cache_glob()))) == counts.CACHE_KEEP_ENTRIES
 
 
@@ -158,7 +158,7 @@ def test_store_eviction_never_touches_another_checkers_entries(tmp_path: Path) -
     os.utime(other, (1, 1))
     for index in range(counts.CACHE_KEEP_ENTRIES + 1):
         counts.store_counts(tmp_path, _CHECKER, f"base{index}", {"reportAny": 1})
-    assert counts.load_cached_counts(other) == {"E501": 1}
+    assert counts.load_cached_counts(other, "base") == {"E501": 1}
 
 
 def _no_fetch(checker: counts.Checker, base_point: str) -> None:
@@ -181,6 +181,27 @@ def test_base_counts_cached_returns_the_hit_without_recomputing(tmp_path: Path) 
         cache_dir=tmp_path,
         fetch=_never("a cache hit must not reach for CI"),
     ) == {"reportAny": 7}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        b'{"base_point":"other","counts":{"reportAny":7}}',
+        b'{"base_point":"abc123","counts":{}}',
+        b'{"base_point":"abc123","counts":{"reportAny":-1}}',
+        b"\xff",
+    ),
+)
+def test_base_counts_cached_recomputes_an_invalid_disk_entry(tmp_path: Path, payload: bytes) -> None:
+    path: Final = tmp_path / _CHECKER.cache_file_name("abc123")
+    path.write_bytes(payload)
+
+    recovered: Final = counts.base_counts_cached(
+        _CHECKER, "abc123", lambda ref: {"reportAny": 4}, cache_dir=tmp_path, fetch=_no_fetch
+    )
+
+    assert recovered == {"reportAny": 4}
+    assert json.loads(path.read_bytes()) == {"base_point": "abc123", "counts": {"reportAny": 4}}
 
 
 def test_base_counts_cached_computes_once_then_hits(tmp_path: Path) -> None:
@@ -225,7 +246,7 @@ def test_base_counts_cached_uses_fetched_counts_and_persists_them(tmp_path: Path
         fetch=lambda checker, base_point: {"reportAny": 9},
     )
     assert fetched == {"reportAny": 9}
-    assert counts.load_cached_counts(tmp_path / _CHECKER.cache_file_name("abc123")) == {"reportAny": 9}
+    assert counts.load_cached_counts(tmp_path / _CHECKER.cache_file_name("abc123"), "abc123") == {"reportAny": 9}
     assert counts.base_counts_cached(
         _CHECKER,
         "abc123",
@@ -266,7 +287,7 @@ def test_base_counts_cached_treats_empty_fetched_counts_as_a_miss(tmp_path: Path
         cache_dir=tmp_path,
         fetch=lambda checker, base_point: {},
     ) == {"reportAny": 2}
-    assert counts.load_cached_counts(tmp_path / _CHECKER.cache_file_name("abc123")) == {"reportAny": 2}
+    assert counts.load_cached_counts(tmp_path / _CHECKER.cache_file_name("abc123"), "abc123") == {"reportAny": 2}
 
 
 def test_origin_slug_parsing_supports_ssh_and_https_github_forms() -> None:
@@ -333,7 +354,7 @@ def test_fetcher_rejects_an_artifact_for_a_different_base_point() -> None:
     )
 
 
-@pytest.mark.parametrize("bad_counts", [{}, {"reportAny": "three"}, {"reportAny": True}])
+@pytest.mark.parametrize("bad_counts", [{}, {"reportAny": "three"}, {"reportAny": True}, {"reportAny": -1}])
 def test_fetcher_rejects_empty_or_misshapen_artifact_counts(bad_counts: Mapping[str, object]) -> None:
     payload: Final = {"base_point": "abc123", "counts": bad_counts}
     assert (
