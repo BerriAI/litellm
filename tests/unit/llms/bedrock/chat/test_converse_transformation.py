@@ -1950,10 +1950,22 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         (_APPLICATION_PROFILE_ARN, {"base_model": "amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/openai.gpt-5.5"}, _GPT_REDACTED_CONTENT, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.6"}, _GPT_REDACTED_CONTENT, False),
+        ("eu.openai.gpt-5.5", {}, _GPT_REDACTED_CONTENT, True),
+        ("converse/apac.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
+        ("jp.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        ("eu.openai.gpt-5.5", {}, _ERGO_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-7-nova", {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
+        (
+            _APPLICATION_PROFILE_ARN,
+            {"base_model": "openai.gpt-6-luna", "model_info": {"bedrock_converse_reasoning_signer": "xai"}},
+            _GPT_REDACTED_CONTENT,
+            False,
+        ),
     ],
 )
 async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_converse_returned_it(
-    use_async: bool, model: str, litellm_params: dict[str, str], redacted_content: str, replays_redacted: bool
+    use_async: bool, model: str, litellm_params: dict[str, object], redacted_content: str, replays_redacted: bool
 ):
     config: Final = AmazonConverseConfig()
     returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])

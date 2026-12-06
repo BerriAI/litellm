@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
 )
+from litellm.litellm_core_utils.model_cost_table import VersionCached
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -1644,18 +1645,30 @@ def bedrock_model_name_without_provider(model: str) -> str:
     return name if separator and provider.isalnum() else base
 
 
-def bedrock_converse_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
+def bedrock_converse_reasoning_target(
+    model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
+) -> BedrockConverseReasoningTarget:
     """
     Whose rules a Converse request follows for replayed signed reasoning.
 
     Claude takes back base64 of its own ``data``. A model whose cost map entry sets ``bedrock_converse_reasoning_signer``
     takes back only the ``redactedContent`` and ``reasoningText.signature`` that signer signed, since GPT, Ergo, Grok and
-    Claude 400 on each other's (us-east-1, 2026-12-03 and 2026-12-04). Nova, Llama, DeepSeek and gpt-oss 400 on
+    Claude 400 on each other's (us-east-1, 2026-12-03 to 2026-12-06). Nova, Llama, DeepSeek and gpt-oss 400 on
     ``redactedContent`` (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or
     an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
-    inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare id
-    such as ``xai.grok-4.6``, which Bedrock serves only through cross-region profiles, takes its profiles' signer.
+    inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare or
+    region-prefixed id without a row of its own, such as ``xai.grok-4.6``, takes its cross-region profiles' signer.
+    The deployment's ``model_info.bedrock_converse_reasoning_signer`` wins over the cost map.
     """
+    cost_map_target: Final = _cost_map_reasoning_target(model, base_model)
+    deployment_signer: Final = _deployment_reasoning_signer(model_info)
+    if deployment_signer is None or cost_map_target == "claude":
+        return cost_map_target
+    return BedrockConverseReasoningSigner(name=deployment_signer)
+
+
+@VersionCached
+def _cost_map_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
     target: Final = _converse_target_model(model, base_model)
     if _is_claude(target):
         return "claude"
@@ -1663,9 +1676,18 @@ def bedrock_converse_reasoning_target(model: str, base_model: str | None) -> Bed
     return "other" if signer is None else BedrockConverseReasoningSigner(name=signer)
 
 
+def _deployment_reasoning_signer(model_info: Mapping[str, object] | None) -> str | None:
+    signer: Final = (model_info or {}).get("bedrock_converse_reasoning_signer")
+    return signer if isinstance(signer, str) and signer else None
+
+
 def _converse_reasoning_signer(model: str) -> str | None:
-    model_id: Final = split_bedrock_region_path(model)[1]
-    candidates: Final = (model, *(f"{region}.{model_id}" for region in get_bedrock_cross_region_inference_regions()))
+    model_id: Final = get_bedrock_base_model(model)
+    candidates: Final = (
+        model,
+        model_id,
+        *(f"{region}.{model_id}" for region in get_bedrock_cross_region_inference_regions()),
+    )
     signers: Final = (
         _bedrock_price_map_str(candidate, "bedrock_converse_reasoning_signer") for candidate in candidates
     )

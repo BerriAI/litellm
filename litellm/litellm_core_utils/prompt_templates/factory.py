@@ -5860,7 +5860,7 @@ class BedrockConverseMessagesProcessor:
 
         contents: list[BedrockMessageBlock] = []
         msg_i = 0
-        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
+        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
@@ -6383,7 +6383,7 @@ def _bedrock_converse_messages_pt(
 
     contents: list[BedrockMessageBlock] = []
     msg_i = 0
-    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model)
+    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
