@@ -135,6 +135,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    ServerToolUse,
     Usage,
 )
 from litellm.utils import (
@@ -193,6 +194,12 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "text_editor_",
 ]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
+NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
+
+
+def is_nova_grounding_tool_use(tool_use: ToolUseBlock | ToolUseBlockStartEvent) -> bool:
+    return tool_use["name"] == NOVA_GROUNDING_TOOL_NAME and "type" in tool_use
+
 
 # Beta header patterns that are not supported by Bedrock Converse API
 # These will be filtered out to prevent errors
@@ -920,7 +927,7 @@ class AmazonConverseConfig(BaseConfig):
 
         # Nova doesn't support search_context_size or user_location params
         # (unlike Anthropic), so we just enable grounding with no options
-        return BedrockToolBlock(systemTool={"name": "nova_grounding"})
+        return BedrockToolBlock(systemTool={"name": NOVA_GROUNDING_TOOL_NAME})
 
     def _transform_reasoning_effort_to_reasoning_config(self, reasoning_effort: str) -> dict[str, object]:
         """
@@ -3684,6 +3691,11 @@ class AmazonConverseConfig(BaseConfig):
                 completion_response.get("additionalModelResponseFields")
             ),
         )
+
+        if message is not None and any(
+            "toolUse" in block and is_nova_grounding_tool_use(block["toolUse"]) for block in message["content"]
+        ):
+            usage.server_tool_use = ServerToolUse(web_search_requests=1)
 
         ## HANDLE TOOL CALLS
         _message: Final = Message(**chat_completion_message)
