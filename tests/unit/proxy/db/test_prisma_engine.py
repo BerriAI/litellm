@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Final, Literal, NoReturn
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 from prisma import Prisma
@@ -169,6 +170,31 @@ async def test_spawn_hands_the_engine_its_datasource_override_and_reports_an_exi
     assert isinstance(process, _EngineThatExitsWithoutListening)
     assert process.argv[:3] == (str(Path("query-engine").absolute()), "-p", "0")
     assert json.loads(process.environment["OVERWRITE_DATASOURCES"]) == [override]
+
+
+@pytest.mark.asyncio
+async def test_spawn_hands_the_engine_a_libpq_spelled_schema_url_in_prisma_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://litellm@db.internal:5432/litellm?sslmode=verify-full&sslrootcert=/certs/root.pem"
+    )
+    client: Final = Prisma(http={"timeout": 5})
+    initialize_query_engine(client, launch=_EngineThatExitsWithoutListening)
+    engine: Final = client._engine  # pyright: ignore[reportPrivateUsage]  # the engine initialize_query_engine installed
+    assert isinstance(engine, QueryEngine)
+
+    with pytest.raises(EngineConnectionError):
+        await engine.spawn(Path("query-engine"), timedelta(seconds=30), None)
+
+    process: Final = engine.process
+    assert isinstance(process, _EngineThatExitsWithoutListening)
+    assert dict(parse_qsl(urlsplit(process.environment["DATABASE_URL"]).query)) == {
+        "sslmode": "require",
+        "sslcert": "/certs/root.pem",
+        "sslaccept": "strict",
+    }
+    assert "OVERWRITE_DATASOURCES" not in process.environment
 
 
 class _EngineThatNeverListens(subprocess.Popen[bytes]):

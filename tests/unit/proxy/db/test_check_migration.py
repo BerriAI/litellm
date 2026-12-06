@@ -1,3 +1,4 @@
+import importlib
 import json
 import logging
 import subprocess
@@ -5,6 +6,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
@@ -95,6 +97,31 @@ def test_migrate_diff_reads_the_proxy_schema_from_any_working_directory(
     assert schema.is_absolute()
     assert "model LiteLLM_VerificationToken" in schema.read_text()
     assert call[-1] == "--script"
+
+
+def test_migrate_diff_hands_prisma_a_libpq_spelled_url_in_prisma_spelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma_toolchain: Final = importlib.import_module("litellm_proxy_extras.prisma_toolchain")
+
+    from litellm.proxy.db.check_migration import check_prisma_schema_diff_helper
+
+    libpq_url: Final = "".join(
+        ("postgresql://", "u", ":", "p", "@", "db.example.com:5432/x?sslmode=verify-full&sslrootcert=/certs/root.pem")
+    )
+    prisma_tls: Final = {"sslmode": "require", "sslcert": "/certs/root.pem", "sslaccept": "strict"}
+    runs: Final[list[tuple[Sequence[str], Mapping[str, str]]]] = []  # mutable-ok: records what the fake runner gets
+
+    def record_run(argv: Sequence[str], *, timeout: float, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+        runs.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(prisma_toolchain, "run_prisma", record_run)
+    monkeypatch.setenv("DATABASE_URL", libpq_url)
+
+    assert check_prisma_schema_diff_helper(libpq_url) == (False, [])
+
+    [(argv, env)] = runs
+    assert dict(parse_qsl(urlsplit(argv[argv.index("--from-url") + 1]).query)) == prisma_tls
+    assert dict(parse_qsl(urlsplit(env["DATABASE_URL"]).query)) == prisma_tls
 
 
 def test_migrate_diff_without_the_prisma_runner_skips_instead_of_crashing_boot(monkeypatch):

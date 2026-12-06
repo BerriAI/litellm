@@ -727,6 +727,75 @@ class TestResolveAllMigrationsLedger:
         assert self._executed_sql(calls) == _PARTITIONED_DRIFT_SQL
 
 
+class TestPrismaCliReadsPrismaSpelling:
+    """Prisma's CLI skips the certificate check on a libpq-spelled URL, so every URL it is handed, through
+    its environment or as an argument, is in Prisma's spelling whatever the operator wrote."""
+
+    LIBPQ_URL: Final = "".join(
+        ("postgresql://", "u", ":", "p", "@", "db.example.com:5432/db?sslmode=verify-full&sslrootcert=/certs/root.pem")
+    )
+    PRISMA_TLS: Final = {"sslmode": "require", "sslcert": "/certs/root.pem", "sslaccept": "strict"}
+
+    @staticmethod
+    def _query(url: str) -> dict[str, str]:
+        from urllib.parse import parse_qsl, urlsplit
+
+        return dict(parse_qsl(urlsplit(url).query))
+
+    def _recorded_runs(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Sequence[str], Mapping[str, str]]]:
+        import litellm_proxy_extras.utils as utils_module
+
+        runs: Final[list[tuple[Sequence[str], Mapping[str, str]]]] = []  # mutable-ok: records what the fake gets
+
+        def fake_run(cmd: Sequence[str], *, env: Mapping[str, str], **kwargs: object) -> _FakeCompleted:
+            runs.append((cmd, env))
+            return _FakeCompleted()
+
+        monkeypatch.setattr(utils_module.prisma_toolchain, "run_prisma", fake_run)
+        return runs
+
+    def test_the_cli_environment_carries_both_schema_urls_in_prisma_spelling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm_proxy_extras.utils import _get_prisma_env
+
+        monkeypatch.setenv("DATABASE_URL", self.LIBPQ_URL)
+        monkeypatch.setenv("DIRECT_URL", self.LIBPQ_URL)
+
+        environment: Final = _get_prisma_env()
+
+        assert self._query(environment["DATABASE_URL"]) == self.PRISMA_TLS
+        assert self._query(environment["DIRECT_URL"]) == self.PRISMA_TLS
+
+    def test_the_drift_diff_reads_the_direct_url_in_prisma_spelling(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("DATABASE_URL", "".join(("postgresql://", "u", ":", "p", "@", "127.0.0.1:1/db")))
+        monkeypatch.setenv("DIRECT_URL", self.LIBPQ_URL)
+        runs: Final = self._recorded_runs(monkeypatch)
+
+        ProxyExtrasDBManager._resolve_all_migrations(str(tmp_path), "schema.prisma")
+
+        diff, environment = next((cmd, env) for cmd, env in runs if "diff" in cmd)
+        from_url: Final = diff[diff.index("--from-url") + 1]
+        assert "@db.example.com:5432/" in from_url
+        assert self._query(from_url) == self.PRISMA_TLS
+        assert self._query(environment["DIRECT_URL"]) == self.PRISMA_TLS
+
+    def test_the_baseline_diff_reads_the_database_url_in_prisma_spelling(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("DATABASE_URL", self.LIBPQ_URL)
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        monkeypatch.setenv("LITELLM_MIGRATION_DIR", str(tmp_path / "prisma"))
+        runs: Final = self._recorded_runs(monkeypatch)
+
+        ProxyExtrasDBManager._create_baseline_migration("schema.prisma")
+
+        diff, _ = next((cmd, env) for cmd, env in runs if "diff" in cmd)
+        assert self._query(diff[diff.index("--to-url") + 1]) == self.PRISMA_TLS
+
+
 class TestPartitionedSpendLogsPushGuard:
     def _forbid_subprocess(self, monkeypatch):
         import litellm_proxy_extras.utils as utils_module
@@ -1828,6 +1897,36 @@ class TestStripPrismaQueryParams:
             "sslcert": "/client.crt",
             "sslkey": "/client.key",
         }
+
+    @pytest.mark.parametrize("sslmode", ["", "sslmode=prefer&", "sslmode=require&"])
+    def test_a_libpq_root_cert_under_a_mode_that_does_not_verify_checks_chain_and_hostname_like_prisma(
+        self, sslmode: str
+    ) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(
+            f"postgresql://writer/db?{sslmode}sslrootcert=/certs/ca.pem&connection_limit=5"
+        )
+
+        assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}
+
+    @pytest.mark.parametrize(
+        "tls",
+        [
+            "sslmode=verify-ca&sslrootcert=/certs/ca.pem",
+            "sslmode=verify-full&sslrootcert=/certs/ca.pem",
+            "sslmode=disable&sslrootcert=/certs/ca.pem",
+        ],
+    )
+    def test_a_libpq_spelled_url_that_already_says_what_it_verifies_is_kept(self, tls: str) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(f"postgresql://writer/db?{tls}")
+
+        assert cleaned == f"postgresql://writer/db?{tls.replace('/', '%2F')}"
+
+    def test_a_libpq_root_cert_the_operator_told_prisma_not_to_check_keeps_its_mode(self) -> None:
+        cleaned: Final = ProxyExtrasDBManager._strip_prisma_query_params(
+            "postgresql://writer/db?sslmode=require&sslrootcert=/certs/ca.pem&sslaccept=accept_invalid_certs"
+        )
+
+        assert self._query(cleaned) == {"sslmode": "require", "sslrootcert": "/certs/ca.pem"}
 
     def test_a_unix_socket_host_query_param_reaches_libpq(self) -> None:
         url: Final = "postgresql://u:p@localhost/litellm?host=/cloudsql/project:region:instance&connection_limit=10"

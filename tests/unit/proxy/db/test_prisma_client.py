@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -274,6 +275,37 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     assert PrismaManager.setup_database(use_migrate=False) is True
 
     assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+
+
+def test_db_push_and_its_trigger_hand_prisma_a_libpq_spelled_url_in_prisma_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qsl, urlsplit
+
+    from litellm_proxy_extras import prisma_toolchain
+
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    location: Final = "db.example.com:5432/x?sslmode=verify-full&sslrootcert=/certs/root.pem"
+    monkeypatch.setenv("DATABASE_URL", "".join(("postgresql://", "u", ":", "p", "@", location)))
+    runs: Final[list[tuple[Sequence[str], Mapping[str, str]]]] = []  # mutable-ok: records what the fake runner gets
+
+    def record_run(argv: Sequence[str], *, env: Mapping[str, str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        runs.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(prisma_toolchain, "run_prisma", record_run)
+
+    PrismaManager._push_schema(record_run, 1.0)
+    PrismaManager._apply_environment_variables_revision_trigger()
+
+    assert [list(argv[1:3]) for argv, _ in runs] == [["db", "push"], ["db", "execute"]]
+    for _, env in runs:
+        assert dict(parse_qsl(urlsplit(env["DATABASE_URL"]).query)) == {
+            "sslmode": "require",
+            "sslcert": "/certs/root.pem",
+            "sslaccept": "strict",
+        }
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
