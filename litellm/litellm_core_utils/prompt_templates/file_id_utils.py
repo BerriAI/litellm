@@ -33,6 +33,19 @@ def _mapped_provider_file_id(model_file_id_mapping: object, file_id: str, model_
     return require_attributes(file_id_by_model, _LooksUp, "get").get(model_id)
 
 
+def _map_responses_file_ids(
+    file_ids: list[object],
+    model_file_id_mapping: object,
+    model_id: object,
+) -> list[object]:
+    return [
+        _mapped_provider_file_id(model_file_id_mapping, file_id, model_id) or file_id
+        if isinstance(file_id, str) and json_contains(model_file_id_mapping, file_id)
+        else file_id
+        for file_id in file_ids
+    ]
+
+
 def get_format_from_file_id(file_id: str | None) -> str | None:
     """
     Gets format from file id
@@ -279,7 +292,8 @@ def update_responses_tools_with_model_file_ids(
     Updates responses API tools with provider-specific file IDs.
 
     Pass 1 (always): decode unified vector_store_ids in file_search tools.
-    Pass 2 (needs mapping): map code_interpreter container file_ids to provider IDs.
+    Pass 2 (needs mapping): map code_interpreter container file_ids and shell
+    environment file_ids to provider IDs.
 
     Args:
         tools: The responses API tools parameter
@@ -293,7 +307,7 @@ def update_responses_tools_with_model_file_ids(
     # Pass 1: decode unified vector_store_ids (no mapping needed)
     tools = _decode_vector_store_ids_in_tools(tools) or tools
 
-    # Pass 2: map code_interpreter file IDs (requires mapping)
+    # Pass 2: map code_interpreter and shell file IDs (requires mapping)
     if not model_file_id_mapping or not model_id:
         return tools
 
@@ -305,31 +319,27 @@ def update_responses_tools_with_model_file_ids(
 
         updated_tool = tool.copy()
 
-        # Handle code_interpreter with container file_ids
         if tool.get("type") == "code_interpreter":
             container = tool.get("container")
             if isinstance(container, dict):
                 container_file_ids = container.get("file_ids")
                 if isinstance(container_file_ids, list):
-                    updated_file_ids: list[object] = []
-                    for file_id in container_file_ids:
-                        if isinstance(file_id, str):
-                            # Check if we have a mapping for this file ID
-                            if json_contains(model_file_id_mapping, file_id):
-                                # Map to provider-specific file ID
-                                provider_file_id = (
-                                    _mapped_provider_file_id(model_file_id_mapping, file_id, model_id) or file_id
-                                )
-                                updated_file_ids.append(provider_file_id)
-                            else:
-                                updated_file_ids.append(file_id)
-                        else:
-                            updated_file_ids.append(file_id)
-
-                    # Update the tool with new file IDs
                     updated_container = container.copy()
-                    updated_container["file_ids"] = updated_file_ids
+                    updated_container["file_ids"] = _map_responses_file_ids(
+                        container_file_ids, model_file_id_mapping, model_id
+                    )
                     updated_tool["container"] = updated_container
+
+        elif tool.get("type") == "shell":
+            environment = tool.get("environment")
+            if isinstance(environment, dict):
+                environment_file_ids = environment.get("file_ids")
+                if isinstance(environment_file_ids, list):
+                    updated_environment = environment.copy()
+                    updated_environment["file_ids"] = _map_responses_file_ids(
+                        environment_file_ids, model_file_id_mapping, model_id
+                    )
+                    updated_tool["environment"] = updated_environment
 
         updated_tools.append(updated_tool)
 

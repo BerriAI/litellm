@@ -1420,6 +1420,44 @@ def test_update_responses_tools_with_model_file_id_mapping():
     ]
 
 
+def test_update_responses_tools_maps_shell_environment_file_ids():
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_tools_with_model_file_ids,
+    )
+
+    managed_file_id_1 = "litellm_proxy_file_123"
+    managed_file_id_2 = "litellm_proxy_file_456"
+    model_file_id_mapping = {
+        managed_file_id_1: {"model_id_1": "openai_file_abc"},
+        managed_file_id_2: {"model_id_1": "openai_file_def"},
+    }
+    tools = [
+        {
+            "type": "shell",
+            "environment": {
+                "type": "container_auto",
+                "file_ids": [managed_file_id_1, managed_file_id_2],
+                "skills": ["spreadsheet"],
+            },
+        },
+        {
+            "type": "code_interpreter",
+            "container": {"type": "auto", "file_ids": [managed_file_id_1]},
+        },
+    ]
+
+    updated_tools = update_responses_tools_with_model_file_ids(
+        tools=tools,
+        model_id="model_id_1",
+        model_file_id_mapping=model_file_id_mapping,
+    )
+
+    assert updated_tools[0]["environment"]["file_ids"] == ["openai_file_abc", "openai_file_def"]
+    assert updated_tools[0]["environment"]["type"] == "container_auto"
+    assert updated_tools[0]["environment"]["skills"] == ["spreadsheet"]
+    assert updated_tools[1]["container"]["file_ids"] == ["openai_file_abc"]
+
+
 def test_update_responses_tools_without_mapping():
     """
     Test that update_responses_tools_with_model_file_ids keeps file IDs
