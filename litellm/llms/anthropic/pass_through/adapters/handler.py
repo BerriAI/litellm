@@ -17,7 +17,12 @@ import litellm
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, iter_items
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_str_mapping,
+    drops_unsupported_params,
+    iter_items,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -938,6 +943,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             base_model=_declared_base_model(provider_kwargs),
             drop_params=drop_params,
+            allowed_openai_params=allowed_openai_param_names(provider_kwargs.get("allowed_openai_params")),
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
             default_effort=deployment_effort,
         )

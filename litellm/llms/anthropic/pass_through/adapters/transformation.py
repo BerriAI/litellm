@@ -1,6 +1,6 @@
 import copy
 import json
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
@@ -11,7 +11,12 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_items
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_object_list,
+    as_str_mapping,
+    attribute_items,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
@@ -331,7 +336,9 @@ class AnthropicAdapter:
         route_params: Final = MappingProxyType({**kwargs})
         caller_messages: Final = as_object_list(route_params.get("messages"))
         custom_llm_provider: Final = route_params.get("custom_llm_provider")
-        result, _ = self.translate_completion_input_params_with_tool_mapping(kwargs)
+        result, _ = self.translate_completion_input_params_with_tool_mapping(
+            kwargs, allowed_openai_params=allowed_openai_param_names(kwargs.get("allowed_openai_params"))
+        )
         if result is None:
             return None
         return {
@@ -358,6 +365,7 @@ class AnthropicAdapter:
         reasoning_summary: object | None = None,
         base_model: str | None = None,
         drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
@@ -398,6 +406,7 @@ class AnthropicAdapter:
             reasoning_summary=reasoning_summary,
             base_model=base_model,
             drop_params=drop_params,
+            allowed_openai_params=allowed_openai_params,
             report_reasoning_drops=True,
             translate_bare_output_effort=translate_bare_output_effort,
             default_effort=default_effort,
@@ -1153,6 +1162,7 @@ class LiteLLMAnthropicMessagesAdapter:
         new_kwargs: ChatCompletionRequest,
         custom_llm_provider: str | None = None,
         drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
     ) -> None:
         """Translate Anthropic tool_choice to OpenAI format."""
         if "tool_choice" not in anthropic_message_request:
@@ -1165,14 +1175,17 @@ class LiteLLMAnthropicMessagesAdapter:
         model: Final = anthropic_message_request["model"]
         if anthropic_tool_choice.get("disable_parallel_tool_use") is not True or not model or not custom_llm_provider:
             return
-        if not self._target_ignores_disabled_parallel_tool_calls(model, custom_llm_provider):
+        if "parallel_tool_calls" in allowed_openai_params or not self._target_ignores_disabled_parallel_tool_calls(
+            model, custom_llm_provider
+        ):
             new_kwargs["parallel_tool_calls"] = False  # rebind-ok: out-param store like tool_choice above
             return
         if not drop_params:
             raise litellm.UnsupportedParamsError(
                 message=(
                     f"{model} on {custom_llm_provider} cannot turn off parallel tool calls, so LiteLLM cannot honor "
-                    "`tool_choice.disable_parallel_tool_use`. To drop it instead, set `litellm.drop_params=True` "
+                    "`tool_choice.disable_parallel_tool_use`. To send `parallel_tool_calls: false` anyway, pass "
+                    "`allowed_openai_params=['parallel_tool_calls']`. To drop it instead, set `litellm.drop_params=True` "
                     "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
                 ),
                 model=model,
@@ -1576,6 +1589,7 @@ class LiteLLMAnthropicMessagesAdapter:
         base_model: str | None = None,
         deployment_model_info: Mapping[str, object] | None = None,
         drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
         report_reasoning_drops: bool = False,
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
@@ -1611,6 +1625,7 @@ class LiteLLMAnthropicMessagesAdapter:
             new_kwargs=new_kwargs,
             custom_llm_provider=custom_llm_provider,
             drop_params=drop_params,
+            allowed_openai_params=allowed_openai_params,
         )
         ## CONVERT TOOLS
         deferral_model_info: Final = (

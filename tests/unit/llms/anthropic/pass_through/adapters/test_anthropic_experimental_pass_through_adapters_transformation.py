@@ -6845,6 +6845,28 @@ def test_disable_parallel_tool_use_without_drop_params_still_turns_parallel_call
     assert translated.get("parallel_tool_calls") is False
 
 
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+def test_disable_parallel_tool_use_sends_parallel_tool_calls_false_when_the_deployment_allows_the_param(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r".*zai-parallel\.example\.com/.*chat/completions.*").mock(
+        return_value=httpx.Response(200, json=_ACCEPTING_CHAT_REPLY)
+    )
+
+    litellm.anthropic.messages.create(
+        model="zai/glm-5.3",
+        api_base="https://zai-parallel.example.com/api/paas/v4",
+        api_key="fake-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "What is the weather in Paris and Rome?"}],
+        tools=[{"name": "lookup_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        allowed_openai_params=["parallel_tool_calls"],
+    )
+
+    assert json.loads(route.calls.last.request.read())["parallel_tool_calls"] is False
+
+
 def _deferred_tool_request(model: str = "claude-sonnet-5-5") -> AnthropicMessagesRequest:
     return AnthropicMessagesRequest(
         model=model,
