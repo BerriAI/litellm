@@ -2,11 +2,12 @@
 Common utilities for A2A (Agent-to-Agent) Protocol
 """
 
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Final
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Final
 
 from pydantic import BaseModel
 
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -31,6 +32,29 @@ class A2AError(BaseLLMException):
         )
 
 
+A2A_V1_STREAM_ENVELOPE_KEYS: Final = frozenset({"message", "task", "statusUpdate", "artifactUpdate"})
+
+
+def is_a2a_text_part(part: Mapping[str, object]) -> bool:
+    if "kind" in part:
+        return part["kind"] == "text"
+    return isinstance(part.get("text"), str)
+
+
+def unwrap_a2a_v1_envelope(result: Mapping[str, object]) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    envelope_key: Final = (
+        None if "kind" in result else next((key for key in result if key in A2A_V1_STREAM_ENVELOPE_KEYS), None)
+    )
+    body: Final = None if envelope_key is None else as_str_mapping(result[envelope_key])
+    if envelope_key is None or body is None:
+        return (), result
+    return (envelope_key,), body
+
+
+def _message_role(message: Mapping[str, object]) -> object:
+    return message.get("role", "user")
+
+
 def convert_messages_to_prompt(messages: list[AllMessageValues]) -> str:
     """
     Convert OpenAI messages to a single prompt string for A2A agent.
@@ -44,14 +68,14 @@ def convert_messages_to_prompt(messages: list[AllMessageValues]) -> str:
     Returns:
         Formatted prompt string with full conversation context
     """
-    conversation_parts: Final = []
+    conversation_parts: Final[list[str]] = []
     for msg in messages:
         # Use LiteLLM's helper to extract text from content (handles both str and list)
         content_text = convert_content_list_to_str(message=msg)
 
         # Get role
         if isinstance(msg, BaseModel):
-            role = msg.model_dump().get("role", "user")
+            role = _message_role(msg.model_dump())
         elif isinstance(msg, dict):
             role = msg.get("role", "user")
         else:
@@ -63,7 +87,15 @@ def convert_messages_to_prompt(messages: list[AllMessageValues]) -> str:
     return "\n".join(conversation_parts)
 
 
-def extract_text_from_a2a_message(message: dict[str, Any], depth: int = 0, max_depth: int = 10) -> str:
+def _join_with_spaces(texts: Sequence[object]) -> str:
+    strings: Final = [text for text in texts if isinstance(text, str)]
+    if len(strings) == len(texts):
+        return " ".join(strings)
+    first_bad: Final = next(position for position, text in enumerate(texts) if not isinstance(text, str))
+    raise TypeError(f"sequence item {first_bad}: expected str instance, {type(texts[first_bad]).__name__} found")
+
+
+def extract_text_from_a2a_message(message: object, depth: int = 0, max_depth: int = 10) -> str:
     """
     Extract text content from A2A message parts.
 
@@ -78,19 +110,20 @@ def extract_text_from_a2a_message(message: dict[str, Any], depth: int = 0, max_d
     if message is None or depth >= max_depth:
         return ""
 
-    parts: Final = message.get("parts", [])
-    text_parts: Final[list[str]] = []
+    parts: Final = iter_items(decoded_json_object(message).get("parts", []))
+    text_parts: Final[list[object]] = []
 
     for part in parts:
-        if part.get("kind") == "text":
-            text_parts.append(part.get("text", ""))
+        part_fields = decoded_json_object(part)
+        if is_a2a_text_part(part_fields):
+            text_parts.append(part_fields.get("text", ""))
         # Handle nested parts if they exist
-        elif "parts" in part:
-            nested_text = extract_text_from_a2a_message(part, depth + 1, max_depth)
+        elif "parts" in part_fields:
+            nested_text = extract_text_from_a2a_message(part_fields, depth + 1, max_depth)
             if nested_text:
                 text_parts.append(nested_text)
 
-    return " ".join(text_parts)
+    return _join_with_spaces(text_parts)
 
 
 def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_depth: int = 10) -> str:
@@ -104,9 +137,10 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
     Returns:
         Text from response message parts
     """
-    result: Final = response_dict.get("result", {})
-    if not isinstance(result, dict):
+    raw_result: Final = as_str_mapping(response_dict.get("result"))
+    if raw_result is None:
         return ""
+    _, result = unwrap_a2a_v1_envelope(raw_result)
 
     # A2A response can have different formats:
     # 1. Direct message: {"result": {"kind": "message", "parts": [...]}}
@@ -137,10 +171,9 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
             return extract_text_from_a2a_message(status_message, depth=0, max_depth=max_depth)
 
     # Handle task result with artifacts (plural, array)
-    artifacts: Final = result.get("artifacts", [])
-    if artifacts and len(artifacts) > 0:
-        first_artifact: Final = artifacts[0]
-        return extract_text_from_a2a_message(first_artifact, depth=0, max_depth=max_depth)
+    artifacts: Final = as_object_list(result.get("artifacts"))
+    if artifacts:
+        return extract_text_from_a2a_message(artifacts[0], depth=0, max_depth=max_depth)
 
     return ""
 
@@ -156,8 +189,11 @@ async def resolve_a2a_hop_auth_header(
     litellm_params: Mapping[str, object],
     custom_llm_provider: object,
     resolve_entra_header: AgentAuthHeaderResolver = resolve_azure_ai_agent_auth_header,
+    agent_extra_headers: Mapping[str, str] | None = None,
 ) -> Mapping[str, str] | None:
-    """Entra credentials authenticate the A2A hop only; a completion-bridge agent hands them to the model provider it bridges to."""
-    if not a2a_hop_uses_entra(litellm_params, custom_llm_provider):
+    if a2a_hop_uses_entra(litellm_params, custom_llm_provider):
+        return await resolve_entra_header(litellm_params)
+    if custom_llm_provider or any(name.lower() == "authorization" for name in (agent_extra_headers or {})):
         return None
-    return await resolve_entra_header(litellm_params)
+    api_key: Final = litellm_params.get("api_key")
+    return {"Authorization": f"Bearer {api_key}"} if isinstance(api_key, str) and api_key else None

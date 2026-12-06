@@ -21,6 +21,8 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -33,6 +35,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     GenericGuardrailAPIRequest,
     GenericGuardrailAPIResponse,
     GuardrailToolParam,
+    tool_calls_to_write_back,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -44,20 +47,37 @@ GUARDRAIL_NAME: Final = "generic_guardrail_api"
 _CHAT_ROW: Final[TypeAdapter[AllMessageValues]] = TypeAdapter(AllMessageValues)
 _SENT_ROW: Final = TypeAdapter(Mapping[str, object])
 _SENT_ROWS: Final = TypeAdapter(Sequence[Mapping[str, object]])
+_SENT_TOOL_CALLS: Final[TypeAdapter[tuple[Mapping[str, object], ...] | None]] = TypeAdapter(
+    tuple[Mapping[str, object], ...] | None
+)
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_DECODED_JSON: Final = TypeAdapter(object)
 
 # Headers whose values are forwarded as-is (case-insensitive). Glob patterns supported (e.g. x-stainless-*, x-litellm*).
 _HEADER_VALUE_ALLOWLIST: Final = frozenset(
     {
         "host",
         "accept-encoding",
-        "connection",
         "accept",
         "content-type",
         "user-agent",
         "x-stainless-*",
         "x-litellm-*",
         "content-length",
+    }
+)
+
+_HOP_BY_HOP_HEADERS: Final = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
     }
 )
 
@@ -96,6 +116,36 @@ def _header_value_allowed(
     return False
 
 
+_CONNECTION_CANNOT_NAME: Final = frozenset(
+    {
+        "host",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "www-authenticate",
+        "authentication-info",
+        "api-key",
+        "x-api-key",
+        "litellm-api-key",
+        "x-litellm-api-key",
+        "forwarded",
+        "x-litellm-rust-peer",
+    }
+)
+_CONNECTION_CANNOT_NAME_PREFIXES: Final = ("content-", "x-forwarded-", "sec-websocket-")
+
+
+def _connection_may_name(header_name: str) -> bool:
+    """Mirrors the Rust gateway's `must_forward`, which keeps these headers even when Connection lists them."""
+    return header_name not in _CONNECTION_CANNOT_NAME and not header_name.startswith(_CONNECTION_CANNOT_NAME_PREFIXES)
+
+
+def _connection_header_names(headers: Mapping[object, object]) -> frozenset[str]:
+    listed: Final = ",".join(str(value) for name, value in headers.items() if str(name).lower() == "connection")
+    named: Final = frozenset(token.strip().lower() for token in listed.split(",")) - {""}
+    return frozenset(filter(_connection_may_name, named))
+
+
 def _sanitize_inbound_headers(
     headers: Mapping[object, object] | None,
     extra_allowlist: set[str] | None = None,
@@ -105,16 +155,21 @@ def _sanitize_inbound_headers(
 
     - Allowlist: default allowlist + extra_allowlist (from litellm_params.extra_headers); only these have values forwarded.
     - All other headers are included with value "[present]" so the guardrail knows the header existed.
+    - Hop-by-hop headers (RFC 9110 section 7.6.1) and the names a Connection header lists are dropped, since they
+      describe the caller's connection to the first hop and a gateway in front of the proxy removes them.
     - Coerces values to str (for JSON serialization).
     """
     if not headers or not isinstance(headers, dict):
         return None
 
+    connection_scoped: Final = _HOP_BY_HOP_HEADERS | _connection_header_names(headers)
     sanitized: Final[dict[str, str]] = {}
     for k, v in headers.items():
         if k is None:
             continue
         key = str(k)
+        if key.lower() in connection_scoped:
+            continue
         if _header_value_allowed(key, extra_allowlist=extra_allowlist):
             try:
                 sanitized[key] = str(v)
@@ -124,6 +179,13 @@ def _sanitize_inbound_headers(
             sanitized[key] = _HEADER_PRESENT_PLACEHOLDER
 
     return sanitized or None
+
+
+def _logged_inbound_headers(details: Mapping[str, object]) -> Mapping[object, object] | None:
+    litellm_params: Final = as_str_mapping(details.get("litellm_params", {}))
+    metadata: Final = as_str_mapping(litellm_params.get("metadata", {})) if litellm_params is not None else None
+    headers: Final = metadata.get("headers", None) if metadata is not None else None
+    return headers if isinstance(headers, dict) else None
 
 
 def _extract_inbound_headers(
@@ -163,7 +225,7 @@ def _extract_inbound_headers(
     if logging_obj and getattr(logging_obj, "model_call_details", None):
         try:
             details: Final = logging_obj.model_call_details or {}
-            headers = details.get("litellm_params", {}).get("metadata", {}).get("headers", None)
+            headers = _logged_inbound_headers(details)
             if headers:
                 return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
         except Exception:
@@ -198,13 +260,14 @@ def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
     """A server that parses rows with its own message types and echoes them back drops the
     keys those types do not declare. That is still an echo as long as nothing changed and
-    every key the chat completion types declare is kept."""
+    every key the chat completion types declare is kept, apart from LiteLLM's own
+    ``speech_metadata``, which no vendor's message types know."""
     if returned == original:
         return True
     try:
         sent: Final[JsonValue] = _JSON.validate_json(_SENT_ROW.dump_json(original))
         declared: Final[JsonValue] = _JSON.validate_json(
-            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(original), warnings="error")
+            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(message_without_speech_metadata(original)), warnings="error")
         )
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except (ValidationError, PydanticSerializationError):
@@ -231,6 +294,16 @@ def _structured_rows_to_write_back(
     return tuple(
         original if was_echoed else returned
         for original, returned, was_echoed in zip(original_rows, returned_rows, echoed, strict=True)
+    )
+
+
+def _guardrail_response_from_json(response_json: object) -> GenericGuardrailAPIResponse:
+    if isinstance(response_json, dict):
+        return GenericGuardrailAPIResponse.from_dict(response_json)
+    raise AttributeError(
+        f"{type(response_json).__name__!r} object has no attribute 'get'",
+        name="get",
+        obj=response_json,
     )
 
 
@@ -265,7 +338,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
         fail_on_error: bool | None = True,
         forward_messages_as_sent: bool | None = False,
-        extra_headers: list | None = None,
+        extra_headers: Sequence[object] | None = None,
         streaming_end_of_stream_only: bool | None = None,
         streaming_sampling_rate: int | None = None,
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
@@ -283,7 +356,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         self.num_retries: int = num_retries or 0
         self.headers = headers or {}
-        self.extra_headers = extra_headers or []
+        self.extra_headers: Sequence[object] = extra_headers or []
 
         # If api_key is provided, add it as x-api-key header
         if api_key:
@@ -388,7 +461,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"],
         error: Exception,
-        http_status_code: int | None = None,
+        http_status_code: object = None,
     ) -> GenericGuardrailAPIInputs:
         status_suffix: Final = f" http_status_code={http_status_code}" if http_status_code else ""
         error_type: Final = "HTTPStatusError" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
@@ -434,12 +507,16 @@ class GenericGuardrailAPI(CustomGuardrail):
         tools: list[ChatCompletionToolParam] | None,
         structured_messages: Sequence[AllMessageValues] | None,
         shown_messages: Sequence[AllMessageValues] | None,
+        sent_tool_calls: Sequence[Mapping[str, object]] | None,
         guardrail_response: GenericGuardrailAPIResponse,
     ) -> GenericGuardrailAPIInputs:
         # Action is NONE or no modifications needed
         return_inputs: Final = GenericGuardrailAPIInputs(texts=texts)
         if guardrail_response.texts:
             return_inputs["texts"] = guardrail_response.texts
+        rewritten_tool_calls: Final = tool_calls_to_write_back(sent_tool_calls, guardrail_response.tool_calls)
+        if rewritten_tool_calls is not None:
+            return_inputs["tool_calls"] = list(rewritten_tool_calls)
         if guardrail_response.images:
             return_inputs["images"] = guardrail_response.images
         elif images:
@@ -474,7 +551,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         unreachable_fail_open: Final = is_unreachable and self.unreachable_fallback == "fail_open"
         if unreachable_fail_open or not self.fail_on_error:
-            http_status_code: Final = getattr(getattr(error, "response", None), "status_code", None)
+            http_status_code: Final = attribute_or_none(attribute_or_none(error, "response"), "status_code")
             return self._fail_open_passthrough(
                 inputs=inputs,
                 input_type=input_type,
@@ -518,7 +595,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -556,10 +633,8 @@ class GenericGuardrailAPI(CustomGuardrail):
         if request_data is None:
             request_data = {}
 
-        request_body: Final = request_data.get("body") or {}
-
         # Merge additional provider specific params from config and dynamic params
-        dynamic_params: Final[Mapping[str, object]] = self.get_guardrail_dynamic_request_body_params(request_body) or {}
+        dynamic_params: Final[Mapping[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data) or {}
         additional_params: Final = {**self.additional_provider_specific_params, **dynamic_params}
 
         # Extract user API key metadata
@@ -593,18 +668,15 @@ class GenericGuardrailAPI(CustomGuardrail):
 
             # Make the API request
             # Use mode="json" to ensure all iterables are converted to lists
-            response: Final = await self._post_check(
-                self._request_body(guardrail_request, structured_messages),
-                headers,
-                self.num_retries,
-            )
+            guardrail_request_body: Final = self._request_body(guardrail_request, structured_messages)
+            response: Final = await self._post_check(guardrail_request_body, headers, self.num_retries)
 
             response.raise_for_status()
-            response_json: Final = response.json()
+            response_json: Final = _DECODED_JSON.validate_python(response.json())
 
             verbose_proxy_logger.debug("Generic Guardrail API response: %s", response_json)
 
-            guardrail_response: Final = GenericGuardrailAPIResponse.from_dict(response_json)
+            guardrail_response: Final = _guardrail_response_from_json(response_json)
 
             # Handle the response
             if guardrail_response.action == "BLOCKED":
@@ -624,6 +696,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 tools=tools,
                 structured_messages=structured_messages,
                 shown_messages=guardrail_request.structured_messages,
+                sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
 
@@ -656,4 +729,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             GuardrailEventHooks.pre_call,
             GuardrailEventHooks.post_call,
             GuardrailEventHooks.during_call,
+            GuardrailEventHooks.pre_mcp_call,
+            GuardrailEventHooks.during_mcp_call,
+            GuardrailEventHooks.post_mcp_call,
         ]

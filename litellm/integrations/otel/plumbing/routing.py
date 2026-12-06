@@ -36,7 +36,7 @@ from litellm.integrations.otel.presets import (
     dynamic_otlp_headers,
     project_routing_headers,
 )
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.integrations.otel.presets.utils import UnhashableDynamicParamError
 
 # Exporter kinds that ignore headers — never rewritten with dynamic credentials.
 _NON_OTLP_KINDS: Final = ("console", "in_memory", "inmemory", "memory")
@@ -108,6 +108,13 @@ def _shutdown_provider(provider: TracerProvider) -> None:
         verbose_logger.debug("OTel V2: error shutting down evicted provider: %s", e)
 
 
+def _requests_credentials(callback_name: str | None, dynamic_params: Mapping[str, object] | None) -> bool:
+    try:
+        return dynamic_otlp_headers(callback_name, dynamic_params) is not None
+    except UnhashableDynamicParamError:
+        return True
+
+
 def _plain_header_string(headers: Mapping[str, str]) -> str:
     return ",".join(f"{key}={value}" for key, value in headers.items())
 
@@ -163,10 +170,12 @@ class TenantTracerCache:
         config: OpenTelemetryV2Config,
         callback_name: str | None,
         tracer_name: str,
+        console_default: bool = False,
     ) -> None:
         self._config = config
         self._callback_name = callback_name
         self._tracer_name = tracer_name
+        self._console_default = console_default
         # Guards the three mutable structures below: ``pre_call`` can run on
         # thread-pool workers concurrently with the event loop, so cache
         # updates, span counts, and retirement must be atomic.
@@ -214,7 +223,7 @@ class TenantTracerCache:
     def route_for(
         self,
         default: Tracer,
-        dynamic_params: StandardCallbackDynamicParams | None,
+        dynamic_params: Mapping[str, object] | None,
         auth_metadata: Mapping[str, str] | None = None,
     ) -> TenantRoute:
         """Return the tracer (and trace-detachment flag) for this request.
@@ -284,6 +293,7 @@ class TenantTracerCache:
         built: Final = build_tracer_provider(
             self._routed_config(credential_headers, project_headers, endpoint, service_name),
             strip_message_content=not self._config.capture_span_content,
+            console_default=self._console_default,
         )
         self._providers[cache_key] = built
         return built
@@ -310,7 +320,7 @@ class TenantTracerCache:
         self._open_span_counts.pop(overflowed, None)
         return overflowed
 
-    def _credential_headers(self, dynamic_params: StandardCallbackDynamicParams | None) -> Mapping[str, str]:
+    def _credential_headers(self, dynamic_params: Mapping[str, object] | None) -> Mapping[str, str]:
         """The per-request dynamic OTLP credentials, if this cache can apply them.
 
         A callback owning only a console/in_memory exporter has nowhere to stamp
@@ -318,10 +328,9 @@ class TenantTracerCache:
         unchanged; routing there and detaching would orphan it on the very
         backend that holds its parent. Warn once and keep the default tracer.
         """
-        requested: Final = dynamic_otlp_headers(self._callback_name, dynamic_params) or _NO_HEADERS
-        if not requested or self._credential_routable:
-            return requested
-        if not self._warned_credential_unroutable:
+        if self._credential_routable:
+            return dynamic_otlp_headers(self._callback_name, dynamic_params) or _NO_HEADERS
+        if _requests_credentials(self._callback_name, dynamic_params) and not self._warned_credential_unroutable:
             self._warned_credential_unroutable = True
             verbose_logger.warning(
                 "OTel V2: %s request carries dynamic credentials, but the callback owns no "
@@ -398,4 +407,4 @@ class TenantTracerCache:
             if (field == "headers" and routed != spec.headers)
             or (field == "endpoint" and endpoint is not None and endpoint != spec.endpoint)
         }
-        return spec if not update else spec.model_copy(update=update)
+        return spec if not update else spec.model_copy(update={**update, "resource_attributes": {}})

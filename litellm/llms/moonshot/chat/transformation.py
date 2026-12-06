@@ -2,13 +2,17 @@
 Translates from OpenAI's `/v1/chat/completions` to Moonshot AI's `/v1/chat/completions`
 """
 
+import re
 from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, cast, overload
+
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
 )
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import supports_reasoning
@@ -25,7 +29,48 @@ def _reasoning_effort_string(value: object) -> str | None:
     return effort if isinstance(effort, str) else None
 
 
+_KIMI_K3: Final = re.compile(r"(?:^|[/.])kimi-k3")
+
+
+def _is_kimi_k3(model: str) -> bool:
+    return _KIMI_K3.search(model.lower()) is not None
+
+
+_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_TOOLS: Final = TypeAdapter(list[object])
+
+
+def _get(value: object, key: str) -> object:
+    try:
+        return _MAPPING.validate_python(value).get(key)
+    except ValidationError:
+        return None
+
+
+def _thinking_is_off(optional_params: Mapping[str, object]) -> bool:
+    return optional_params.get("reasoning_effort") == "none" or any(
+        _get(thinking, "type") == "disabled"
+        for thinking in (optional_params.get("thinking"), _get(optional_params.get("extra_body"), "thinking"))
+    )
+
+
+def _named_tool_as_required(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    """Kimi K3 answers a named tool_choice with 400 "tool_choice 'specified' is incompatible with
+    thinking enabled", so the same call is forced by offering only that tool with "required"."""
+    name: Final = _get(_get(optional_params.get("tool_choice"), "function"), "name")
+    if not isinstance(name, str):
+        return {}
+    try:
+        tools: Final = _TOOLS.validate_python(optional_params.get("tools"))
+    except ValidationError:
+        return {}
+    named_tools: Final = [tool for tool in tools if _get(_get(tool, "function"), "name") == name]
+    return {"tools": named_tools, "tool_choice": "required"} if named_tools else {}
+
+
 class MoonshotChatConfig(OpenAIGPTConfig):
+    _named_tool_choice_conflicts_with_thinking: bool = True
+
     @overload
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: Literal[True]
@@ -86,27 +131,22 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         """
         If api_base is not provided, use the default Moonshot AI /chat/completions endpoint.
         """
-        clean_api_base: Final = (api_base or "https://api.moonshot.ai/v1").rstrip("/")
+        return ensure_api_route(api_base or "https://api.moonshot.ai/v1", "chat/completions")
 
-        if not clean_api_base.endswith("/chat/completions"):
-            return f"{clean_api_base}/chat/completions"
-
-        return clean_api_base
-
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for Moonshot AI models
 
         Moonshot AI limitations:
         - functions parameter is not supported (use tools instead)
-        - tool_choice doesn't support "required" value
+        - tool_choice doesn't support "required" value before Kimi K3
         - kimi-thinking-preview doesn't support tool calls at all
 
         A reasoning model additionally takes `reasoning_effort`, which the OpenAI base list this
@@ -213,17 +253,25 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
     ) -> dict:
         """
         Transform the overall request to be sent to the API.
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        # Add tool_choice="required" message if needed
-        if optional_params.get("tool_choice", None) == "required":
+        is_k3: Final = _is_kimi_k3(model)
+        rewrites_named_tool_choice: Final = (
+            is_k3 and self._named_tool_choice_conflicts_with_thinking and not _thinking_is_off(optional_params)
+        )
+        request_params: Final = (
+            {**optional_params, **_named_tool_as_required(optional_params)}
+            if rewrites_named_tool_choice
+            else optional_params
+        )
+        if not is_k3 and optional_params.get("tool_choice", None) == "required":
             messages = self._add_tool_choice_required_message(
                 messages=messages,
                 optional_params=optional_params,
@@ -237,13 +285,13 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         return super().transform_request(
             model=model,
             messages=messages,
-            optional_params=optional_params,
+            optional_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
         )
 
     def _add_tool_choice_required_message(
-        self, messages: list[AllMessageValues], optional_params: dict
+        self, messages: list[AllMessageValues], optional_params: dict[str, object]
     ) -> list[AllMessageValues]:
         """
         Add a message to the messages list to indicate that the tool choice is required.

@@ -1,14 +1,18 @@
 import ast
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import json
 import logging
 import re
 import sys
+import threading
 import time
-from io import StringIO
+from collections.abc import Callable
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
+from types import TracebackType
 from typing import Final, List
 
 import pytest
@@ -23,6 +27,7 @@ from litellm._logging import (
     AccessLogPathFilter,
     AccessLogRedactionFilter,
     CorrelationContextFilter,
+    RUST_FIELDS_RECORD_ATTR,
     CorrelationPlainFormatter,
     DiagnosticProcessingFilter,
     JsonFormatter,
@@ -31,9 +36,12 @@ from litellm._logging import (
     StdoutLogTruncationFilter,
     _get_uvicorn_json_log_config,
     _initialize_loggers_with_handler,
-    _parse_json_logs_env,
+    _parse_env_flag,
     _plain_log_format,
     _stdout_truncation_marker,
+    drain_rust_log_lines,
+    print_startup_message,
+    print_startup_warning,
     turn_on_json,
     format_base64_size,
     session_id_var,
@@ -45,6 +53,7 @@ from litellm._logging import (
     verbose_router_logger,
 )
 from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD
+from litellm.proxy.common_utils.banner import LITELLM_BANNER
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import secret_redaction
 from litellm.types.utils import StandardLoggingPayload
@@ -419,6 +428,17 @@ LITELLM_LOGGER_NAMES = frozenset(
 )
 LOG_LEVEL_METHODS = frozenset({"debug", "info", "warning", "error", "exception", "critical"})
 LITELLM_PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "litellm"
+NON_SDK_SOURCE_DIRS: Final = frozenset(
+    {"cli", "deploy", "enterprise", "packaging", "proxy-extras", "runtime", "rust", "scripts", "ui", "vscode-extension"}
+)
+
+
+def _sdk_source_files() -> tuple[Path, ...]:
+    return tuple(
+        path
+        for path in sorted(LITELLM_PACKAGE_ROOT.rglob("*.py"))
+        if path.relative_to(LITELLM_PACKAGE_ROOT).parts[0] not in NON_SDK_SOURCE_DIRS
+    )
 
 
 def _receiver_name(node: ast.expr) -> str:
@@ -465,7 +485,7 @@ def test_logging_calls_do_not_build_their_message_eagerly():
     """
     offenders = tuple(
         offender
-        for path in sorted(LITELLM_PACKAGE_ROOT.rglob("*.py"))
+        for path in _sdk_source_files()
         for offender in _eager_logging_calls(
             path.read_text(encoding="utf-8"), path.relative_to(LITELLM_PACKAGE_ROOT.parent)
         )
@@ -593,6 +613,15 @@ def test_trace_id_absent_when_not_set():
 
 
 @pytest.mark.asyncio
+async def test_draining_rust_log_lines_gives_up_at_the_timeout_when_delivery_never_finishes() -> None:
+    never_delivered: Final = asyncio.get_running_loop().create_future()
+
+    await asyncio.wait_for(drain_rust_log_lines(0.01, lambda: never_delivered), timeout=5)
+
+    assert never_delivered.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_contextvar_isolation_between_tasks():
     """Two concurrent async tasks each see only their own trace_id."""
     results: dict[str, str] = {}
@@ -679,6 +708,57 @@ def test_plain_formatter_appends_only_trace_id_when_session_id_absent(monkeypatc
         assert cap.records[0] == "plaintext message [trace_id=plain-trace-2]"
     finally:
         trace_id_var.set("")
+
+
+def test_plain_formatter_appends_the_fields_of_a_rust_record(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    lg, cap = _make_plain_capture_logger("test.plain_rust_fields")
+    set_trace_id("plain-trace-3")
+    session_id_var.set("")
+    try:
+        lg.error(
+            "redis call failed", extra={RUST_FIELDS_RECORD_ATTR: {"operation": "Get", "attempt": 3, "retry": True}}
+        )
+        lg.error("no fields", extra={RUST_FIELDS_RECORD_ATTR: {}})
+        lg.error("python line")
+        assert cap.records == [
+            'redis call failed [operation="Get" attempt=3 retry=true] [trace_id=plain-trace-3]',
+            "no fields [trace_id=plain-trace-3]",
+            "python line [trace_id=plain-trace-3]",
+        ]
+    finally:
+        trace_id_var.set("")
+
+
+def test_plain_formatter_scrubs_a_secret_in_a_rust_field(monkeypatch):
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.ERROR, "call failed")
+    setattr(record, RUST_FIELDS_RECORD_ATTR, {"error": "api_key=sk-9876567890abcdefghij"})
+
+    rendered = CorrelationPlainFormatter("%(message)s").format(record)
+
+    assert "sk-9876567890abcdefghij" not in rendered
+    assert rendered.startswith("call failed [error=")
+
+
+def test_plain_formatter_keeps_a_rust_field_on_one_line_within_the_log_limits(monkeypatch):
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "32")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "400")
+    image: Final = "QUJD" * 200
+    debug = _make_record(logging.DEBUG, "provider request")
+    setattr(debug, RUST_FIELDS_RECORD_ATTR, {"body": f"first\nsecond \x1b[31mred {image}"})
+    info = _make_record(logging.INFO, "provider request")
+    setattr(info, RUST_FIELDS_RECORD_ATTR, {"body": "word " * 400, "detail": "more " * 400, "attempt": 3})
+
+    formatter = CorrelationPlainFormatter("%(message)s")
+    debug_line = formatter.format(debug)
+    info_line = formatter.format(info)
+
+    assert debug_line.startswith('provider request [body="first\\nsecond ')
+    assert "\n" not in debug_line
+    assert "\x1b" not in debug_line
+    assert image not in debug_line
+    assert len(info_line) < 500
 
 
 def test_plain_formatter_unchanged_when_flag_disabled(monkeypatch):
@@ -861,8 +941,6 @@ def test_secret_filter_keeps_truncated_traceback(monkeypatch):
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_diagnostic_redaction_precedes_a_credential_cut(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "500")
     monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "0")
@@ -889,8 +967,6 @@ def test_correlation_id_redacts_before_its_length_bound(monkeypatch):
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_malformed_interpolation_still_scrubs_a_record(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.WARNING, "bad % api_key=secret123", ("value",))
@@ -904,8 +980,6 @@ def test_malformed_interpolation_still_scrubs_a_record(monkeypatch, native):
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_key_pattern_template_keeps_the_rendered_redacted_line(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.INFO, "password=%s ok", ("hunter2",))
@@ -1407,6 +1481,32 @@ def test_plain_log_format_survives_hostile_streams(stdout, stderr):
     assert _plain_log_format(stdout, stderr) == _PLAIN_LOG_FORMAT
 
 
+def _router_success_record() -> logging.LogRecord:
+    return logging.LogRecord(
+        "LiteLLM Router", logging.INFO, "router.py", 1, "litellm.acompletion(model=%s)\033[32m 200 OK\033[0m", ("gpt-5.6",), None
+    )
+
+
+@pytest.mark.parametrize(
+    ("log_format", "want_suffix"),
+    [
+        (_COLOR_LOG_FORMAT, "litellm.acompletion(model=gpt-5.6)\033[32m 200 OK\033[0m"),
+        (_PLAIN_LOG_FORMAT, "router.py:1 - litellm.acompletion(model=gpt-5.6) 200 OK"),
+    ],
+)
+def test_plain_formatter_keeps_message_colors_only_with_the_color_format(log_format: str, want_suffix: str):
+    """A message that embeds color codes keeps them on a color terminal. Piped, or under NO_COLOR, the plain
+    format is chosen and the codes go too, so a container log never stores them as text."""
+    assert CorrelationPlainFormatter(log_format).format(_router_success_record()).endswith(want_suffix)
+
+
+def test_json_formatter_drops_color_codes_from_the_message():
+    """A JSON log line is read by a log pipeline, never a terminal, so a colored message arrives as plain text."""
+    assert json.loads(JsonFormatter().format(_router_success_record()))["message"] == (
+        "litellm.acompletion(model=gpt-5.6) 200 OK"
+    )
+
+
 def test_level_routing_handler_falls_back_to_stderr_when_stdout_is_unusable(monkeypatch, capsys):
     logger = logging.getLogger("test_level_routing_fallback")
     logger.handlers.clear()
@@ -1441,9 +1541,9 @@ def test_level_routing_handler_falls_back_to_stderr_when_stdout_is_unusable(monk
         (None, False),
     ],
 )
-def test_parse_json_logs_env_enables_only_on_true(value, want):
+def test_parse_env_flag_enables_only_on_true(value: str | None, want: bool):
     """JSON_LOGS=false / 0 must not enable JSON logs (LIT-5558)."""
-    assert _parse_json_logs_env(value) is want
+    assert _parse_env_flag(value) is want
 
 
 def test_plain_log_format_survives_none_streams():
@@ -1732,8 +1832,6 @@ def test_access_log_path_filter_keeps_a_record_without_a_string_path_arg(monkeyp
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_diagnostic_filter_scrubs_exc_stack_and_nested_extras(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     secret = "sk-" + "q" * 48
@@ -1760,8 +1858,6 @@ def test_diagnostic_filter_scrubs_exc_stack_and_nested_extras(monkeypatch, nativ
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_diagnostic_filter_stamps_records_so_a_second_pass_is_free(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.WARNING, "api_key=secret123")
@@ -1774,8 +1870,6 @@ def test_diagnostic_filter_stamps_records_so_a_second_pass_is_free(monkeypatch, 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_json_formatter_scrubs_unfiltered_extras(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     secret = "sk-" + "q" * 48
@@ -1790,8 +1884,6 @@ def test_json_formatter_scrubs_unfiltered_extras(monkeypatch, native):
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_diagnostic_filter_redacts_a_non_string_message_object(monkeypatch, native):
-    if native:
-        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     secret = "sk-" + "q" * 48
@@ -1824,3 +1916,587 @@ def test_print_verbose_formats_args_only_when_set_verbose_is_on(monkeypatch, cap
     logging_module.print_verbose("key %s value %s", "k1", _StrCountingValue())
     assert _StrCountingValue.str_calls == 1
     assert capsys.readouterr().out == "key k1 value cached-vector\n"
+
+
+class _CapturedStream(StringIO):
+    def __init__(self, tty: bool) -> None:
+        super().__init__()
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+@pytest.mark.parametrize(
+    "stdout_tty, stderr_tty, no_color, want_color",
+    [(True, True, None, True), (False, True, None, False), (True, False, None, False), (True, True, "1", False)],
+)
+def test_print_startup_message_keeps_colors_only_on_a_color_terminal(
+    monkeypatch: pytest.MonkeyPatch, stdout_tty: bool, stderr_tty: bool, no_color: str | None, want_color: bool
+):
+    """Operators without JSON logs keep the colored, spaced output on a terminal. A container runtime reads
+    stdout through a pipe and stores the escape codes as text, so there, and under NO_COLOR, the colors go.
+    The rule is the plain log format's, so a `2>file` run drops the colors from prints and log lines alike."""
+    monkeypatch.setattr(litellm, "json_logs", False)
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    stdout: Final = _CapturedStream(stdout_tty)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", _CapturedStream(stderr_tty))
+    assert (_plain_log_format(sys.stdout, sys.stderr) == _COLOR_LOG_FORMAT) is want_color
+
+    print_startup_message("\n\033[1;32mLiteLLM: Proxy initialized with Config, Set models:\033[0m\n")
+
+    assert stdout.getvalue() == (
+        "\n\033[1;32mLiteLLM: Proxy initialized with Config, Set models:\033[0m\n\n"
+        if want_color
+        else "\nLiteLLM: Proxy initialized with Config, Set models:\n\n"
+    )
+
+
+def test_print_startup_message_writes_the_banner_as_utf8_to_an_ascii_stdout(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="ascii"))
+
+    print_startup_message(f"\n{LITELLM_BANNER}\n")
+
+    assert raw.getvalue().decode("utf-8") == f"\n{LITELLM_BANNER}\n\n"
+
+
+@pytest.mark.parametrize("json_logs", [False, True])
+def test_print_startup_message_writes_nothing_when_suppressed(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], json_logs: bool
+):
+    """suppress_startup_output turns the startup messages off in plain and JSON mode alike, for operators
+    whose log pipeline wants only the logger's own lines."""
+    monkeypatch.setattr(litellm, "json_logs", json_logs)
+    monkeypatch.setattr(litellm, "suppress_startup_output", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    if json_logs:
+        turn_on_json()
+
+    print_startup_message("\033[32mLiteLLM: Proxy initialized with Search Tools:\033[0m\n\033[32m    web-search (tavily)\033[0m")
+
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("json_logs", [False, True])
+def test_print_startup_warning_still_prints_when_suppressed(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], json_logs: bool
+):
+    """A warning names something the operator has to fix, like an ignored flag or a failed migration diff,
+    so suppress_startup_output leaves it in place. In JSON mode it is a WARNING record at the caller's
+    location, on stdout where the print put it, so a collector's WARNING filter keeps it."""
+    monkeypatch.setattr(litellm, "json_logs", json_logs)
+    monkeypatch.setattr(litellm, "suppress_startup_output", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    if json_logs:
+        turn_on_json()
+
+    print_startup_warning("\033[1;33mLiteLLM: --ciphers is not applied when using --run_granian.\033[0m\n")
+
+    out, err = capfd.readouterr()
+    assert err == ""
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    if json_logs:
+        record: Final = json.loads(lines[0])
+        assert record["message"] == "LiteLLM: --ciphers is not applied when using --run_granian."
+        assert record["level"] == "WARNING"
+        assert str(record["logger"]).startswith("test_logging.py:"), record["logger"]
+    else:
+        assert lines[0] == "LiteLLM: --ciphers is not applied when using --run_granian."
+
+
+def test_print_startup_message_is_one_json_record_in_json_mode(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """With JSON logs on, a multi-line colored startup message is one INFO record with the colors and the
+    surrounding blank lines removed, so a log pipeline parses it like every other line. The logger sits
+    at WARNING, as it does in the CLI process, and the record still goes out: a print has no level."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    verbose_proxy_logger.setLevel(logging.WARNING)
+
+    print_startup_message(
+        "\n\033[1;32mLiteLLM: Proxy initialized with Config, Set models:\033[0m\n\033[32m    gpt-4o\033[0m\n\n"
+    )
+
+    out, err = capfd.readouterr()
+    assert err == ""
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    record: Final = json.loads(lines[0])
+    assert record["message"] == "LiteLLM: Proxy initialized with Config, Set models:\n    gpt-4o"
+    assert record["level"] == "INFO"
+    assert record["component"] == "LiteLLM Proxy"
+    assert str(record["logger"]).startswith("test_logging.py:"), record["logger"]
+
+
+def test_print_startup_message_shows_above_the_json_handler_level(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """`LITELLM_LOG=WARNING` sets the JSON handler to WARNING, which drops the INFO logger lines; the
+    startup notices still go out, as the prints they replace did at every level."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    verbose_proxy_logger.setLevel(logging.INFO)
+    for json_handler in verbose_proxy_logger.handlers:
+        monkeypatch.setattr(json_handler, "level", logging.WARNING)
+
+    print_startup_message("\033[94m\nSetting Cache on Proxy\033[0m")
+    verbose_proxy_logger.info("enable_redis_auth_cache is not set")
+
+    out, _ = capfd.readouterr()
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert [json.loads(raw)["message"] for raw in lines] == ["Setting Cache on Proxy"]
+
+
+def test_print_startup_message_emits_json_after_an_operator_log_config_removed_the_handlers(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """uvicorn applies an operator `--log_config` after proxy_cli's turn_on_json() and before initialize()
+    re-installs the JSON handler through load_config(); a config that names "LiteLLM Proxy" leaves the
+    logger without handlers in that window, where the banner and the feedback box are emitted, and they
+    still go out as one JSON record each, on stdout."""
+    import logging.config
+
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    request.addfinalizer(turn_on_json)
+    logging.config.dictConfig(
+        {"version": 1, "disable_existing_loggers": False, "loggers": {"LiteLLM Proxy": {"level": "INFO"}}}
+    )
+    assert verbose_proxy_logger.handlers == []
+
+    print_startup_message("\n\033[1;37m#      Give Feedback / Get Help      #\033[0m\n")
+
+    out, err = capfd.readouterr()
+    assert err == ""
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    record: Final = json.loads(lines[0])
+    assert record["message"] == "#      Give Feedback / Get Help      #"
+    assert record["level"] == "INFO"
+    assert record["component"] == "LiteLLM Proxy"
+
+
+OPERATOR_HANDLERS_ON_THE_PROXY_LOGGER: Final = {
+    "silenced": {"class": "logging.NullHandler"},
+    "stderr_warning": {
+        "class": "logging.StreamHandler",
+        "stream": "ext://sys.stderr",
+        "level": "WARNING",
+        "formatter": "plain",
+    },
+}
+
+
+@pytest.mark.parametrize("handler", sorted(OPERATOR_HANDLERS_ON_THE_PROXY_LOGGER))
+def test_print_startup_message_stays_on_stdout_under_an_operator_handler_on_the_proxy_logger(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], handler: str
+) -> None:
+    """An operator `--log_config` that gives "LiteLLM Proxy" a handler of its own, a NullHandler that silences
+    it or a plain WARNING-level handler on stderr, is in force when the banner and the feedback box are
+    emitted; the print they replace wrote to stdout whatever the logging config said, so the record still
+    goes out as one JSON record on stdout and the operator's handler gets nothing."""
+    import logging.config
+
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    request.addfinalizer(turn_on_json)
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "formatters": {"plain": {"format": "%(levelname)s %(message)s"}},
+            "handlers": {"proxy": OPERATOR_HANDLERS_ON_THE_PROXY_LOGGER[handler]},
+            "loggers": {"LiteLLM Proxy": {"level": "INFO", "handlers": ["proxy"], "propagate": False}},
+        }
+    )
+    assert len(verbose_proxy_logger.handlers) == 1 and not isinstance(
+        verbose_proxy_logger.handlers[0], LevelRoutingStreamHandler
+    )
+
+    print_startup_message("\n\033[1;37m#      Give Feedback / Get Help      #\033[0m\n")
+
+    out, err = capfd.readouterr()
+    assert err == "", err
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    record: Final = json.loads(lines[0])
+    assert record["message"] == "#      Give Feedback / Get Help      #"
+    assert record["level"] == "INFO"
+    assert record["component"] == "LiteLLM Proxy"
+
+
+def test_print_startup_message_keeps_a_listing_longer_than_the_stdout_cap_whole(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The required migration SQL and the policy list run past MAX_STRING_LENGTH_STDOUT_LOG on a drifted
+    deployment. The prints they replace showed them whole, and that cap exists for echoed request payloads,
+    so the JSON record carries the whole listing too."""
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "500")
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    commands: Final = tuple(f'ALTER TABLE "LiteLLM_Table{n}" ADD COLUMN "column_{n}" TEXT;' for n in range(40))
+    listing: Final = "\n".join(("Changes to DB Schema detected", "Required SQL commands:", *commands))
+    assert len(listing) > 500
+
+    print_startup_message(listing)
+
+    out, err = capfd.readouterr()
+    assert err == ""
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    record: Final = json.loads(lines[0])
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD not in record["message"]
+    assert record["message"] == listing
+
+
+def test_print_startup_message_keeps_a_model_name_the_secret_patterns_would_match(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The model list printed `risk-assessment-gpt4o` as configured; the sk- key pattern matches inside
+    that name, so the JSON record has to carry the name as the print did, not `riREDACTED`."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    assert secret_redaction.redact_string("risk-assessment-gpt4o") != "risk-assessment-gpt4o"
+
+    print_startup_message("\033[32m    risk-assessment-gpt4o\033[0m")
+
+    out, err = capfd.readouterr()
+    assert err == ""
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert len(lines) == 1, lines
+    assert json.loads(lines[0])["message"] == "    risk-assessment-gpt4o"
+
+
+def test_print_startup_message_blank_spacer_emits_no_json_record(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A spacer that only pads the terminal has nothing to say to a log pipeline."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+    verbose_proxy_logger.setLevel(logging.INFO)
+
+    print_startup_message("")
+    print_startup_message("\n\033[0m\n")
+
+    assert capfd.readouterr() == ("", "")
+
+
+class _FailsInDestructor:
+    def __del__(self) -> None:
+        raise RuntimeError("resource cleanup failed")
+
+
+class _UnprintableObject:
+    def __repr__(self) -> str:
+        raise RuntimeError("repr failed")
+
+
+def _fails_in_background() -> None:
+    raise ValueError("background job failed")
+
+
+@pytest.fixture
+def python_default_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pytest installs its own unraisable and thread hooks for the whole session, so these tests start from the
+    hooks a process has before any library touches them."""
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
+    monkeypatch.setattr(sys, "unraisablehook", sys.__unraisablehook__)
+    monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
+
+
+def _stderr_records(capfd: pytest.CaptureFixture[str]) -> list[dict[str, object]]:
+    _, err = capfd.readouterr()
+    return [json.loads(raw) for raw in err.splitlines() if raw.strip()]
+
+
+def _unraisable_args(err_msg: str | None, obj: object, keep_exception: bool) -> "sys.UnraisableHookArgs":
+    captured: Final[list["sys.UnraisableHookArgs"]] = []
+    with pytest.MonkeyPatch.context() as hooks:
+        hooks.setattr(sys, "unraisablehook", captured.append)
+        _FailsInDestructor()
+    raised: Final = captured[0]
+    exception: Final = (raised.exc_value, raised.exc_traceback) if keep_exception else (None, None)
+    return type(raised)((raised.exc_type, *exception, err_msg, obj))
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_report_an_exception_raised_in_a_destructor_as_one_error_record(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Python reports an exception raised in `__del__` through sys.unraisablehook, whose default prints a
+    multi-line traceback to stderr that a log shipper splits into one entry per line. With JSON logs on it
+    is one ERROR record that names the destructor and carries the traceback."""
+    turn_on_json()
+
+    _FailsInDestructor()
+
+    records: Final = _stderr_records(capfd)
+    assert len(records) == 1, records
+    assert records[0]["level"] == "ERROR"
+    assert str(records[0]["message"]).startswith("Exception ignored")
+    assert "_FailsInDestructor.__del__" in str(records[0]["message"])
+    assert str(records[0]["stacktrace"]).endswith("RuntimeError: resource cleanup failed")
+
+
+@pytest.mark.parametrize(
+    ("err_msg", "obj", "keep_exception", "message"),
+    [
+        pytest.param(None, _fails_in_background, True, f"Exception ignored in: {_fails_in_background!r}", id="object"),
+        pytest.param("Exception ignored in a callback", None, True, "Exception ignored in a callback", id="err-msg"),
+        pytest.param(None, _UnprintableObject(), True, "Exception ignored in: <object repr() failed>", id="bad-repr"),
+        pytest.param("Exception ignored in a callback", None, False, "Exception ignored in a callback", id="no-value"),
+    ],
+)
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_word_an_unraisable_exception_like_python_does(
+    capfd: pytest.CaptureFixture[str], err_msg: str | None, obj: object, keep_exception: bool, message: str
+) -> None:
+    """CPython passes the hook an error message, the object the exception came from, or both, depending on
+    where it was raised and on the Python version, and the exception value may be missing. The record reads
+    like the line Python's own hook prints and carries a traceback only when there is an exception."""
+    turn_on_json()
+
+    sys.unraisablehook(_unraisable_args(err_msg, obj, keep_exception))
+
+    records: Final = _stderr_records(capfd)
+    assert len(records) == 1, records
+    assert records[0]["message"] == message
+    assert records[0]["level"] == "ERROR"
+    assert ("stacktrace" in records[0]) is keep_exception
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_report_an_exception_raised_in_a_thread_as_one_error_record(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """An exception that ends a thread goes to threading.excepthook, whose default prints a multi-line
+    traceback to stderr. With JSON logs on it is one ERROR record that names the thread."""
+    turn_on_json()
+
+    worker: Final = threading.Thread(target=_fails_in_background, name="background-job")
+    worker.start()
+    worker.join()
+
+    records: Final = _stderr_records(capfd)
+    assert len(records) == 1, records
+    assert records[0]["message"] == "Exception in thread background-job"
+    assert records[0]["level"] == "ERROR"
+    assert str(records[0]["stacktrace"]).endswith("ValueError: background job failed")
+    assert records[0]["logger"] == f"{Path(__file__).name}:{_fails_in_background.__code__.co_firstlineno + 1}"
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_write_tracebacks_and_unhandled_warnings_to_the_current_stderr() -> None:
+    """Python's default hooks and lastResort write to whatever sys.stderr is when the record arrives, so a
+    caller that redirects stderr after litellm turned JSON logs on still captures them, now as JSON records."""
+    turn_on_json()
+    redirected: Final = StringIO()
+
+    with contextlib.redirect_stderr(redirected):
+        logging.Logger("unconfigured_library").warning("Unclosed client session")
+        worker: Final = threading.Thread(target=_fails_in_background, name="background-job")
+        worker.start()
+        worker.join()
+
+    records: Final = [json.loads(line) for line in redirected.getvalue().splitlines()]
+    assert [(record["message"], record["level"]) for record in records] == [
+        ("Unclosed client session", "WARNING"),
+        ("Exception in thread background-job", "ERROR"),
+    ]
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_name_a_thread_python_no_longer_tracks_by_its_id(capfd: pytest.CaptureFixture[str]) -> None:
+    turn_on_json()
+
+    threading.excepthook(threading.ExceptHookArgs((ValueError, ValueError("gone"), None, None)))
+
+    records: Final = _stderr_records(capfd)
+    assert [record["message"] for record in records] == [f"Exception in thread {threading.get_ident()}"]
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_stay_silent_when_a_thread_ends_with_system_exit(capfd: pytest.CaptureFixture[str]) -> None:
+    """Python's own thread hook ignores SystemExit, so a thread that calls sys.exit logs nothing."""
+    turn_on_json()
+
+    worker: Final = threading.Thread(target=sys.exit, args=(3,))
+    worker.start()
+    worker.join()
+
+    assert capfd.readouterr().err == ""
+
+
+def _fails_in_a_loop_callback() -> None:
+    raise ValueError("loop callback failed")
+
+
+async def test_json_logs_report_an_exception_raised_in_an_event_loop_callback_as_one_error_record(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """asyncio hands an exception raised in a loop callback to the loop's exception handler, whose default
+    logs a multi-line traceback. With JSON logs on it is one ERROR record carrying that traceback."""
+    loop: Final = asyncio.get_running_loop()
+    previous_handler: Final = loop.get_exception_handler()
+    turn_on_json()
+    try:
+        callbacks_ran: Final = loop.create_future()
+        loop.call_soon(_fails_in_a_loop_callback)
+        loop.call_soon(callbacks_ran.set_result, None)
+        await callbacks_ran
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    records: Final = _stderr_records(capfd)
+    assert [(record["message"], record["level"]) for record in records] == [("loop callback failed", "ERROR")]
+    assert str(records[0]["stacktrace"]).endswith("ValueError: loop callback failed")
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_report_an_uncaught_exception_as_one_error_record(capfd: pytest.CaptureFixture[str]) -> None:
+    """Python passes an exception nothing caught to sys.excepthook, whose default prints a multi-line
+    traceback. With JSON logs on it is one ERROR record carrying that traceback."""
+    turn_on_json()
+    try:
+        raise LookupError("startup step failed")
+    except LookupError as uncaught:
+        sys.excepthook(type(uncaught), uncaught, uncaught.__traceback__)
+
+    records: Final = _stderr_records(capfd)
+    assert [(record["message"], record["level"]) for record in records] == [("startup step failed", "ERROR")]
+    assert str(records[0]["stacktrace"]).endswith("LookupError: startup step failed")
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_report_a_record_no_handler_takes_as_one_error_record(capfd: pytest.CaptureFixture[str]) -> None:
+    """A library logger with no handler anywhere above it falls back to logging.lastResort, which prints the
+    message and traceback as plain lines. asyncio reports an unretrieved task exception and an unclosed aiohttp
+    session this way when the operator configured no root handler. With JSON logs on it is one ERROR record,
+    and records below WARNING stay dropped as they are without JSON logs."""
+    turn_on_json()
+    unconfigured_library: Final = logging.Logger("unconfigured_library")
+    try:
+        raise ConnectionError("fire-and-forget task failed")
+    except ConnectionError:
+        unconfigured_library.exception("Task exception was never retrieved")
+    unconfigured_library.info("routine progress")
+
+    records: Final = _stderr_records(capfd)
+    assert [(record["message"], record["level"]) for record in records] == [
+        ("Task exception was never retrieved", "ERROR")
+    ]
+    assert str(records[0]["stacktrace"]).endswith("ConnectionError: fire-and-forget task failed")
+
+
+class _RecordingHandler(logging.Handler):
+    def __init__(self, received: list[str]) -> None:
+        super().__init__()
+        self.received: Final = received
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.received.append(f"no handler: {record.getMessage()}")
+
+
+def test_json_logs_take_over_the_uncaught_exception_hook_and_keep_other_hooks_an_app_set_first(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A tracer such as ddtrace-run in the proxy image sets sys.excepthook before litellm loads, and its hook
+    hands off to Python's, which prints a plain traceback. JSON logs still report an uncaught exception as one
+    JSON record, as they always did. The thread, destructor and unhandled record hooks stay the app's own."""
+    received: Final[list[str]] = []
+
+    def host_excepthook(exc_type: type[BaseException], value: BaseException, tb: TracebackType | None) -> None:
+        received.append(f"uncaught: {value}")
+        sys.__excepthook__(exc_type, value, tb)
+
+    monkeypatch.setattr(sys, "excepthook", host_excepthook)
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: received.append(f"unraisable: {args.exc_value}"))
+    monkeypatch.setattr(threading, "excepthook", lambda args: received.append(f"thread: {args.exc_value}"))
+    monkeypatch.setattr(logging, "lastResort", _RecordingHandler(received))
+    turn_on_json()
+
+    sys.excepthook(LookupError, LookupError("startup step failed"), None)
+    _FailsInDestructor()
+    worker: Final = threading.Thread(target=_fails_in_background)
+    worker.start()
+    worker.join()
+    logging.Logger("unconfigured_library").warning("Unclosed client session")
+
+    assert received == [
+        "unraisable: resource cleanup failed",
+        "thread: background job failed",
+        "no handler: Unclosed client session",
+    ]
+    assert [record["message"] for record in _stderr_records(capfd)] == ["startup step failed"]
+
+
+def _fails_with_a_long_message() -> None:
+    raise ValueError(" ".join(f"step-{index}" for index in range(400)))
+
+
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_cap_a_hook_traceback_at_the_operator_limit_and_keep_its_last_line(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """MAX_STRING_LENGTH_STDOUT_LOG bounds every JSON log line, a dying thread's traceback included. The cut
+    falls in the middle, so the record still names the exception and how its message ends."""
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "500")
+    turn_on_json()
+
+    worker: Final = threading.Thread(target=_fails_with_a_long_message, name="background-job")
+    worker.start()
+    worker.join()
+
+    stacktrace: Final = str(_stderr_records(capfd)[0]["stacktrace"])
+    assert (stacktrace.startswith("Traceback"), stacktrace.endswith("step-399"), len(stacktrace) <= 500) == (
+        True,
+        True,
+        True,
+    )
+
+
+def _drop_an_object_that_fails_in_its_destructor() -> None:
+    _FailsInDestructor()
+
+
+def _warn_from_an_unconfigured_library() -> None:
+    logging.Logger("unconfigured_library").warning("Task exception was never retrieved")
+
+
+@pytest.mark.parametrize(
+    "emit_during_another_request", [_drop_an_object_that_fails_in_its_destructor, _warn_from_an_unconfigured_library]
+)
+@pytest.mark.usefixtures("python_default_hooks")
+def test_json_logs_leave_the_active_request_trace_id_off_garbage_collection_records(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    emit_during_another_request: Callable[[], None],
+) -> None:
+    """Garbage collection runs a destructor, or asyncio's report of a task nobody awaited, in whatever request
+    happens to be active, so the record carries no trace id rather than the id of an unrelated request."""
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    turn_on_json()
+    token: Final = trace_id_var.set("unrelated-request")
+    try:
+        emit_during_another_request()
+    finally:
+        trace_id_var.reset(token)
+
+    assert ["trace_id" in record for record in _stderr_records(capfd)] == [False]
+

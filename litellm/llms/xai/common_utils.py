@@ -5,7 +5,8 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ProviderSpecificModelInfo
@@ -39,14 +40,14 @@ class XAIModelInfo(BaseLLMModelInfo):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key}"
 
@@ -83,6 +84,11 @@ class XAIModelInfo(BaseLLMModelInfo):
     def get_base_model(model: str) -> str | None:
         return model.replace("xai/", "")
 
+    def get_token_counter(self) -> BaseTokenCounter | None:
+        from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
+
+        return XAITokenCounter()
+
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         api_base = self.get_api_base(api_base)
         api_key = self.get_api_key(api_key)
@@ -91,7 +97,7 @@ class XAIModelInfo(BaseLLMModelInfo):
                 "XAI API base or key is not set. Set XAI_API_BASE and provide an xAI API key via api_key, litellm.xai_key, or XAI_API_KEY."
             )
         response: Final = litellm.module_level_client.get(
-            url=f"{api_base}/v1/models",
+            url=join_api_base(api_base, "v1/models"),
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
@@ -104,7 +110,7 @@ class XAIModelInfo(BaseLLMModelInfo):
 
         models: Final = _JSON_VALUES.validate_python(_JSON_OBJECT.validate_python(response.json())["data"])
 
-        litellm_model_names: Final = []
+        litellm_model_names: Final[list[str]] = []
         for model in models:
             stripped_model_name = _MODEL_ID.validate_python(_JSON_OBJECT.validate_python(model)["id"])
             litellm_model_name = "xai/" + stripped_model_name

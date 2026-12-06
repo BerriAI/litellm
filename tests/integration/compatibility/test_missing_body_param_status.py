@@ -254,8 +254,13 @@ _ROUTES: Final[dict[str, _Route]] = {
     "acreate_agent": (
         "/v1beta/agents",
         "/v1beta/agents",
-        ("name",),
-        {"name": "agent", "base_agent": "waverunner", "instructions": "You are a helpful assistant."},
+        ("id",),
+        {
+            "id": "agent",
+            "base_agent": "antigravity-preview-09-2026",
+            "system_instruction": "You are a helpful assistant.",
+            "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash"},
+        },
         "gemini/gemini-2.5-flash",
     ),
     "acreate_interaction": (
@@ -1194,7 +1199,7 @@ def test_anthropic_messages_explicit_null_reaches_upstream(gateway: Gateway) -> 
             "anthropic_messages",
             deployment_params={"max_tokens": 32},
             provider_model="openai/gpt-4o-mini",
-            response_route="acompletion",
+            response_route="aresponses",
         )
         response: Final = _post(
             gateway,
@@ -1234,27 +1239,21 @@ def test_image_generation_null_prompt_reaches_upstream(gateway: Gateway) -> None
         assert "prompt" in outbound and outbound["prompt"] is None, provider_requests
 
 
-def test_valid_agent_creation_reaches_upstream(gateway: Gateway) -> None:
+def test_valid_agent_creation_reaches_upstream(gateway: Gateway, tmp_path: Path) -> None:
     body: Final = _ROUTES["acreate_agent"][3]
     with gateway.scenario() as scenario:
         identity: Final = f"audit-acreate_agent-{uuid.uuid4().hex}"
         handle: Final = register_scenario(identity, _response("acreate_agent"))
         scenario.cleanups.callback(delete_scenario, handle)
-        request_body: Final = {
-            **body,
-            "litellm_params_template": {"api_base": handle.api_base(), "api_key": identity},
-        }
-        response: Final = gateway.request("POST", "/v1beta/agents", request_body)
+        request_body: Final = {**body, "litellm_params_template": {"api_key": identity}}
+        with owned_proxy_process(gateway, tmp_path, {"GEMINI_API_BASE": handle.api_base()}) as owned:
+            response: Final = owned.gateway.request("POST", "/v1beta/agents", request_body)
         assert response.status_code == 200, response.text
         caller: Final = JSON_OBJECT.validate_python(response.json())
         _assert_scripted_response("acreate_agent", caller)
         matches: Final = _observed(_Observations(gateway.upstream_url), identity)
         outbound: Final = object_value(matches[0]["body"])
-        assert outbound == {
-            "name": "agent",
-            "base_agent": "waverunner",
-            "instructions": "You are a helpful assistant.",
-        }, matches
+        assert outbound == body, matches
 
 
 def test_valid_speech_returns_binary_audio_and_reaches_upstream(gateway: Gateway) -> None:

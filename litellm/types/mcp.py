@@ -113,7 +113,7 @@ class MCPPublicServer(LiteLLMBaseModel):
     transport: MCPTransportType
     spec_path: str | None = None
     auth_type: MCPAuthType | None = None
-    mcp_info: dict[str, Any] | None = None
+    mcp_info: dict[str, object] | None = None
 
 
 class MCPAllowedClient(LiteLLMBaseModel):
@@ -140,6 +140,11 @@ class MCPToolSearchSettings(LiteLLMBaseModel):
     embedding_model: str | None = Field(
         default=None,
         description="Embedding model from model_list used to rank tools by meaning. Unset keeps keyword matching.",
+    )
+    rerank_model: str | None = Field(
+        default=None,
+        description="Rerank model from model_list that re-orders the best matches before top_k is applied. "
+        "Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.",
     )
     top_k: int = Field(
         default=5,
@@ -410,7 +415,7 @@ def credential_redirect_hook(
 
 MCP_ADMIN_CONFIG_CREDENTIAL_KEYS: Final[tuple[str, ...]] = ("upstream_resource", "upstream_token_header")
 """Non-secret credential keys returned on read so the admin form can show and clear them. Mirrors
-``ADMIN_CONFIG_CREDENTIAL_KEYS`` in ``ui/litellm-dashboard/src/components/mcp_tools/types.tsx``."""
+``ADMIN_CONFIG_CREDENTIAL_KEYS`` in ``litellm/ui/litellm-dashboard/src/components/mcp_tools/types.tsx``."""
 
 
 class MCPServerCostInfo(TypedDict, total=False):
@@ -448,11 +453,11 @@ class MCPPreCallRequestObject(LiteLLMBaseModel):
     """
 
     tool_name: str
-    arguments: dict[str, Any]
+    arguments: dict[str, object]
     server_name: str | None = None
     tool_description: str | None = None
     tool_input_schema: Mapping[str, object] | None = None
-    user_api_key_auth: dict[str, Any] | None = None
+    user_api_key_auth: dict[str, object] | None = None
     hidden_params: HiddenParams = HiddenParams()
 
 
@@ -462,7 +467,7 @@ class MCPPreCallResponseObject(LiteLLMBaseModel):
     """
 
     should_proceed: bool = True
-    modified_arguments: dict[str, Any] | None = None
+    modified_arguments: dict[str, object] | None = None
     error_message: str | None = None
     hidden_params: HiddenParams = HiddenParams()
 
@@ -473,7 +478,7 @@ class MCPDuringCallRequestObject(LiteLLMBaseModel):
     """
 
     tool_name: str
-    arguments: dict[str, Any]
+    arguments: dict[str, object]
     server_name: str | None = None
     tool_description: str | None = None
     tool_input_schema: Mapping[str, object] | None = None
