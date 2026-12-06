@@ -141,6 +141,7 @@ LITE_COMMANDS: Final = LazyCommands(
         "configure": _command_in(".commands.configure", "configure_group"),
         "reconfigure": _command_in(".commands.configure", "reconfigure_group"),
         "unconfigure": _command_in(".commands.configure", "unconfigure_group"),
+        "update": _command_in(".commands.update", "update"),
     }
 )
 
@@ -222,6 +223,10 @@ def cli(ctx: click.Context, show_version: bool, base_url: str | None, api_key: s
     if show_version:
         print_version(base_url, resolved_api_key)
         ctx.exit()
+
+    from .commands.update import launch_hook
+
+    launch_hook(ctx.invoked_subcommand)
 
     # If no subcommand was invoked, start interactive mode
     if ctx.invoked_subcommand is None:
