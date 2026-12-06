@@ -76,9 +76,12 @@ pub trait GrantAdminRepo: Send + Sync {
         id: GrantId,
     ) -> impl Future<Output = Result<Option<GrantRow>, CatalogRepoError>> + Send;
 
-    /// Grants of the three MCP resource kinds, narrowed by the resource and/or the grantee org.
+    /// Grants of the three MCP resource kinds inside `reach` (every grant, or those whose grantee
+    /// or resource belongs to one of its organizations), narrowed by the resource and/or the
+    /// grantee org.
     fn list(
         &self,
+        reach: &crate::platform::AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<GrantRow>, CatalogRepoError>> + Send;
@@ -324,13 +327,19 @@ pub struct SeenMcpTool {
 }
 
 pub trait ToolRegistryRepo: Send + Sync {
-    /// Every tool seen on a live server, ordered by server and name.
-    fn mcp_tools(&self) -> impl Future<Output = Result<Vec<SeenMcpTool>, CatalogRepoError>> + Send;
+    /// The tools seen on the live servers `reach` covers (every server, or those of its
+    /// organizations), ordered by server and name.
+    fn mcp_tools(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> impl Future<Output = Result<Vec<SeenMcpTool>, CatalogRepoError>> + Send;
 
-    /// Registry entries (MCP tools seen on live servers are registered first, so a tool
-    /// discovered since the last call appears), optionally those named `name`.
+    /// Registry entries `reach` covers (every entry, or those owned by its organizations; MCP
+    /// tools seen on live servers are registered first, so a tool discovered since the last call
+    /// appears), optionally those named `name`.
     fn list(
         &self,
+        reach: &crate::platform::AdminReach,
         name: Option<&str>,
     ) -> impl Future<Output = Result<Vec<ToolRow>, CatalogRepoError>> + Send;
 

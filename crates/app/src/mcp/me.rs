@@ -28,6 +28,7 @@ use litellm_ports::mcp::{
     UserVariableStore,
 };
 use litellm_ports::mcp_catalog::{GrantAdminRepo, GrantResource};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 
@@ -291,29 +292,18 @@ where
         }
     }
 
-    /// A server of the platform or of the user's organization that is active; any other is as
-    /// absent as a missing one.
+    /// A server `user` sees (the one reachability rule of [`Self::visible_rows`], the same as
+    /// `me/mcp-servers`); any other is as absent as a missing one.
     async fn own_server(
         &self,
         user: &CredentialUser,
         id: McpServerId,
     ) -> Result<McpServerRow, CredentialAdminError> {
-        let row = self
-            .servers
-            .get(id)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "mcp_credential_server_unavailable");
-                CredentialAdminError::Unavailable
-            })?
-            .ok_or(CredentialAdminError::NotFound)?;
-        let visible = row.def.approval_status == ApprovalStatus::Active
-            && row.def.owner_org.is_none_or(|owner| owner == user.org);
-        if visible {
-            Ok(row)
-        } else {
-            Err(CredentialAdminError::NotFound)
-        }
+        self.visible_rows(user)
+            .await?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or(CredentialAdminError::NotFound)
     }
 
     async fn own_servers(
@@ -365,7 +355,7 @@ where
         let grantees = self.grantees(user).await?;
         let grants = self
             .grants
-            .list(None, Some(user.org))
+            .list(&AdminReach::Orgs(vec![user.org]), None, Some(user.org))
             .await
             .map_err(|error| {
                 tracing::error!(%error, "mcp_visible_grants_unavailable");
@@ -480,7 +470,7 @@ where
         let user = self.own_user(actor).await?;
         let none = Resolved::new();
         let mut out = Vec::new();
-        for row in self.own_servers(&user).await? {
+        for row in self.visible_rows(&user).await? {
             let label = auth_label(&row.def.auth);
             if label == "none" && user_variables(&row).next().is_none() {
                 continue;
@@ -682,7 +672,7 @@ where
         actor: &Actor,
     ) -> Result<Vec<(McpServerId, Vec<String>)>, CredentialAdminError> {
         let user = self.own_user(actor).await?;
-        let rows = self.own_servers(&user).await?;
+        let rows = self.visible_rows(&user).await?;
         let none = Resolved::new();
         let creds: Vec<ServerCredentials<'_>> =
             rows.iter().map(|row| Self::creds(row, &none)).collect();

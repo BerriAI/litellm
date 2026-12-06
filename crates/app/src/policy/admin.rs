@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::{EventId, OrgId, PolicyAttachmentId, PolicyId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
@@ -25,7 +25,7 @@ use litellm_domain::platform::policy::wire::{parse_condition, parse_pipeline, va
 use litellm_ports::clock::IdGen;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::platform::{
-    DirectCounts, NewAttachment, NewPolicyVersion, PolicyAdminError, PolicyAdminRepo,
+    AdminReach, DirectCounts, NewAttachment, NewPolicyVersion, PolicyAdminError, PolicyAdminRepo,
     PolicyBindingRepo,
 };
 use litellm_ports::tenancy::Actor;
@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::admin::tenancy::audit_entry;
 use crate::license::{Gate, GatedObject, LicenseError};
+use crate::platform::admin_reach;
 
 /// How many shapes of past requests an impact estimate reads.
 pub const IMPACT_SHAPE_LIMIT: u32 = 10_000;
@@ -177,26 +178,14 @@ fn decision(actor: &Actor, action: Action, owner: Option<OrgId>) -> bool {
     matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
 }
 
-fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    let orgs: BTreeSet<OrgId> = actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect();
-    orgs.into_iter().collect()
-}
-
-/// `None` reaches every organization (a caller that reads gateway-wide rows), `Some` only these.
-fn reach(actor: &Actor, resource: AdminResource) -> Option<Vec<OrgId>> {
-    if decision(actor, Action::Read(resource), None) {
-        None
-    } else {
-        Some(actor_orgs(actor))
-    }
+/// The organizations `actor` reads `resource` in, from the visible-scope SSOT
+/// (`platform::admin_reach`): `Some(None)` reaches every organization (a platform reader),
+/// `Some(Some)` only these, `None` nothing at all.
+fn reach(actor: &Actor, resource: AdminResource) -> Option<Option<Vec<OrgId>>> {
+    admin_reach(actor, resource).map(|reach| match reach {
+        AdminReach::All => None,
+        AdminReach::Orgs(orgs) => Some(orgs),
+    })
 }
 
 fn node_of(record: &PolicyRecord) -> PolicyNode {
@@ -363,7 +352,9 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
     }
 
     pub async fn list(&self, actor: &Actor) -> Result<Vec<PolicyRecord>, PolicyError> {
-        let orgs = reach(actor, AdminResource::Policies);
+        let Some(orgs) = reach(actor, AdminResource::Policies) else {
+            return Ok(Vec::new());
+        };
         let records = self.repo.list(orgs.as_deref()).await?;
         Ok(records
             .into_iter()
@@ -753,7 +744,9 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
     /// Counts of versions, attachments and direct attachments in the organizations the caller
     /// reaches.
     pub async fn overview(&self, actor: &Actor) -> Result<Overview, PolicyError> {
-        let orgs = reach(actor, AdminResource::Policies);
+        // The direct counts are read per organization with no per-row check, so a caller with no
+        // policy reach is refused rather than counted.
+        let orgs = reach(actor, AdminResource::Policies).ok_or(PolicyError::Forbidden)?;
         let versions = self
             .repo
             .list(orgs.as_deref())
@@ -782,7 +775,9 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
     }
 
     pub async fn attachments(&self, actor: &Actor) -> Result<Vec<AttachmentRecord>, PolicyError> {
-        let orgs = reach(actor, AdminResource::PolicyAttachments);
+        let Some(orgs) = reach(actor, AdminResource::PolicyAttachments) else {
+            return Ok(Vec::new());
+        };
         let rows = self.repo.attachments(orgs.as_deref()).await?;
         Ok(rows
             .into_iter()
@@ -928,7 +923,7 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         if !decision(actor, read, row.owner_org) {
             return Err(PolicyError::Forbidden);
         }
-        let reached = reach(actor, AdminResource::PolicyAttachments);
+        let reached = reach(actor, AdminResource::PolicyAttachments).unwrap_or(Some(Vec::new()));
         let orgs: Option<Vec<OrgId>> = match (row.owner_org, reached) {
             (Some(owner), _) => Some(vec![owner]),
             (None, reached) => reached,

@@ -21,10 +21,12 @@ pub use litellm_ports::mcp::SessionSummary;
 use litellm_ports::mcp::{
     IdentifiedSession, McpSessionStore, McpStoreError, SessionRevoker, UserRoles,
 };
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 use serde_json::json;
 
 use crate::admin::tenancy::audit_entry;
+use crate::platform::admin_reach;
 
 /// The shortest `session_id_prefix` that selects sessions: the shown prefix is 8 characters, so a
 /// shorter one would be a guess.
@@ -46,6 +48,9 @@ pub enum SessionAdminError {
     LimitOutOfRange,
     #[error("the session store is unavailable")]
     Unavailable,
+    /// No organization was named and the caller's visible scope is not exactly one.
+    #[error("`org_id` is required")]
+    OrgRequired,
 }
 
 impl From<McpStoreError> for SessionAdminError {
@@ -70,10 +75,12 @@ pub struct SessionListing {
 }
 
 pub trait SessionAdminFlows: Send + Sync + 'static {
+    /// One page of the sessions of `org`; with no organization named, of the one organization the
+    /// caller's visible scope of sessions holds (`admin_reach`).
     fn list(
         &self,
         actor: &Actor,
-        org: OrgId,
+        org: Option<OrgId>,
         cursor: Option<&str>,
         limit: usize,
     ) -> impl Future<Output = Result<SessionListing, SessionAdminError>> + Send;
@@ -193,11 +200,21 @@ impl<S: McpSessionStore + 'static, R: UserRoles + 'static, A: AuditSink + 'stati
     async fn list(
         &self,
         actor: &Actor,
-        org: OrgId,
+        org: Option<OrgId>,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<SessionListing, SessionAdminError> {
         let read = Action::Read(AdminResource::McpSessions);
+        let org = match org {
+            Some(org) => org,
+            None => match admin_reach(actor, AdminResource::McpSessions) {
+                None => return Err(SessionAdminError::Forbidden),
+                Some(AdminReach::Orgs(orgs)) if orgs.len() == 1 => orgs[0],
+                Some(AdminReach::Orgs(_) | AdminReach::All) => {
+                    return Err(SessionAdminError::OrgRequired);
+                }
+            },
+        };
         if !permitted(actor, read, org, None, OwnerReach::OrgOnly) {
             return Err(SessionAdminError::Forbidden);
         }

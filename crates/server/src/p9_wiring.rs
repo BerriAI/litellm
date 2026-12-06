@@ -1035,6 +1035,7 @@ where
     let service = AgentService::new(
         AgentDeps {
             repo: PgAgentRepo::new(pools, SystemTeamSealer::new(sealer, snapshot.clone())),
+            grants: Arc::new(PgAgentGrants::new(pools)),
             outbound: HttpAgentOutbound::new(Arc::new(http.clone()), cfg.http.private_networks()),
             credentials: SnapshotAgentCredentials::new(
                 Arc::clone(credentials),

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::authz::{Action, AdminResource, Caller, RoleScope, Target};
+use litellm_domain::authz::{Action, AdminResource, Caller, Target};
 use litellm_domain::ids::{DeploymentId, EventId, OrgId};
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::K8sEndpoint;
@@ -26,6 +26,7 @@ use litellm_ports::health_log::{
     MAX_ERROR_MESSAGE_BYTES, ManualCheckError, ManualCheckGate,
 };
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 use litellm_util::redaction::SecretRedactor;
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ use super::failure::{AdminFailure, FieldError};
 use super::idempotent::{principal_id, request_digest, resolve};
 use super::scope::permit;
 use super::tenancy::audit_entry;
+use crate::platform::admin_reach;
 
 /// How often one deployment may be checked by hand.
 pub const MANUAL_CHECK_INTERVAL: SignedDuration = SignedDuration::from_secs(60);
@@ -303,34 +305,12 @@ where
 
     /// The most recent check of every deployment the caller may see, with its breaker state.
     pub async fn latest(&self, actor: &Actor) -> Result<Vec<LatestHealth>, AdminFailure> {
-        let read = Action::Read(AdminResource::Health);
-        let orgs: Option<Vec<OrgId>> = if permit(actor, &read, &Target::default()).is_ok() {
-            None
-        } else {
-            let own: Vec<OrgId> = actor
-                .subject
-                .grants
-                .iter()
-                .filter_map(|grant| match grant.scope {
-                    RoleScope::Org(org) => Some(org),
-                    _ => None,
-                })
-                .filter(|org| {
-                    permit(
-                        actor,
-                        &read,
-                        &Target {
-                            org: Some(*org),
-                            ..Target::default()
-                        },
-                    )
-                    .is_ok()
-                })
-                .collect();
-            if own.is_empty() {
-                return Err(AdminFailure::Forbidden);
-            }
-            Some(own)
+        // The visible scope of health rows (`admin_reach`): every deployment for a platform reader,
+        // the deployments of the organizations it reads otherwise; nothing is refused.
+        let orgs: Option<Vec<OrgId>> = match admin_reach(actor, AdminResource::Health) {
+            Some(AdminReach::All) => None,
+            Some(AdminReach::Orgs(orgs)) if !orgs.is_empty() => Some(orgs),
+            Some(AdminReach::Orgs(_)) | None => return Err(AdminFailure::Forbidden),
         };
         let rows = self.parts.reads.latest(orgs).await.map_err(log_failure)?;
         let keys: Vec<HealthKey> = rows

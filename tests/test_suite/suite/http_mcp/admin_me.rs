@@ -304,6 +304,26 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn list_visible(
+        &self,
+        reach: &litellm_ports::platform::AdminReach,
+        org: Option<OrgId>,
+    ) -> Result<Vec<McpServerRow>, ServerRepoError> {
+        let reached = |owner: Option<OrgId>| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
+        Ok(self
+            .0
+            .iter()
+            .filter(|row| reached(row.def.owner_org))
+            .filter(|row| org.is_none_or(|org| row.def.owner_org == Some(org)))
+            .cloned()
+            .collect())
+    }
+
     async fn credential(
         &self,
         _: litellm_domain::ids::CredentialId,
@@ -502,12 +522,21 @@ impl GrantAdminRepo for Grants {
 
     async fn list(
         &self,
+        reach: &litellm_ports::platform::AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        let reached = |grant: &GrantRow| match reach {
+            litellm_ports::platform::AdminReach::All => true,
+            litellm_ports::platform::AdminReach::Orgs(orgs) => {
+                orgs.contains(&grant.grantee_org)
+                    || grant.resource_owner.is_some_and(|owner| orgs.contains(&owner))
+            }
+        };
         Ok(self
             .0
             .iter()
+            .filter(|grant| reached(grant))
             .filter(|grant| resource.is_none_or(|wanted| grant.resource == wanted))
             .filter(|grant| grantee_org.is_none_or(|org| grant.grantee_org == org))
             .copied()
@@ -768,6 +797,51 @@ async fn me_servers_lists_only_the_servers_visible_to_the_user_without_credentia
         assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
     }
     assert!(ids.contains(&r.byok.to_string()), "{ids:?}");
+}
+
+fn server_ids(body: &Value, field: &str) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn me_mcp_credentials_omits_global_servers_not_granted_to_the_user() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.alice, "GET", "/admin/v1/me/mcp-credentials", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    assert!(
+        !ids.contains(&r.ungranted.to_string()),
+        "a granted-only global server without a grant is not listed: {ids:?}"
+    );
+    let (status, _) = r
+        .as_user(
+            r.alice,
+            "PUT",
+            &format!("/admin/v1/me/mcp-servers/{}/credential", r.ungranted),
+            Some(json!({"key": "k"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "and is as absent on write");
+}
+
+#[tokio::test]
+async fn me_mcp_variable_status_lists_only_reachable_servers() {
+    let r = rig();
+    let (status, body) = r
+        .as_user(r.carol, "GET", "/admin/v1/me/mcp-variables/status", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = server_ids(&body, "server_id");
+    for hidden in [r.org_server, r.granted, r.ungranted, r.pending] {
+        assert!(!ids.contains(&hidden.to_string()), "{ids:?}");
+    }
 }
 
 #[tokio::test]

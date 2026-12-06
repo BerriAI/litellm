@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use super::failure::{AdminFailure, FieldError};
 use super::scope::permit;
 use super::tenancy::audit_entry;
+use crate::platform::{allowed, reached_orgs};
 pub use litellm_ports::secrets::KekId;
 pub use litellm_ports::system_admin::{AckKind, DependencyStatus, JobRunRow};
 
@@ -300,7 +301,7 @@ pub trait SystemFlows: Send + Sync + 'static {
         test: bool,
     ) -> impl Future<Output = Result<Vec<DependencyStatus>, AdminFailure>> + Send;
 
-    fn egress_ips(&self, actor: &Actor) -> Vec<String>;
+    fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure>;
 
     fn kek(&self, actor: &Actor) -> impl Future<Output = Result<KekView, AdminFailure>> + Send;
 
@@ -542,8 +543,16 @@ where
         Ok(self.probe.secret_backends(test).await)
     }
 
-    pub fn egress_ips(&self) -> Vec<String> {
-        self.probe.egress_ips()
+    /// The gateway's egress addresses: for a holder of `system:read`, and for whoever writes MCP
+    /// servers in some organization, who needs them to allowlist its upstreams (ruling 139).
+    pub fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure> {
+        let writes_mcp_servers = reached_orgs(actor, AdminResource::McpServers)
+            .into_iter()
+            .any(|org| allowed(actor, Action::Write(AdminResource::McpServers), Some(org)));
+        if !writes_mcp_servers {
+            self.read(actor)?;
+        }
+        Ok(self.probe.egress_ips())
     }
 
     pub async fn kek(&self, actor: &Actor) -> Result<KekView, AdminFailure> {
@@ -647,8 +656,8 @@ where
         SystemService::secret_backends(self, actor, test).await
     }
 
-    fn egress_ips(&self, _actor: &Actor) -> Vec<String> {
-        SystemService::egress_ips(self)
+    fn egress_ips(&self, actor: &Actor) -> Result<Vec<String>, AdminFailure> {
+        SystemService::egress_ips(self, actor)
     }
 
     async fn kek(&self, actor: &Actor) -> Result<KekView, AdminFailure> {

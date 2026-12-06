@@ -3,11 +3,13 @@
 
 use litellm_domain::ids::{McpOpenapiSpecId, OrgId};
 use litellm_ports::mcp_server_ops::{OpenApiSpecRepo, OpenApiSpecRepoError, StoredOpenApiSpec};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit_details};
 
@@ -134,12 +136,17 @@ impl OpenApiSpecRepo for PgOpenApiSpecRepo {
 
     async fn list(
         &self,
-        owner: Option<OrgId>,
+        reach: &AdminReach,
+        org: Option<OrgId>,
     ) -> Result<Vec<StoredOpenApiSpec>, OpenApiSpecRepoError> {
+        let (all, orgs) = reach_params(reach);
         let ids = sqlx::query!(
             r#"SELECT id AS "id!" FROM mcp_openapi_specs
-                WHERE owner_org IS NOT DISTINCT FROM $1 ORDER BY name, id"#,
-            owner.map(|org| to_uuid(org.ulid()))
+                WHERE ($1 OR owner_org = ANY($2)) AND ($3::uuid IS NULL OR owner_org = $3)
+                ORDER BY name, id"#,
+            all,
+            &orgs,
+            org.map(|org| to_uuid(org.ulid()))
         )
         .fetch_all(&self.pool)
         .await

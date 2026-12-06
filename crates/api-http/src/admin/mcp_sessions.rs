@@ -54,6 +54,7 @@ impl From<SessionAdminError> for AdminError {
             ),
             SessionAdminError::LimitOutOfRange => AdminError::bad_request(&error.to_string()),
             SessionAdminError::Unavailable => AdminError::unavailable(),
+            SessionAdminError::OrgRequired => AdminError::bad_request(&error.to_string()),
         }
     }
 }
@@ -120,12 +121,16 @@ fn required_org(query: &Option<String>) -> Result<OrgId, AdminError> {
         .ok_or_else(|| AdminError::bad_request("`org_id` is required"))
 }
 
+/// `GET /admin/v1/mcp-sessions[?org_id=]`: one page of one organization's sessions. `org_id` may
+/// be left out only when the caller's visible scope holds exactly one organization; a platform
+/// reader or an admin of several organizations must name one (400), because sessions are stored
+/// per organization and no cursor spans organizations (ruling 139).
 async fn list<Au: AdminAuthority, S: SessionAdminFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    let org = required_org(&query)?;
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
     let pairs = form_pairs(query.as_deref().unwrap_or("").as_bytes());
     let cursor = only(&pairs, "cursor");
     let limit = match only(&pairs, "limit") {

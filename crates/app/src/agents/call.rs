@@ -27,7 +27,7 @@ use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity, UnitPrice};
-use litellm_domain::platform::agent::access::{NarrowHeaders, Restriction, agent_access};
+use litellm_domain::platform::agent::access::{AccessSet, NarrowHeaders, Restriction, agent_access};
 use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
@@ -52,7 +52,7 @@ use litellm_ports::a2a::{
 };
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::platform::{AgentGrants, AgentRepo, AgentScope, NetworkScope};
+use litellm_ports::platform::{AgentGrantFacts, AgentGrants, AgentRepo, AgentScope, NetworkScope};
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
 use litellm_ports::telemetry::ShapeLabel;
 use litellm_protocol::a2a::{
@@ -584,6 +584,32 @@ impl BridgeTarget {
     }
 }
 
+/// The agents the grants of a caller's key and team allow: the two allowlists intersect, and a
+/// column that is NULL restricts nothing (§8.23.7).
+pub(crate) fn granted_agents(facts: &AgentGrantFacts) -> AccessSet {
+    let restriction = |list: &Option<Vec<AgentId>>| match list {
+        None => Restriction::Unrestricted,
+        Some(ids) => Restriction::Restricted(ids.iter().copied().collect()),
+    };
+    agent_access(
+        restriction(&facts.key),
+        restriction(&facts.team),
+        false,
+        &NarrowHeaders::default(),
+    )
+}
+
+/// Whether a data-plane caller reaches `agent`, one of the agents visible to its organization,
+/// team and project: enabled, not identity-managed, inside the agent's owner scope, and allowed
+/// by `granted`. The A2A card and call and the `/v1/agents` listing share this one rule, so a
+/// listed agent is always reachable (design §8.23.7, ruling 124).
+pub(crate) fn reachable_by(agent: &Agent, principal: &Principal, granted: &AccessSet) -> bool {
+    agent.spec.enabled
+        && !agent.identity_managed
+        && agent.spec.admits_caller(principal.team, principal.user)
+        && granted.allows(&agent.id)
+}
+
 impl<R: AgentRepo + 'static> AgentCaller<R> {
     pub fn new(p: AgentCallParts<R>) -> AgentCaller<R> {
         AgentCaller { p }
@@ -618,9 +644,6 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .filter(named)
             .min_by_key(|agent| agent.spec.owner_org.is_none());
         let agent = found.ok_or(AppError::NotFound)?;
-        if !agent.spec.enabled || agent.identity_managed {
-            return Err(AppError::NotFound);
-        }
         let facts = self
             .p
             .grants
@@ -630,17 +653,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 tracing::error!(event = "a2a_grants_unavailable", %error);
                 unavailable()
             })?;
-        let restriction = |list: Option<Vec<AgentId>>| match list {
-            None => Restriction::Unrestricted,
-            Some(ids) => Restriction::Restricted(ids.into_iter().collect()),
-        };
-        let access = agent_access(
-            restriction(facts.key),
-            restriction(facts.team),
-            false,
-            &NarrowHeaders::default(),
-        );
-        if !access.allows(&agent.id) {
+        if !reachable_by(agent, principal, &granted_agents(&facts)) {
             return Err(AppError::NotFound);
         }
         Ok((agent.clone(), facts.actor))

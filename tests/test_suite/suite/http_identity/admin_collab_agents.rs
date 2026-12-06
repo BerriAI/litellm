@@ -28,7 +28,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::router::smart::Embedder;
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
 use litellm_domain::ids::CredentialId;
-use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_ports::platform::{AgentOutbound, OutboundCall, OutboundFailure, OutboundReply};
 use litellm_util::secret::SecretValue;
 
@@ -109,6 +109,7 @@ pub(super) fn routes<Au: AdminAuthority>(
     let service = AgentService::new(
         AgentDeps {
             repo: PgAgentRepo::new(&base.pools, sealer),
+            grants: Arc::new(PgAgentGrants::new(&base.pools)),
             outbound: SampleOutbound,
             credentials: NoCredentials,
             embedder: NoDataPlane,

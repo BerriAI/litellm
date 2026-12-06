@@ -20,6 +20,7 @@ use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,
     PromotedOAuthClient, ServerHealth, ServerOpsRepo,
 };
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -30,8 +31,11 @@ use crate::credentials::{
     audit_credential, insert_row as insert_credential_row, require_active_kek,
 };
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
-use crate::mcp::{McpRepoError, fetch_scope_servers, fetch_server, insert_row, scope_of};
+use crate::mcp::{
+    McpRepoError, fetch_scope_servers, fetch_server, fetch_visible_servers, insert_row, scope_of,
+};
 use crate::mcp_catalog::put_price_row;
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::revision;
 use crate::tenancy::{Audited, write_audit_details};
@@ -185,6 +189,16 @@ impl McpServerRepo for PgMcpServerRepo {
     async fn list(&self, owner: Option<OrgId>) -> Result<Vec<McpServerRow>, ServerRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         fetch_scope_servers(&mut conn, owner).await.map_err(db)
+    }
+
+    async fn list_visible(
+        &self,
+        reach: &AdminReach,
+        org: Option<OrgId>,
+    ) -> Result<Vec<McpServerRow>, ServerRepoError> {
+        let (all, orgs) = reach_params(reach);
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        fetch_visible_servers(&mut conn, all, &orgs, org).await.map_err(db)
     }
 
     async fn create(

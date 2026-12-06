@@ -645,11 +645,26 @@ async fn grant_resource_columns_exactly_one_target() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "the same grant twice");
 
-    // A list needs a narrowing; an organization administrator reads its organization's grants.
-    let (status, _) = w
+    // A list without a narrowing returns the caller's visible grants (I44): every grant for the
+    // platform, the organization's own for its administrator, none of another organization's.
+    let (status, listed) = w
         .call("GET", "/admin/v1/mcp-grants", "platform", None)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-grants", &w.org_admin(w.org_a), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-grants", &w.org_admin(w.org_b), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"].as_array().unwrap().is_empty(),
+        "org B never lists org A's grant: {listed}"
+    );
     let (status, listed) = w
         .call(
             "GET",
@@ -1260,6 +1275,26 @@ async fn mcp_tools_listing_shows_only_principal_visible_tools() {
         .call("GET", "/admin/v1/tools", &w.org_admin(w.org_b), None)
         .await;
     assert_eq!(names(&registry), ["b_tool"]);
+    // Another organization's tool is absent from the list (filtered in the query) and 404 on get.
+    let (_, every) = w.call("GET", "/admin/v1/tools", "platform", None).await;
+    let a_tool = every["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "a_tool")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}"),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     w.close().await;
 }
 

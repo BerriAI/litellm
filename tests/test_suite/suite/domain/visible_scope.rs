@@ -68,6 +68,26 @@ fn org_admin_sees_its_own_organization_only() {
 }
 
 #[test]
+fn org_admin_sees_the_identity_providers_of_its_own_organization_as_authorize_reads_them() {
+    let org = OrgId::new(u(1));
+    let subject = session(vec![grant(Role::OrgAdmin, RoleScope::Org(org))]);
+    assert_eq!(
+        visible_scope(&subject, AdminResource::IdentityProviders),
+        VisibleScope::Orgs(BTreeSet::from([org]))
+    );
+    let viewer = session(vec![grant(Role::PlatformViewer, RoleScope::Platform)]);
+    assert_eq!(
+        visible_scope(&viewer, AdminResource::IdentityProviders),
+        VisibleScope::Platform
+    );
+    assert_eq!(
+        visible_scope(&subject, AdminResource::UserIdentities),
+        VisibleScope::Nothing,
+        "a user-level record still needs the owner's reach, which no list target carries"
+    );
+}
+
+#[test]
 fn team_roles_see_their_teams_and_a_member_only_its_own_objects() {
     let team = TeamId::new(u(5));
     let admin = session(vec![grant(Role::TeamAdmin, RoleScope::Team(team))]);

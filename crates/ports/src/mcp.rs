@@ -1699,6 +1699,14 @@ pub trait McpServerRepo: Send + Sync {
         owner: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
+    /// The live servers of an administrator's visible scope (`reach`, from `visible_scope`), every
+    /// approval status, narrowed to the organization `org` when one is named.
+    fn list_visible(
+        &self,
+        reach: &crate::platform::AdminReach,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
     /// `credentials` are the references the write path checked.
     /// `default_price` is written as the server's `*` row in `mcp_tool_prices` (ruling 108).
@@ -1778,9 +1786,12 @@ pub trait McpToolsetRepo: Send + Sync {
         id: litellm_domain::ids::McpToolsetId,
     ) -> impl Future<Output = Result<Option<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
 
+    /// The toolsets of an administrator's visible scope (`reach`, from `visible_scope`), narrowed
+    /// to the organization `org` when one is named.
     fn list(
         &self,
-        owner: Option<OrgId>,
+        reach: &crate::platform::AdminReach,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<crate::config::McpToolsetRow>, ToolsetRepoError>> + Send;
 
     fn create(

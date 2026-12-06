@@ -6,7 +6,7 @@ use litellm_app::UlidGen;
 use litellm_app::policy::admin::{
     CreatePolicy, PolicyAdmin, PolicyBindings, PolicyError, PolicyHolder,
 };
-use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{GuardrailId, OrgId, PolicyId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::platform::policy::state::PolicyStatus;
@@ -1057,6 +1057,43 @@ async fn overview_counts_the_entities_that_carry_policies_directly() {
         );
         let all = svc.overview(&w.root).await.unwrap();
         assert_eq!((all.direct.teams, all.direct.users), (2, 0));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_admin_write_only_key_reads_no_policy_overview_counts() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_admin_write_only_key").await;
+        let svc = admin(&w);
+        PolicyFixture::set_team(&w.pool, w.a.team.ulid(), &strings(&["p"]))
+            .await
+            .unwrap();
+        svc.create(&org_admin(w.a.org), create(Some(w.a.org), "base", &["g1"]))
+            .await
+            .unwrap();
+        let write_only = Actor {
+            subject: Subject {
+                caller: Caller::Key {
+                    key: w.a.key,
+                    owner_user: None,
+                    scopes: [KeyScope::AdminWrite].into_iter().collect(),
+                },
+                grants: vec![RoleGrant {
+                    role: Role::OrgAdmin,
+                    scope: RoleScope::Org(w.a.org),
+                }],
+            },
+            audit_id: "write-only-key".to_owned(),
+        };
+        assert_eq!(
+            svc.overview(&write_only).await.unwrap_err(),
+            PolicyError::Forbidden,
+            "a key without admin:read reaches no organization, so it reads no counts"
+        );
+        assert!(svc.list(&write_only).await.unwrap().is_empty());
+        assert!(svc.attachments(&write_only).await.unwrap().is_empty());
         w.close().await;
     })
     .await;

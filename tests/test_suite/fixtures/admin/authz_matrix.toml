@@ -261,6 +261,19 @@ rows = [
   ["org_admin", "own_org", "McpServers", "read", "allow"],
   ["org_admin", "other_org", "McpServers", "read", "deny"],
   ["org_admin", "platform", "McpServers", "read", "deny"],
+  # MCP tool prices, the server default price ('*' row) included (rulings 108, 116; I75): stating or
+  # changing a server's default price on create, update, import, draft save and approval of a
+  # member submission needs McpToolPrices write at the server's owner, beside McpServers write.
+  ["platform_admin", "platform", "McpToolPrices", "write", "allow"],
+  ["platform_viewer", "platform", "McpToolPrices", "read", "allow"],
+  ["platform_viewer", "platform", "McpToolPrices", "write", "deny"],
+  ["org_admin", "own_org", "McpToolPrices", "read", "allow"],
+  ["org_admin", "own_org", "McpToolPrices", "write", "allow"],
+  ["org_admin", "other_org", "McpToolPrices", "write", "deny"],
+  ["org_admin", "platform", "McpToolPrices", "write", "deny"],
+  ["team_admin", "own_team", "McpToolPrices", "write", "deny"],
+  ["member", "own_object", "McpToolPrices", "write", "deny"],
+  ["billing_admin", "platform", "McpToolPrices", "write", "deny"],
 
   # Using a credential on an MCP server (user ruling 2026-12-04, 31): the reference needs the right to
   # write the credential in its owner scope, not only to see it. platform_viewer reads credentials
@@ -582,6 +595,21 @@ rows = [
   ["team_admin", "own_team", "ingest_external_logs", "-", "deny"],
   ["member", "own_object", "ingest_external_logs", "-", "deny"],
   ["viewer", "own_team", "ingest_external_logs", "-", "deny"],
+  # egress-ips (I76, ruling 139): readable with System read OR with McpServers write in some
+  # organization (to allowlist upstreams). The McpServers write cells of that second rule:
+  ["org_admin", "own_org", "McpServers", "write", "allow"],
+  ["team_admin", "own_team", "McpServers", "write", "deny"],
+  ["member", "own_object", "McpServers", "write", "deny"],
+  ["viewer", "own_team", "McpServers", "write", "deny"],
+  ["platform_viewer", "platform", "McpServers", "write", "deny"],
+  # system reads (I76): system:read, platform roles only
+  ["platform_admin", "platform", "System", "read", "allow"],
+  ["platform_viewer", "platform", "System", "read", "allow"],
+  ["billing_admin", "platform", "System", "read", "deny"],
+  ["org_admin", "own_org", "System", "read", "deny"],
+  ["team_admin", "own_team", "System", "read", "deny"],
+  ["member", "own_object", "System", "read", "deny"],
+  ["viewer", "own_team", "System", "read", "deny"],
 ]
 
 # Public data-plane routes: no principal, so no role/scope cell above applies (user ruling

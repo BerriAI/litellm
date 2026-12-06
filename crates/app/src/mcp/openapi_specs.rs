@@ -20,6 +20,7 @@ use litellm_ports::tenancy::Actor;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::servers::admin_list_reach;
 use crate::admin::tenancy::audit_entry;
 use crate::platform::allowed;
 
@@ -95,10 +96,12 @@ pub trait OpenApiSpecFlows: Send + Sync + 'static {
         id: McpOpenapiSpecId,
     ) -> impl Future<Output = Result<StoredOpenApiSpec, OpenApiSpecError>> + Send;
 
+    /// The specs of the caller's visible scope, narrowed to the organization `org` when one is
+    /// named.
     fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<StoredOpenApiSpec>, OpenApiSpecError>> + Send;
 
     /// Fetches the document again from its address.
@@ -216,10 +219,11 @@ where
     async fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> Result<Vec<StoredOpenApiSpec>, OpenApiSpecError> {
-        Self::permit(actor, Action::Read(AdminResource::McpOpenapiSpecs), owner)?;
-        Ok(self.repo.list(owner).await?)
+        let reach = admin_list_reach(actor, AdminResource::McpOpenapiSpecs, org)
+            .ok_or(OpenApiSpecError::Forbidden)?;
+        Ok(self.repo.list(&reach, org).await?)
     }
 
     async fn refresh(

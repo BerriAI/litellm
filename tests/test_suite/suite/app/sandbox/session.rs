@@ -420,8 +420,16 @@ pub(super) fn caller_of(ids: &FixtureIds, key: Ulid, team_admin: bool) -> Sessio
         project: None,
         user: Some(UserId::new(ids.user)),
         key: Some(ApiKeyId::new(key)),
+        service_account: None,
         identity: format!("user:{}", UserId::new(ids.user)),
-        team_admin,
+        grants: if team_admin {
+            vec![RoleGrant {
+                role: Role::TeamAdmin,
+                scope: RoleScope::Team(TeamId::new(ids.team)),
+            }]
+        } else {
+            Vec::new()
+        },
         membership: None,
         facts: caller_facts(ids),
     }
@@ -755,7 +763,9 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
             .await
             .unwrap();
         let mut stranger = env.caller.clone();
-        stranger.identity = "user:someone-else".to_owned();
+        let someone = UserId::new(Ulid::new());
+        stranger.user = Some(someone);
+        stranger.identity = format!("user:{someone}");
         assert_eq!(
             env.svc.get(&stranger, session.id).await.unwrap_err(),
             SessionError::NotFound
@@ -766,7 +776,10 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
         );
         assert!(env.svc.list(&stranger).await.unwrap().is_empty());
         let mut admin = stranger.clone();
-        admin.team_admin = true;
+        admin.grants = vec![RoleGrant {
+            role: Role::TeamAdmin,
+            scope: RoleScope::Team(admin.team),
+        }];
         assert_eq!(
             env.svc.get(&admin, session.id).await.unwrap().id,
             session.id
@@ -775,6 +788,30 @@ async fn only_the_creator_and_a_team_admin_see_a_session_and_others_get_not_foun
         foreign.team = TeamId::new(Ulid::new());
         assert_eq!(
             env.svc.get(&foreign, session.id).await.unwrap_err(),
+            SessionError::NotFound
+        );
+        // The §8.15 rule: an administrator of the organization and of the platform also reads it.
+        for grant in [
+            RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(stranger.org),
+            },
+            RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            },
+        ] {
+            let mut lead = stranger.clone();
+            lead.grants = vec![grant];
+            assert_eq!(env.svc.get(&lead, session.id).await.unwrap().id, session.id);
+        }
+        let mut other_org_admin = stranger.clone();
+        other_org_admin.grants = vec![RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(OrgId::new(Ulid::new())),
+        }];
+        assert_eq!(
+            env.svc.get(&other_org_admin, session.id).await.unwrap_err(),
             SessionError::NotFound
         );
         env.close().await;
@@ -1070,8 +1107,7 @@ async fn only_the_owner_can_report_a_turn() {
             .unwrap();
         let admin = SessionCaller {
             identity: "user:someone-else".to_owned(),
-            team_admin: true,
-            ..env.caller.clone()
+            ..caller_of(&env.ids, env.ids.key, true)
         };
         let refused = env
             .svc

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use litellm_domain::authz::{Action, AdminResource};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::identity::jwt::JwtRejection;
 use litellm_domain::identity::provider::ProviderConfig;
 use litellm_domain::ids::{AgentId, EventId, OrgId};
@@ -249,8 +249,25 @@ fn allowed(actor: &Actor, owner: Option<OrgId>) -> bool {
     crate::platform::allowed(actor, Action::Read(AdminResource::Agents), owner)
 }
 
+/// Binding an identity stays with the agent's organization (or the platform for a global agent):
+/// a team's or a user's write grant on a stored definition does not reach it.
 fn may_write(actor: &Actor, owner: Option<OrgId>) -> bool {
     crate::platform::allowed(actor, Action::Write(AdminResource::Agents), owner)
+}
+
+/// Whether `actor` may read the agent of `row`, judged against the agent itself: its
+/// organization and, for a stored definition, its team and user, the target `AgentSpec::target`
+/// gives the agent registry (§8.23.7.1). The reader of a team's or a user's definition reads its
+/// identity status as it reads the definition.
+fn readable(actor: &Actor, row: &ManagedAgentRow) -> bool {
+    let target = Target {
+        org: row.owner,
+        team: row.owner_team,
+        owner_user: row.owner_user,
+        ..Target::default()
+    };
+    let read = Action::Read(AdminResource::Agents);
+    matches!(authorize(&actor.subject, &read, &target), Decision::Allow)
 }
 
 /// The most roles or scopes one binding lists, and the longest text of any field of it.
@@ -340,7 +357,7 @@ where
     /// The identity status of agent `id`; an agent the caller may not read is a missing one.
     pub async fn status(&self, actor: &Actor, id: AgentId) -> Result<IdentityStatus, AdminFailure> {
         let row = self.load(id).await?;
-        if !allowed(actor, row.owner) {
+        if !readable(actor, &row) {
             return Err(AdminFailure::NotFound);
         }
         Ok(status_of(row))
@@ -350,7 +367,7 @@ where
     /// can read but not write is refused.
     async fn writable(&self, actor: &Actor, id: AgentId) -> Result<ManagedAgentRow, AdminFailure> {
         let row = self.load(id).await?;
-        if !allowed(actor, row.owner) {
+        if !readable(actor, &row) {
             return Err(AdminFailure::NotFound);
         }
         if !may_write(actor, row.owner) {

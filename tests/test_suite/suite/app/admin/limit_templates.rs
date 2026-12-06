@@ -355,6 +355,46 @@ async fn org_admin_manages_only_own_org_templates_and_global_by_platform_only() 
 }
 
 #[tokio::test]
+async fn a_team_reader_lists_only_the_templates_it_can_get() {
+    let rig = rig("templates_team_reader").await;
+    let global = global_template(&rig, "global", "50").await;
+    let private = rig
+        .templates
+        .create_template(&rig.root, Some(rig.org_a), "org-a-private".into(), hard("2"))
+        .await
+        .unwrap();
+    for role in [Role::TeamAdmin, Role::Viewer] {
+        let email = format!("{role:?}@example.test").to_lowercase();
+        let reader = actor(
+            rig.member(&email, role, rig.org_a, Some(rig.team_a)).await,
+            role,
+            RoleScope::Team(rig.team_a),
+        );
+        let listed: Vec<LimitTemplateId> = rig
+            .templates
+            .list_templates(&reader, None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            listed,
+            [global],
+            "{role:?}: the private template of its team's organization is not listed"
+        );
+        assert_eq!(
+            rig.templates.get_template(&reader, private).await,
+            Err(TenancyError::NotFound),
+            "{role:?}"
+        );
+        for id in listed {
+            assert!(rig.templates.get_template(&reader, id).await.is_ok());
+        }
+    }
+}
+
+#[tokio::test]
 async fn stale_version_on_assign_conflicts() {
     let rig = rig("templates_stale").await;
     let template = global_template(&rig, "gold", "100").await;

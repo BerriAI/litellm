@@ -45,7 +45,7 @@ use litellm_domain::platform::agent::record::{
     ModelGroupRef, Publicity, SpecInvalid,
 };
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
-use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
@@ -303,6 +303,7 @@ pub(super) async fn env_with(case: &str, setup: Setup) -> Env {
     let svc = AgentService::new(
         AgentDeps {
             repo: repo.clone(),
+            grants: Arc::new(PgAgentGrants::new(rig.pools())),
             outbound,
             credentials: SharedCreds(Arc::clone(&creds)),
             embedder: SharedEmbed(Arc::clone(&asked)),
@@ -1705,6 +1706,90 @@ async fn listing_shows_enabled_visible_agents_and_health_check_filters_unreachab
     .await;
 }
 
+fn unfiltered() -> ListQuery {
+    ListQuery {
+        health_check: false,
+        search: None,
+    }
+}
+
+async fn listed_names(env: &Env, caller: &Arc<Principal>) -> Vec<String> {
+    let mut names: Vec<String> = env
+        .svc
+        .listing(caller, unfiltered())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|listed| listed.agent.spec.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_key_whose_allowlist_excludes_an_agent_does_not_list_it() {
+    bounded(async {
+        let env = env("agent_listing_key_allowlist").await;
+        let allowed = insert_direct(&env, &spec(Some(env.org), "allowed")).await;
+        let excluded = insert_direct(&env, &spec(Some(env.org), "excluded")).await;
+        let caller = principal(&env).await;
+        assert_eq!(listed_names(&env, &caller).await, ["allowed", "excluded"]);
+        let key = caller.key.expect("the rig caller authenticates with a key");
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_agents = $1 WHERE id = $2",
+            &[to_uuid(allowed.ulid())][..],
+            to_uuid(key.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            listed_names(&env, &caller).await,
+            ["allowed"],
+            "an agent the key may not call is not listed, as its card and call are 404"
+        );
+        sqlx::query!(
+            "UPDATE teams SET allowed_agents = $1 WHERE id = $2",
+            &[to_uuid(excluded.ulid())][..],
+            to_uuid(caller.team.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert!(
+            listed_names(&env, &caller).await.is_empty(),
+            "the team allowlist intersects the key's: the key allows only `allowed`, the team \
+             only `excluded`"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_identity_managed_agent_is_not_listed() {
+    bounded(async {
+        let env = env("agent_listing_identity_managed").await;
+        insert_direct(&env, &spec(Some(env.org), "plain")).await;
+        let managed = insert_direct(&env, &spec(Some(env.org), "managed")).await;
+        sqlx::query!(
+            "UPDATE agents SET identity_managed = true WHERE id = $1",
+            to_uuid(managed.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let caller = principal(&env).await;
+        assert_eq!(
+            listed_names(&env, &caller).await,
+            ["plain"],
+            "an identity-managed agent has no card or call, so it is not listed"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_reader_sees_only_the_grants_of_its_own_organizations() {
     bounded(async {
@@ -2531,6 +2616,86 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
         let audits = audit_rows(&env.pool, "agent.create").await;
         assert_eq!(audits.len(), 2);
         assert_eq!(audits[1]["owner_team"], json!(team.to_string()));
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agents_list_and_get_agree_for_every_role_in_the_matrix() {
+    bounded(async {
+        let mut env = env("agent_list_get_agree").await;
+        let group = env
+            .rig
+            .group("def-agree", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let (team, me) = (env.rig.stack.fx.team, env.rig.stack.fx.owner);
+        let pinned = ModelGroupRef::Pinned(group);
+        let granted = insert_direct(&env, &spec(None, "granted-global")).await;
+        grant_to_org(&env, granted).await;
+        let ungranted = insert_direct(&env, &spec(None, "ungranted-global")).await;
+        let private = insert_direct(&env, &spec(Some(env.org), "org-private")).await;
+        let foreign = insert_direct(&env, &spec(Some(env.other), "other-org-private")).await;
+        let team_owned = insert_direct(
+            &env,
+            &definition_spec(Some(env.org), "team-def", pinned.clone(), (Some(team), None)),
+        )
+        .await;
+        let mine = insert_direct(
+            &env,
+            &definition_spec(Some(env.org), "my-def", pinned, (Some(team), Some(me))),
+        )
+        .await;
+        let all = [granted, ungranted, private, foreign, team_owned, mine];
+        let other_org_admin = actor(
+            me,
+            RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(env.other),
+            },
+            "other-org-admin",
+        );
+        let expectations = [
+            ("platform", env.platform.clone(), all.to_vec()),
+            (
+                "org_admin",
+                env.org_admin.clone(),
+                vec![granted, private, team_owned, mine],
+            ),
+            ("other_org_admin", other_org_admin, vec![foreign]),
+            (
+                "team_admin",
+                team_actor(&env, Role::TeamAdmin),
+                vec![team_owned, mine],
+            ),
+            ("member", team_actor(&env, Role::Member), vec![mine]),
+        ];
+        for (who, reader, expected) in expectations {
+            let mut listed: Vec<AgentId> = env
+                .svc
+                .list(&reader)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|agent| agent.id)
+                .collect();
+            listed.sort();
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(listed, expected, "{who} lists exactly what it may read");
+            for id in all {
+                let read = env.svc.get(&reader, id).await;
+                assert_eq!(
+                    read.is_ok(),
+                    listed.contains(&id),
+                    "{who}: get of {id} agrees with the list ({read:?})"
+                );
+                if !listed.contains(&id) {
+                    assert!(is_not_found(read), "{who}: an unlisted agent is 404");
+                }
+            }
+        }
         env.rig.close().await;
     })
     .await;

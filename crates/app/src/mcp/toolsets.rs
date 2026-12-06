@@ -13,6 +13,7 @@ pub use litellm_ports::config::McpToolsetRow;
 use litellm_ports::mcp::{McpToolsetRepo, ToolsetRepoError};
 use litellm_ports::tenancy::Actor;
 
+use super::servers::admin_list_reach;
 use crate::admin::tenancy::audit_entry;
 use crate::platform::allowed;
 
@@ -57,10 +58,12 @@ impl From<ToolsetRepoError> for ToolsetError {
 }
 
 pub trait ToolsetFlows: Send + Sync + 'static {
+    /// The toolsets of the caller's visible scope, narrowed to the organization `org` when one is
+    /// named.
     fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<McpToolsetRow>, ToolsetError>> + Send;
 
     fn get(
@@ -132,12 +135,11 @@ impl<R: McpToolsetRepo + 'static, G: IdGen + 'static> ToolsetFlows for ToolsetSe
     async fn list(
         &self,
         actor: &Actor,
-        owner: Option<OrgId>,
+        org: Option<OrgId>,
     ) -> Result<Vec<McpToolsetRow>, ToolsetError> {
-        if !allowed(actor, Action::Read(AdminResource::McpToolsets), owner) {
-            return Err(ToolsetError::Forbidden);
-        }
-        Ok(self.repo.list(owner).await?)
+        let reach = admin_list_reach(actor, AdminResource::McpToolsets, org)
+            .ok_or(ToolsetError::Forbidden)?;
+        Ok(self.repo.list(&reach, org).await?)
     }
 
     async fn get(&self, actor: &Actor, id: McpToolsetId) -> Result<McpToolsetRow, ToolsetError> {

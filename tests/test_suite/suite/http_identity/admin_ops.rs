@@ -14,6 +14,7 @@ use litellm_app::admin::provider_connections::ProviderConnections;
 use litellm_app::admin::system::SystemService;
 use litellm_app::secrets::TeamSealer;
 use litellm_app::{SystemClock, UlidGen};
+use litellm_domain::authz::Role;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
@@ -33,6 +34,7 @@ use litellm_ports::system_admin::{DependencyStatus, SystemProbe};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
+use super::admin_audit::member_of_fixture_team;
 use super::admin_identity::{AdminRig, code};
 use super::{Base, body_json};
 
@@ -226,15 +228,49 @@ async fn connectivity_tests_ignore_a_url_in_the_body_and_status_has_fixed_fields
             "reachable"
         ]
     );
-    let plain = rig.browser_with("plain@example.test", None, false).await;
     let egress = body_json(
-        plain
+        admin
             .get("/admin/v1/system/egress-ips")
             .send(&rig.app)
             .await,
     )
     .await;
     assert_eq!(egress["items"], json!(["203.0.113.7"]));
+}
+
+#[tokio::test]
+async fn egress_ips_are_readable_with_system_read_or_mcp_server_write_and_refused_otherwise() {
+    let rig = AdminRig::new("ops_egress").await;
+    ready(&rig).await;
+    // Ruling 139: system:read holders, and whoever writes MCP servers in some organization.
+    let viewer = rig
+        .browser_with("pv3@example.test", Some(Role::PlatformViewer), false)
+        .await;
+    let org_admin = rig.browser_with("oa3@example.test", None, true).await;
+    for (who, caller) in [("platform_viewer", &viewer), ("org_admin", &org_admin)] {
+        let read = caller
+            .get("/admin/v1/system/egress-ips")
+            .send(&rig.app)
+            .await;
+        assert_eq!(read.status(), StatusCode::OK, "{who}");
+        assert_eq!(body_json(read).await["items"], json!(["203.0.113.7"]), "{who}");
+    }
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let team_admin =
+        member_of_fixture_team(&rig, "ta3@example.test", Role::TeamAdmin).await;
+    let member = member_of_fixture_team(&rig, "m3@example.test", Role::Member).await;
+    for (who, caller) in [
+        ("plain", &plain),
+        ("team_admin", &team_admin),
+        ("member", &member),
+    ] {
+        let denied = caller
+            .get("/admin/v1/system/egress-ips")
+            .send(&rig.app)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{who}");
+        assert_eq!(code(&body_json(denied).await), "forbidden");
+    }
 }
 
 #[tokio::test]

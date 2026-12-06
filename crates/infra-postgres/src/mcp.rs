@@ -1145,3 +1145,44 @@ pub(crate) async fn fetch_scope_servers(
     .map_err(snapshot_db)?;
     rows.into_iter().map(server_row).collect()
 }
+
+/// The live servers of an administrator's visible scope, whatever their approval status: every
+/// server for `all` (a platform reader, ruling 81), the servers of `orgs` otherwise; `narrow`
+/// keeps one organization's. Same decoding rule as [`fetch_scope_servers`].
+pub(crate) async fn fetch_visible_servers(
+    conn: &mut PgConnection,
+    all: bool,
+    orgs: &[Uuid],
+    narrow: Option<OrgId>,
+) -> Result<Vec<McpServerRow>, SnapshotError> {
+    let rows = sqlx::query_as!(
+        ServerRecord,
+        "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
+                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
+                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_id,
+                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c
+                  WHERE c.id = oauth_client_id) AS linked_client_method,
+                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_credential_id,
+                allow_caller_credential_override, static_headers, forward_headers,
+                visibility, network_exposure, approval_status, allowed_tools,
+                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
+           FROM mcp_servers
+          WHERE deleted_at IS NULL AND ($1 OR owner_org = ANY($2))
+            AND ($3::uuid IS NULL OR owner_org = $3)
+          ORDER BY name, id",
+        all,
+        orgs,
+        narrow.map(|org| to_uuid(org.ulid()))
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(snapshot_db)?;
+    rows.into_iter().map(server_row).collect()
+}

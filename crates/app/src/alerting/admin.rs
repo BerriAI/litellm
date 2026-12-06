@@ -30,6 +30,7 @@ use litellm_ports::alerting::{
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::IdGen;
 use litellm_ports::integration::RepoError;
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::Actor;
 use serde_json::Value;
 use ulid::Ulid;
@@ -37,6 +38,7 @@ use ulid::Ulid;
 use super::email_events::channel_feature;
 use crate::admin::tenancy::audit_entry;
 use crate::license::{RuntimeDecision, RuntimeGate};
+use crate::platform::admin_reach;
 
 const REASON_MAX_CHARS: usize = 500;
 const DIGEST_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -209,6 +211,12 @@ fn manageable(actor: &Actor, org: Option<OrgId>) -> Result<(), AlertAdminError> 
     writable(actor, org)
 }
 
+/// The visible scope of alerting rows (`admin_reach`, the rules `authorize` applies), bound into
+/// every list query; `None` reads nothing. The per-row `readable` check stays as defence.
+fn alerts_reach(actor: &Actor) -> Option<AdminReach> {
+    admin_reach(actor, AdminResource::Alerts)
+}
+
 fn route_actor(actor: &Actor) -> Result<RouteActor, AlertAdminError> {
     let grants = &actor.subject.grants;
     if grants
@@ -281,9 +289,12 @@ impl AlertAdmin {
     }
 
     pub async fn channels(&self, actor: &Actor) -> Result<Vec<ChannelRow>, AlertAdminError> {
+        let Some(reach) = alerts_reach(actor) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .repo
-            .channels()
+            .channels(&reach)
             .await
             .map_err(store_failure)?
             .into_iter()
@@ -345,9 +356,12 @@ impl AlertAdmin {
     }
 
     pub async fn routes(&self, actor: &Actor) -> Result<Vec<StoredRoute>, AlertAdminError> {
+        let Some(reach) = alerts_reach(actor) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .repo
-            .stored_routes()
+            .stored_routes(&reach)
             .await
             .map_err(store_failure)?
             .into_iter()
@@ -358,7 +372,7 @@ impl AlertAdmin {
     pub async fn delete_route(&self, actor: &Actor, id: Ulid) -> Result<(), AlertAdminError> {
         let stored = self
             .repo
-            .stored_routes()
+            .stored_routes(&AdminReach::All)
             .await
             .map_err(store_failure)?
             .into_iter()
@@ -420,9 +434,12 @@ impl AlertAdmin {
     }
 
     pub async fn silences(&self, actor: &Actor) -> Result<Vec<StoredSilence>, AlertAdminError> {
+        let Some(reach) = alerts_reach(actor) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .repo
-            .stored_silences()
+            .stored_silences(&reach)
             .await
             .map_err(store_failure)?
             .into_iter()
@@ -433,7 +450,7 @@ impl AlertAdmin {
     pub async fn delete_silence(&self, actor: &Actor, id: Ulid) -> Result<(), AlertAdminError> {
         let stored = self
             .repo
-            .stored_silences()
+            .stored_silences(&AdminReach::All)
             .await
             .map_err(store_failure)?
             .into_iter()
@@ -664,25 +681,22 @@ impl AlertAdmin {
         Ok(result)
     }
 
-    /// The newest deliveries, never a body or a recipient. An organization admin sees only the
-    /// deliveries to its own channels.
+    /// The newest deliveries, never a body or a recipient, to the channels of the caller's visible
+    /// scope (`admin_reach(Alerts)`): every channel for a platform reader, the channels of each
+    /// organization it reads otherwise. A caller that reads no alerts is refused.
     pub async fn history(
         &self,
         actor: &Actor,
         limit: Option<u32>,
     ) -> Result<Vec<HistoryRow>, AlertAdminError> {
-        let owner = match route_actor(actor)? {
-            RouteActor::PlatformAdmin => None,
-            RouteActor::OrgAdmin(org) => Some(org),
-        };
-        readable(actor, owner)?;
+        let reach = alerts_reach(actor).ok_or(AlertAdminError::Forbidden)?;
         let limit = match limit {
             None => HISTORY_DEFAULT,
             Some(limit) if (1..=HISTORY_MAX).contains(&limit) => limit,
             Some(_) => return Err(invalid("limit", InvalidReason::Limit)),
         };
         self.extra
-            .history(owner, limit)
+            .history(&reach, limit)
             .await
             .map_err(store_failure)
     }
@@ -691,9 +705,12 @@ impl AlertAdmin {
         &self,
         actor: &Actor,
     ) -> Result<Vec<DetectorSetting>, AlertAdminError> {
+        let Some(reach) = alerts_reach(actor) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .extra
-            .detector_settings()
+            .detector_settings(&reach)
             .await
             .map_err(store_failure)?
             .into_iter()

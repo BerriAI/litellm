@@ -9,23 +9,29 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use jiff::Timestamp;
+use litellm_app::UlidGen;
+use litellm_app::admin::failure::AdminFailure;
 use litellm_app::agents::identity::{
-    ManagedIdentityError, ManagedIdentityVerifier, TrustedProviders,
+    AgentIdentityAdmin, ManagedIdentityError, ManagedIdentityVerifier, TrustedProviders,
 };
 use litellm_app::identity::directory::LoadedProvider;
-use litellm_domain::authz::Role;
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::identity::jwt::JwtRejection;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::{
     JwtClaimMap, JwtConfig, ProviderConfig, ProviderKind, ProviderMode, Unregistered,
 };
-use litellm_domain::ids::{AgentId, IdentityProviderId, OrgId};
+use litellm_domain::ids::{AgentId, IdentityProviderId, OrgId, TeamId, UserId};
 use litellm_domain::platform::agent::identity::{AgentSubject, IdentityBinding, IdentityDenied};
 use litellm_domain::platform::agent::record::ExecutionMode;
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_identity::{JwtSettings, JwtVerifier};
-use litellm_ports::agent_identity::{AgentIdentityError, AgentIdentityRepo, ManagedAgentRow};
+use litellm_ports::agent_identity::{
+    AgentIdentityAdminRepo, AgentIdentityError, AgentIdentityRepo, BindingDraft, BindingWriteError,
+    ManagedAgentRow,
+};
 use litellm_ports::identity::ProviderRow;
+use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -145,6 +151,8 @@ fn row(owner: Option<OrgId>, issuer: &str, mode: ExecutionMode, revision: i64) -
     ManagedAgentRow {
         id: AgentId::new(Ulid::new()),
         owner,
+        owner_team: None,
+        owner_user: None,
         enabled: true,
         mode,
         identity_managed: true,
@@ -633,4 +641,117 @@ async fn a_rebound_or_disabled_or_unmanaged_agent_is_refused() {
         );
     })
     .await;
+}
+
+/// The identity writes of these tests never reach storage.
+struct NoWrites;
+
+impl AgentIdentityAdminRepo for NoWrites {
+    async fn bind(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: Option<OrgId>,
+        _: &BindingDraft,
+    ) -> Result<i64, BindingWriteError> {
+        panic!("an identity write reached storage")
+    }
+
+    async fn unbind(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: Option<OrgId>,
+    ) -> Result<(), BindingWriteError> {
+        panic!("an identity write reached storage")
+    }
+}
+
+fn admin_actor(user: UserId, role: Role, scope: RoleScope) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants: vec![RoleGrant { role, scope }],
+        },
+        audit_id: "identity-reader".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn agent_identity_status_is_readable_exactly_when_the_agent_is() {
+    let (org, team, other_team) = (
+        OrgId::new(Ulid::new()),
+        TeamId::new(Ulid::new()),
+        TeamId::new(Ulid::new()),
+    );
+    let (owner, someone) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+    let reads = |owner_team, owner_user| {
+        let mut definition = row(Some(org), "https://issuer.example", ExecutionMode::Delegated, 1);
+        definition.owner_team = owner_team;
+        definition.owner_user = owner_user;
+        definition
+    };
+    let admin_of = |definition: ManagedAgentRow| {
+        AgentIdentityAdmin::new(
+            Providers(BTreeMap::new()),
+            SharedRepo(Arc::new(Repo {
+                reads: Mutex::new(vec![definition]),
+                subjects: BTreeSet::new(),
+                touched: Mutex::new(0),
+            })),
+            NoWrites,
+            UlidGen,
+        )
+    };
+    let team_admin = admin_actor(someone, Role::TeamAdmin, RoleScope::Team(team));
+    let other_team_admin = admin_actor(someone, Role::TeamAdmin, RoleScope::Team(other_team));
+    let member = admin_actor(owner, Role::Member, RoleScope::Team(team));
+    let other_member = admin_actor(someone, Role::Member, RoleScope::Team(team));
+    let org_admin = admin_actor(someone, Role::OrgAdmin, RoleScope::Org(org));
+    for (case, definition, readers, strangers) in [
+        (
+            "team-owned",
+            reads(Some(team), None),
+            vec![&team_admin, &org_admin],
+            vec![&other_team_admin, &member],
+        ),
+        (
+            "user-owned",
+            reads(Some(team), Some(owner)),
+            vec![&team_admin, &member, &org_admin],
+            vec![&other_team_admin, &other_member],
+        ),
+    ] {
+        let id = definition.id;
+        let identities = admin_of(definition);
+        for reader in readers {
+            assert!(
+                identities.status(reader, id).await.is_ok(),
+                "{case}: {:?} reads the identity of a definition it reads",
+                reader.subject.grants[0].role
+            );
+        }
+        for stranger in strangers {
+            assert_eq!(
+                identities.status(stranger, id).await,
+                Err(AdminFailure::NotFound),
+                "{case}: {:?} cannot read the definition, so its identity is 404",
+                stranger.subject.grants[0].role
+            );
+        }
+        let draft = BindingDraft {
+            provider: "entra".to_owned(),
+            issuer: "https://issuer.example".to_owned(),
+            tenant_id: TENANT.to_owned(),
+            client_id: CLIENT.to_owned(),
+            service_principal_id: None,
+            required_roles: Vec::new(),
+            required_scopes: Vec::new(),
+        };
+        assert_eq!(
+            identities.bind(&team_admin, id, draft).await,
+            Err(AdminFailure::Forbidden),
+            "{case}: binding an identity stays with the organization"
+        );
+    }
 }

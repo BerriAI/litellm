@@ -6,15 +6,14 @@
 //! never tells another tenant that it exists. A caller that can read a row but may not write it
 //! gets `Forbidden`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
-};
+use litellm_domain::admin::{VisibleScope, visible_scope};
+use litellm_domain::authz::{Action, AdminResource, Caller, Decision, Target, authorize};
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, UserId};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::record::{
     Agent, AgentSpec, CARD_MAX_BYTES, MODEL_GROUP_BACKEND, ModelGroupRef, Publicity, SpecInvalid,
@@ -25,13 +24,14 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id as idempotency_principal};
 use litellm_ports::platform::{
-    AgentGrant, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, Created, NetworkScope,
-    OutboundCall, SearchModelSource,
+    AgentGrant, AgentGrants, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, Created,
+    NetworkScope, OutboundCall, SearchModelSource,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::call::{granted_agents, reachable_by};
 use super::kill_switch::{AgentCredentials, Fired, KILL_SWITCH_TIMEOUT, fire};
 use crate::admin::tenancy::audit_entry;
 use crate::admission::AdmissionFailure;
@@ -200,6 +200,9 @@ struct Embedded {
 /// The collaborators of the service.
 pub struct AgentDeps<R, O, C, E, M, G> {
     pub repo: R,
+    /// The agent allowlists of keys and teams; the data-plane listing shows only the agents they
+    /// allow, as the A2A card and call do.
+    pub grants: Arc<dyn AgentGrants>,
     pub outbound: O,
     pub credentials: C,
     pub embedder: E,
@@ -209,6 +212,7 @@ pub struct AgentDeps<R, O, C, E, M, G> {
 
 pub struct AgentService<R, O, C, E, M, G> {
     repo: R,
+    grants: Arc<dyn AgentGrants>,
     outbound: O,
     credentials: C,
     embedder: E,
@@ -264,30 +268,10 @@ fn acting_user(actor: &Actor) -> Option<UserId> {
     }
 }
 
-fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
-    actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Org(org) => Some(org),
-            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
-        })
-        .collect()
-}
-
-/// The teams `actor` holds a team-level role in: the scopes a team administrator or a member reads the
-/// definitions of (§8.23.7.1).
-fn actor_teams(actor: &Actor) -> Vec<TeamId> {
-    actor
-        .subject
-        .grants
-        .iter()
-        .filter_map(|grant| match grant.scope {
-            RoleScope::Team(team) => Some(team),
-            RoleScope::Platform | RoleScope::Org(_) | RoleScope::Project(_) => None,
-        })
-        .collect()
+/// A registry scope of a whole organization: every row it lists is readable by that
+/// organization's reader.
+fn org_wide(scope: &AgentScope) -> bool {
+    scope.team.is_none() && scope.project.is_none()
 }
 
 fn restore_masked(
@@ -477,6 +461,7 @@ where
     ) -> AgentService<R, O, C, E, M, G> {
         AgentService {
             repo: deps.repo,
+            grants: deps.grants,
             outbound: deps.outbound,
             credentials: deps.credentials,
             embedder: deps.embedder,
@@ -492,8 +477,70 @@ where
         audit_entry(actor, EventId::new(self.ids.ulid()))
     }
 
+    /// What the visible scope of `Agents` (the grant-by-grant rule `authorize` uses) lets `actor`
+    /// list: `None` is every agent (a platform reader), otherwise the registry scopes to list. All
+    /// rows of an organization-wide scope are readable; a team's or project's row only when the
+    /// grant reaches the definition itself (§8.23.7.1), which [`allowed_spec`] decides.
+    fn agent_reach(&self, actor: &Actor) -> Option<Vec<AgentScope>> {
+        let (orgs, teams, projects) = match visible_scope(&actor.subject, AdminResource::Agents) {
+            VisibleScope::Platform => return None,
+            VisibleScope::Nothing => return Some(Vec::new()),
+            VisibleScope::Orgs(orgs) => (orgs, BTreeSet::new(), BTreeSet::new()),
+            VisibleScope::Teams(teams) | VisibleScope::Own { teams, .. } => {
+                (BTreeSet::new(), teams, BTreeSet::new())
+            }
+            VisibleScope::Projects(projects) => (BTreeSet::new(), BTreeSet::new(), projects),
+            VisibleScope::Scoped {
+                orgs,
+                mut teams,
+                projects,
+                own,
+            } => {
+                teams.extend(own.into_iter().flat_map(|(_, own_teams)| own_teams));
+                (orgs, teams, projects)
+            }
+        };
+        let snapshot = self.snapshot.load();
+        let mut scopes: Vec<AgentScope> = orgs
+            .into_iter()
+            .map(|org| AgentScope {
+                org,
+                team: None,
+                project: None,
+            })
+            .collect();
+        for team in teams {
+            let org = snapshot
+                .orgs
+                .values()
+                .find(|config| config.teams.iter().any(|row| row.id == team))
+                .map(|config| config.org.id);
+            scopes.extend(org.map(|org| AgentScope {
+                org,
+                team: Some(team),
+                project: None,
+            }));
+        }
+        for project in projects {
+            let owner = snapshot.orgs.values().find_map(|config| {
+                config
+                    .projects
+                    .iter()
+                    .find(|row| row.id == project)
+                    .map(|row| (config.org.id, row.team_id))
+            });
+            scopes.extend(owner.map(|(org, team)| AgentScope {
+                org,
+                team: Some(team),
+                project: Some(project),
+            }));
+        }
+        Some(scopes)
+    }
+
     /// Whether `actor` can read `agent`: a platform reader any agent, an organization's reader its
-    /// own private agents and the global ones granted to the organization.
+    /// own private agents and the global ones granted to the organization, a team's reader the
+    /// definitions its grant reaches. [`AgentService::list`] lists exactly these.
     async fn can_read(&self, actor: &Actor, agent: &Agent) -> Result<bool, AgentError> {
         let read = Action::Read(AdminResource::Agents);
         if allowed_spec(actor, read, &agent.spec) {
@@ -502,15 +549,10 @@ where
         if agent.spec.owner_org.is_some() {
             return Ok(false);
         }
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
-                continue;
-            }
-            let scope = AgentScope {
-                org,
-                team: None,
-                project: None,
-            };
+        let Some(scopes) = self.agent_reach(actor) else {
+            return Ok(true);
+        };
+        for scope in scopes.into_iter().filter(org_wide) {
             if self
                 .repo
                 .list_visible(scope)
@@ -678,41 +720,15 @@ where
     }
 
     pub async fn list(&self, actor: &Actor) -> Result<Vec<Agent>, AgentError> {
-        if allowed(actor, Action::Read(AdminResource::Agents), None) {
+        let Some(scopes) = self.agent_reach(actor) else {
             return Ok(self.repo.list_all().await?);
-        }
-        let mut found: BTreeMap<AgentId, Agent> = BTreeMap::new();
-        for org in actor_orgs(actor) {
-            if !allowed(actor, Action::Read(AdminResource::Agents), Some(org)) {
-                continue;
-            }
-            let scope = AgentScope {
-                org,
-                team: None,
-                project: None,
-            };
-            for agent in self.repo.list_visible(scope).await? {
-                found.insert(agent.id, agent);
-            }
-        }
+        };
         let read = Action::Read(AdminResource::Agents);
-        let snapshot = self.snapshot.load();
-        for team in actor_teams(actor) {
-            let Some(org) = snapshot
-                .orgs
-                .values()
-                .find(|config| config.teams.iter().any(|row| row.id == team))
-                .map(|config| config.org.id)
-            else {
-                continue;
-            };
-            let scope = AgentScope {
-                org,
-                team: Some(team),
-                project: None,
-            };
+        let mut found: BTreeMap<AgentId, Agent> = BTreeMap::new();
+        for scope in scopes {
+            let whole = org_wide(&scope);
             for agent in self.repo.list_visible(scope).await? {
-                if allowed_spec(actor, read, &agent.spec) {
+                if whole || allowed_spec(actor, read, &agent.spec) {
                     found.insert(agent.id, agent);
                 }
             }
@@ -938,9 +954,12 @@ where
         if sees_all {
             return Ok(all);
         }
-        let own: Vec<OrgId> = actor_orgs(actor)
-            .into_iter()
-            .filter(|org| allowed(actor, Action::Read(AdminResource::Agents), Some(*org)))
+        let own: Vec<OrgId> = self
+            .agent_reach(actor)
+            .unwrap_or_default()
+            .iter()
+            .filter(|scope| org_wide(scope))
+            .map(|scope| scope.org)
             .collect();
         Ok(all
             .into_iter()
@@ -967,14 +986,21 @@ where
             team: Some(caller.team),
             project: caller.project,
         };
+        let facts = self
+            .grants
+            .facts(caller.key, caller.team)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "agent_listing_grants_unavailable", %error);
+                AgentError::Unavailable
+            })?;
+        let granted = granted_agents(&facts);
         let visible: Vec<Agent> = self
             .repo
             .list_visible(scope)
             .await?
             .into_iter()
-            .filter(|agent| {
-                agent.spec.enabled && agent.spec.admits_caller(caller.team, caller.user)
-            })
+            .filter(|agent| reachable_by(agent, caller, &granted))
             .collect();
         let healthy = if query.health_check {
             self.healthy(visible).await

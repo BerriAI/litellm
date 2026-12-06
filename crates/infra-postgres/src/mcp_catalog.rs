@@ -17,6 +17,7 @@ use litellm_ports::mcp_catalog::{
     SeenMcpTool, StoredPermissions, SubjectDirectory, SubjectInfo, SubjectRef, ToolOverrideRow,
     ToolPolicy, ToolPolicyRow, ToolPriceRepo, ToolPriceRow, ToolRegistryRepo, ToolRow, ToolSpend,
 };
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::mcp::{permission_set, scope_of};
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::revision;
 use crate::tenancy::{Audited, write_audit_details};
@@ -162,6 +164,9 @@ struct GrantFilter {
     toolset: Option<Uuid>,
     group: Option<Uuid>,
     grantee_org: Option<Uuid>,
+    /// The visible scope: every grant, or those whose grantee or resource belongs to `orgs`.
+    all: bool,
+    orgs: Vec<Uuid>,
 }
 
 async fn fetch_grants(
@@ -186,12 +191,16 @@ async fn fetch_grants(
               AND ($3::uuid IS NULL OR g.mcp_toolset_id = $3)
               AND ($4::uuid IS NULL OR g.access_group_id = $4)
               AND ($5::uuid IS NULL OR COALESCE(g.org_id, t.org_id, p.org_id) = $5)
+              AND ($6 OR COALESCE(g.org_id, t.org_id, p.org_id) = ANY($7)
+                   OR COALESCE(s.owner_org, ts.owner_org, ag.owner_org) = ANY($7))
             ORDER BY g.id"#,
         filter.id,
         filter.server,
         filter.toolset,
         filter.group,
-        filter.grantee_org
+        filter.grantee_org,
+        filter.all,
+        &filter.orgs
     )
     .fetch_all(conn)
     .await
@@ -295,17 +304,23 @@ impl GrantAdminRepo for PgMcpCatalogRepo {
             toolset: None,
             group: None,
             grantee_org: None,
+            all: true,
+            orgs: Vec::new(),
         };
         Ok(fetch_grants(&mut conn, filter).await?.into_iter().next())
     }
 
     async fn list(
         &self,
+        reach: &AdminReach,
         resource: Option<GrantResource>,
         grantee_org: Option<OrgId>,
     ) -> Result<Vec<GrantRow>, CatalogRepoError> {
+        let (all, orgs) = reach_params(reach);
         let mut conn = self.pool.acquire().await.map_err(db)?;
         let filter = GrantFilter {
+            all,
+            orgs,
             id: None,
             server: match resource {
                 Some(GrantResource::Server(id)) => Some(to_uuid(id.ulid())),
@@ -407,6 +422,8 @@ impl GrantAdminRepo for PgMcpCatalogRepo {
             toolset: None,
             group: None,
             grantee_org: None,
+            all: true,
+            orgs: Vec::new(),
         };
         let row = fetch_grants(&mut tx, filter)
             .await?
@@ -933,7 +950,9 @@ async fn fetch_tools(
     conn: &mut PgConnection,
     id: Option<Uuid>,
     name: Option<&str>,
+    reach: &AdminReach,
 ) -> Result<Vec<ToolRow>, CatalogRepoError> {
+    let (all, orgs) = reach_params(reach);
     let rows = sqlx::query!(
         r#"SELECT t.id, t.name, t.mcp_tool_id, mt.server_id AS "server_id?", t.org_id,
                   tp.policy AS "policy?", tp.version AS "policy_version?"
@@ -943,9 +962,12 @@ async fn fetch_tools(
              LEFT JOIN tool_policies tp ON tp.tool_id = t.id
             WHERE (s.id IS NULL OR s.deleted_at IS NULL)
               AND ($1::uuid IS NULL OR t.id = $1) AND ($2::text IS NULL OR t.name = $2)
+              AND ($3 OR t.org_id = ANY($4))
             ORDER BY t.id"#,
         id,
-        name
+        name,
+        all,
+        &orgs
     )
     .fetch_all(conn)
     .await
@@ -999,11 +1021,15 @@ fn target_columns(target: OverrideTarget) -> (Option<Uuid>, Option<Uuid>) {
 }
 
 impl ToolRegistryRepo for PgMcpCatalogRepo {
-    async fn mcp_tools(&self) -> Result<Vec<SeenMcpTool>, CatalogRepoError> {
+    async fn mcp_tools(&self, reach: &AdminReach) -> Result<Vec<SeenMcpTool>, CatalogRepoError> {
+        let (all, orgs) = reach_params(reach);
         let rows = sqlx::query!(
             "SELECT t.id, t.server_id, t.tool_name, s.owner_org
                FROM mcp_tools t JOIN mcp_servers s ON s.id = t.server_id AND s.deleted_at IS NULL
-              ORDER BY t.server_id, t.tool_name"
+              WHERE $1 OR s.owner_org = ANY($2)
+              ORDER BY t.server_id, t.tool_name",
+            all,
+            &orgs
         )
         .fetch_all(&self.pool)
         .await
@@ -1019,16 +1045,20 @@ impl ToolRegistryRepo for PgMcpCatalogRepo {
             .collect())
     }
 
-    async fn list(&self, name: Option<&str>) -> Result<Vec<ToolRow>, CatalogRepoError> {
+    async fn list(
+        &self,
+        reach: &AdminReach,
+        name: Option<&str>,
+    ) -> Result<Vec<ToolRow>, CatalogRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         register_seen_tools(&mut conn).await?;
-        fetch_tools(&mut conn, None, name).await
+        fetch_tools(&mut conn, None, name, reach).await
     }
 
     async fn get(&self, id: ToolId) -> Result<Option<ToolRow>, CatalogRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         register_seen_tools(&mut conn).await?;
-        Ok(fetch_tools(&mut conn, Some(to_uuid(id.ulid())), None)
+        Ok(fetch_tools(&mut conn, Some(to_uuid(id.ulid())), None, &AdminReach::All)
             .await?
             .into_iter()
             .next())

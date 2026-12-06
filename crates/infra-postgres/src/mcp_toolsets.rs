@@ -8,6 +8,7 @@ use litellm_domain::ids::{McpServerId, McpToolsetId, OrgId};
 use litellm_domain::mcp::permission::ToolsetDef;
 use litellm_ports::config::McpToolsetRow;
 use litellm_ports::mcp::{McpToolsetRepo, ToolsetRepoError};
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -15,6 +16,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::mcp::scope_of;
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::revision;
 use crate::tenancy::{Audited, write_audit_details};
@@ -192,12 +194,20 @@ impl McpToolsetRepo for PgMcpToolsetRepo {
         fetch(&mut conn, id).await
     }
 
-    async fn list(&self, owner: Option<OrgId>) -> Result<Vec<McpToolsetRow>, ToolsetRepoError> {
+    async fn list(
+        &self,
+        reach: &AdminReach,
+        org: Option<OrgId>,
+    ) -> Result<Vec<McpToolsetRow>, ToolsetRepoError> {
+        let (all, orgs) = reach_params(reach);
         let mut conn = self.pool.acquire().await.map_err(db)?;
         let sets = sqlx::query!(
             "SELECT id, owner_org, name, version FROM mcp_toolsets
-              WHERE owner_org IS NOT DISTINCT FROM $1 ORDER BY name, id",
-            owner.map(|org| to_uuid(org.ulid()))
+              WHERE ($1 OR owner_org = ANY($2)) AND ($3::uuid IS NULL OR owner_org = $3)
+              ORDER BY name, id",
+            all,
+            &orgs,
+            org.map(|org| to_uuid(org.ulid()))
         )
         .fetch_all(&mut *conn)
         .await

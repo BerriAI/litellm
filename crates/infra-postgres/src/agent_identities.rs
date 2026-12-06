@@ -2,7 +2,7 @@
 //! the verified subjects, and the record that an identity authenticated.
 
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{AgentId, OrgId};
+use litellm_domain::ids::{AgentId, OrgId, TeamId, UserId};
 use litellm_domain::platform::agent::identity::IdentityBinding;
 use litellm_domain::platform::agent::record::ExecutionMode;
 use litellm_ports::agent_identity::{
@@ -45,7 +45,8 @@ fn db(error: impl std::fmt::Display) -> AgentIdentityError {
 impl AgentIdentityRepo for PgAgentIdentityRepo {
     async fn agent(&self, id: AgentId) -> Result<Option<ManagedAgentRow>, AgentIdentityError> {
         let row = sqlx::query!(
-            r#"SELECT a.owner_org, a.enabled, a.execution_mode, a.identity_managed,
+            r#"SELECT a.owner_org, a.owner_team, a.owner_user, a.enabled, a.execution_mode,
+                      a.identity_managed,
                       i.active AS "active?", i.issuer AS "issuer?", i.tenant_id AS "tenant_id?",
                       i.client_id AS "client_id?", i.service_principal_id,
                       i.required_roles AS "required_roles?", i.required_scopes AS "required_scopes?",
@@ -95,6 +96,8 @@ impl AgentIdentityRepo for PgAgentIdentityRepo {
         Ok(Some(ManagedAgentRow {
             id,
             owner: r.owner_org.map(|o| OrgId::new(from_uuid(o))),
+            owner_team: r.owner_team.map(|t| TeamId::new(from_uuid(t))),
+            owner_user: r.owner_user.map(|u| UserId::new(from_uuid(u))),
             enabled: r.enabled,
             mode,
             identity_managed: r.identity_managed,

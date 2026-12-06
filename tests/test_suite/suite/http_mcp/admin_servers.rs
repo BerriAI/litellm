@@ -2433,6 +2433,35 @@ async fn openapi_spec_create_refresh_preview_and_rbac() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // The list reads the visible scope (I43): org A lists its spec without naming its org, org B
+    // lists none of it, and naming org A is refused to org B.
+    let spec_ids = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (status, mine) = w
+        .call("GET", "/admin/v1/mcp-openapi-specs", &admin, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(spec_ids(&mine), [id.clone()]);
+    let (status, theirs) = w
+        .call("GET", "/admin/v1/mcp-openapi-specs", &w.org_admin(w.org_b), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{theirs}");
+    assert!(spec_ids(&theirs).is_empty(), "{theirs}");
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-openapi-specs?org_id={org}"),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let member = format!("member:{org}");
     let create = json!({"owner_org": org.to_string(), "name": "m", "content": SPEC});
     let (status, _) = w
