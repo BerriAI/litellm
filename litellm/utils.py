@@ -4500,14 +4500,19 @@ def _rate_table_with_flat_prices(
             if not preserve_scheduled_precedence:
                 return dict(kept)
             # Only a billable window rate takes precedence over the underlying rate.
-            overrides: Final = dict(flat_prices)
-            if "output_cost_per_token" in flat_prices:
-                registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
-                overrides[_REASONING_RATE] = (
-                    registered_reasoning
-                    if RustPrices.is_unit_price(registered_reasoning)
-                    else flat_prices["output_cost_per_token"]
-                )
+            registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
+            overrides: Final = (
+                {
+                    **flat_prices,
+                    _REASONING_RATE: (
+                        registered_reasoning
+                        if RustPrices.is_unit_price(registered_reasoning)
+                        else flat_prices["output_cost_per_token"]
+                    ),
+                }
+                if "output_cost_per_token" in flat_prices
+                else flat_prices
+            )
             # Only exact customer reasoning rates take precedence over the masked window rate.
             service_reasoning: Final = (
                 {

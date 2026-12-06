@@ -573,19 +573,26 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
 }
 
 fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
-    let mut rates = off_peak_rates(&block.prices, problems);
-    if let Some(registered) = &block.registered_reasoning_by_tier {
-        if !runtime {
+    let rates = off_peak_rates(&block.prices, problems);
+    let reasoning_by_tier = match &block.registered_reasoning_by_tier {
+        Some(_) if !runtime => {
             problems.push(Error::from_key(
                 "off_peak_pricing._registered_reasoning_by_tier",
                 Repr::NotAnOffPeakRate,
             ));
-        } else if rates.reasoning.is_some() {
-            rates.reasoning_by_tier.clone_from(registered);
+            BTreeMap::new()
         }
-    }
+        Some(registered) if rates.reasoning.is_some() => registered.clone(),
+        _ => BTreeMap::new(),
+    };
     let schedule = schedule(block, problems)?;
-    let off_peak = OffPeak::new(schedule, rates);
+    let off_peak = OffPeak::new(
+        schedule,
+        OffPeakRates {
+            reasoning_by_tier,
+            ..rates
+        },
+    );
     if off_peak.is_none() {
         problems.push(Error::from_key("off_peak_pricing", Repr::NoOffPeakPrices));
     }
