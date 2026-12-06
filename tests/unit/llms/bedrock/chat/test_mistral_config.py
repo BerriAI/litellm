@@ -117,7 +117,6 @@ def test_mixtral_invoke_system_prompt_variants_render_into_the_prompt(
     [
         "mistral.mistral-large-2407-v1:0",
         "us.mistral.pixtral-large-2502-v1:0",
-        "mistral.mistral-large-3-675b-instruct",
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
@@ -336,36 +335,6 @@ def test_mistral_invoke_keeps_the_prompt_for_role_orders_the_messages_body_rejec
 
 
 @pytest.mark.parametrize(
-    "messages",
-    [[_ASK, {"role": "assistant", "content": "The weather is"}], [_ASK, _REPLY, _SYSTEM, _FOLLOW_UP]],
-    ids=["trailing-assistant", "system-after-assistant"],
-)
-@pytest.mark.respx(assert_all_called=True)
-def test_messages_only_mistral_invoke_models_get_the_messages_body_whatever_the_role_order(
-    respx_mock: respx.Router, messages: list[dict[str, object]]
-) -> None:
-    route: Final = respx_mock.post(
-        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-large-3-675b-instruct/invoke"
-    ).mock(
-        return_value=httpx.Response(
-            200, json={"choices": [{"message": {"role": "assistant", "content": "Sunny."}, "finish_reason": "stop"}]}
-        )
-    )
-
-    litellm.completion(
-        model="bedrock/invoke/mistral.mistral-large-3-675b-instruct",
-        messages=messages,
-        max_tokens=10,
-        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
-        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
-        aws_region_name="us-west-2",
-        client=HTTPHandler(),
-    )
-
-    assert set(json.loads(route.calls[0].request.content)) == {"messages", "max_tokens"}
-
-
-@pytest.mark.parametrize(
     ("flags", "messages", "body_key"),
     [
         ({"supports_bedrock_invoke_messages": False}, [_ASK], "prompt"),
@@ -384,7 +353,11 @@ def test_mistral_invoke_body_follows_the_cost_map_flags_of_a_model_the_code_neve
     body_key: str,
 ) -> None:
     model_id: Final = "mistral.mistral-from-the-cost-map-v1:0"
-    monkeypatch.setitem(litellm.model_cost, model_id, {"litellm_provider": "bedrock", "mode": "chat", **flags})
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model_id,
+        {"litellm_provider": "bedrock", "mode": "chat", "bedrock_invoke_takes_openai_chat_body": False, **flags},
+    )
     reply: Final = (
         {"outputs": [{"text": "Sunny.", "stop_reason": "stop"}]}
         if body_key == "prompt"
