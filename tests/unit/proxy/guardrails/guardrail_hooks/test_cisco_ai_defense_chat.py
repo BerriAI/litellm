@@ -2320,27 +2320,30 @@ class TestCiscoAIDefenseToolDefinitionBypass:
 
     @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
     @pytest.mark.asyncio
-    async def test_response_check_sends_the_same_conversation_with_or_without_tools(self, stream: bool) -> None:
+    async def test_response_check_sends_the_tool_definitions_between_the_request_and_the_answer(
+        self, stream: bool
+    ) -> None:
         g: Final = _make_guardrail(event_hook="post_call")
-        with_tools: Final = self._tools_request("Look up a customer record")
-        without_tools: Final = {"messages": with_tools["messages"]}
+        data: Final = self._tools_request("Look up a customer record")
+        post_mock: Final = AsyncMock(return_value=_safe_response())
 
-        async def sent_messages(data: dict[str, object]) -> object:
-            post_mock: Final = AsyncMock(return_value=_safe_response())
-            if stream:
-                await _streaming_setup(
-                    g, _make_streaming_chunks(["Bob is ", "a customer"]), request_data=data, post_mock=post_mock
+        if stream:
+            await _streaming_setup(
+                g, _make_streaming_chunks(["Bob is ", "a customer"]), request_data=data, post_mock=post_mock
+            )
+        else:
+            with _patch_inspection_post(g, post_mock):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=_make_model_response_with_content("Bob is a customer"),
                 )
-            else:
-                with _patch_inspection_post(g, post_mock):
-                    await g.async_post_call_success_hook(
-                        data=data,
-                        user_api_key_dict=UserAPIKeyAuth(),
-                        response=_make_model_response_with_content("Bob is a customer"),
-                    )
-            return post_mock.call_args.kwargs["json"]["messages"]
 
-        assert await sent_messages(with_tools) == await sent_messages(without_tools)
+        sent: Final = post_mock.call_args.kwargs["json"]["messages"]
+        assert [message["role"] for message in sent] == ["user", "system", "assistant"]
+        assert sent[0] == data["messages"][0]
+        assert "Look up a customer record" in sent[1]["content"]
+        assert sent[2]["content"] == "Bob is a customer"
 
     @pytest.mark.asyncio
     async def test_mcp_tool_connection_details_are_not_sent_for_inspection(self) -> None:

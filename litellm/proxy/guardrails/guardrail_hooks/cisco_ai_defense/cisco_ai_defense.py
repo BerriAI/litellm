@@ -428,7 +428,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        request_messages: Final = self._extract_inspect_messages_from_request(data, with_tool_definitions=False)
+        request_messages: Final = self._extract_inspect_messages_from_request(data, tool_definitions="as_system")
         conversation: Final = request_messages + response_messages
 
         await self._inspect_chat(
@@ -515,7 +515,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 yield chunk
             return
 
-        request_messages: Final = self._extract_inspect_messages_from_request(request_data, with_tool_definitions=False)
+        request_messages: Final = self._extract_inspect_messages_from_request(
+            request_data, tool_definitions="as_system"
+        )
         conversation: Final = request_messages + response_messages
 
         try:
@@ -1534,7 +1536,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _tool_definitions_scanned_last(cls, request_data: Mapping[str, object]) -> bool:
         if not cls._extract_tool_definition_text(request_data):
             return False
-        conversation: Final = cls._extract_inspect_messages_from_request(request_data, with_tool_definitions=False)
+        conversation: Final = cls._extract_inspect_messages_from_request(request_data, tool_definitions="omit")
         return cls._tool_definition_message_index(conversation) == len(conversation)
 
     @classmethod
@@ -1545,7 +1547,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     ) -> list[dict[str, object]] | None:
         if not sanitized_messages or not cls._extract_tool_definition_text(request_data):
             return sanitized_messages
-        conversation: Final = cls._extract_inspect_messages_from_request(request_data, with_tool_definitions=False)
+        conversation: Final = cls._extract_inspect_messages_from_request(request_data, tool_definitions="omit")
         tool_index: Final = cls._tool_definition_message_index(conversation)
         return [message for index, message in enumerate(sanitized_messages) if index != tool_index] or None
 
@@ -1954,7 +1956,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     @staticmethod
     def _extract_inspect_messages_from_request(
         data: Mapping[str, object],
-        with_tool_definitions: bool = True,
+        tool_definitions: Literal["as_user", "as_system", "omit"] = "as_user",
     ) -> list[dict[str, str]]:
         """Build {role, content} messages for the Cisco AI Defense chat API."""
         messages: Final[list[dict[str, str]]] = []
@@ -1990,9 +1992,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if prompt_text:
                 messages.append({"role": "user", "content": prompt_text})
 
-        tool_text: Final = CiscoAIDefenseGuardrail._extract_tool_definition_text(data) if with_tool_definitions else ""
+        tool_text: Final = (
+            CiscoAIDefenseGuardrail._extract_tool_definition_text(data) if tool_definitions != "omit" else ""
+        )
         if not tool_text:
             return messages
+        if tool_definitions == "as_system":
+            return [*messages, {"role": "system", "content": tool_text}]
         tool_index: Final = CiscoAIDefenseGuardrail._tool_definition_message_index(messages)
         return [*messages[:tool_index], {"role": "user", "content": tool_text}, *messages[tool_index:]]
 
