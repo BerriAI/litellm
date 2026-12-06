@@ -114,6 +114,13 @@ pub trait ProviderBudgetRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError>> + Send;
 
+    /// The budgets an administrator's visible scope `reach` covers: every budget, or those owned by
+    /// its organizations.
+    fn list_in(
+        &self,
+        reach: &crate::platform::AdminReach,
+    ) -> impl Future<Output = Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError>> + Send;
+
     fn update(
         &self,
         audit: &AuditEntry,

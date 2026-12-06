@@ -15,7 +15,7 @@ use litellm_ports::tenancy::{Actor, AuditEntry};
 use rust_decimal::Decimal;
 
 use super::tenancy::audit_entry;
-use crate::platform::allowed;
+use crate::platform::{admin_reach, allowed};
 
 /// The longest provider name a budget accepts.
 const MAX_PROVIDER_LEN: usize = 64;
@@ -185,14 +185,18 @@ impl<R: ProviderBudgetRepo, G: IdGen> ProviderBudgetService<R, G> {
         self.load(actor, id).await
     }
 
-    /// The budgets the caller may read, by the rule that reads one.
+    /// The budgets the caller may read: the visible scope (`admin_reach`) in the query, then the
+    /// rule that reads one as defence.
     pub async fn list(
         &self,
         actor: &Actor,
     ) -> Result<Vec<StoredProviderBudget>, ProviderBudgetError> {
+        let Some(reach) = admin_reach(actor, AdminResource::ProviderBudgets) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .repo
-            .list_all()
+            .list_in(&reach)
             .await?
             .into_iter()
             .filter(|budget| Self::readable(actor, budget))

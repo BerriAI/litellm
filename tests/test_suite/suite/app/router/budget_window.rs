@@ -96,6 +96,13 @@ impl ProviderBudgetRepo for Budgets {
         Ok(self.0.clone())
     }
 
+    async fn list_in(
+        &self,
+        _: &litellm_ports::platform::AdminReach,
+    ) -> Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError> {
+        Err(ProviderBudgetRepoError::Db("the router never lists for an administrator".to_owned()))
+    }
+
     async fn update(
         &self,
         _: &AuditEntry,

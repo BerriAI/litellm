@@ -9,6 +9,7 @@ use litellm_ports::budget_window::{
     StoredProviderBudget,
 };
 use litellm_ports::config::ConfigScope;
+use litellm_ports::platform::AdminReach;
 use litellm_ports::tenancy::AuditEntry;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::memories::reach_params;
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -182,6 +184,27 @@ impl ProviderBudgetRepo for PgProviderBudgetRepo {
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
                       version
                  FROM provider_budgets ORDER BY id"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(BudgetDbRow::into_stored).collect()
+    }
+
+    async fn list_in(
+        &self,
+        reach: &AdminReach,
+    ) -> Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError> {
+        let (all, orgs) = reach_params(reach);
+        let rows = sqlx::query_as!(
+            BudgetDbRow,
+            r#"SELECT id, owner_org, provider, budget_limit, time_period,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version
+                 FROM provider_budgets WHERE $1 OR owner_org = ANY($2) ORDER BY id"#,
+            all,
+            &orgs
         )
         .fetch_all(&self.pool)
         .await
