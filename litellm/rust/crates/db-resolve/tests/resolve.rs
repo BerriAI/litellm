@@ -53,6 +53,7 @@ fn endpoint() -> Endpoint {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: Some("litellm-native".to_owned()),
+        search_path: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -87,8 +88,8 @@ general_settings:
             writer: Endpoint {
                 port: 6543,
                 password: Some(SecretValue::new("p@ss")),
+                search_path: Some("\"tenant\"".to_owned()),
                 options: vec![
-                    ("search_path".to_owned(), "\"tenant\"".to_owned()),
                     ("statement_timeout".to_owned(), "5000".to_owned()),
                     ("lock_timeout".to_owned(), "2500".to_owned()),
                 ],
@@ -128,7 +129,7 @@ async fn discrete_variables_assemble_the_writer_and_a_root_cert_alone_verifies()
             password: Some(SecretValue::new("p@ss/word")),
             ssl_mode: SslMode::VerifyFull,
             ssl_root_cert: Some(PathBuf::from("/etc/ssl/rds.pem")),
-            options: vec![("search_path".to_owned(), "\"tenant\"".to_owned())],
+            search_path: Some("\"tenant\"".to_owned()),
             ..endpoint()
         }
     );
@@ -457,6 +458,7 @@ fn budgeted_endpoint() -> Endpoint {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: Some("litellm-native".to_owned()),
+        search_path: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -491,8 +493,8 @@ fn budgeted_endpoint() -> Endpoint {
         username: "svc@corp".to_owned(),
         ssl_mode: SslMode::VerifyFull,
         ssl_root_cert: Some(PathBuf::from("/certs/root.pem")),
+        search_path: Some("\"Tenant\"".to_owned()),
         options: vec![
-            ("search_path".to_owned(), "\"Tenant\"".to_owned()),
             ("statement_timeout".to_owned(), "30000".to_owned()),
             ("lock_timeout".to_owned(), "5000".to_owned()),
         ],
