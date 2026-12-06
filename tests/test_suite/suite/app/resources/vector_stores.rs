@@ -2444,3 +2444,150 @@ async fn a_vector_store_list_limit_of_zero_or_above_one_hundred_is_a_bad_request
     })
     .await;
 }
+
+/// One recorded lost copy (user ruling 80) as stored: its sealed provider id and where it lives.
+struct Tombstone {
+    resource: String,
+    kind: String,
+    deployment: DeploymentId,
+    owner_org: Option<sqlx::types::Uuid>,
+    provider: String,
+    state: String,
+    sealed: Vec<u8>,
+}
+
+impl Cp {
+    async fn tombstones(&self) -> Vec<Tombstone> {
+        sqlx::query!(
+            "SELECT resource_id, kind, deployment_id, owner_org, provider, state, provider_object_enc
+               FROM lost_provider_copies ORDER BY created_at"
+        )
+        .fetch_all(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| Tombstone {
+            resource: r.resource_id,
+            kind: r.kind,
+            deployment: DeploymentId::new(litellm_infra_postgres::ids::from_uuid(r.deployment_id)),
+            owner_org: r.owner_org,
+            provider: r.provider,
+            state: r.state,
+            sealed: r.provider_object_enc,
+        })
+        .collect()
+    }
+
+    /// The provider id a tombstone seals, opened with the team data key under the lost copy AAD.
+    async fn opened(&self, owner: &litellm_app::auth::Principal, t: &Tombstone) -> String {
+        let aad = format!("{}:{}:lost-copy", t.resource, t.deployment);
+        let plain = self
+            .w
+            .rig
+            .bindings_sealer
+            .open(owner.team, aad.as_bytes(), &t.sealed)
+            .await
+            .unwrap();
+        String::from_utf8(plain.to_vec()).unwrap()
+    }
+
+    /// The copies uploaded besides the source.
+    fn copies(&self, file: &CpFile) -> Vec<String> {
+        locked(&self.files.contents)
+            .keys()
+            .filter(|id| **id != file.source)
+            .cloned()
+            .collect()
+    }
+
+    fn assert_lost_copy(&self, t: &Tombstone, file: &CpFile) {
+        assert_eq!(t.resource, file.id);
+        assert_eq!(t.kind, "file");
+        assert_eq!(t.deployment, self.home);
+        assert_eq!(t.owner_org, None, "a global deployment's copy uses platform credentials");
+        assert_eq!(t.provider, STUB_RESPONSES);
+        assert_eq!(t.state, "pending");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_discard_of_a_copy_that_lost_the_race_records_one_sealed_tombstone() {
+    bounded(async {
+        let c = cp_world("vs_cp_lost_tombstone", true).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.refuse_delete).insert(c.home);
+
+        c.vs.attach(&owner, &store, attach_req(&file.id))
+            .await
+            .unwrap();
+        let ours = c.copies(&file);
+        assert_eq!(c.deleted(), ours, "the discard was tried");
+        let tombstones = c.tombstones().await;
+        assert_eq!(tombstones.len(), 1, "exactly one tombstone");
+        c.assert_lost_copy(&tombstones[0], &file);
+        assert_eq!(vec![c.opened(&owner, &tombstones[0]).await], ours);
+        assert!(
+            !String::from_utf8_lossy(&tombstones[0].sealed).contains(&ours[0]),
+            "the provider id is stored sealed"
+        );
+        assert_eq!(
+            c.home_copy(&owner, &file.id).await.as_deref(),
+            Some("winner")
+        );
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_copy_that_failed_its_byte_check_and_could_not_be_deleted_records_one_tombstone() {
+    bounded(async {
+        let c = cp_world("vs_cp_size_tombstone", false).await;
+        let owner = c.w.owner().await;
+        let content = body();
+        let file = c.file(&owner, &content).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.contents)
+            .insert(file.source.clone(), content[..content.len() - 9].to_vec());
+        locked(&c.files.refuse_delete).insert(c.home);
+
+        let short = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(short, Err(AppError::Upstream(_))), "{short:?}");
+        let left = c.copies(&file);
+        assert_eq!(left.len(), 1, "the short copy was uploaded");
+        assert_eq!(c.deleted(), left, "its deletion was tried once");
+        let tombstones = c.tombstones().await;
+        assert_eq!(tombstones.len(), 1, "exactly one tombstone");
+        c.assert_lost_copy(&tombstones[0], &file);
+        assert_eq!(vec![c.opened(&owner, &tombstones[0]).await], left);
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tombstone_that_cannot_be_written_logs_the_orphaned_copy() {
+    bounded(async {
+        let c = cp_world("vs_cp_tombstone_fails", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        locked(&c.files.refuse_delete).insert(c.home);
+        c.sealer.refuse.store(true, Ordering::SeqCst);
+
+        let (logs, _guard) = capture_logs();
+        let refused = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
+        assert_eq!(c.deleted().len(), 1, "the discard was tried");
+        assert!(c.tombstones().await.is_empty(), "no tombstone could be sealed");
+        assert!(
+            logs.text().contains("vector_store_file_copy_orphaned"),
+            "the orphaned copy is logged"
+        );
+        c.w.close().await;
+    })
+    .await;
+}

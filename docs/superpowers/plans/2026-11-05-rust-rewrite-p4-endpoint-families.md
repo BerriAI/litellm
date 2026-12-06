@@ -767,7 +767,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - Consumes: Task 12 的补偿循环与绑定退避，E-FU-4 的 `FileCopier`，Task 30 的 shred 前置条件。
 - Produces: 副本删除失败即写墓碑；补偿按退避重试，成功写审计，用尽预算告警；`pending` 墓碑阻止 team DEK shred 与组织凭证 shred。
 
-- [x] **Step 1: 写测试** `a_lost_copy_is_deleted_on_retry_once_with_one_audit_row`、`a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_alert`、`a_lost_copy_attempt_is_claimed_once_and_a_superseded_attempt_cannot_end_it`、`a_pending_lost_copy_holds_the_team_key_shred_until_it_ends`、`a_pending_lost_copy_on_the_org_credentials_holds_the_org_credential_shred`、`a_pending_lost_copy_on_a_private_deployment_refuses_the_org_deletion`。
+- [x] **Step 1: 写测试** `a_lost_copy_is_deleted_on_retry_once_with_one_audit_row`、`a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_alert`、`a_lost_copy_attempt_is_claimed_once_and_a_superseded_attempt_cannot_end_it`、`a_pending_lost_copy_holds_the_team_key_shred_until_it_ends`、`a_pending_lost_copy_on_the_org_credentials_holds_the_org_credential_shred`、`a_pending_lost_copy_on_a_private_deployment_refuses_the_org_deletion`、`a_failed_discard_of_a_copy_that_lost_the_race_records_one_sealed_tombstone`、`a_copy_that_failed_its_byte_check_and_could_not_be_deleted_records_one_tombstone`、`a_tombstone_that_cannot_be_written_logs_the_orphaned_copy`（`tests/test_suite/suite/app/resources/vector_stores.rs`，files 桩加 `refuse_delete`）。两项扩展（`pending` 墓碑计入删除组织 409、`exhausted` 不阻止 shred）为协调方决定 2026-12-06。
 - [x] **Step 2: 实现**（写入未编译，待 slot）。
 - [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::resources`、`app::dek_shred` 与变异。
 
