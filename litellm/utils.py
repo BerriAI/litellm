@@ -3090,6 +3090,32 @@ def client(original_function):
                 )
 
             return _replayed_when_run_unstreamed(result, transcription_runs_unstreamed)
+        except asyncio.CancelledError as e:
+            import anyio
+
+            traceback_exception_cancel: Final = traceback.format_exc()
+            end_time = _deployment_call_end_time if _deployment_call_end_time is not None else datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
+            with anyio.CancelScope(shield=True):
+                try:
+                    await _close_unread_speech(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
+                    if logging_obj and not _is_litellm_internal_call and not is_resent_failure(e):
+                        unbind_budget_reservation_from_callbacks(logging_obj.litellm_params)
+                        logging_obj.failure_handler(
+                            cast(Exception, e),
+                            traceback_exception_cancel,
+                            start_time,
+                            end_time,
+                            for_async_request=True,
+                        )
+                        await logging_obj.async_failure_handler(
+                            cast(Exception, e),
+                            traceback_exception_cancel,
+                            start_time,
+                            end_time,
+                        )
+                except Exception:  # noqa: BLE001
+                    verbose_logger.debug("Error during cancelled request failure logging", exc_info=True)
+            raise
         except Exception as e:
             traceback_exception: Final = traceback.format_exc()
             await _close_unread_speech(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
