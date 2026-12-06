@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     safe_convert_created_field,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_input_items
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, list_input_items_query_params
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -39,6 +40,8 @@ else:
     LiteLLMLoggingObj = Any
 
 _RESPONSE_BODY: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+
+_VOLCENGINE_REJECTED_INPUT_ITEM_TYPES: Final[frozenset[str]] = frozenset({"compaction"})
 
 
 class _EventModelClass(Protocol):
@@ -210,9 +213,16 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
             else:
                 sanitized_optional.pop("extra_body", None)
 
+        dropped: Final = drop_unsupported_input_items(input, _VOLCENGINE_REJECTED_INPUT_ITEM_TYPES)
+        if dropped[1]:
+            verbose_logger.warning(
+                "Volcengine Responses API: dropped input item type(s) %s that Volcengine rejects.",
+                list(dropped[1]),
+            )
+
         return super().transform_responses_api_request(
             model=model,
-            input=input,
+            input=dropped[0],
             response_api_optional_request_params=sanitized_optional,
             litellm_params=litellm_params,
             headers=headers,
