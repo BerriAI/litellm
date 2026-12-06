@@ -2114,6 +2114,44 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
         raise rejection from None
 
 
+_DETACHED_TOOL_CALLS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: strong refs keep teardowns from GC
+
+
+def _retrieve_exception(task: asyncio.Task[Sequence[object]]) -> None:
+    if not task.cancelled():
+        _ = task.exception()
+
+
+async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[_Gathered]) -> _Gathered | None:
+    with scope:
+        return await call
+    return None
+
+
+async def _gather_tool_call(
+    hook_tasks: Sequence[asyncio.Task[object]],
+    tool_task: asyncio.Task[object],
+    tool_scope: anyio.CancelScope,
+    timeout: float,
+) -> Sequence[object]:
+    """Stop a cancelled or timed-out tool call through its AnyIO scope, since a native Task.cancel breaks through the
+    shield around the stdio teardown and the cancelled handler then never returns (#46657)."""
+    gathered: Final = asyncio.create_task(_gather_before_relaying_url_elicitation((*hook_tasks, tool_task)))
+    try:
+        return await asyncio.wait_for(asyncio.shield(gathered), timeout=timeout)
+    except (asyncio.CancelledError, asyncio.TimeoutError) as stopped:
+        tool_scope.cancel()
+        for hook_task in hook_tasks:
+            _ = hook_task.cancel()
+        _DETACHED_TOOL_CALLS.add(tool_task)
+        tool_task.add_done_callback(_DETACHED_TOOL_CALLS.discard)
+        gathered.add_done_callback(_retrieve_exception)
+        if isinstance(stopped, asyncio.TimeoutError) and hook_tasks:
+            # Failure logging reads what the cancelled hooks record (Noma's not_run), so let them finish first.
+            _ = await asyncio.wait(hook_tasks, timeout=timeout)
+        raise
+
+
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = re.compile(r"^\$\{(X-[^}]+)\}$")
 
@@ -7284,13 +7322,14 @@ class MCPServerManager:
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
 
-        tasks.append(asyncio.create_task(tool_call_coro))
+        tool_scope: Final = anyio.CancelScope()
+        hook_tasks: Final = tuple(tasks)
+        tool_task: Final[asyncio.Task[object]] = asyncio.create_task(_run_in_cancel_scope(tool_scope, tool_call_coro))
+        tasks.append(tool_task)
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
-            mcp_responses: Final = await asyncio.wait_for(
-                _gather_before_relaying_url_elicitation(tasks), timeout=_timeout
-            )
+            mcp_responses: Final = await _gather_tool_call(hook_tasks, tool_task, tool_scope, _timeout)
         except asyncio.TimeoutError:
             raise HTTPException(
                 status_code=504,
