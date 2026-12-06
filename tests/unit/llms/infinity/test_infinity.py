@@ -187,7 +187,7 @@ async def test_infinity_embedding():
         "model": "custom-model/embedding-v1",
         "input": ["hello world"],
         "encoding_format": "float",
-        "output_dimension": 512,
+        "dimensions": 512,
     }
 
     with patch(
@@ -211,7 +211,7 @@ async def test_infinity_embedding():
 
         assert request_data["input"] == expected_payload["input"]
         assert request_data["model"] == expected_payload["model"]
-        assert request_data["output_dimension"] == expected_payload["output_dimension"]
+        assert request_data["dimensions"] == expected_payload["dimensions"]
         assert request_data["encoding_format"] == expected_payload["encoding_format"]
 
         assert response.data is not None
@@ -242,7 +242,7 @@ async def test_infinity_embedding_with_env(monkeypatch):
         "model": "custom-model/embedding-v1",
         "input": ["hello world"],
         "encoding_format": "float",
-        "output_dimension": 512,
+        "dimensions": 512,
     }
 
     with patch(
@@ -266,7 +266,7 @@ async def test_infinity_embedding_with_env(monkeypatch):
 
         assert request_data["input"] == expected_payload["input"]
         assert request_data["model"] == expected_payload["model"]
-        assert request_data["output_dimension"] == expected_payload["output_dimension"]
+        assert request_data["dimensions"] == expected_payload["dimensions"]
         assert request_data["encoding_format"] == expected_payload["encoding_format"]
 
         assert response.data is not None
@@ -311,7 +311,7 @@ async def test_infinity_embedding_extra_params():
         # Assert the request parameters
         assert request_data["input"] == ["test input"]
         assert request_data["model"] == "custom-model/embedding-v1"
-        assert request_data["output_dimension"] == 512
+        assert request_data["dimensions"] == 512
         assert request_data["encoding_format"] == "float"
         assert request_data["modality"] == "text"
 

@@ -1,9 +1,12 @@
 import datetime
+from typing import Final
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
+import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.infinity.embedding.transformation import InfinityEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
@@ -87,3 +90,29 @@ def test_infinity_embedding_usage_that_is_not_an_object_is_rejected(usage):
 def test_infinity_embedding_token_count_that_is_not_an_integer_is_rejected(usage):
     with pytest.raises(ValidationError):
         _transform({"data": [EMBEDDING_ROW], "usage": usage})
+
+
+def test_infinity_embedding_sends_dimensions_under_the_name_infinity_reads(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("http://infinity.example/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "BAAI/bge-small-en-v1.5",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    litellm.embedding(
+        model="infinity/BAAI/bge-small-en-v1.5",
+        input=["hi"],
+        dimensions=256,
+        api_base="http://infinity.example",
+        api_key="test-key",
+    )
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert sent["dimensions"] == 256
+    assert "output_dimension" not in sent
