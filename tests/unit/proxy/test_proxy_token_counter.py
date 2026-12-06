@@ -9300,6 +9300,44 @@ async def test_tool_choice_none_counts_without_tools_only_where_the_host_drops_t
     assert (counted == 11 + REPLY_PRIMER_TOKENS + framing) is host_drops_tools
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "host_drops_tools"),
+    [
+        (_AZURE_GROK, True),
+        (
+            {
+                **_AZURE_GROK,
+                "litellm_params": {**_AZURE_GROK["litellm_params"], "additional_drop_params": ["tool_choice"]},
+            },
+            False,
+        ),
+        ({"litellm_params": {"model": "xai/grok-4.3", "api_key": "xai-deployment-key"}}, False),
+    ],
+    ids=["azure", "azure-dropping-tool-choice", "xai"],
+)
+async def test_local_tool_choice_none_count_leaves_out_tools_only_where_the_host_drops_them(
+    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], host_drops_tools: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", Router(model_list=[{**deployment, "model_name": "no-count-api"}])
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with_tools: Final = await _utils_route_count({"tool_choice": "none"})
+    without_tools: Final = await token_counter(
+        request=TokenCountRequest(
+            model="no-count-api", messages=[{"role": "user", "content": _TOOL_CHOICE_QUESTION}]
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_endpoint=False,
+    )
+
+    assert (with_tools == without_tools.total_tokens) is host_drops_tools
+
+
 def _litellm_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(record.getMessage() for record in caplog.records if record.name == verbose_logger.name)
 

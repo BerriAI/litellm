@@ -85,9 +85,16 @@ def _untyped_cost_map() -> object:
     return litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # loaded untyped
 
 
+def _cost_map_tool_template(entry: object) -> object:
+    row: Final = as_str_mapping(entry)
+    return None if row is None else row.get("token_count_tool_template")
+
+
 def _cost_map_tool_section(model: str) -> ChatTemplateToolSection | None:
-    entry: Final = as_str_mapping((as_str_mapping(_untyped_cost_map()) or {}).get(model))
-    template: Final = None if entry is None else entry.get("token_count_tool_template")
+    cost_map: Final = as_str_mapping(_untyped_cost_map()) or {}
+    template: Final = _cost_map_tool_template(cost_map.get(model)) or _cost_map_tool_template(
+        cost_map.get(f"xai/{model}")
+    )
     return _COST_MAP_TOOL_TEMPLATES.get(template) if isinstance(template, str) else None
 
 

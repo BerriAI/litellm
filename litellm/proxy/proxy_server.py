@@ -17011,7 +17011,8 @@ async def _count_request_tokens(
     )
     counted_tool_choice: Final = sent_tool_choice if counted_messages is not None else None
     counted_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
-        list[ChatCompletionToolParam] | None, request_tools if counted_messages is not None else None
+        list[ChatCompletionToolParam] | None,
+        request_tools if counted_messages is not None and not host_omits_tools else None,
     )
     framing: Final = (
         0
