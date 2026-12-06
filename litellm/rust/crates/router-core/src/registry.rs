@@ -44,6 +44,7 @@ pub struct DeploymentSpec {
 pub struct ModelInfo {
     pub team_id: Option<String>,
     pub team_public_model_name: Option<String>,
+    pub wildcard_order: Option<i64>,
     pub access_groups: Vec<String>,
     pub blocked: bool,
     pub cooldown_time: Option<f64>,
@@ -60,6 +61,7 @@ impl ModelInfo {
         Self {
             team_id: text("team_id"),
             team_public_model_name: text("team_public_model_name"),
+            wildcard_order: raw.get("wildcard_order").and_then(Value::as_i64),
             access_groups: raw
                 .get("access_groups")
                 .and_then(Value::as_array)
@@ -1102,12 +1104,18 @@ impl Registry {
         !self.wildcards.is_empty()
     }
 
-    /// The most specific wildcard pattern matching `name`, with its deployments.
+    /// The most specific wildcard pattern matching `name` that has an unpaused deployment, with
+    /// those deployments: a paused one is left out as if the list did not hold it.
     pub(crate) fn wildcard_for(&self, name: &str) -> Option<(String, Vec<Arc<Deployment>>)> {
         self.wildcards
             .iter()
-            .find(|(pattern, _)| wildcard_matches(pattern, name))
-            .map(|(pattern, indices)| (pattern.clone(), self.at(indices)))
+            .filter(|(pattern, _)| wildcard_matches(pattern, name))
+            .map(|(pattern, indices)| {
+                let mut active = self.at(indices);
+                active.retain(|deployment| !deployment.model_info.blocked);
+                (pattern.clone(), active)
+            })
+            .find(|(_, active)| !active.is_empty())
     }
 
     /// Resolve a requested name, in the order of `_common_checks_available_deployment`:
@@ -1204,6 +1212,20 @@ impl Registry {
             params: deployment.params.clone(),
         })
     }
+}
+
+/// The team's wildcard route serves a name both scopes match unless the proxy-wide route holds a
+/// lower `model_info.wildcard_order`: each route ranks by its lowest order, one with none after
+/// every number, and the team keeps a tie.
+pub(crate) fn team_wildcard_wins(team: &[Arc<Deployment>], proxy_wide: &[Arc<Deployment>]) -> bool {
+    let rank = |route: &[Arc<Deployment>]| {
+        let order = route
+            .iter()
+            .filter_map(|d| d.model_info.wildcard_order)
+            .min();
+        (order.is_none(), order)
+    };
+    rank(team) <= rank(proxy_wide)
 }
 
 /// `PatternUtils.calculate_pattern_specificity` over the pattern's regex

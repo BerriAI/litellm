@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -181,6 +181,27 @@ _is_proxy_admin_request = is_proxy_admin_request
 def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
     """A deployment owned by a team (``model_info.team_id``) serves only that team; one with no owner serves every team."""
     return owner_team_id is None or owner_team_id == team_id
+
+
+def wildcard_order_config_error(model_info: Mapping[str, object], *, model_name: str) -> str | None:
+    order: Final = model_info.get("wildcard_order")
+    if order is None:
+        return None
+    if isinstance(order, int) and not isinstance(order, bool) and -(2**63) <= order < 2**63:
+        return None
+    return f"model '{model_name}': invalid model_info.wildcard_order: {order!r} is not a signed 64-bit integer"
+
+
+def wildcard_rank(route: Iterable[Mapping[str, object]]) -> tuple[bool, int]:
+    """Where a wildcard route stands against the other scope's: its lowest integer ``model_info.wildcard_order``,
+    a route with none after every number."""
+    orders: Final = tuple(
+        order
+        for deployment in route
+        if isinstance(order := (as_str_mapping(deployment.get("model_info")) or {}).get("wildcard_order"), int)
+        and not isinstance(order, bool)
+    )
+    return (not orders, min(orders, default=0))
 
 
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:

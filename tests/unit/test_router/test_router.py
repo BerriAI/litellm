@@ -95,6 +95,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import get_d
 from litellm.scheduler import FlowItem
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
+from litellm.router_api import ChangeSet
 from litellm.router_api import RoutingContext as RouterContext
 from litellm.types.router import (
     CustomRoutingStrategyBase,
@@ -4702,10 +4703,13 @@ async def test_an_over_window_prompt_without_a_pdf_fetches_its_remote_image_once
 ):
     monkeypatch.setattr(litellm, "user_url_validation", False)
     prompt: Final = [
-        {"role": "user", "content": [
-            {"type": "text", "text": caption},
-            {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
-        ]}
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": caption},
+                {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
+            ],
+        }
     ]
     router: Final = _window_router(1, _GEMINI_MODELS[0], _CLAUDE_MODELS[0])
 
@@ -4811,15 +4815,43 @@ def test_every_occurrence_of_a_pdf_is_repriced_for_the_deployment_it_fits(
     [
         {"messages": _PDF_DOCUMENT_PROMPT},
         {"input": _PDF_RESPONSES_INPUT},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "document-tool", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
-        ]}]},
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
+                        },
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "document-tool",
+                            "content": _PDF_DOCUMENT_PROMPT[0]["content"],
+                        },
+                    ],
+                }
+            ]
+        },
     ],
     ids=["anthropic_document", "responses_input_file", "document_url", "nested_document", "tool_result"],
 )
@@ -5822,6 +5854,396 @@ def test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_n
     served: Final = router.wildcard_route_deployments(requested, team_id)
 
     assert tuple(Deployment.model_validate(d).model_info.id for d in served) == (expected_id,)
+
+
+@pytest.mark.parametrize(
+    ("team_pattern", "team_order", "other_pattern", "other_order", "other_owner", "team_id", "expected_id"),
+    [
+        pytest.param("or/*", None, "or/google/*", None, None, "team-a", "team", id="narrower-proxy-wide-no-orders"),
+        pytest.param("or/*", None, "or/google/*", 1, None, "team-a", "shared", id="proxy-wide-order-alone"),
+        pytest.param("or/*", 1, "or/google/*", None, None, "team-a", "team", id="team-order-alone"),
+        pytest.param("or/*", 2, "or/google/*", 1, None, "team-a", "shared", id="lower-proxy-wide-order"),
+        pytest.param("or/*", 1, "or/google/*", 2, None, "team-a", "team", id="lower-team-order"),
+        pytest.param("or/*", 1, "or/google/*", 1, None, "team-a", "team", id="equal-orders"),
+        pytest.param("or/*", None, "or/google/*", 2**62, None, "team-a", "shared", id="large-proxy-wide-order"),
+        pytest.param("or/google/*", None, "or/*", 1, None, "team-a", "shared", id="narrower-team-proxy-wide-order"),
+        pytest.param("or/*", None, "or/meta/*", 1, None, "team-a", "team", id="order-on-an-unrelated-pattern"),
+        pytest.param("or/*", None, "or/google/*", 1, "team-b", "team-a", "team", id="order-of-another-team"),
+        pytest.param("or/*", 1, "or/google/*", None, None, None, "shared", id="no-team"),
+        pytest.param("or/google/*", 1, "or/*", None, None, "team-b", "shared", id="another-team"),
+    ],
+)
+def test_the_lower_wildcard_order_serves_a_team_and_its_own_wins_a_tie(
+    team_pattern: str,
+    team_order: int | None,
+    other_pattern: str,
+    other_order: int | None,
+    other_owner: str | None,
+    team_id: str | None,
+    expected_id: str,
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {
+                    "id": "team",
+                    "team_id": "team-a",
+                    "team_public_model_name": team_pattern,
+                    "wildcard_order": team_order,
+                },
+            },
+            {
+                "model_name": other_pattern,
+                "litellm_params": {"model": "openai/shared-*"},
+                "model_info": {"id": "shared", "team_id": other_owner, "wildcard_order": other_order},
+            },
+        ]
+    )
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, team_id)
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, team_id)),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
+@pytest.mark.parametrize(
+    ("routes", "expected_ids"),
+    [
+        pytest.param(
+            (("or/*", "a", "team-a", None), ("or/*", "b", "team-a", 1), ("or/google/*", "c", None, 2)),
+            ("a", "b"),
+            id="team-route-keeps-its-order",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 3), ("or/google/*", "b", None, 5), ("or/google/*", "c", None, 1)),
+            ("b", "c"),
+            id="proxy-wide-route-keeps-its-order",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None), ("or/*", "b", None, 1), ("or/google/*", "c", None, None)),
+            ("a",),
+            id="broader-proxy-wide-pattern-is-not-consulted",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None), ("or/google/*", "b", "team-b", 1), ("or/google/*", "c", None, None)),
+            ("a",),
+            id="member-of-another-team-is-not-consulted",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 3), ("or/google/*", "b", "team-b", 1), ("or/google/*", "c", None, 2)),
+            ("c",),
+            id="proxy-wide-route-serves-only-members-the-team-may-use",
+        ),
+    ],
+)
+def test_the_winning_wildcard_route_serves_its_deployments_in_their_own_order(
+    routes: tuple[tuple[str, str, str | None, int | None], ...], expected_ids: tuple[str, ...]
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": pattern if owner is None else f"model_name_{owner}_{deployment_id}",
+                "litellm_params": {"model": f"openai/{deployment_id}-*"},
+                "model_info": {
+                    "id": deployment_id,
+                    "team_id": owner,
+                    "team_public_model_name": None if owner is None else pattern,
+                    "wildcard_order": order,
+                },
+            }
+            for pattern, deployment_id, owner, order in routes
+        ]
+    )
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, "team-a")
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        credential.model_info.id,
+    ) == (expected_ids, frozenset(f"openai/{expected_id}" for expected_id in expected_ids), expected_ids[0])
+
+
+@pytest.mark.parametrize(
+    ("reserved_for", "expected_id"),
+    [
+        pytest.param("team-b", "team", id="reserved-for-another-team"),
+        pytest.param("team-a", "shared", id="reserved-for-the-team"),
+    ],
+)
+def test_a_proxy_wide_wildcard_order_serves_a_team_only_when_its_access_window_admits_the_team(
+    reserved_for: str, expected_id: str
+):
+    all_day: Final = [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [reserved_for]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [reserved_for]},
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": "or/*"},
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/shared-*"},
+                "model_info": {"id": "shared", "wildcard_order": 1, "access_windows": all_day},
+            },
+        ]
+    )
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, "team-a")
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
+@pytest.mark.parametrize(
+    ("reserved_order", "open_order", "expected_id"),
+    [
+        pytest.param(None, 1, "open", id="order-on-the-admitted-deployment"),
+        pytest.param(1, None, "team", id="order-on-the-reserved-deployment"),
+    ],
+)
+def test_a_proxy_wide_wildcard_order_counts_only_on_a_deployment_that_admits_the_team(
+    reserved_order: int | None, open_order: int | None, expected_id: str
+):
+    reserved_for_another_team: Final = [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["team-b"]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["team-b"]},
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": "or/*"},
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/reserved-*"},
+                "model_info": {
+                    "id": "reserved",
+                    "wildcard_order": reserved_order,
+                    "access_windows": reserved_for_another_team,
+                },
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/open-*"},
+                "model_info": {"id": "open", "wildcard_order": open_order},
+            },
+        ]
+    )
+
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, "team-a")
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
+_WildcardRow: TypeAlias = tuple[str, str, str | None, int | None, bool]
+
+
+def _wildcard_model_list(rows: Iterable[_WildcardRow]) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": pattern if owner is None else f"model_name_{owner}_{deployment_id}",
+            "litellm_params": {"model": f"openai/{deployment_id}-*"},
+            "model_info": {
+                "id": deployment_id,
+                "team_id": owner,
+                "team_public_model_name": None if owner is None else pattern,
+                "wildcard_order": order,
+                "blocked": paused,
+            },
+        }
+        for pattern, deployment_id, owner, order, paused in rows
+    ]
+
+
+def _wildcard_router(rows: Iterable[_WildcardRow]) -> Router:
+    return litellm.Router(model_list=_wildcard_model_list(rows))
+
+
+def _wildcard_route_seen(router: Router, requested: str, team_id: str | None) -> tuple[object, ...]:
+    registry: Final = router.registry()
+    request: Final = {"metadata": {"user_api_key_team_id": team_id}}
+    served: Final = registry.deployments(requested, source="wildcard", team_id=team_id)
+    routable: Final = registry.deployments(requested, source="routable", request=request)
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+    return (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        tuple(Deployment.model_validate(d).model_info.id for d in routable),
+        registry.names(requested, kind="route_candidates", team_id=team_id),
+        frozenset(model.partition("-")[0] for model in registry.names(requested, kind="wildcard", team_id=team_id)),
+        None if credential is None else credential.model_info.id,
+    )
+
+
+def _wildcard_route_of(expected_ids: tuple[str, ...]) -> tuple[object, ...]:
+    return (
+        expected_ids,
+        expected_ids,
+        frozenset(expected_ids),
+        frozenset(f"openai/{expected_id}" for expected_id in expected_ids),
+        expected_ids[0] if expected_ids else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_ids"),
+    [
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 3, False),
+                ("or/google/*", "b", None, 1, True),
+                ("or/google/*", "c", None, 5, False),
+            ),
+            ("a",),
+            id="paused-best-rank-of-a-mixed-proxy-wide-route",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 3, False),
+                ("or/google/*", "b", None, 1, False),
+                ("or/google/*", "c", None, 0, True),
+            ),
+            ("b",),
+            id="paused-member-beside-the-proxy-wide-best-rank",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 1, True),
+                ("or/*", "b", "team-a", None, False),
+                ("or/google/*", "c", None, 2, False),
+            ),
+            ("c",),
+            id="paused-best-rank-of-a-mixed-team-route",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True)),
+            ("a",),
+            id="proxy-wide-route-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, None, False)),
+            ("b",),
+            id="team-route-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, 1, True)),
+            (),
+            id="both-routes-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True), ("or/*", "c", None, 1, False)),
+            ("c",),
+            id="paused-narrower-proxy-wide-pattern-over-a-broader-one",
+        ),
+        pytest.param(
+            (("or/google/*", "a", "team-a", None, True), ("or/*", "b", "team-a", None, False)),
+            ("b",),
+            id="paused-narrower-team-pattern-over-a-broader-one",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, False), ("or/google/*", "b", None, 1, False)),
+            ("a",),
+            id="nothing-paused-tie-stays-with-the-team",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 2, False), ("or/google/*", "b", None, 1, False)),
+            ("b",),
+            id="nothing-paused-lower-proxy-wide-order-serves",
+        ),
+    ],
+)
+def test_a_paused_wildcard_deployment_routes_like_a_model_list_without_it(
+    rows: tuple[_WildcardRow, ...], expected_ids: tuple[str, ...]
+):
+    requested: Final = "or/google/gemini"
+
+    with_paused: Final = _wildcard_route_seen(_wildcard_router(rows), requested, "team-a")
+    without_paused: Final = _wildcard_route_seen(
+        _wildcard_router(row for row in rows if not row[4]), requested, "team-a"
+    )
+
+    assert (with_paused, without_paused) == (_wildcard_route_of(expected_ids), _wildcard_route_of(expected_ids))
+
+
+def test_resuming_a_paused_wildcard_deployment_restores_its_wildcard_order():
+    requested: Final = "or/google/gemini"
+    shared_row: Final = ("or/google/*", "shared", None, 1, False)
+    router: Final = _wildcard_router((("or/*", "team", "team-a", None, False), shared_row))
+    request: Final = {"metadata": {"user_api_key_team_id": "team-a"}}
+
+    def now_serving() -> tuple[object, ...]:
+        picked: Final = router.get_available_deployment(model=requested, request_kwargs=request)
+        return (picked["model_info"]["id"], *_wildcard_route_seen(router, requested, "team-a"))
+
+    before: Final = now_serving()
+    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([(*shared_row[:4], True)])]))
+    paused: Final = now_serving()
+    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([shared_row])]))
+    resumed: Final = now_serving()
+
+    assert (before, paused, resumed) == (
+        ("shared", *_wildcard_route_of(("shared",))),
+        ("team", *_wildcard_route_of(("team",))),
+        ("shared", *_wildcard_route_of(("shared",))),
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "team_id", "expected_id"),
+    [
+        pytest.param("gpt-4o-mini", "team-a", "team", id="bare-name-the-teams-pattern-matches-as-spelled"),
+        pytest.param("openai/gpt-4o-mini", "team-a", "shared", id="name-spelled-under-its-provider"),
+        pytest.param("gpt-4o-mini", None, "shared", id="bare-name-without-a-team"),
+    ],
+)
+def test_a_wildcard_lookup_tries_the_provider_spelling_only_where_a_pick_does(
+    requested: str, team_id: str | None, expected_id: str
+):
+    router: Final = _wildcard_router(
+        (("gpt-*", "team", "team-a", None, False), ("openai/gpt-*", "shared", None, 1, False))
+    )
+    registry: Final = router.registry()
+    request: Final = {"metadata": {"user_api_key_team_id": team_id}}
+
+    picked: Final = router.get_available_deployment(model=requested, request_kwargs=request)
+
+    assert (
+        picked["model_info"]["id"],
+        tuple(d["model_info"]["id"] for d in registry.deployments(requested, source="wildcard", team_id=team_id)),
+        tuple(d["model_info"]["id"] for d in registry.deployments(requested, source="routable", request=request)),
+        registry.names(requested, kind="route_candidates", team_id=team_id),
+    ) == (expected_id, (expected_id,), (expected_id,), frozenset({expected_id}))
 
 
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
@@ -14377,9 +14799,7 @@ class TestMemberAutoRouterInference:
         assert (await self._route(router, request)).model == "permitted-model"
         assert len(self.teams.lookups) == 1
         assert len(self.stores.team_membership.lookups) == 1
-        self.teams.rows["router-team"] = self.team.model_copy(
-            update={"members_with_roles": []}
-        )
+        self.teams.rows["router-team"] = self.team.model_copy(update={"members_with_roles": []})
         await delete_cache_team_object(
             team_id=self.team.team_id,
             team_alias=None,

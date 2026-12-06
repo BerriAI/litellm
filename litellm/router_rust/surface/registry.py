@@ -48,6 +48,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
@@ -70,7 +71,7 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.access_windows import access_windows_config_error
+from litellm.litellm_core_utils.access_windows import access_windows_config_error, filter_reserved_deployments
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -104,6 +105,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
     warn_on_provider_credential_mismatch,
+    wildcard_rank,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
@@ -2243,12 +2245,33 @@ class HostRegistry(HostModelInfo):
             routed: Final = cast(Sequence[Mapping[str, object]], rows)  # cast-ok: router-core's wildcard rows
             return [cast(Mapping[str, object], row["pattern"]) for row in routed]  # cast-ok: its routed copy
 
+    def _proxy_wide_serving_instead(
+        self,
+        team_owned: Sequence[Mapping[str, object]],
+        proxy_wide: Sequence[Mapping[str, object]],
+        team_id: str | None,
+    ) -> frozenset[int] | None:
+        """The identities of the proxy-wide wildcard deployments open to the team that serve it in place of its own
+        wildcard route, which they do only on a lower ``wildcard_order``."""
+        if not team_owned or wildcard_rank(proxy_wide)[0]:
+            return None
+        shared: Final = self._open_to_team(proxy_wide, team_id)
+        if wildcard_rank(shared) < wildcard_rank(self._open_to_team(team_owned, team_id)):
+            return frozenset(id(deployment) for deployment in shared)
+        return None
+
+    def _open_to_team(
+        self, route: Iterable[Mapping[str, object]], team_id: str | None
+    ) -> tuple[Mapping[str, object], ...]:
+        usable: Final = tuple(d for d in route if self._core_deployment_usable_by_team(d, team_id))
+        return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
+
     def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]:
-        team_router: Final = self._core_team_pattern_routers.get(team_id) if team_id is not None else None
-        team_owned: Final = (
-            team_router.get_models_by_pattern(model=model) if team_router is not None else frozenset[str]()
+        return frozenset(
+            routed_model
+            for deployment in self._core_wildcard_route_deployments(model, team_id)
+            if isinstance(routed_model := _params_of(deployment).get("model"), str)
         )
-        return team_owned or self._core_pattern_router.get_models_by_pattern(model=model)
 
     def _core_config_deployments(self) -> Iterator[Mapping[str, object]]:
         """A generator, as the Python core's: the rows are read when iteration starts."""
@@ -2372,7 +2395,12 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        candidates: Final = team_models or global_models
+        shared: Final = self._proxy_wide_serving_instead(team_models or (), global_models, team_id)
+        candidates: Final = (
+            tuple(model for model in global_models if id(model) in shared)
+            if shared is not None
+            else team_models or global_models
+        )
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts

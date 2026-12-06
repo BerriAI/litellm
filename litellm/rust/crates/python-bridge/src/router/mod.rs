@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use jiff::Timestamp;
 use litellm_error::Report;
 use litellm_host_python::{from_py_argument, json_loads, to_py};
 use litellm_router_core::lookup::{ListScope, Lookup, Row};
@@ -740,7 +741,7 @@ impl RouterCoreHandle {
         let registry = self.router.registry();
         rows_to_py(
             py,
-            &Lookup::new(&registry).wildcard_route(model, team_id, &requests),
+            &Lookup::new(&registry).wildcard_route(model, team_id, &requests, Timestamp::now()),
         )
     }
 
@@ -757,7 +758,13 @@ impl RouterCoreHandle {
     ) -> PyResult<(Vec<String>, Option<Bound<'py, PyAny>>)> {
         let registry = self.router.registry();
         let lookup = Lookup::new(&registry);
-        match lookup.candidate_ids(resolved, team_id, members.as_deref(), &requests) {
+        match lookup.candidate_ids(
+            resolved,
+            team_id,
+            members.as_deref(),
+            &requests,
+            Timestamp::now(),
+        ) {
             Ok(ids) => Ok((ids, None)),
             Err(raw) => Ok((Vec::new(), Some(row_to_py(py, &raw)?))),
         }

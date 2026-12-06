@@ -31,6 +31,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
+from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -460,14 +461,47 @@ def _in_model_groups(public_name: str, row: Mapping[str, object], model_groups: 
     return model_groups is None or public_name in model_groups or row.get("model_name") in model_groups
 
 
+def _is_paused_shared_wildcard(deployment: Mapping[str, object]) -> bool:
+    name: Final = deployment.get("model_name")
+    return (
+        isinstance(name, str)
+        and "*" in name
+        and _as_mapping(deployment.get("model_info")).get("blocked") is True
+        and _owner_team_id(deployment) is None
+    )
+
+
+def _paused_wildcard_rows(router: "Router", served_name: str) -> tuple[Mapping[str, object], ...]:
+    """The paused proxy-wide wildcard deployments that would serve ``served_name`` if resumed.
+
+    Routing leaves them out, so they are read from every stored row, config and DB alike, for the background
+    check alone, which decides for itself whether a paused deployment is probed.
+    """
+    paused: Final = PatternMatchRouter()
+    stored: Final[tuple[object, ...]] = tuple(router.registry().all())
+    for deployment in map(_as_mapping, stored):
+        if _is_paused_shared_wildcard(deployment):
+            paused.add_pattern(str(deployment["model_name"]), dict(deployment))
+    return tuple(
+        {**deployment, "litellm_params": {**_as_mapping(deployment.get("litellm_params")), "model": model}}
+        for deployment, model in paused.get_routed_deployments(served_name)
+    )
+
+
+def _wildcard_rows(router: "Router", served_name: str) -> Sequence[Mapping[str, object]]:
+    rows: Final = router.registry().deployments(served_name, source="wildcard")
+    resolved: Final = _resolved_deployment_ids(router, served_name)
+    if not rows and resolved is None:
+        return _paused_wildcard_rows(router, served_name)
+    return rows if resolved == frozenset(i for row in rows if (i := _deployment_id(row))) else ()
+
+
 def _wildcard_children_for(
     public_name: str, router: "Router", model_groups: AbstractSet[str] | None
 ) -> tuple[Mapping[str, object], ...]:
     served_name: Final = router.registry().resolve(public_name, kind="alias") or public_name
-    rows: Final = router.registry().deployments(served_name, source="wildcard")
+    rows: Final = _wildcard_rows(router, served_name)
     ids: Final = tuple(_deployment_id(row) for row in rows)
-    if _resolved_deployment_ids(router, served_name) != frozenset(i for i in ids if i):
-        return ()
     eligible: Final = (
         (row, wildcard_id) for row, wildcard_id in zip(rows, ids) if wildcard_id and not _skips_health_checks(row)
     )

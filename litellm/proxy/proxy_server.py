@@ -128,6 +128,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
+    wildcard_order_config_error,
 )
 from litellm.litellm_core_utils.routing_groups import parse_routing_groups
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -5463,6 +5464,20 @@ def validate_deployment_access_windows(model: Mapping[str, object]) -> None:
         raise ValueError(error)
 
 
+def validate_deployment_wildcard_order(model: Mapping[str, object]) -> None:
+    model_info: Final = as_str_mapping(model.get("model_info"))
+    if model_info is None:
+        return
+    error: Final = wildcard_order_config_error(model_info, model_name=str(model.get("model_name", "")))
+    if error is not None:
+        raise ValueError(error)
+
+
+def validate_deployment_model_info(model: Mapping[str, object]) -> None:
+    validate_deployment_access_windows(model)
+    validate_deployment_wildcard_order(model)
+
+
 def validate_auto_router_capability_limits(model_list: Sequence[Mapping[str, object]], *, limit: int | None) -> None:
     """
     Refuse to start when config.yaml defines more auto-routers claiming a licensed capability than allowed.
@@ -7536,7 +7551,7 @@ class ProxyConfig:
                         model["litellm_params"][k] = get_secret(v)
                 validate_deployment_max_agentic_loops(model)
                 validate_deployment_complexity_router_placement(model)
-                validate_deployment_access_windows(model)
+                validate_deployment_model_info(model)
                 pin_complexity_router_model_id(model)
                 complexity_router_config = model["litellm_params"].get("complexity_router_config")
                 if isinstance(complexity_router_config, dict):

@@ -321,6 +321,12 @@ impl HostIndexes {
     }
 }
 
+/// Whether an administrator paused the deployment (`model_info.blocked`), which leaves it out of
+/// what its pattern routes.
+fn paused(deployment: &Value) -> bool {
+    deployment.pointer("/model_info/blocked") == Some(&Value::Bool(true))
+}
+
 impl PatternRouter {
     /// `add_pattern`: a new regex joins in specificity order (a stable sort, most specific
     /// first); a known one gains the deployment.
@@ -350,9 +356,9 @@ impl PatternRouter {
             .retain(|(_, deployments)| !deployments.is_empty());
     }
 
-    /// `route`: the deployments of the first pattern `request` matches, each a copy whose
-    /// `litellm_params.model` takes the parts the wildcards matched; `filtered` keeps to the
-    /// patterns of those names.
+    /// `route`: the unpaused deployments of the first pattern `request` matches that has any, each
+    /// a copy whose `litellm_params.model` takes the parts the wildcards matched; `filtered` keeps
+    /// to the patterns of those names.
     pub fn route(&self, request: &str, filtered: Option<&[String]>) -> Option<Vec<Value>> {
         let filtered: Option<Vec<String>> =
             filtered.map(|names| names.iter().map(|name| pattern_to_regex(name)).collect());
@@ -366,8 +372,12 @@ impl PatternRouter {
             let Some(groups) = regex_match(regex, request) else {
                 continue;
             };
-            let mut routed = Vec::with_capacity(deployments.len());
-            for deployment in deployments {
+            let active: Vec<&Value> = deployments.iter().filter(|d| !paused(d)).collect();
+            if active.is_empty() {
+                continue;
+            }
+            let mut routed = Vec::with_capacity(active.len());
+            for deployment in active {
                 let mut copy = deployment.clone();
                 let model = deployment
                     .get("litellm_params")
@@ -399,15 +409,18 @@ impl PatternRouter {
         None
     }
 
-    /// `get_models_by_pattern`'s pick: the first (request, pattern) pair that matches, trying
-    /// `model` against every pattern, then `provider/model`.
+    /// `get_models_by_pattern`'s pick: the first (request, pattern) pair that matches with an
+    /// unpaused deployment, trying `model` against every pattern, then `provider/model`.
     pub fn models_by_pattern(&self, requests: &[String]) -> Option<Vec<String>> {
         for request in requests {
             for (regex, deployments) in &self.patterns {
-                if let Some(groups) = regex_match(regex, request) {
+                if let Some(groups) = regex_match(regex, request)
+                    && deployments.iter().any(|d| !paused(d))
+                {
                     return Some(
                         deployments
                             .iter()
+                            .filter(|d| !paused(d))
                             .filter_map(|deployment| {
                                 deployment
                                     .get("litellm_params")
