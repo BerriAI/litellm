@@ -4,6 +4,8 @@ response against predicate checks and blocks when any check crosses its threshol
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from asyncio import AbstractEventLoop, Semaphore
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain
@@ -31,6 +33,7 @@ from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailA
 
 if TYPE_CHECKING:
     from litellm import Router
+    from litellm.caching import DualCache
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -106,6 +109,27 @@ def _chunk_text(text: str, max_chars: int) -> tuple[str, ...]:
     return tuple(text[start : start + max_chars] for start in range(0, len(text) - max_chars + step, step))
 
 
+def _policy_fingerprint(decision_model: str, checks: tuple[DecisionModelCheck, ...], max_input_chars: int) -> str:
+    payload: Final = json.dumps(
+        {
+            "decision_model": decision_model,
+            "max_input_chars": max_input_chars,
+            "checks": [
+                {
+                    "name": check.name,
+                    "instructions": check.instructions,
+                    "threshold": check.threshold,
+                    "action": check.action,
+                }
+                for check in checks
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 class DecisionModelGuardrail(CustomGuardrail):
     """Runs predicate checks on request/response text via the Decisions API and blocks on flagged checks."""
 
@@ -126,6 +150,8 @@ class DecisionModelGuardrail(CustomGuardrail):
         streaming_end_of_stream_only: bool = False,
         streaming_sampling_rate: int = 5,
         streaming_buffer_until_moderated: bool | None = None,
+        only_scan_new_messages: bool = False,
+        cache_provider: Callable[[], DualCache] | None = None,
     ) -> None:
         super().__init__(  # pyright: ignore[reportUnknownMemberType]  # base init takes untyped **kwargs
             guardrail_name=guardrail_name,
@@ -134,12 +160,15 @@ class DecisionModelGuardrail(CustomGuardrail):
             if isinstance(event_hook, tuple)
             else (event_hook or GuardrailEventHooks.pre_call),
             default_on=default_on,
+            only_scan_new_messages=only_scan_new_messages,
         )
         self.decision_model = decision_model
         self.checks = _resolve_checks(tuple(checks))
         self.unreachable_fallback = unreachable_fallback
         self.max_input_chars = max_input_chars
         self._router_provider = router_provider or default_router_provider
+        self._cache_provider = cache_provider or self._incremental_scan_cache
+        self._policy_fingerprint = _policy_fingerprint(self.decision_model, self.checks, self.max_input_chars)
         self.timeout = timeout
         self._max_concurrent_decision_calls = max_concurrent_decision_calls
         self.streaming_end_of_stream_only = streaming_end_of_stream_only
@@ -147,6 +176,9 @@ class DecisionModelGuardrail(CustomGuardrail):
         if streaming_buffer_until_moderated is not None:
             self.streaming_buffer_until_moderated = streaming_buffer_until_moderated
         self._semaphores_by_loop: dict[AbstractEventLoop, Semaphore] = {}  # mutable-ok: per-loop semaphore registry
+
+    def _scanned_texts_policy_fingerprint(self) -> str:
+        return self._policy_fingerprint
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:  # mutable-ok: base signature returns list
@@ -304,6 +336,24 @@ class DecisionModelGuardrail(CustomGuardrail):
             end_time=time(),
         )
 
+    async def _filter_request_texts(
+        self,
+        texts: tuple[str, ...],
+        request_data: dict[str, object],  # mutable-ok: base signature passes the live request dict
+        input_type: Literal["request", "response"],
+    ) -> tuple[tuple[str, ...], DualCache | None]:
+        if input_type != "request" or not self.only_scan_new_messages:
+            return texts, None
+        cache: Final = self._cache_provider()
+        new_texts: Final = await self.filter_new_texts_for_session(
+            texts=list(texts),
+            request_data=request_data,
+            cache=cache,
+        )
+        if new_texts is None:
+            return texts, None
+        return tuple(new_texts), cache
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -319,6 +369,11 @@ class DecisionModelGuardrail(CustomGuardrail):
             return inputs
         start_time: Final = time()
 
+        texts_to_scan, incremental_cache = await self._filter_request_texts(texts, request_data, input_type)
+        if not texts_to_scan:
+            self._log(request_data, (), "success", start_time)
+            return inputs
+
         questions: Final = [
             {"type": "predicate", "name": check.name, "instructions": check.instructions or ""} for check in self.checks
         ]
@@ -326,7 +381,7 @@ class DecisionModelGuardrail(CustomGuardrail):
         auth: Final = attached_auth(request_data)
         responses: Final[list[OpenAIDecisionResponse]] = []  # mutable-ok: sequential per-text accumulator
         errors: Final[list[Exception]] = []  # mutable-ok: sequential per-text accumulator
-        for text in texts:
+        for text in texts_to_scan:
             text_responses, text_errors = await self._screen_text(text, questions, semaphore, auth)
             responses.extend(text_responses)
             errors.extend(text_errors)
@@ -356,6 +411,8 @@ class DecisionModelGuardrail(CustomGuardrail):
                     "flagged_checks": [v["name"] for v in flagged if v["action"] == "block"],
                 },
             )
+        if incremental_cache is not None and not any(v["reason"] == "no_answer" for v in verdicts):
+            await self.mark_texts_scanned(texts=list(texts), request_data=request_data, cache=incremental_cache)
         return inputs
 
 
