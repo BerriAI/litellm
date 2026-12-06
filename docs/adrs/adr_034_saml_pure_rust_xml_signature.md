@@ -48,6 +48,8 @@ Status: Accepted **[用户决定]**（2026-11-03，项目负责人：Linux 部�
 
 **未结供应链欠账（[协调方按推荐裁定 2026-12-06：ruling 101]）。** `kryptering 0.7.0`（由 `bergshamra =0.11.1` 精确钉入）又精确钉死预发布版 `rsa =0.10.0-rc.19`，与"只用正式稳定版依赖"的规则冲突，且该预发布版受 RUSTSEC-2023-0071 影响；deny.toml `[bans].skip` 中的 `rsa@0.10.0-rc.19` 与 `crypto-bigint@0.7.10` 两条即为此。我们无法在不改引擎的前提下移除它。跟进：bergshamra 发布基于 `kryptering 0.8`（依赖 rsa ^0.10，正式版 0.10.0 已于 2026-11-08 发布）的版本后，升级 bergshamra 并重新 vendor，删除这两条 skip，同时把 util、infra-identity、infra-cloud-auth、test-suite 升到 rsa 0.10 并移除 RUSTSEC-2023-0071 豁免；在此之前每次豁免复审（下次 2027-01-15）核对 bergshamra 是否已发布。替代路径：若到复审日上游仍未跟进，评估在 vendor 副本中把 kryptering 换成 0.8（需要新 ADR）。
 
+**2026-12-06 预发布依赖的限期例外（[协调方按推荐裁定 2026-12-06：ruling 109]）。** `rsa 0.10.0-rc.19` 是预发布版，与全局规则"只用正式稳定版依赖"冲突，现作为有日期的例外保留：来源是 `kryptering 0.7.0` 的精确钉死，经 `bergshamra =0.11.1` 引入，我们不改引擎就无法移除。复审日期 2027-01-15；移除条件是 bergshamra 发布改用 `kryptering 0.8`（依赖 rsa ^0.10）的版本，届时升级 bergshamra、删除 deny.toml `[bans].skip` 中 `rsa@0.10.0-rc.19` 与 `crypto-bigint@0.7.10` 两条，任务见 P6 计划 Task 35。该例外已报告用户，用户可否决；否决时的退路是更换 SAML XML 签名引擎（需要新 ADR）。
+
 ## Decision
 
 **用 `bergshamra-dsig`、`bergshamra-keys`、`bergshamra-xml`、`bergshamra-c14n`（均 `=0.11.1`）加 `uppsala =0.12.0` 做 XML-DSig 验签引擎，只启用 `rustcrypto` 后端，关闭 `legacy-algorithms`、`post-quantum`、`pkcs11`。SAML 协议层（Response、Assertion、Conditions、Audience、InResponseTo、重放、元数据、AuthnRequest 签名）在 `infra-identity` 里自己写。V1 不支持加密断言（EncryptedAssertion）。**
