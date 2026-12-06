@@ -163,6 +163,7 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
 from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -3781,12 +3782,21 @@ async def _get_team_db_check(
         mock_request: Final = Request(scope={"type": "http"})
         system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
-        created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
-        )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+        try:
+            created_team_dict: Final = await new_team(
+                data=new_team_data,
+                http_request=mock_request,
+                user_api_key_dict=system_admin_user,
+            )
+            response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+        except HTTPException as error:
+            if error.status_code != status.HTTP_400_BAD_REQUEST or "already exists" not in str(error.detail).lower():
+                raise
+            response = await _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True)
+        except Exception as error:  # noqa: BLE001  # new_team raises driver-specific unique violations
+            if not is_unique_violation(error):
+                raise
+            response = await _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True)
     return response
 
 
