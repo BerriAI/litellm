@@ -6,7 +6,7 @@ from itertools import accumulate, chain, pairwise
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 REPLAY_FIELD: Final = "openai_responses_replay"
 PHASE_FIELD: Final = "phase"
@@ -85,10 +85,30 @@ class _ToolFunction(_Frozen):
     provider_specific_fields: _Namespaced | None = None
 
 
+class _ToolCustom(_Frozen):
+    name: str = ""
+    input: str = ""
+
+
 class _ToolCall(_Frozen):
     id: str
-    function: _ToolFunction
+    function: _ToolFunction | None = None
+    custom: _ToolCustom | None = None
     provider_specific_fields: _Namespaced | None = None
+
+    @model_validator(mode="after")
+    def _has_payload(self) -> "_ToolCall":
+        if self.function is None and self.custom is None:
+            raise ValueError("tool call has neither function nor custom")
+        return self
+
+    @property
+    def name(self) -> str:
+        return self.function.name if self.function else self.custom.name if self.custom else ""
+
+    @property
+    def payload(self) -> str:
+        return self.function.arguments if self.function else self.custom.input if self.custom else ""
 
 
 class _SummaryText(_Frozen):
@@ -229,7 +249,7 @@ def _checksum(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedE
     fields: Final = message.provider_specific_fields
     bound: Final = {
         "content": message.content or "",
-        "tool_calls": [[call.id, call.function.name, call.function.arguments] for call in message.tool_calls or ()],
+        "tool_calls": [[call.id, call.name, call.payload] for call in message.tool_calls or ()],
         "reasoning": [
             [item.id, item.encrypted_content, [part.text for part in item.summary or ()]]
             for item in message.reasoning_items or ()
@@ -360,13 +380,15 @@ def _message_item(texts: Sequence[str], phase: Phase | None) -> Mapping[str, obj
 
 
 def _function_call_item(call: _ToolCall) -> Mapping[str, object]:
-    namespaced: Final = call.provider_specific_fields or call.function.provider_specific_fields
+    namespaced: Final = call.provider_specific_fields or (
+        call.function.provider_specific_fields if call.function else None
+    )
     namespace: Final = namespaced.namespace if namespaced else None
     return {
         "type": "function_call",
         "call_id": call.id,
-        "name": call.function.name,
-        "arguments": call.function.arguments,
+        "name": call.name,
+        "arguments": call.payload,
         **({"namespace": namespace} if namespace else {}),
     }
 
@@ -375,8 +397,8 @@ def _custom_tool_call_item(call: _ToolCall) -> Mapping[str, object]:
     return {
         "type": "custom_tool_call",
         "call_id": call.id,
-        "name": call.function.name,
-        "input": call.function.arguments,
+        "name": call.name,
+        "input": call.payload,
     }
 
 

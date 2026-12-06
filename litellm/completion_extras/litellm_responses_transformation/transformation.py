@@ -99,6 +99,8 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import (
     CallTypes,
+    ChatCompletionDeltaCustomToolCall,
+    ChatCompletionDeltaCustomToolCallPayload,
     Delta,
     GenericStreamingChunk,
     LlmProviders,
@@ -686,7 +688,19 @@ def _complete_tool_arguments(chunk: _StreamEvent) -> str | None:
     return None
 
 
-def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int) -> "ModelResponseStream":
+def _completes_custom_tool_call(chunk: _StreamEvent) -> bool:
+    event_type: Final = _responses_event_type(chunk)
+    if event_type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DONE.value:
+        return True
+    if event_type != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value:
+        return False
+    try:
+        return _STREAM_ITEM.validate_python(chunk.get("item")).get("type") == "custom_tool_call"
+    except ValidationError:
+        return False
+
+
+def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int, *, custom: bool) -> "ModelResponseStream":
     from litellm.types.utils import ChatCompletionToolCallChunk, Delta, ModelResponseStream, StreamingChoices
 
     return ModelResponseStream(
@@ -695,7 +709,14 @@ def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int) -> "Model
                 index=0,
                 delta=Delta(
                     tool_calls=[
-                        ChatCompletionToolCallChunk(
+                        ChatCompletionDeltaCustomToolCall(
+                            id=None,
+                            index=tool_call_index,
+                            type="custom",
+                            custom=ChatCompletionDeltaCustomToolCallPayload(input=arguments),
+                        )
+                        if custom
+                        else ChatCompletionToolCallChunk(
                             id=None,
                             index=tool_call_index,
                             type="function",
@@ -850,7 +871,7 @@ def completed_stream_history(
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
-        "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
+        "tool_calls": [chat_tool_call_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
         "provider_specific_fields": tool_search_fields,
     }
@@ -1051,9 +1072,8 @@ def tool_call_dict_from_output_item(
     """Convert a ``function_call`` or ``custom_tool_call`` output item dict to a chat
     completions tool_call dict. Custom (grammar/freeform) tool calls carry their raw
     string payload in ``input`` rather than ``arguments``; both map to
-    ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them like
-    any other tool call. The single conversion rule shared by the non-streaming
-    accumulator and the streaming ``output_item.added`` branch."""
+    ``function.arguments`` here, which guardrail scanning relies on. Chat responses go
+    through ``chat_tool_call_from_output_item``, which keeps custom calls custom."""
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
     )
@@ -1085,6 +1105,19 @@ def tool_call_dict_from_output_item(
         tool_call_dict["provider_specific_fields"] = merged_provider_fields
         function_chunk["provider_specific_fields"] = merged_provider_fields
     return tool_call_dict
+
+
+def chat_tool_call_from_output_item(
+    item: Mapping[str, object], index: int, *, include_namespace: bool = False
+) -> _ChatToolCallDict | Mapping[str, object]:
+    converted: Final = tool_call_dict_from_output_item(item, index, include_namespace=include_namespace)
+    if item.get("type") != "custom_tool_call":
+        return converted
+    return {
+        "id": converted.get("id"),
+        "type": "custom",
+        "custom": {"name": item.get("name") or "custom_tool", "input": item.get("input") or ""},
+    }
 
 
 def _tool_call_namespace(tool_call: object) -> str | None:
@@ -1798,7 +1831,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     # like the typed branches above; a choice per call would hide every
                     # call after choices[0] from chat clients
                     accumulated_tool_calls.append(
-                        tool_call_dict_from_output_item(raw_item, tool_call_index, include_namespace=True)
+                        chat_tool_call_from_output_item(raw_item, tool_call_index, include_namespace=True)
                     )
                     tool_call_index += 1
                 elif handle_raw_dict_callback is not None:
@@ -2558,7 +2591,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == "response.output_item.added":
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            output_item_type: Final = f"{output_item.get('type')}"
+            if output_item_type in ("function_call", "custom_tool_call"):
                 converted: Final = tool_call_dict_from_output_item(
                     output_item, parsed_chunk.get("output_index", 0), include_namespace=True
                 )
@@ -2574,6 +2608,27 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 tool_call_index = OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
                     tool_call_index_map, parsed_chunk.get("output_index", 0)
                 )
+                if output_item_type == "custom_tool_call":
+                    return ModelResponseStream(
+                        choices=[
+                            StreamingChoices(
+                                index=0,
+                                delta=Delta(
+                                    tool_calls=[
+                                        ChatCompletionDeltaCustomToolCall(
+                                            id=converted["id"],
+                                            type="custom",
+                                            custom=ChatCompletionDeltaCustomToolCallPayload(
+                                                name=function_chunk.get("name"), input=function_chunk.get("arguments")
+                                            ),
+                                            index=tool_call_index,
+                                        )
+                                    ]
+                                ),
+                                finish_reason=None,
+                            )
+                        ]
+                    )
                 tool_call_chunk: Final = _ChatToolCallDict(
                     id=converted["id"],
                     index=tool_call_index,
@@ -2600,17 +2655,27 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 tool_call_index = OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
                     tool_call_index_map, parsed_chunk.get("output_index", 0)
                 )
+                delta_function: Final = ChatCompletionToolCallFunctionChunk(name=None, arguments=content_part)
                 return ModelResponseStream(
                     choices=[
                         StreamingChoices(
                             index=0,
                             delta=Delta(
                                 tool_calls=[
-                                    ChatCompletionToolCallChunk(
+                                    ChatCompletionDeltaCustomToolCall(
+                                        id=None,
+                                        index=tool_call_index,
+                                        type="custom",
+                                        custom=ChatCompletionDeltaCustomToolCallPayload(
+                                            input=delta_function.get("arguments")
+                                        ),
+                                    )
+                                    if event_type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA
+                                    else ChatCompletionToolCallChunk(
                                         id=None,
                                         index=tool_call_index,
                                         type="function",
-                                        function=ChatCompletionToolCallFunctionChunk(name=None, arguments=content_part),
+                                        function=delta_function,
                                     )
                                 ]
                             ),
@@ -2820,7 +2885,11 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if self._is_text_delta_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
-            else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
+            else _tool_arguments_stream_chunk(
+                unstreamed_tool_arguments,
+                self._tool_call_index_map[output_index],
+                custom=_completes_custom_tool_call(event),
+            )
             if unstreamed_tool_arguments
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
                 event,

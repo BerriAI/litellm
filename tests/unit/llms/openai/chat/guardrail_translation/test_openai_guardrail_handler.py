@@ -1421,6 +1421,90 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
         assert fragments[0].id == "call_1"
 
     @pytest.mark.asyncio
+    async def test_output_guardrail_scans_and_rewrites_a_custom_tool_call(self):
+        from litellm.types.utils import ChatCompletionMessageCustomToolCall
+
+        response = ModelResponse(
+            id="chatcmpl-custom",
+            created=1234567890,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            {"id": "call_1", "type": "custom", "custom": {"name": "probe", "input": "eat a persimmon"}}
+                        ],
+                    ),
+                )
+            ],
+        )
+        guardrail = _MaskPersimmon(guardrail_name="test")
+
+        await OpenAIChatCompletionsHandler().process_output_response(response, guardrail)
+
+        tool_call = response.choices[0].message.tool_calls[0]
+        assert guardrail.seen == [("probe", "eat a persimmon")]
+        assert isinstance(tool_call, ChatCompletionMessageCustomToolCall)
+        assert (tool_call.id, tool_call.custom.name, tool_call.custom.input) == ("call_1", "probe", "eat a [FRUIT]")
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_writes_custom_tool_call_input_back_into_chunks(self):
+        from litellm.types.utils import (
+            ChatCompletionDeltaCustomToolCall,
+            ChatCompletionDeltaCustomToolCallPayload,
+            Delta,
+            ModelResponseStream,
+            StreamingChoices,
+        )
+
+        def chunk(name: Optional[str], text: Optional[str], call_id: Optional[str], finish_reason: Optional[str]):
+            fragment = ChatCompletionDeltaCustomToolCall(
+                id=call_id,
+                index=0,
+                type="custom",
+                custom=ChatCompletionDeltaCustomToolCallPayload(name=name, input=text),
+            )
+            return ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="gpt-4",
+                object="chat.completion.chunk",
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(tool_calls=None if finish_reason else [fragment]),
+                        finish_reason=finish_reason,
+                    )
+                ],
+            )
+
+        chunks = [
+            chunk("probe", "", "call_1", None),
+            chunk(None, "eat a ", None, None),
+            chunk(None, "persimmon", None, None),
+            chunk(None, None, None, "tool_calls"),
+        ]
+        guardrail = _MaskPersimmon(guardrail_name="test")
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        fragments = [chunk.choices[0].delta.tool_calls[0] for chunk in chunks[:3]]
+        assert guardrail.seen == [("probe", "eat a persimmon")]
+        assert [fragment.custom.input for fragment in fragments] == ["eat a [FRUIT]", "", ""]
+        assert [fragment.custom.name for fragment in fragments] == ["probe", None, None]
+        assert {fragment.type for fragment in fragments} == {"custom"}
+
+    @pytest.mark.asyncio
     async def test_ended_stream_tool_call_rewrite_leaves_chunks_untouched_by_default(self):
         handler = OpenAIChatCompletionsHandler()
         guardrail = MockGuardrail(guardrail_name="test")
@@ -2549,6 +2633,19 @@ class TestPerMessageTextWriteBack:
 
         assert excinfo.value.guardrail_name == "tool-dropping-redactor"
         assert data["messages"] == original_messages, "a rejected rewrite must leave the request untouched"
+
+
+class _MaskPersimmon(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.seen: list[tuple[str, str]] = []
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        for tool_call in inputs.get("tool_calls", []):
+            function = tool_call["function"]
+            self.seen.append((function["name"], function["arguments"]))
+            function["arguments"] = function["arguments"].replace("persimmon", "[FRUIT]")
+        return inputs
 
 
 class _LegacyFunctionCallRewriter(CustomGuardrail):

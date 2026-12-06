@@ -462,7 +462,10 @@ def test_a_cached_turn_replayed_as_a_stream_labels_each_text_chunk_with_its_mess
 
     assert _phase_runs(chunks) == [("commentary", "Checking the weather."), ("final_answer", "Paris: light rain.")]
     rebuilt: Final = litellm.stream_chunk_builder(list(chunks)).choices[0].message
-    assert rebuilt.provider_specific_fields == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    assert (
+        rebuilt.provider_specific_fields
+        == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    )
 
 
 @pytest.mark.parametrize("fields", [None, ["not", "a", "mapping"]], ids=["no-fields", "malformed-fields"])
@@ -756,3 +759,29 @@ def test_a_custom_tool_call_replays_with_its_custom_output(stream: bool) -> None
         },
         {"type": "custom_tool_call_output", "call_id": "call_patch_readme", "output": "applied"},
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_a_custom_tool_call_between_two_messages_replays_in_its_original_order(stream: bool) -> None:
+    answer: Final = {**FINAL_ANSWER, "content": [{"type": "output_text", "text": "Patched.", "annotations": []}]}
+    assistant: Final = _assistant_turn((COMMENTARY, PATCH_CALL, answer), stream=stream)
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(OPENAI_RESPONSES_URL).mock(
+            return_value=httpx.Response(200, json=_response((FOLLOW_UP,)))
+        )
+        litellm.completion(
+            model=OPENAI_MODEL,
+            messages=[USER, assistant, {"role": "tool", "tool_call_id": "call_patch_readme", "content": "applied"}],
+            tools=[{"type": "custom", "custom": {"name": "apply_patch"}}, *TOOLS],
+            api_key="sk-test",
+        )
+    sent: Final = json.loads(upstream.calls[0].request.content)["input"]
+
+    assert [(item["type"], item.get("phase")) for item in sent[1:]] == [
+        ("message", "commentary"),
+        ("custom_tool_call", None),
+        ("message", "final_answer"),
+        ("custom_tool_call_output", None),
+    ]
+    assert sent[2]["input"] == PATCH_CALL["input"]

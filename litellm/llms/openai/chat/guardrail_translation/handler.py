@@ -76,10 +76,13 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     coerce_stream_holdback_value,
 )
 from litellm.types.utils import (
+    ChatCompletionDeltaCustomToolCall,
+    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
-    ChatCompletionMessageToolCall,
+    ChatCompletionMessageCustomToolCall,
     Choices,
     Delta,
+    Function,
     GenericGuardrailAPIInputs,
     ModelResponse,
     ModelResponseStream,
@@ -1122,6 +1125,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         """
         if isinstance(tool_call, dict):
             return tool_call
+        elif isinstance(tool_call, (ChatCompletionMessageCustomToolCall, ChatCompletionDeltaCustomToolCall)):
+            return {
+                "id": tool_call.id,
+                "type": "function",
+                "function": {"name": tool_call.custom.name, "arguments": tool_call.custom.input},
+            }
         elif hasattr(tool_call, "id") and hasattr(tool_call, "function"):
             # Convert object to dict
             function: Final[object] = getattr(tool_call, "function", None)
@@ -1199,6 +1208,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         # Update object attributes (output responses always have typed objects)
                         if "function" in guardrailed_tool_call:
                             func_dict = guardrailed_tool_call["function"]
+                            if isinstance(existing_tool_call, ChatCompletionMessageCustomToolCall):
+                                if "arguments" in func_dict:
+                                    existing_tool_call.custom.input = func_dict["arguments"]
+                                if "name" in func_dict:
+                                    existing_tool_call.custom.name = func_dict["name"]
+                                continue
                             if "arguments" in func_dict:
                                 existing_tool_call.function.arguments = func_dict["arguments"]
                             if "name" in func_dict:
@@ -1256,22 +1271,23 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     @staticmethod
     def _function_tool_call_shapes(response: "ModelResponse") -> tuple[tuple[str | None, str], ...]:
         return tuple(
-            (tool_call.function.name, tool_call.function.arguments)
+            (tool_call.custom.name, tool_call.custom.input)
+            if isinstance(tool_call, ChatCompletionMessageCustomToolCall)
+            else (tool_call.function.name, tool_call.function.arguments)
             for choice in response.choices
             for tool_call in choice.message.tool_calls or ()
-            if isinstance(tool_call, ChatCompletionMessageToolCall)
         )
 
     @staticmethod
     def _function_tool_call_fragments(
         responses_so_far: Sequence["ModelResponseStream"],
-    ) -> tuple[tuple[ChatCompletionDeltaToolCall, ...], ...]:
-        """Group the stream's function tool-call fragments by (choice index, tool-call index), in
+    ) -> tuple[tuple[ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall, ...], ...]:
+        """Group the stream's function and custom tool-call fragments by (choice index, tool-call index), in
         the order the per-choice rebuild lists the tool calls, keeping only the calls
         ``stream_chunk_builder`` keeps (an id and a name somewhere in the stream)."""
         fragments: Final = tuple(_keyed_function_tool_call_fragments(responses_so_far))
         identified: Final = frozenset(key for key, fragment in fragments if fragment.id)
-        named: Final = frozenset(key for key, fragment in fragments if fragment.function.name)
+        named: Final = frozenset(key for key, fragment in fragments if _fragment_payload(fragment).name)
         return tuple(
             tuple(fragment for key, fragment in fragments if key == kept) for kept in sorted(identified & named)
         )
@@ -1307,10 +1323,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if (name, arguments) == before:
                 continue
             head, *tail = fragments
-            head.function.name = name
-            head.function.arguments = arguments
+            _fragment_payload(head).name = name
+            setattr(_fragment_payload(head), _payload_text_field(head), arguments)
             for fragment in tail:
-                fragment.function.arguments = ""
+                setattr(_fragment_payload(fragment), _payload_text_field(fragment), "")
 
     @staticmethod
     def _write_ended_stream_server_tool_call_rewrites(
@@ -1617,12 +1633,21 @@ def _streamed_server_tool_calls(
 
 def _keyed_function_tool_call_fragments(
     responses: Sequence["ModelResponseStream"],
-) -> Iterator[tuple[tuple[int, int], ChatCompletionDeltaToolCall]]:
+) -> Iterator[tuple[tuple[int, int], ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall]]:
     for response in responses:
         for choice in response.choices:
             for tool_call in choice.delta.tool_calls or ():
-                if isinstance(tool_call, ChatCompletionDeltaToolCall):
-                    yield (choice.index, tool_call.index), tool_call
+                yield (choice.index, tool_call.index), tool_call
+
+
+def _fragment_payload(
+    fragment: ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall,
+) -> Function | ChatCompletionDeltaCustomToolCallPayload:
+    return fragment.custom if isinstance(fragment, ChatCompletionDeltaCustomToolCall) else fragment.function
+
+
+def _payload_text_field(fragment: ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall) -> str:
+    return "input" if isinstance(fragment, ChatCompletionDeltaCustomToolCall) else "arguments"
 
 
 def _choice_server_tool_calls(
