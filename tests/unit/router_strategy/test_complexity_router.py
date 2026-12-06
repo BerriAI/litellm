@@ -10704,6 +10704,74 @@ class TestContextAwareClassifier:
             ComplexityRouterConfig(**{**llm_classifier_config, "classifier_caller_system_prompt": "never"})
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode,forwarded",
+        [
+            ("include", ("EARLIER_SYSTEM", "DEVELOPER_RULES", "LATEST_SYSTEM")),
+            ("auto", ("LATEST_SYSTEM",)),
+            ("omit", ()),
+        ],
+    )
+    async def test_classifier_caller_system_prompt_mode_quotes_system_and_developer_messages(
+        self, llm_classifier_config: dict[str, object], mode: str, forwarded: tuple[str, ...]
+    ) -> None:
+        dependency: Final = MagicMock(acompletion=AsyncMock(return_value=_llm_response('{"tier": "COMPLEX"}')))
+        router: Final = ComplexityRouter(
+            "test-complexity-router",
+            RoutingContext(dependency),
+            {**llm_classifier_config, "classifier_caller_system_prompt": mode},
+        )
+        messages: Final = [
+            {"role": "system", "content": "EARLIER_SYSTEM"},
+            {"role": "developer", "content": "DEVELOPER_RULES"},
+            {"role": "system", "content": "LATEST_SYSTEM"},
+            {"role": "user", "content": "Now prove it cannot livelock"},
+        ]
+
+        result: Final = await router.async_pre_routing_hook(
+            "test-complexity-router", {"metadata": {"user_agent": "codex_cli_rs/0.60.1"}}, messages
+        )
+
+        assert result is not None and result.routing_decision["cause"] == "llm_classifier"
+        payload: Final = dependency.acompletion.call_args.kwargs["messages"][1]["content"]
+        assert tuple(
+            marker for marker in ("EARLIER_SYSTEM", "DEVELOPER_RULES", "LATEST_SYSTEM") if marker in payload
+        ) == forwarded
+
+    @staticmethod
+    def _config_without_caller_system_prompt_reader(
+        base: dict[str, object], classifier_type: str, mode: str
+    ) -> dict[str, object]:
+        match classifier_type:
+            case "capability":
+                return _capability_router_config(classifier_caller_system_prompt=mode)
+            case "custom":
+                return {
+                    **base,
+                    "classifier_type": "custom",
+                    "classifier_plugin": _FixedTierClassifier("SIMPLE"),
+                    "classifier_caller_system_prompt": mode,
+                }
+            case _:
+                return {**base, "classifier_type": classifier_type, "classifier_caller_system_prompt": mode}
+
+    @pytest.mark.parametrize("classifier_type", ["heuristic", "heuristic_v2", "capability", "custom"])
+    def test_classifier_caller_system_prompt_rejected_where_no_classifier_reads_it(
+        self, basic_config: dict[str, object], classifier_type: str
+    ) -> None:
+        assert (
+            ComplexityRouterConfig(
+                **self._config_without_caller_system_prompt_reader(basic_config, classifier_type, "auto")
+            ).classifier_caller_system_prompt
+            == "auto"
+        )
+        for mode in ("omit", "include"):
+            with pytest.raises(ValidationError, match="classifier_caller_system_prompt"):
+                ComplexityRouterConfig(
+                    **self._config_without_caller_system_prompt_reader(basic_config, classifier_type, mode)
+                )
+
+    @pytest.mark.asyncio
     async def test_claude_code_first_turn_without_context_omits_harness_system_prompt(
         self, llm_classifier_config: dict[str, object]
     ) -> None:

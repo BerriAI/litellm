@@ -719,14 +719,15 @@ The routed completion receives the original system text in every mode
 With the default `auto`, requests identified by a `claude-cli/` or `claude-code/` user agent omit caller system
 text to avoid classifying environment, agent, and skill catalogs. The current ask, configured prior-turn context,
 and trajectory signal remain unchanged. This also excludes genuine task constraints supplied only in Claude Code
-system messages. Other clients keep the existing behavior, which quotes their system-role messages but not the
+system messages. Other clients keep the existing behavior, which quotes their last system-role message but not the
 top-level `system` of a `/v1/messages` request. The browser routing preview has no
 client-identity field and retains that generic behavior, so use the real client when checking Claude Code routing
 
 Set `omit` when the router fronts other coding agents or harnesses whose system prompt is a per-session constant,
 since quoting the same instructions on every request tells the classifier nothing about the request itself. Set
-`include` to quote system text for every client, Claude Code included. Only `include` also quotes the top-level
-`system` of a `/v1/messages` request, which is where Claude Code sends its system prompt. In every mode the
+`include` to quote every system and developer message for every client, Claude Code included. Only `include` also
+quotes the top-level `system` of a `/v1/messages` request, which is where Claude Code sends its system prompt. The
+other classifier types never read the caller's system prompt, so the proxy rejects `omit` or `include` on them. In every mode the
 conversation-size line the classifier gets still counts the whole request, system text included, as `auto` already
 does for Claude Code. The dashboard sets it under Caller System Prompt in the classifier settings
 

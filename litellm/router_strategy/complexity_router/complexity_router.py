@@ -751,6 +751,17 @@ def _extract_current_ask_and_system_prompt(
     return current_ask, system_prompt
 
 
+def _caller_instruction_text(messages: Sequence[Mapping[str, object]]) -> str | None:
+    return (
+        "\n\n".join(
+            text
+            for msg in messages
+            if msg.get("role") in ("system", "developer") and (text := _message_text(msg.get("content")))
+        )
+        or None
+    )
+
+
 def _last_human_ask_index(
     messages: Sequence[Mapping[str, object]],
     marker_pairs: tuple[tuple[str, str], ...] = _DEFAULT_REMINDER_MARKERS,
@@ -2435,7 +2446,7 @@ class ComplexityRouter(CustomLogger):
         budgeted: Final = await offload_token_count(fit_jev_request)(
             build_request,
             prompt,
-            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
             jev_input_targets(self.ctx, config),
             _truncate,
         )
@@ -2689,12 +2700,18 @@ class ComplexityRouter(CustomLogger):
         )
 
     def _classifier_caller_constraints(
-        self, system_prompt: str | None, request_kwargs: Mapping[str, object] | None
+        self,
+        system_prompt: str | None,
+        request_kwargs: Mapping[str, object] | None,
+        messages: Sequence[Mapping[str, object]] | None,
     ) -> str | None:
         match self.config.classifier_caller_system_prompt:
             case "include":
+                caller_instructions: Final = _caller_instruction_text(messages or ()) or system_prompt
                 return (
-                    "\n\n".join(text for text in (_top_level_system_prompt(request_kwargs), system_prompt) if text)
+                    "\n\n".join(
+                        text for text in (_top_level_system_prompt(request_kwargs), caller_instructions) if text
+                    )
                     or None
                 )
             case "omit":
@@ -2777,7 +2794,7 @@ class ComplexityRouter(CustomLogger):
         encrypted_task: Final = _encrypted_classifier_task(request_kwargs, marker_pairs)
         user_payload: Final = self._classifier_context_payload(
             prompt,
-            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
             request_kwargs,
             messages,
             encrypted_task=encrypted_task is not None,
@@ -2900,7 +2917,7 @@ class ComplexityRouter(CustomLogger):
             else tuple(reversed(tuple(_iter_human_asks_newest_first(messages or (), markers))))
         )
         task_context: Final[LLMV2TaskContext] = {
-            "caller_constraints": self._classifier_caller_constraints(system_prompt, request_kwargs),
+            "caller_constraints": self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
             "task_and_follow_ups": asks or (prompt,),
         }
         task: Final = json.dumps(task_context)
