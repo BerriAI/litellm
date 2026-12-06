@@ -150,14 +150,16 @@ def uses_tripo_rate_limit_envelope(request: Request, exc: StarletteHTTPException
     return isinstance(exc, ProxyRateLimitError) and is_builtin_tripo_request(request)
 
 
-def tripo_rate_limit_json_response(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+def tripo_rate_limit_json_response(
+    request: Request, exc: StarletteHTTPException, headers: Mapping[str, str]
+) -> JSONResponse:
     fault: Final = _TripoClientFault(
         http_status=exc.status_code,
         code=_RATE_LIMIT_CODE,
         message=exc.detail,
         suggestion=_RATE_LIMIT_SUGGESTION,
     )
-    return _answered(request, fault, exc.headers, exc)
+    return _answered(request, fault, headers, exc)
 
 
 def tripo_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:

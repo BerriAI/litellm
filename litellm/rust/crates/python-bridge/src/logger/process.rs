@@ -371,6 +371,7 @@ mod tests {
                 target: "litellm_callbacks_parallel_request_limiter::sentinel",
                 "log sentinel"
             );
+            super::wait_until_delivered().await;
             Ok(())
         })
     }

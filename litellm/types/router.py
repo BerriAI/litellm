@@ -636,6 +636,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS = None
     litellm_credential_name: str | None = None
     provider_affinity_header: str | None = None
+    check_provider_endpoint: bool | None = None
 
     ## LOGGING PARAMS ##
     litellm_trace_id: str | None = None
@@ -752,7 +753,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         if isinstance(data, dict):
             filtered: Final = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
             if "max_retries" in filtered and isinstance(filtered["max_retries"], str):
-                filtered["max_retries"] = int(filtered["max_retries"])
+                filtered["max_retries"] = int(filtered["max_retries"]) if filtered["max_retries"].strip() else None
             return filtered
         return data
 
@@ -867,6 +868,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     ## PASS-THROUGH ENDPOINTS ##
     use_in_pass_through: bool | None
     kubernetes_pod_discovery: ReadOnly[bool | None]
+    check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
@@ -1142,6 +1144,7 @@ class SearchToolLiteLLMParams(TypedDict, total=False):
     timeout: float | str | httpx.Timeout | None
     max_retries: int | None
     input_cost_per_query: ReadOnly[float | None]
+    search_tool_name: ReadOnly[str | None]
 
 
 class SearchToolInfoTypedDict(TypedDict, total=False):

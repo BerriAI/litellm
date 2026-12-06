@@ -220,6 +220,26 @@ async def test_proxy_rate_limit_on_tripo_route_uses_tripo_body(path: str) -> Non
 
 
 @pytest.mark.asyncio
+async def test_proxy_rate_limit_on_tripo_route_drops_credential_and_framing_headers() -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    response: Final = await otlp_http_exception_handler(
+        _request("/tripo/v3/generation/text-to-model"),
+        ProxyRateLimitError(
+            detail="Rate limit exceeded.",
+            headers={"retry-after": "60", "authorization": "Bearer sk-raised", "content-length": "1"},
+        ),
+    )
+
+    assert response is not None
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "60"
+    assert "authorization" not in response.headers
+    assert response.headers["content-length"] == str(len(response.body))
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_on_other_routes_and_other_http_errors_on_tripo_keep_their_body() -> None:
     from fastapi import HTTPException
 

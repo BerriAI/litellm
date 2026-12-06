@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final, TypeAlias
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -37,6 +38,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth, CustomerScopeKey
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
+from litellm.types.proxy.native_budgets import BudgetRefusal
 from tests.unit.proxy.spend_tracking.native_budgets_golden.golden import NATIVE_BUDGETS, Golden
 
 ROUTE: Final = "/chat/completions"
@@ -219,6 +221,23 @@ async def test_a_runtime_change_to_the_budget_exceeded_status_code_reaches_the_n
     assert seen[402][0] != seen[429][0]
     refusals: Final = {code: refusal for code, (refusal, _) in seen.items()}
     assert golden.canonical(refusals) == golden.recorded("python", refusals)
+
+
+@pytest.mark.asyncio
+async def test_sync_alert_failure_preserves_the_native_budget_refusal(store: SpendCounterStore) -> None:
+    store.set_local(TEAM, 10.0)
+    callback: Final = MagicMock(side_effect=RuntimeError("dispatch unavailable"))
+    counter: Final = {
+        "counter_key": TEAM, "max_budget": 10.0, "fallback_spend": 0.0, "entity_type": "Team", "entity_id": "team-1",
+    }
+    with pytest.raises(litellm.BudgetExceededError) as denial:
+        await native_budgets.reserve_native(
+            {"counters": (counter,), "reservation_cost": 2.0, "input_cost": 0.0, "status_code": 400},
+            UserAPIKeyAuth(), {}, on_refusal=callback,
+        )
+    callback.assert_called_once_with(BudgetRefusal(counter_key=TEAM, observed_spend=10.0, estimate_only=False))
+    assert (denial.value.current_cost, denial.value.max_budget) == (12.0, 10.0)
+    assert store.get_local(TEAM) == 10.0
 
 
 Settle: TypeAlias = Callable[[dict[str, object]], Awaitable[object]]
