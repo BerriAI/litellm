@@ -4665,7 +4665,7 @@ def probe_logger() -> Iterator[logging.Logger]:
     gc.unfreeze()
 
 
-def _log_config_source(kind: str, tmp_path: Path) -> str | dict[str, object]:
+def _log_config_source(kind: str, tmp_path: Path, filename: str | None) -> str | dict[str, object]:
     config: Final[dict[str, object]] = {
         "version": 1,
         "incremental": True,
@@ -4673,17 +4673,30 @@ def _log_config_source(kind: str, tmp_path: Path) -> str | dict[str, object]:
     }
     if kind == "dict":
         return config
-    written: Final = tmp_path / f"log_config.{kind}"
+    written: Final = tmp_path / (filename or f"log_config.{kind}")
     written.write_text(json.dumps(config) if kind == "json" else yaml.dump(config))
     return str(written)
 
 
-@pytest.mark.parametrize("kind", ["dict", "json", "yaml"])
+@pytest.mark.parametrize(
+    ("kind", "filename"),
+    [
+        ("dict", None),
+        ("json", None),
+        ("yaml", None),
+        pytest.param(
+            "json",
+            os.fsdecode(b"log_config_\xff.json"),
+            marks=pytest.mark.skipif(os.name != "posix", reason="requires POSIX filenames"),
+            id="non-utf8-filename",
+        ),
+    ],
+)
 def test_a_spawned_worker_applies_the_log_config_in_the_app_factory_not_in_uvicorn(
-    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_logger: logging.Logger
+    kind: str, filename: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_logger: logging.Logger
 ) -> None:
     monkeypatch.setenv(proxy_cli.WORKER_LOG_CONFIG_ENV, "")
-    log_config: Final = _log_config_source(kind, tmp_path)
+    log_config: Final = _log_config_source(kind, tmp_path, filename)
     worker_args: Final = {
         "app": "litellm.proxy.proxy_server:app",
         "log_config": log_config,

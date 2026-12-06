@@ -656,7 +656,7 @@ class ChunkProcessor:
                     if len(choice_streams) > 1
                     else [
                         {
-                            "index": 0,
+                            "index": choice_streams[0][0],
                             "message": {"role": role, "content": ""},
                             "finish_reason": finish_reason,
                             "provider_specific_fields": (
@@ -1846,7 +1846,7 @@ def _choice_streams(chunks: Sequence[_BaseChunk]) -> tuple[tuple[int, Sequence[_
         frozenset(map(_stream_choice_index, chain.from_iterable(chunk.get("choices") or () for chunk in chunks)))
     )
     if len(indices) <= 1:
-        return ((0, chunks),)
+        return ((next(iter(indices), 0), chunks),)
     return tuple((index, _narrowed_to_choice(chunks, index)) for index in indices)
 
 

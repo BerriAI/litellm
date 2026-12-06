@@ -3020,11 +3020,16 @@ def _tool_call_survives_conversion(tool_call: object) -> bool:
 
 
 def _carries_non_text_content(message: AllMessageValues) -> bool:
-    if any(_tool_call_survives_conversion(tool_call) for tool_call in parts_of(message_field(message, "tool_calls"))):
+    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+
+    tool_calls: Final = parts_of(message_field(message, "tool_calls"))
+    if any(_tool_call_survives_conversion(tool_call) for tool_call in tool_calls):
         return True
     content: Final = message_field(message, "content")
     blocks: Final = parts_of(content)
-    return isinstance(content, list) and any(_survives_assistant_conversion(block) for block in blocks)
+    if isinstance(content, list) and any(_survives_assistant_conversion(block) for block in blocks):
+        return True
+    return any(_tool_call_survives_conversion(tool_call) for tool_call in anthropic_server_tool_call_params(message))
 
 
 def _with_content(message: AllMessageValues, content: object, action: str) -> AllMessageValues:

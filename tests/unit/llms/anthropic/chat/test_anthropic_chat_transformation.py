@@ -4167,6 +4167,20 @@ def _replayed(*messages: Mapping[str, object]) -> list[AllAnthropicPassThroughMe
     )
 
 
+@pytest.mark.parametrize("empty_content", ["", [{"type": "text", "text": ""}]], ids=["text", "blocks"])
+def test_web_search_only_turn_round_trips_without_extra_text(empty_content: object) -> None:
+    search_blocks: Final = _web_search_turn(_PARIS_ANSWER)[:-1]
+    message: Final = _parsed_assistant_message(search_blocks, "end_turn")
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Tell me about Paris"},
+        {**message.model_dump(), "content": empty_content},
+        {"role": "user", "content": "And Lyon?"},
+    )
+
+    assert replayed[1]["content"] == search_blocks
+
+
 def test_web_search_answer_round_trips_without_any_client_tool_call():
     message: Final = _parsed_assistant_message(_web_search_turn(_PARIS_ANSWER), "end_turn")
 
