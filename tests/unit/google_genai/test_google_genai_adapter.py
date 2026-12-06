@@ -2289,6 +2289,24 @@ def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
 
 
+def test_partial_answer_leaves_an_unanswered_call_of_another_function_as_sent() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris and time in Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "get_time", "args": {"city": "Rome"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    weather_call, _ = _upstream_tool_calls(messages)
+    results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert results == [(weather_call["id"], '{"temp_c": 18}')]
+
+
 def _weather_call(call_id: str, name: str, city: str) -> dict[str, object]:
     return {"functionCall": {"id": call_id, "name": name, "args": {"city": city}}}
 
