@@ -219,7 +219,7 @@ fn master_key(config: &Config) -> Option<&litellm_secret_value::SecretValue> {
 fn email_verified(claim: &Value) -> Option<bool> {
     match claim {
         Value::Bool(verified) => Some(*verified),
-        Value::String(text) => litellm_python_compat::flags::str_to_bool(text),
+        Value::String(text) => litellm_python_compat::flags::true_or_false(text),
         _ => None,
     }
 }
@@ -803,7 +803,7 @@ mod jwt;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::LazyLock};
 
     use axum::{
         Router,
@@ -2505,6 +2505,9 @@ router_settings:",
     /// A token whose `email_verified` claim says its email is not verified.
     static UNVERIFIED: Value = Value::Bool(false);
 
+    /// A token whose `email_verified` claim is the text `0`, which `read_email_verified` reads as no claim.
+    static ZERO_TEXT: LazyLock<Value> = LazyLock::new(|| json!("0"));
+
     /// The id, SSO id and email of a user, as its row or its cache entry holds them.
     type Identified = (Option<String>, Option<String>, Option<String>);
 
@@ -2604,6 +2607,13 @@ router_settings:",
     #[case::a_user_found_by_its_email_is_linked_and_cached_with_the_link(
         Some(json!({"user_id": "other", "user_email": EMAIL})),
         looking_up(Some("user-1"), Some(EMAIL)),
+        Ok(Some(("other", true))),
+        Some(ids("other", Some("user-1"), Some(EMAIL))),
+        Some(ids("other", Some("user-1"), Some(EMAIL)))
+    )]
+    #[case::an_email_verified_claim_of_zero_links_like_no_claim(
+        Some(json!({"user_id": "other", "user_email": EMAIL})),
+        UserLookup { email_verified: Some(&ZERO_TEXT), ..looking_up(Some("user-1"), Some(EMAIL)) },
         Ok(Some(("other", true))),
         Some(ids("other", Some("user-1"), Some(EMAIL))),
         Some(ids("other", Some("user-1"), Some(EMAIL)))
@@ -2757,7 +2767,9 @@ router_settings:",
     #[case::the_word_true(Some("true"), true)]
     #[case::the_word_in_another_case_with_spaces(Some(" True "), true)]
     #[case::the_word_false(Some("false"), false)]
-    #[case::a_word_python_reads_as_no_flag(Some("1"), false)]
+    #[case::one(Some("1"), true)]
+    #[case::off(Some("off"), false)]
+    #[case::a_word_python_reads_as_no_flag(Some("enabled"), false)]
     #[case::unset(None, false)]
     fn the_email_fallback_links_any_user_only_when_its_variable_says_true(
         #[case] variable: Option<&'static str>,
