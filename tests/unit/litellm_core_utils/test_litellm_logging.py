@@ -2828,6 +2828,64 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert first == second
 
     @pytest.mark.asyncio
+    async def test_a_finished_batch_that_takes_longer_to_price_than_the_logging_deadline_is_still_billed_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+        from litellm.litellm_core_utils.logging_worker import LoggingWorker
+        from litellm.types.utils import LiteLLMBatch
+
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+
+        async def slow_handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
+            await asyncio.sleep(0.5)
+            return BatchCostUsageResult(
+                cost=0.75,
+                usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
+                models=["fake-regional-batch-model"],
+                successful_requests=20000,
+                failed_requests=0,
+            )
+
+        monkeypatch.setattr(logging_module, "handle_completed_batch", slow_handle_completed_batch)
+        logging_obj: Final = LitellmLogging(
+            model="vertex_ai/fake-regional-batch-model",
+            messages=[{"role": "user", "content": "Hey"}],
+            stream=False,
+            call_type="aretrieve_batch",
+            start_time=time.time(),
+            litellm_call_id="slow-batch-call",
+            function_id="f",
+        )
+        logging_obj.custom_llm_provider = "vertex_ai"
+        logging_obj.update_environment_variables(
+            litellm_params={"vertex_project": "proj-1", "vertex_location": "us-central1"}, optional_params={}
+        )
+        batch: Final = LiteLLMBatch(
+            id="slow-to-price-batch",
+            completion_window="24h",
+            created_at=1,
+            endpoint="/v1/chat/completions",
+            input_file_id="file-in",
+            object="batch",
+            status="completed",
+            output_file_id="file-out",
+        )
+        deadline_worker: Final = LoggingWorker(timeout=0.1)
+
+        deadline_worker.ensure_initialized_and_enqueue(logging_obj.async_success_handler(result=batch))
+        try:
+            logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        finally:
+            await deadline_worker.stop()
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+        assert logged["response_cost"] == 0.75
+        assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 25000
+        assert recorder.logged.empty()
+
+    @pytest.mark.asyncio
     async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_no_model(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
