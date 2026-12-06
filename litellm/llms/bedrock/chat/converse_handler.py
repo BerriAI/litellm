@@ -1,6 +1,6 @@
 import json
-from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Final
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
 from pydantic import TypeAdapter
@@ -20,7 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import GenericStreamingChunk, ModelResponse, ModelResponseStream
 from litellm.utils import CustomStreamWrapper
 
 from ..base_aws_llm import BaseAWSLLM, Credentials, bedrock_bearer_token, pop_aws_auth_params, run_aws_signing
@@ -28,6 +28,7 @@ from ..common_utils import (
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
+    converse_retry_without_thinking,
     error_response_text,
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
@@ -38,12 +39,47 @@ if TYPE_CHECKING:
     from botocore.awsrequest import HTTPHeaders
 
 _REQUEST_IDENTITY: Final = TypeAdapter(Mapping[str, object])
+_Sent = TypeVar("_Sent")
+
+
+def _send_with_thinking_retry(
+    send: Callable[[str, Mapping[str, object]], _Sent],
+    sign: Callable[[str], Mapping[str, object]],
+    request_data: Mapping[str, object],
+    data: str,
+    signed_headers: Mapping[str, object],
+) -> _Sent:
+    try:
+        return send(data, signed_headers)
+    except BedrockError as error:
+        retry_body: Final = converse_retry_without_thinking(error, request_data)
+        if retry_body is None:
+            raise
+        retry_data: Final = json.dumps(retry_body)
+        return send(retry_data, sign(retry_data))
+
+
+async def _async_send_with_thinking_retry(
+    send: Callable[[str, Mapping[str, object]], Awaitable[_Sent]],
+    sign: Callable[[str], Awaitable[Mapping[str, object]]],
+    request_data: Mapping[str, object],
+    data: str,
+    signed_headers: Mapping[str, object],
+) -> _Sent:
+    try:
+        return await send(data, signed_headers)
+    except BedrockError as error:
+        retry_body: Final = converse_retry_without_thinking(error, request_data)
+        if retry_body is None:
+            raise
+        retry_data: Final = json.dumps(retry_body)
+        return await send(retry_data, await sign(retry_data))
 
 
 def make_sync_call(
     client: HTTPHandler | None,
     api_base: str,
-    headers: "HTTPHeaders | Mapping[str, str]",
+    headers: "HTTPHeaders | Mapping[str, object]",
     data: str,
     model: str,
     messages: list[AllMessageValues],
@@ -150,16 +186,20 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
         data: Final = json.dumps(request_data)
 
-        prepped: Final = await run_aws_signing(
-            self.get_request_headers,
-            credentials=credentials,
-            aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
-            extra_headers=headers,
-            endpoint_url=api_base,
-            data=data,
-            headers=headers,
-            api_key=api_key,
-        )
+        async def sign(body: str) -> Mapping[str, object]:
+            prepped: Final = await run_aws_signing(
+                self.get_request_headers,
+                credentials=credentials,
+                aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
+                extra_headers=headers,
+                endpoint_url=api_base,
+                data=body,
+                headers=headers,
+                api_key=api_key,
+            )
+            return dict(prepped.headers)
+
+        signed_headers: Final = await sign(data)
 
         ## LOGGING
         logging_obj.pre_call(
@@ -168,23 +208,34 @@ class BedrockConverseLLM(BaseAWSLLM):
             additional_args={
                 "complete_input_dict": data,
                 "api_base": api_base,
-                "headers": dict(prepped.headers),
+                "headers": signed_headers,
             },
         )
 
-        completion_stream, response_headers = await make_call(
-            client=client,
-            api_base=api_base,
-            headers=dict(prepped.headers),
-            data=data,
-            model=model,
-            messages=messages,
-            logging_obj=logging_obj,
-            fake_stream=fake_stream,
-            json_mode=json_mode,
-            stream_chunk_size=stream_chunk_size,
-            timeout=timeout,
-            optional_params=optional_params,
+        async def send(
+            body: str, body_headers: Mapping[str, object]
+        ) -> tuple[
+            base_model_iterator.MockResponseIterator
+            | AsyncIterator[GenericStreamingChunk | ModelResponseStream | Mapping[str, object]],
+            httpx.Headers,
+        ]:
+            return await make_call(
+                client=client,
+                api_base=api_base,
+                headers=dict(body_headers),
+                data=body,
+                model=model,
+                messages=messages,
+                logging_obj=logging_obj,
+                fake_stream=fake_stream,
+                json_mode=json_mode,
+                stream_chunk_size=stream_chunk_size,
+                timeout=timeout,
+                optional_params=optional_params,
+            )
+
+        completion_stream, response_headers = await _async_send_with_thinking_retry(
+            send, sign, request_data, data, signed_headers
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -223,16 +274,20 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
         data: Final = json.dumps(request_data)
 
-        prepped: Final = await run_aws_signing(
-            self.get_request_headers,
-            credentials=credentials,
-            aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
-            extra_headers=headers,
-            endpoint_url=api_base,
-            data=data,
-            headers=headers,
-            api_key=api_key,
-        )
+        async def sign(body: str) -> Mapping[str, object]:
+            prepped: Final = await run_aws_signing(
+                self.get_request_headers,
+                credentials=credentials,
+                aws_region_name=litellm_params.get("aws_region_name") or "us-west-2",
+                extra_headers=headers,
+                endpoint_url=api_base,
+                data=body,
+                headers=headers,
+                api_key=api_key,
+            )
+            return dict(prepped.headers)
+
+        signed_headers: Final = await sign(data)
 
         ## LOGGING
         # The Rust path already logged this request's pre_call before handing
@@ -245,11 +300,10 @@ class BedrockConverseLLM(BaseAWSLLM):
                 additional_args={
                     "complete_input_dict": data,
                     "api_base": api_base,
-                    "headers": prepped.headers,
+                    "headers": signed_headers,
                 },
             )
 
-        headers = dict(prepped.headers)
         if client is None or not isinstance(client, AsyncHTTPHandler):
             _params: Final = {}
             if timeout is not None:
@@ -257,27 +311,30 @@ class BedrockConverseLLM(BaseAWSLLM):
                     timeout = httpx.Timeout(timeout)
                 _params["timeout"] = timeout
             client = get_async_httpx_client(params=_params, llm_provider=litellm.LlmProviders.BEDROCK)
-        else:
-            client = client
+        async_client: Final = client
 
-        try:
-            response: Final = await client.post(
-                url=api_base,
-                headers=headers,
-                data=data,
-                logging_obj=logging_obj,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error_code: Final = err.response.status_code
-            raise BedrockError(
-                status_code=error_code,
-                message=error_response_text(err.response),
-                headers=err.response.headers,
-                response=err.response,
-            )
-        except httpx.TimeoutException:
-            raise BedrockError(status_code=408, message="Timeout error occurred.")
+        async def send(body: str, body_headers: Mapping[str, object]) -> httpx.Response:
+            try:
+                sent: Final = await async_client.post(
+                    url=api_base,
+                    headers=body_headers,
+                    data=body,
+                    logging_obj=logging_obj,
+                )
+                sent.raise_for_status()
+            except httpx.HTTPStatusError as err:
+                raise BedrockError(
+                    status_code=err.response.status_code,
+                    message=error_response_text(err.response),
+                    headers=err.response.headers,
+                    response=err.response,
+                )
+            except httpx.TimeoutException:
+                raise BedrockError(status_code=408, message="Timeout error occurred.")
+            else:
+                return sent
+
+        response: Final = await _async_send_with_thinking_retry(send, sign, request_data, data, signed_headers)
 
         transformed_response: Final = litellm.AmazonConverseConfig()._transform_response(
             model=model,
@@ -455,15 +512,20 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
         data: Final = json.dumps(_data)
 
-        prepped: Final = self.get_request_headers(
-            credentials=credentials,
-            aws_region_name=aws_region_name,
-            extra_headers=extra_headers,
-            endpoint_url=proxy_endpoint_url,
-            data=data,
-            headers=headers,
-            api_key=api_key,
-        )
+        def sign(body: str) -> Mapping[str, object]:
+            return dict(
+                self.get_request_headers(
+                    credentials=credentials,
+                    aws_region_name=aws_region_name,
+                    extra_headers=extra_headers,
+                    endpoint_url=proxy_endpoint_url,
+                    data=body,
+                    headers=headers,
+                    api_key=api_key,
+                ).headers
+            )
+
+        signed_headers: Final = sign(data)
 
         ## LOGGING
         logging_obj.pre_call(
@@ -472,7 +534,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             additional_args={
                 "complete_input_dict": data,
                 "api_base": proxy_endpoint_url,
-                "headers": prepped.headers,
+                "headers": signed_headers,
             },
         )
         if client is None or isinstance(client, AsyncHTTPHandler):
@@ -482,23 +544,30 @@ class BedrockConverseLLM(BaseAWSLLM):
                     timeout = httpx.Timeout(timeout)
                 _params["timeout"] = timeout
             client = get_httpx_client(_params)
-        else:
-            client = client
+        sync_client: Final = client
 
         if stream:
-            completion_stream, response_headers = make_sync_call(
-                client=(client if client is not None and isinstance(client, HTTPHandler) else None),
-                api_base=proxy_endpoint_url,
-                headers=prepped.headers,
-                data=data,
-                model=model,
-                messages=messages,
-                logging_obj=logging_obj,
-                json_mode=json_mode,
-                fake_stream=fake_stream,
-                stream_chunk_size=stream_chunk_size,
-                timeout=timeout,
-                optional_params=optional_params,
+
+            def send_stream(
+                body: str, body_headers: Mapping[str, object]
+            ) -> tuple[base_model_iterator.MockResponseIterator | Iterator[object], httpx.Headers]:
+                return make_sync_call(
+                    client=sync_client,
+                    api_base=proxy_endpoint_url,
+                    headers=body_headers,
+                    data=body,
+                    model=model,
+                    messages=messages,
+                    logging_obj=logging_obj,
+                    json_mode=json_mode,
+                    fake_stream=fake_stream,
+                    stream_chunk_size=stream_chunk_size,
+                    timeout=timeout,
+                    optional_params=optional_params,
+                )
+
+            completion_stream, response_headers = _send_with_thinking_retry(
+                send_stream, sign, _data, data, signed_headers
             )
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,
@@ -512,24 +581,28 @@ class BedrockConverseLLM(BaseAWSLLM):
 
         ### COMPLETION
 
-        try:
-            response: Final = client.post(
-                url=proxy_endpoint_url,
-                headers=prepped.headers,
-                data=data,
-                logging_obj=logging_obj,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error_code: Final = err.response.status_code
-            raise BedrockError(
-                status_code=error_code,
-                message=error_response_text(err.response),
-                headers=err.response.headers,
-                response=err.response,
-            )
-        except httpx.TimeoutException:
-            raise BedrockError(status_code=408, message="Timeout error occurred.")
+        def send(body: str, body_headers: Mapping[str, object]) -> httpx.Response:
+            try:
+                sent: Final = sync_client.post(
+                    url=proxy_endpoint_url,
+                    headers=body_headers,
+                    data=body,
+                    logging_obj=logging_obj,
+                )
+                sent.raise_for_status()
+            except httpx.HTTPStatusError as err:
+                raise BedrockError(
+                    status_code=err.response.status_code,
+                    message=error_response_text(err.response),
+                    headers=err.response.headers,
+                    response=err.response,
+                )
+            except httpx.TimeoutException:
+                raise BedrockError(status_code=408, message="Timeout error occurred.")
+            else:
+                return sent
+
+        response: Final = _send_with_thinking_retry(send, sign, _data, data, signed_headers)
 
         sync_transformed_response: Final = litellm.AmazonConverseConfig()._transform_response(
             model=model,
