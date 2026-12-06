@@ -376,7 +376,11 @@ fn act_of(principal: &McpPrincipal, clock: Arc<dyn Clock>) -> Value {
         )
         .unwrap();
     let claims = Jws::parse(token.expose()).unwrap().claims;
-    assert_eq!(claims["sub"], user.to_string(), "the subject stays the user");
+    assert_eq!(
+        claims["sub"],
+        user.to_string(),
+        "the subject stays the user"
+    );
     claims["act"].clone()
 }
 
@@ -388,7 +392,11 @@ async fn an_agent_keys_session_is_narrowed_to_its_agent_layer_and_signs_as_the_o
         let clock: Arc<dyn Clock> = Arc::new(rig.fx.clock.clone());
 
         let session = rig
-            .authenticate(bearer(&rig.keys.agent), [203, 0, 113, 10], &HeaderMap::new())
+            .authenticate(
+                bearer(&rig.keys.agent),
+                [203, 0, 113, 10],
+                &HeaderMap::new(),
+            )
             .await
             .unwrap();
         assert_eq!(session.agent, Some(rig.agent), "the agent of the key");
@@ -405,7 +413,11 @@ async fn an_agent_keys_session_is_narrowed_to_its_agent_layer_and_signs_as_the_o
         );
 
         let own = rig
-            .authenticate(bearer(&rig.keys.plain), [203, 0, 113, 11], &HeaderMap::new())
+            .authenticate(
+                bearer(&rig.keys.plain),
+                [203, 0, 113, 11],
+                &HeaderMap::new(),
+            )
             .await
             .unwrap();
         assert_eq!(own.agent, None, "a key of its own runs no agent session");
@@ -422,21 +434,33 @@ async fn an_agent_key_whose_agent_has_no_permission_row_gets_no_session_until_on
         let rig = Rig::open("gateway_auth_agent_unknown").await;
 
         assert_eq!(
-            rig.authenticate(bearer(&rig.keys.agent), [203, 0, 113, 20], &HeaderMap::new())
-                .await
-                .map(|session| session.agent),
+            rig.authenticate(
+                bearer(&rig.keys.agent),
+                [203, 0, 113, 20],
+                &HeaderMap::new()
+            )
+            .await
+            .map(|session| session.agent),
             Err(McpAccessError::Denied(McpDenied::UnknownAgent)),
             "an agent without a permission row reaches nothing (E-P7T18-4)"
         );
         let own = rig
-            .authenticate(bearer(&rig.keys.plain), [203, 0, 113, 21], &HeaderMap::new())
+            .authenticate(
+                bearer(&rig.keys.plain),
+                [203, 0, 113, 21],
+                &HeaderMap::new(),
+            )
             .await
             .unwrap();
         assert_eq!(own.agent, None, "the member's own key is not refused");
 
         rig.layer(rig.agent, &[rig.b]).await;
         let session = rig
-            .authenticate(bearer(&rig.keys.agent), [203, 0, 113, 22], &HeaderMap::new())
+            .authenticate(
+                bearer(&rig.keys.agent),
+                [203, 0, 113, 22],
+                &HeaderMap::new(),
+            )
             .await
             .unwrap();
         assert_eq!(session.agent, Some(rig.agent));
