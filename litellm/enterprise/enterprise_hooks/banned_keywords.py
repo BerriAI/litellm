@@ -7,7 +7,7 @@
 ## Reject a call / response if it contains certain keywords
 
 
-from typing import Literal
+from typing import Final, Literal
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -33,13 +33,13 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             )
 
         if isinstance(banned_keywords_list, list):
-            self.banned_keywords_list = banned_keywords_list
+            raw_keywords: Final = banned_keywords_list
 
-        if isinstance(banned_keywords_list, str):  # assume it's a filepath
+        elif isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
                 with open(banned_keywords_list, "r") as file:
                     data = file.read()
-                    self.banned_keywords_list = data.split("\n")
+                    raw_keywords = data.split("\n")
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
@@ -48,6 +48,8 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
                 raise Exception(
                     f"An error occurred: {str(e)}, banned_keywords_list={banned_keywords_list}"
                 )
+
+        self.banned_keywords_list = [keyword for keyword in raw_keywords if keyword.strip()]
 
     def print_verbose(self, print_statement: object, level: Literal["INFO", "DEBUG"] = "DEBUG"):
         if level == "INFO":
