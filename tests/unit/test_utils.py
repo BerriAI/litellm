@@ -10402,11 +10402,17 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model_group", "keeps_signature"),
-    [("gemini-flash", True), ("proxy-o56", False), (None, False)],
+    ("call_metadata", "keeps_signature"),
+    [
+        ({"metadata": {"model_group": "gemini-flash"}}, True),
+        ({"litellm_metadata": {"model_group": "gemini-flash"}}, True),
+        ({"metadata": {"model_group": "proxy-o56"}}, False),
+        ({"metadata": {"model_group": None}}, False),
+        ({"metadata": {"model_group": "gemini-flash"}, "litellm_metadata": {"model_group": "proxy-o56"}}, False),
+    ],
 )
 def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model_name_with_gemini(
-    model_group: str | None, keeps_signature: bool
+    call_metadata: dict[str, dict[str, str | None]], keeps_signature: bool
 ) -> None:
     sent_bodies: Final[list[object]] = []
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
@@ -10420,8 +10426,8 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
             {"role": "assistant", "content": None, "tool_calls": [tool_call]},
             {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
         ],
-        metadata={"model_group": model_group},
         client=_recording_openai_client(sent_bodies),
+        **call_metadata,
     )
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
