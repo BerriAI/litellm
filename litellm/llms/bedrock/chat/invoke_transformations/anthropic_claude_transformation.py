@@ -7,7 +7,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
-from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
+from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS, DEFAULT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
@@ -51,6 +51,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+    ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_BETA_HEADER,
     AnthropicThinkingParam,
 )
@@ -68,10 +69,30 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+_BETA_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
 def _anthropic_config_max_tokens() -> int | None:
     return litellm.AnthropicConfig.max_tokens
+
+
+def _bedrock_capability_base_model(model: str, litellm_params: Mapping[str, object]) -> str:
+    return BedrockModelInfo.get_base_model(
+        bedrock_capability_model(strip_bedrock_routing_prefix(model), litellm_params.get("base_model"))
+    )
+
+
+def _body_betas(anthropic_beta: object) -> frozenset[str]:
+    entries: Final = _BETA_ENTRIES.validate_python(get_anthropic_beta_from_headers({"anthropic-beta": anthropic_beta}))
+    return frozenset(entry for entry in entries if isinstance(entry, str) and entry)
+
+
+def _with_extra_body_betas(request: Mapping[str, object], sent: Mapping[str, object]) -> Mapping[str, object]:
+    request_betas: Final = _body_betas(request.get("anthropic_beta"))
+    if not request_betas or not ("anthropic_beta" in sent or "max_tokens" in sent):
+        return sent
+    dropped: Final = frozenset((ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER,) if "max_tokens" in sent else ())
+    return {**sent, "anthropic_beta": sorted(request_betas.union(_body_betas(sent.get("anthropic_beta"))) - dropped)}
 
 
 def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -233,6 +254,18 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
         return mapped_params
 
+    def update_optional_params_with_thinking_tokens(
+        self, non_default_params: Mapping[str, object], optional_params: Mapping[str, object]
+    ) -> None:
+        return None
+
+    def _thinking_default_max_tokens(self, params: Mapping[str, object]) -> int | None:
+        match params:
+            case {"thinking": {"budget_tokens": int() as budget_tokens}} if self.is_thinking_enabled(params):
+                return budget_tokens + DEFAULT_MAX_TOKENS
+            case _:
+                return None
+
     @staticmethod
     def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, params: dict[str, object]) -> None:
         """Lower ``reasoning_effort`` to the Bedrock effort ceiling before mapping.
@@ -271,6 +304,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
+        needs_context_window_clamp: Final = "max_tokens" not in optional_params and self._supports_context_window_clamp(
+            model, _LITELLM_PARAMS.validate_python(litellm_params)
+        )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
             messages=messages,
@@ -280,9 +316,11 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             history_holds_tool_search=replays_tool_search(
                 OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("messages")
             ),
+            needs_context_window_clamp=needs_context_window_clamp,
         )
         if beta_list:
-            _anthropic_request["anthropic_beta"] = beta_list
+            caller_betas: Final = OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta")
+            _anthropic_request["anthropic_beta"] = sorted(_body_betas(caller_betas).union(beta_list))
 
         return dict(
             strip_beta_gated_request_body(
@@ -294,6 +332,19 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
             )
         )
+
+    def _supports_context_window_clamp(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        match deployment_model_info(litellm_params):
+            case {"supports_model_context_window_exceeded_beta": bool(declared)}:
+                return declared
+            case _:
+                return (
+                    self._get_exact_model_capability(
+                        _bedrock_capability_base_model(model, litellm_params),
+                        "supports_model_context_window_exceeded_beta",
+                    )
+                    is True
+                )
 
     def transform_extra_body(
         self,
@@ -313,7 +364,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             provider="bedrock_invoke",
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
-        return {key: stripped[key] for key in unguarded if key in stripped}
+        return _with_extra_body_betas(request, {key: stripped[key] for key in unguarded if key in stripped})
 
     @property
     def uses_async_transform_request(self) -> bool:
@@ -336,13 +387,14 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
     def _default_max_tokens_models(self, model: str, litellm_params: Mapping[str, object]) -> tuple[str, ...]:
-        return (
-            BedrockModelInfo.get_base_model(
-                bedrock_capability_model(strip_bedrock_routing_prefix(model), litellm_params.get("base_model"))
-            ),
-        )
+        return (_bedrock_capability_base_model(model, litellm_params),)
 
-    def _default_max_tokens(self, model: str, litellm_params: Mapping[str, object]) -> int:
+    def _default_max_tokens(
+        self, model: str, params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> int:
+        thinking_default_max_tokens: Final = self._thinking_default_max_tokens(params)
+        if thinking_default_max_tokens is not None:
+            return thinking_default_max_tokens
         configured_max_tokens: Final = self._read_configured_max_tokens()
         match deployment_model_info(litellm_params).get("max_output_tokens"):
             case int() as deployment_max_tokens:
@@ -385,7 +437,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         default_max_tokens: Final = (
             None
             if "max_tokens" in normalized_params
-            else self._default_max_tokens(model, _LITELLM_PARAMS.validate_python(litellm_params))
+            else self._default_max_tokens(model, normalized_params, _LITELLM_PARAMS.validate_python(litellm_params))
         )
         request_params: Final = (
             normalized_params if default_max_tokens is None else {**normalized_params, "max_tokens": default_max_tokens}
@@ -434,6 +486,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         headers: dict[str, object],
         thinking: AnthropicThinkingParam | None,
         history_holds_tool_search: bool,
+        needs_context_window_clamp: bool,
     ) -> list[str]:
         tools: Final = optional_params.get("tools")
         tool_search_used: Final = self.is_tool_search_used(tools) or history_holds_tool_search
@@ -469,11 +522,14 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         if self.is_eager_input_streaming_used(tools):
             beta_set.add(ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER)
 
+        clamp_betas: Final = (
+            (ANTHROPIC_MODEL_CONTEXT_WINDOW_EXCEEDED_BETA_HEADER,) if needs_context_window_clamp else ()
+        )
         auto_beta_list: Final = filter_and_transform_beta_headers(
             beta_headers=list(beta_set - user_beta_set),
             provider="bedrock",
         )
-        return sorted(user_beta_set.union(set(auto_beta_list)))
+        return sorted(user_beta_set.union(auto_beta_list, clamp_betas))
 
     def _convert_document_url_sources_to_base64(self, anthropic_request: Mapping[str, object]) -> None:
         """

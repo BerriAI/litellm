@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 # Ensure the project root is on the import path so `litellm` can be imported when
 # tests are executed from any working directory.
 import litellm
-from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
+from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS, DEFAULT_MAX_TOKENS
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -2472,6 +2472,247 @@ def test_bedrock_invoke_claude_default_max_tokens_reads_an_inference_profile_arn
     assert body["max_tokens"] == mapped_cap, f"an ARN should take its base_model's cap, got {body['max_tokens']}"
 
 
+BEDROCK_OPUS_41_BASE_ID: Final = "anthropic.claude-opus-4-1-20250805-v1:0"
+CONTEXT_WINDOW_CLAMP_BETA: Final = "model-context-window-exceeded-2025-08-26"
+INTERLEAVED_THINKING_BETA: Final = "interleaved-thinking-2025-05-14"
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "optional_params", "litellm_params", "headers", "expected_betas"),
+    [
+        pytest.param(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", {}, {}, {}, [CONTEXT_WINDOW_CLAMP_BETA], id="opus_4_1"),
+        pytest.param(
+            "invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {},
+            {"base_model": BEDROCK_OPUS_41_BASE_ID},
+            {},
+            [CONTEXT_WINDOW_CLAMP_BETA],
+            id="opus_4_1_inference_profile_arn",
+        ),
+        pytest.param(
+            f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}",
+            {},
+            {},
+            {"anthropic-beta": CONTEXT_WINDOW_CLAMP_BETA},
+            [CONTEXT_WINDOW_CLAMP_BETA],
+            id="opus_4_1_caller_sent_the_beta",
+        ),
+        pytest.param(
+            f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", {"max_tokens": 1024}, {}, {}, None, id="caller_max_tokens"
+        ),
+        pytest.param(f"invoke/us.{BEDROCK_HAIKU_45_BASE_ID}", {}, {}, {}, None, id="haiku_4_5"),
+        pytest.param("invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0", {}, {}, {}, None, id="sonnet_4_5"),
+        pytest.param("invoke/us.anthropic.claude-opus-4-5-20251101-v1:0", {}, {}, {}, None, id="opus_4_5"),
+        pytest.param("invoke/anthropic.claude-3-haiku-20240307-v1:0", {}, {}, {}, None, id="claude_3_haiku"),
+    ],
+)
+def test_bedrock_invoke_claude_asks_opus_4_1_to_clamp_the_max_tokens_litellm_filled(
+    model: str,
+    optional_params: dict[str, object],
+    litellm_params: dict[str, object],
+    headers: dict[str, object],
+    expected_betas: list[str] | None,
+) -> None:
+    body: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        headers=headers,
+    )
+
+    assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("base_model", "flag", "expected_betas"),
+    [
+        pytest.param(BEDROCK_OPUS_41_BASE_ID, False, None, id="flag_off_on_opus_4_1"),
+        pytest.param(
+            "anthropic.claude-sonnet-4-20250514-v1:0", True, [CONTEXT_WINDOW_CLAMP_BETA], id="flag_on_sonnet_4"
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_cost_map_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    base_model: str,
+    flag: bool,
+    expected_betas: list[str] | None,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {**litellm.model_cost[base_model], "supports_model_context_window_exceeded_beta": flag},
+    )
+
+    body: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=f"invoke/us.{base_model}",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("extra_body", "clamps"),
+    [
+        pytest.param({"max_tokens": 1024}, False, id="caller_max_tokens_in_extra_body"),
+        pytest.param({"top_k": 5}, True, id="extra_body_without_max_tokens"),
+    ],
+)
+def test_bedrock_invoke_claude_skips_the_clamp_beta_when_extra_body_sets_max_tokens(
+    local_model_cost_map: None, extra_body: dict[str, object], clamps: bool
+) -> None:
+    requests: Final = _bedrock_invoke_claude_with_extra_body(
+        extra_body, drop_params=False, model=f"us.{BEDROCK_OPUS_41_BASE_ID}", max_tokens=None
+    )
+
+    request_body: Final = json.loads(requests[0].content)
+    assert (CONTEXT_WINDOW_CLAMP_BETA in request_body.get("anthropic_beta", [])) is clamps, request_body
+    assert {**request_body, **extra_body} == request_body, "extra_body fields should reach Bedrock top level"
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("body_betas", "extra_body", "expected_betas"),
+    [
+        pytest.param(
+            [INTERLEAVED_THINKING_BETA], {}, [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA], id="body_beta"
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [INTERLEAVED_THINKING_BETA]},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="extra_body_beta",
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [INTERLEAVED_THINKING_BETA], "max_tokens": 1024},
+            [INTERLEAVED_THINKING_BETA],
+            id="extra_body_beta_and_max_tokens",
+        ),
+        pytest.param(
+            [INTERLEAVED_THINKING_BETA],
+            {"max_tokens": 1024},
+            [INTERLEAVED_THINKING_BETA],
+            id="body_beta_and_extra_body_max_tokens",
+        ),
+        pytest.param(
+            [1, None, {"a": 1}, "", INTERLEAVED_THINKING_BETA],
+            {},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="body_beta_with_non_string_entries",
+        ),
+        pytest.param(
+            None,
+            {"anthropic_beta": [1, INTERLEAVED_THINKING_BETA]},
+            [INTERLEAVED_THINKING_BETA, CONTEXT_WINDOW_CLAMP_BETA],
+            id="extra_body_beta_with_non_string_entries",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_keeps_the_callers_betas_beside_the_clamp_beta(
+    local_model_cost_map: None,
+    body_betas: list[object] | None,
+    extra_body: dict[str, object],
+    expected_betas: list[str],
+) -> None:
+    requests: Final = _bedrock_invoke_claude_with_extra_body(
+        extra_body,
+        drop_params=False,
+        model=f"us.{BEDROCK_OPUS_41_BASE_ID}",
+        max_tokens=None,
+        anthropic_beta=body_betas,
+    )
+
+    assert json.loads(requests[0].content).get("anthropic_beta") == expected_betas
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "declared", "expected_betas"),
+    [
+        pytest.param(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", False, None, id="deployment_turns_it_off_on_opus_4_1"),
+        pytest.param(
+            "invoke/us.anthropic.claude-sonnet-4-20250514-v1:0",
+            True,
+            [CONTEXT_WINDOW_CLAMP_BETA],
+            id="deployment_turns_it_on_for_sonnet_4",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_context_window_clamp_beta_follows_the_deployments_model_info(
+    local_model_cost_map: None, model: str, declared: bool, expected_betas: list[str] | None
+) -> None:
+    body: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={"model_info": {"supports_model_context_window_exceeded_beta": declared}},
+        headers={},
+    )
+
+    assert body.get("anthropic_beta") == expected_betas, f"got {body.get('anthropic_beta')}"
+
+
+def _mapped_and_transformed(model: str, non_default_params: dict[str, object]) -> dict[str, object]:
+    config: Final = AmazonAnthropicClaudeConfig()
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=config.map_openai_params(
+            non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+        ),
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("non_default_params", "asks_to_clamp"),
+    [
+        pytest.param({"reasoning_effort": "low"}, True, id="reasoning_effort"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, True, id="thinking_budget"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "max_tokens": 8192},
+            False,
+            id="thinking_with_caller_max_tokens",
+        ),
+    ],
+)
+def test_bedrock_invoke_claude_asks_opus_4_1_to_clamp_thinking_requests_without_max_tokens(
+    non_default_params: dict[str, object], asks_to_clamp: bool
+) -> None:
+    body: Final = _mapped_and_transformed(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", non_default_params)
+
+    betas: Final = body.get("anthropic_beta") or []
+    assert (CONTEXT_WINDOW_CLAMP_BETA in betas) is asks_to_clamp, f"got {betas}"
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(f"invoke/us.{BEDROCK_OPUS_41_BASE_ID}", id="opus_4_1"),
+        pytest.param("invoke/us.anthropic.claude-opus-4-6-v1", id="opus_4_6_keeps_the_legacy_budget"),
+    ],
+)
+def test_bedrock_invoke_claude_thinking_without_max_tokens_sends_the_budget_plus_the_default(model: str) -> None:
+    budget_tokens: Final = 2048
+
+    body: Final = _mapped_and_transformed(model, {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}})
+
+    assert body["max_tokens"] == budget_tokens + DEFAULT_MAX_TOKENS, f"got {body['max_tokens']}"
+
+
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
 @pytest.mark.parametrize("drop_params", [True, False])
 def test_bedrock_chat_invoke_adds_the_binding_beta_so_block_binding_is_kept(
@@ -2495,7 +2736,11 @@ def test_bedrock_chat_invoke_adds_the_binding_beta_so_block_binding_is_kept(
 
 
 def _bedrock_invoke_claude_with_extra_body(
-    extra_body: Mapping[str, object] | str, drop_params: bool
+    extra_body: Mapping[str, object] | str,
+    drop_params: bool,
+    model: str = "us.anthropic.claude-sonnet-5",
+    max_tokens: int | None = 16,
+    anthropic_beta: list[object] | None = None,
 ) -> tuple[httpx.Request, ...]:
     captured_requests: Final[list[httpx.Request]] = []
 
@@ -2517,13 +2762,14 @@ def _bedrock_invoke_claude_with_extra_body(
     client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
     try:
         litellm.completion(
-            model="bedrock/invoke/us.anthropic.claude-sonnet-5",
+            model=f"bedrock/invoke/{model}",
             messages=[{"role": "user", "content": "Hello"}],
             aws_access_key_id="AKIAEXAMPLE",
             aws_secret_access_key="fake-secret",
             aws_region_name="us-east-1",
             client=client,
-            max_tokens=16,
+            **({} if max_tokens is None else {"max_tokens": max_tokens}),
+            **({} if anthropic_beta is None else {"anthropic_beta": anthropic_beta}),
             drop_params=drop_params,
             extra_body=dict(extra_body) if isinstance(extra_body, Mapping) else extra_body,
         )
