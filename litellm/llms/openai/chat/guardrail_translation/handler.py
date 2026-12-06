@@ -334,13 +334,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if not index or not rows[index - 1][1]:
                 return row
             note: Final = as_str_mapping(returned[index - 1])
-            commentary: Final = note.get("content") if note else None
-            if (
-                not isinstance(commentary, str)
-                or not note
-                or note.get("role") != "assistant"
-                or row.get("role") != "assistant"
-            ):
+            if note is None or note.get("role") != "assistant" or row.get("role") != "assistant":
+                raise unappliable_request_rewrite(guardrail.guardrail_name)
+            commentary: Final = note.get("content")
+            if not isinstance(commentary, str):
                 raise unappliable_request_rewrite(guardrail.guardrail_name)
             fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
             return {**row, "provider_specific_fields": {**fields, "commentary": commentary}}
