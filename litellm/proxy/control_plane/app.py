@@ -1,5 +1,7 @@
 """App factory for the LiteLLM global control plane. Enterprise only: refuses to build without a valid license."""
 
+import asyncio
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
@@ -26,13 +28,16 @@ from litellm.proxy.control_plane.dataplanes.dependencies import (
     get_registry,
 )
 from litellm.proxy.control_plane.dataplanes.router import router as dataplanes_router
-from litellm.proxy.control_plane.fleet.router import get_fleet_teams
+from litellm.proxy.control_plane.fleet.models import FleetModels
+from litellm.proxy.control_plane.fleet.reconcile import run_reconciliation
+from litellm.proxy.control_plane.fleet.router import get_fleet_models, get_fleet_teams
 from litellm.proxy.control_plane.fleet.router import router as fleet_router
 from litellm.proxy.control_plane.fleet.teams import FleetTeams
 from litellm.proxy.control_plane.health.router import router as health_router
 from litellm.proxy.control_plane.proxy.router import router as proxy_router
 from litellm.proxy.control_plane.roles.router import router as roles_router
 from litellm.proxy.control_plane.store.dependencies import get_runtime_config
+from litellm.proxy.control_plane.store.postgres import PostgresStore
 from litellm.proxy.control_plane.usage.router import router as usage_router
 from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
 from litellm.proxy.scalar_reference import mount_api_references
@@ -86,10 +91,12 @@ class ControlPlaneRequestSizeLimitMiddleware:
         await self._middleware(scope, receive, send_problem)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Lifespan:
     container: Container
-    fleet: FleetTeams
+    teams: FleetTeams
+    models: FleetModels
+    reconciliation: asyncio.Task[None] | None = None
 
     def __call__(self, app: FastAPI) -> "_Lifespan":
         return self
@@ -97,14 +104,21 @@ class _Lifespan:
     async def __aenter__(self) -> None:
         await self.container.runtime_config.start()
         self.container.audit_log.pipeline.start()
-        self.fleet.start()
+        runtime: Final = self.container.runtime_config
+        if isinstance(runtime.store, PostgresStore) and runtime.stream is not None:
+            self.reconciliation = asyncio.create_task(
+                run_reconciliation(runtime, self.teams.sweep, self.models.sweep), name="control-plane-fleet"
+            )
 
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
         try:
             try:
-                await self.fleet.close()
+                if self.reconciliation is not None:
+                    self.reconciliation.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await self.reconciliation
             finally:
                 await self.container.runtime_config.close()
         finally:
@@ -124,10 +138,13 @@ def create_app(container: Container, license_check: License) -> FastAPI:
     fleet: Final = FleetTeams(
         container.runtime_config, container.dataplane_client, container.fanout, container.audit_log
     )
+    models: Final = FleetModels(
+        container.runtime_config, container.dataplane_client, container.fanout, container.audit_log
+    )
     app: Final = FastAPI(
         title=TITLE,
         version="1",
-        lifespan=_Lifespan(container, fleet),
+        lifespan=_Lifespan(container, fleet, models),
         docs_url=None,
         redoc_url=None,
         openapi_url=f"{api_prefix}/openapi.json",
@@ -144,6 +161,7 @@ def create_app(container: Container, license_check: License) -> FastAPI:
     app.dependency_overrides[get_audit_log] = lambda: container.audit_log
     app.dependency_overrides[get_runtime_config] = lambda: container.runtime_config
     app.dependency_overrides[get_fleet_teams] = lambda: fleet
+    app.dependency_overrides[get_fleet_models] = lambda: models
     install_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(auth_router, prefix=container.settings.api_prefix)

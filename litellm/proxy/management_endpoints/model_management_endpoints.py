@@ -179,6 +179,7 @@ from litellm.router_strategy.complexity_router import (
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
+from litellm.types.proxy.control_plane.fleet_models import ModelComparison, ModelComparisonRequest
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AutoRouterClassifierDefaultPromptResponse,
     PatchModelRequest,
@@ -684,8 +685,10 @@ def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
     return model.model_dump(exclude_none=True)
 
 
-def _decrypted_litellm_params(litellm_params: GenericLiteLLMParams) -> Mapping[str, object]:
-    dumped: Final = _dump_without_none(litellm_params)
+def _decrypted_litellm_params(
+    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
+) -> Mapping[str, object]:
+    dumped: Final = litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset)
     return MappingProxyType(
         {
             name: (
@@ -1917,6 +1920,47 @@ async def get_kubernetes_pods(
         pod_ips=tuple(lookup.pod_ips),
         pod_count=len(lookup.pod_ips),
         error=lookup.error,
+    )
+
+
+_fleet_compare_auth: Final = Depends(
+    cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)  # cast-ok: tracer preserves callable signature
+)
+
+
+@router.post(
+    "/model/{model_id}/fleet/compare",
+    include_in_schema=False,
+    tags=["model management"],
+)
+async def compare_fleet_model(
+    model_id: str,
+    request: ModelComparisonRequest,
+    user_api_key_dict: UserAPIKeyAuth = _fleet_compare_auth,
+) -> ModelComparison:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, store_model_in_db
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy administrators can compare fleet deployments.")
+    if prisma_client is None or not store_model_in_db:
+        raise HTTPException(status_code=503, detail="Database-backed model management is required.")
+    row: Final = await ModelRepository(WriterPinnedClient(prisma_client.db)).table.find_unique(
+        where={"model_id": model_id}
+    )
+    if row is None:
+        if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
+            raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
+        return ModelComparison(exists=False)
+    if request.desired is None:
+        return ModelComparison(exists=True)
+    model: Final = _dump_model_row(row).deployment
+    actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
+    return ModelComparison(
+        exists=True,
+        name_differs=model.model_name != request.desired.model_name,
+        differing_params=tuple(
+            key for key, value in request.desired.managed_params().items() if actual.get(key) != value
+        ),
     )
 
 

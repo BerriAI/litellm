@@ -11,6 +11,33 @@ def _delete_model_if_present(gateway: Gateway, identity: str) -> None:
         gateway.post("/model/delete", {"id": identity})
 
 
+def test_fleet_compare_matches_a_cleared_model_parameter(gateway: Gateway) -> None:
+    model: Final = f"fleet-compare-{uuid.uuid4().hex}"
+    provider_model: Final = "openai/gpt-4o-mini"
+    with gateway.scenario() as scenario:
+        created: Final = gateway.post(
+            "/model/new",
+            {"model_name": model, "litellm_params": {"model": provider_model, "use_in_pass_through": False}},
+        )
+        identity: Final = string_value(object_value(created["model_info"])["id"])
+        scenario.cleanups.callback(_delete_model_if_present, gateway, identity)
+        path: Final = f"/model/{identity}"
+        desired: Final = {
+            "desired": {
+                "model_name": model,
+                "litellm_params": {"model": provider_model, "use_in_pass_through": None},
+            }
+        }
+        assert gateway.post(f"{path}/fleet/compare", desired)["differing_params"] == ["use_in_pass_through"]
+        cleared: Final = gateway.request("PATCH", f"{path}/update", {"litellm_params_to_remove": ["use_in_pass_through"]})
+        assert cleared.status_code == 200, cleared.text
+        assert gateway.post(f"{path}/fleet/compare", desired) == {
+            "exists": True,
+            "name_differs": False,
+            "differing_params": [],
+        }
+
+
 def test_model_deployment_can_be_used_and_deleted(gateway: Gateway) -> None:
     model: Final = f"lifecycle-model-{uuid.uuid4().hex}"
     identity: Final = f"lifecycle-model-id-{uuid.uuid4().hex}"

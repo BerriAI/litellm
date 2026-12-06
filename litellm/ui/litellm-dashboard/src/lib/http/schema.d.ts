@@ -11715,6 +11715,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/model/{model_id}/fleet/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Fleet Model */
+        post: operations["compare_fleet_model_model__model_id__fleet_compare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model/{model_id}/kubernetes_pods": {
         parameters: {
             query?: never;
@@ -36530,6 +36547,19 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** FleetModelConfig */
+        FleetModelConfig: {
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Model Name */
+            model_name: string;
+            /** Rpm */
+            rpm?: number | null;
+            /** Tpm */
+            tpm?: number | null;
+        };
         /** FunctionCall */
         FunctionCall: {
             /** Arguments */
@@ -42958,6 +42988,25 @@ export interface components {
             team_ids: string[];
             /** Timezone */
             timezone: string;
+        };
+        /** ModelComparison */
+        ModelComparison: {
+            /**
+             * Differing Params
+             * @default []
+             */
+            differing_params: string[];
+            /** Exists */
+            exists: boolean;
+            /**
+             * Name Differs
+             * @default false
+             */
+            name_differs: boolean;
+        };
+        /** ModelComparisonRequest */
+        ModelComparisonRequest: {
+            desired?: components["schemas"]["FleetModelConfig"] | null;
         };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
@@ -75759,6 +75808,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_fleet_model_model__model_id__fleet_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelComparisonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelComparison"];
                 };
             };
             /** @description Validation Error */

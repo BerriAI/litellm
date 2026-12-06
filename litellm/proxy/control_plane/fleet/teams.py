@@ -1,14 +1,9 @@
 import asyncio
-import logging
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final
 from uuid import uuid4
 
-from redis.exceptions import RedisError
-from sqlalchemy.exc import SQLAlchemyError
-
-from litellm.constants import CONTROL_PLANE_FLEET_CONCURRENCY, CONTROL_PLANE_FLEET_RECONCILE_SECONDS
+from litellm.constants import CONTROL_PLANE_FLEET_CONCURRENCY
 from litellm.proxy.common_utils.timezone_utils import budget_duration_error
 from litellm.proxy.control_plane.audit.log import AuditLog
 from litellm.proxy.control_plane.audit.pipeline import Reservation
@@ -17,18 +12,24 @@ from litellm.proxy.control_plane.common.exceptions import (
     ControlPlaneException,
     bad_request,
     error_body,
-    forbidden,
     not_found,
     service_unavailable,
 )
 from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
+from litellm.proxy.control_plane.fleet.access import (
+    STORE_ERRORS,
+    authorize_targets,
+    can_access_targets,
+    require_scope,
+    resolve_target,
+)
+from litellm.proxy.control_plane.fleet.reconcile import reconcile_targets
 from litellm.proxy.control_plane.fleet.team_dataplanes import (
     BudgetUnreachable,
     differences,
     lookup_alias,
-    service_dataplane,
     write_budget,
 )
 from litellm.proxy.control_plane.store import fleet_teams
@@ -48,43 +49,15 @@ from litellm.types.proxy.control_plane.fleet import (
     ManagedFleetTeam,
 )
 
-LOGGER: Final = logging.getLogger("litellm.control_plane.fleet")
-_STORE_ERRORS: Final = (SQLAlchemyError, RedisError, OSError)
-
-
-def _require_scope(snapshot: Snapshot, principal: Principal, scope: Scope) -> None:
-    granted: Final = principal.token_kind == "master_key" or scope in snapshot.policy.grant(principal.roles)
-    if not principal.has_scope(scope) or not granted:
-        raise ControlPlaneException(forbidden(f"Missing scope in the committed policy: {scope.value}."))
-
-
-def _can_access(principal: Principal, targets: tuple[str, ...]) -> bool:
-    return all(principal.dataplanes.allows(dataplane_id) for dataplane_id in targets)
-
-
-def _authorize_adoption(snapshot: Snapshot, principal: Principal, targets: tuple[str, ...]) -> None:
-    _require_scope(snapshot, principal, Scope.FLEET_WRITE)
-    if not _can_access(principal, targets):
-        raise ControlPlaneException(forbidden("Access to every target dataplane is required."))
-
 
 async def _linked_team(
     transaction: PostgresTransaction, snapshot: Snapshot, fleet_team_id: str, principal: Principal, scope: Scope
 ) -> tuple[MappedTeam, ...]:
-    _require_scope(snapshot, principal, scope)
+    require_scope(snapshot, principal, scope)
     targets: Final = await fleet_teams.linked_mappings(transaction.connection, fleet_team_id)
-    if not targets or not _can_access(principal, tuple(target.dataplane_id for target in targets)):
+    if not targets or not can_access_targets(principal, tuple(target.dataplane_id for target in targets)):
         raise ControlPlaneException(not_found("Fleet team not found."))
     return targets
-
-
-def _target(
-    registry: DataplaneRegistry, dataplane_id: str, pinned_url: str | None = None
-) -> Dataplane | BudgetUnreachable:
-    dataplane: Final = registry.get(dataplane_id)
-    if dataplane is None or (pinned_url is not None and dataplane.url != pinned_url):
-        return BudgetUnreachable("Dataplane is missing or its registered URL changed.")
-    return service_dataplane(dataplane) or BudgetUnreachable("Dataplane requires a configured service token.")
 
 
 def _reject_adoption(conflicts: tuple[FleetTeamAdoptionConflict, ...]) -> None:
@@ -107,7 +80,6 @@ class FleetTeams:
     client: DataplaneClient
     fanout: Fanout
     audit: AuditLog
-    task: asyncio.Task[None] | None = None
     _status_gate: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(CONTROL_PLANE_FLEET_CONCURRENCY),
         init=False,
@@ -132,13 +104,13 @@ class FleetTeams:
         try:
             async with store.transaction() as transaction:
                 snapshot: Final = await self._snapshot(transaction)
-                _authorize_adoption(snapshot, principal, data.dataplanes)
+                authorize_targets(snapshot, principal, data.dataplanes)
                 if data.fleet_team_id is not None:
                     await _linked_team(transaction, snapshot, data.fleet_team_id, principal, Scope.FLEET_WRITE)
             targets: Final[list[Dataplane]] = []  # mutable-ok: collect valid fanout targets
             conflicts: Final[list[FleetTeamAdoptionConflict]] = []  # mutable-ok: collect all adoption conflicts
             for dataplane_id in data.dataplanes:
-                match _target(snapshot.registry, dataplane_id):
+                match resolve_target(snapshot.registry, dataplane_id):
                     case BudgetUnreachable(reason=reason):
                         conflicts.append(FleetTeamAdoptionConflict(dataplane_id=dataplane_id, reason=reason))
                     case Dataplane() as target:
@@ -152,9 +124,9 @@ class FleetTeams:
             matched: Final = tuple(item.value for item in found.reached)
             async with store.transaction(fleet_team_id=data.fleet_team_id) as transaction:
                 current: Final = await self._snapshot(transaction)
-                _authorize_adoption(current, principal, data.dataplanes)
+                authorize_targets(current, principal, data.dataplanes)
                 for mapping in matched:
-                    match _target(current.registry, mapping.dataplane_id, mapping.dataplane_url):
+                    match resolve_target(current.registry, mapping.dataplane_id, mapping.dataplane_url):
                         case BudgetUnreachable(reason=reason):
                             conflicts.append(
                                 FleetTeamAdoptionConflict(dataplane_id=mapping.dataplane_id, reason=reason)
@@ -179,7 +151,7 @@ class FleetTeams:
                     fleet_team_id=fleet_team_id, team_alias=data.team_alias, revision=revision, desired=None
                 )
                 await fleet_teams.adopt(transaction.connection, team, matched, principal.subject)
-        except _STORE_ERRORS as error:
+        except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable("Fleet team persistence failed.")) from error
         return team
 
@@ -231,7 +203,7 @@ class FleetTeams:
             return ManagedFleetTeam(
                 fleet_team_id=fleet_team_id, team_alias=target[0].team_alias, revision=revision, desired=data
             )
-        except _STORE_ERRORS as error:
+        except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable("Fleet team persistence failed.")) from error
 
     async def _authorized_team(
@@ -246,7 +218,7 @@ class FleetTeams:
         try:
             async with store.transaction() as transaction:
                 targets, snapshot = await self._authorized_team(transaction, fleet_team_id, principal, Scope.FLEET_READ)
-        except _STORE_ERRORS as error:
+        except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable("Fleet team status unavailable.")) from error
         statuses: Final = await asyncio.gather(*(self._status(target, snapshot.registry) for target in targets))
         team: Final = targets[0]
@@ -263,7 +235,7 @@ class FleetTeams:
         last_error: Final = target.last_error if target.attempted_revision == desired_revision else None
         base_state: Final = "unreachable" if last_error is not None and target.unreachable else "pending"
         if target.desired is not None and target.applied_revision == desired_revision:
-            dataplane: Final = _target(registry, target.dataplane_id, target.dataplane_url)
+            dataplane: Final = resolve_target(registry, target.dataplane_id, target.dataplane_url)
             async with self._status_gate:
                 result: Final = (
                     dataplane
@@ -296,46 +268,10 @@ class FleetTeams:
             state=base_state,
         )
 
-    def start(self) -> None:
-        store: Final = self.runtime.store
-        if isinstance(store, PostgresStore) and self.runtime.stream is not None:
-            self.task = asyncio.create_task(self._run(FleetTeamStore(store.engine)), name="control-plane-fleet-teams")
-
-    async def close(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
-
-    async def _run(self, store: FleetTeamStore) -> None:
-        wake: Final = self.runtime.fleet_changed
-        gate: Final = asyncio.Semaphore(CONTROL_PLANE_FLEET_CONCURRENCY)
-
-        async def reconcile_key(key: MappingKey) -> None:
-            try:
-                async with gate:
-                    await self._reconcile(store, key)
-            except Exception:
-                LOGGER.warning(
-                    "Fleet team %s reconciliation failed for dataplane %s.",
-                    key.fleet_team_id,
-                    key.dataplane_id,
-                    exc_info=True,
-                )
-
-        async def reconcile_pending() -> None:
-            keys: Final = await store.pending()
-            await asyncio.gather(*(reconcile_key(key) for key in keys))
-
-        while True:
-            wake.clear()
-            try:
-                if self.runtime.ready:
-                    await reconcile_pending()
-            except Exception:
-                LOGGER.warning("Fleet team reconciliation temporarily unavailable.", exc_info=True)
-            with suppress(TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=CONTROL_PLANE_FLEET_RECONCILE_SECONDS)
+    async def sweep(self, gate: asyncio.Semaphore) -> None:
+        store, _ = self._config()
+        teams: Final = FleetTeamStore(store.engine)
+        await reconcile_targets(gate, await teams.pending(), lambda key: self._reconcile(teams, key))
 
     async def _reconcile(self, store: FleetTeamStore, key: MappingKey) -> None:
         async with store.claim(key) as claim:
@@ -343,7 +279,7 @@ class FleetTeams:
                 return
             transaction, target = claim
             snapshot: Final = await self._snapshot(transaction)
-            dataplane: Final = _target(snapshot.registry, target.dataplane_id, target.dataplane_url)
+            dataplane: Final = resolve_target(snapshot.registry, target.dataplane_id, target.dataplane_url)
             if isinstance(dataplane, Failure):
                 await fleet_teams.record_attempt(transaction.connection, target, dataplane.reason, unreachable=True)
                 self._audit_attempt(target, dataplane)
@@ -356,6 +292,8 @@ class FleetTeams:
                     transaction.connection, target, observed.reason, unreachable=isinstance(observed, BudgetUnreachable)
                 )
                 self._audit_attempt(target, observed)
+                return
+            if not observed and target.applied_revision == target.revision and target.last_error is None:
                 return
             reservation: Final = self.audit.reserve() if observed else None
             if observed and reservation is None:

@@ -36,6 +36,7 @@ from litellm.proxy.control_plane.auth.rbac import (
     build_principal,
 )
 from litellm.proxy.control_plane.container import build_container
+from litellm.proxy.control_plane.dataplanes.client import HttpTransport
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.control_plane.store.migrate import (
     ADVISORY_LOCK,
@@ -142,12 +143,12 @@ async def test_pending_revisions_run_in_order_and_each_commits_independently(
     assert source is not None
     scripts: Final = tmp_path / "migrations"
     shutil.copytree(source, scripts)
-    (scripts / "versions" / "0003_probe.py").write_text(
-        'from alembic import op\nrevision = "0003"\ndown_revision = "0002"\n'
+    (scripts / "versions" / "0004_probe.py").write_text(
+        'from alembic import op\nrevision = "0004"\ndown_revision = "0003"\n'
         'def upgrade():\n    op.execute("CREATE TABLE ordering_probe AS SELECT COUNT(*) AS count FROM control_plane_roles")\n'
     )
-    (scripts / "versions" / "0004_failure.py").write_text(
-        'from alembic import op\nrevision = "0004"\ndown_revision = "0003"\n'
+    (scripts / "versions" / "0005_failure.py").write_text(
+        'from alembic import op\nrevision = "0005"\ndown_revision = "0004"\n'
         'def upgrade():\n    op.execute("CREATE TABLE rolled_back (value TEXT)")\n    raise RuntimeError("planned migration failure")\n'
     )
     config.set_main_option("script_location", str(scripts))
@@ -158,7 +159,7 @@ async def test_pending_revisions_run_in_order_and_each_commits_independently(
     try:
         async with store.engine.connect() as connection:
             assert await connection.scalar(text("SELECT count FROM ordering_probe")) == 0
-            assert await connection.scalar(text("SELECT version_num FROM control_plane_alembic_version")) == "0003"
+            assert await connection.scalar(text("SELECT version_num FROM control_plane_alembic_version")) == "0004"
             assert not await connection.run_sync(lambda sync: inspect(sync).has_table("rolled_back"))
         assert not await store.current()
     finally:
@@ -281,7 +282,7 @@ def _fleet_settings(services: Services) -> ControlPlaneSettings:
 
 
 @asynccontextmanager
-async def _fleet_replica(settings: ControlPlaneSettings, edge: _RegionalTeams) -> AsyncIterator[httpx.AsyncClient]:
+async def _fleet_replica(settings: ControlPlaneSettings, edge: HttpTransport) -> AsyncIterator[httpx.AsyncClient]:
     app: Final = create_app(build_container(settings, transport=edge), Licensed())
     async with (
         app.router.lifespan_context(app),
@@ -351,7 +352,7 @@ async def test_admin_can_adopt_and_update_managed_team_only_with_access_to_all_t
 
 
 @pytest.mark.asyncio
-async def test_fleet_team_recovers_an_offline_dataplane_and_reports_local_drift(services: Services) -> None:
+async def test_fleet_team_recovers_an_offline_dataplane_and_repairs_local_drift(services: Services) -> None:
     await asyncio.to_thread(migrate, services.url)
     edge: Final = _RegionalTeams()
     async with _fleet_replica(_fleet_settings(services), edge) as client:
@@ -384,6 +385,276 @@ async def test_fleet_team_recovers_an_offline_dataplane_and_reports_local_drift(
             ("east.test", {"team_id": "east-team", "max_budget": 0}),
             ("west.test", {"team_id": "west-team", "max_budget": 0}),
         ]
+        repaired: Final = await _wait_status(client, path, changed.revision, ("applied", "applied"))
+        assert repaired.dataplanes[0].applied_revision == changed.revision
+        assert edge.budgets["east.test"].max_budget == 0
+        assert edge.writes.count(("east.test", {"team_id": "east-team", "max_budget": 0})) == 2
+
+
+class _RegionalDeployment(BaseModel, frozen=True):
+    model_name: str
+    litellm_params: dict[str, object]
+
+
+@dataclass
+class _RegionalModels:
+    rows: dict[tuple[str, str], _RegionalDeployment] = field(default_factory=dict)
+    create_attempts: list[tuple[str, str]] = field(default_factory=list)
+    offline: set[str] = field(default_factory=set)
+    lose_first_create_response: bool = False
+
+    @asynccontextmanager
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Sequence[tuple[str, str]] | None = None,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float,
+    ) -> AsyncIterator[httpx.Response]:
+        request: Final = httpx.Request(method, url, params=params, headers=headers)
+        host: Final = request.url.host
+        assert request.headers["Authorization"] == f"Bearer sk-{host.removesuffix('.test')}"
+        if host in self.offline:
+            raise httpx.ConnectError("proxy stopped", request=request)
+        path: Final = request.url.path
+        if method == "GET" and path == "/model/info":
+            yield httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"model_name": row.model_name, "model_info": {"id": model_id}}
+                        for (region, model_id), row in self.rows.items()
+                        if region == host
+                    ]
+                },
+                request=request,
+            )
+            return
+        assert json is not None
+        if method == "POST" and path.endswith("/fleet/compare"):
+            key: Final = (host, path.split("/")[2])
+            actual: Final = self.rows.get(key)
+            desired: Final = json.get("desired")
+            desired_fields: Final = desired if isinstance(desired, dict) else {}
+            managed_params: Final = {
+                **desired_fields.get("litellm_params", {}),
+                **{k: desired_fields[k] for k in ("tpm", "rpm") if k in desired_fields},
+            }
+            yield httpx.Response(
+                200,
+                json={
+                    "exists": actual is not None,
+                    "name_differs": bool(
+                        actual and desired_fields and actual.model_name != desired_fields["model_name"]
+                    ),
+                    "differing_params": [
+                        k for k, value in managed_params.items() if actual and actual.litellm_params.get(k) != value
+                    ],
+                },
+                request=request,
+            )
+        elif method == "POST" and path == "/model/new":
+            info: Final = json["model_info"]
+            assert isinstance(info, dict)
+            created: Final = (host, info["id"])
+            self.create_attempts.append(created)
+            assert created not in self.rows
+            self.rows[created] = _RegionalDeployment.model_validate(json)
+            if self.lose_first_create_response:
+                self.lose_first_create_response = False
+                raise httpx.ReadError("lost reply after committing create", request=request)
+            yield httpx.Response(200, json={}, request=request)
+        else:
+            assert method == "PATCH" and path.endswith("/update")
+            updated: Final = (host, path.split("/")[2])
+            current: Final = self.rows[updated]
+            changes: Final = json.get("litellm_params", {})
+            assert isinstance(changes, dict)
+            removals: Final = json.get("litellm_params_to_remove", ())
+            assert isinstance(removals, (tuple, list))
+            self.rows[updated] = _RegionalDeployment.model_validate(
+                {
+                    "model_name": json.get("model_name", current.model_name),
+                    "litellm_params": {
+                        **{k: v for k, v in current.litellm_params.items() if k not in removals},
+                        **changes,
+                    },
+                }
+            )
+            yield httpx.Response(200, json={}, request=request)
+
+
+_MODELS: Final = "/api/v1/fleet/models"
+_MODEL: Final = f"{_MODELS}/example"
+_MODEL_BODY: Final = {
+    "model_name": "example-chat",
+    "litellm_params": {"model": "openai/gpt-4.1", "api_key": "os.environ/EXAMPLE_API_KEY"},
+    "tpm": 100,
+    "rpm": 20,
+    "dataplanes": ["east", "west"],
+}
+
+
+async def _wait_model(client: httpx.AsyncClient, revision: str, states: tuple[str, ...]) -> dict[str, object]:
+    async with asyncio.timeout(20):
+        while True:
+            result: Final = await client.get(f"{_MODEL}/status")
+            assert result.status_code == 200, result.text
+            parsed = result.json()
+            if parsed["revision"] == revision and tuple(t["state"] for t in parsed["dataplanes"]) == states:
+                assert "EXAMPLE_API_KEY" not in result.text
+                return parsed
+            await asyncio.sleep(0.025)
+
+
+@pytest.mark.asyncio
+async def test_fleet_model_readoption_repairs_only_the_same_regional_model(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    edge: Final = _RegionalModels()
+    settings: Final = _fleet_settings(services).model_copy(update={"dataplanes": {}})
+    async with _fleet_replica(settings, edge) as client:
+        for region in ("east", "west"):
+            registered: Final = await client.put(
+                f"/api/v1/dataplanes/{region}",
+                json={"url": f"https://{region}.test", "service_token": {"token": f"sk-{region}"}},
+            )
+            assert registered.status_code == 200, registered.text
+        saved: Final = await client.put(_MODEL, json=_MODEL_BODY)
+        assert saved.status_code == 200, saved.text
+        revision: Final = saved.json()["revision"]
+        await _wait_model(client, revision, ("applied", "applied"))
+        moved: Final = await client.put(
+            "/api/v1/dataplanes/west",
+            json={"url": "https://new-west.test", "service_token": {"token": "sk-new-west"}},
+        )
+        assert moved.status_code == 200, moved.text
+        await _wait_model(client, revision, ("applied", "unreachable"))
+
+        other: Final = ("new-west.test", "other-id")
+        regional: Final = _RegionalDeployment(model_name="example-chat", litellm_params={"tpm": 1})
+        edge.rows[other] = regional
+        payload: Final = {"fleet_model_id": "example", "model_name": "example-chat", "dataplanes": ["west"]}
+        refused: Final = await client.post(f"{_MODELS}/adopt", json=payload)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["conflicts"] == [{"dataplane_id": "west", "reason": "Existing model link does not match."}]
+        assert edge.rows.pop(other) == regional
+        replacement: Final = ("new-west.test", "fleet-example")
+        edge.rows[replacement] = regional
+        repaired: Final = await client.post(f"{_MODELS}/adopt", json=payload)
+        assert repaired.status_code == 200, repaired.text
+        assert repaired.json() == saved.json()
+        await _wait_model(client, revision, ("applied", "applied"))
+        assert edge.rows[replacement] == edge.rows[("east.test", "fleet-example")]
+        assert sorted(edge.create_attempts) == [("east.test", "fleet-example"), ("west.test", "fleet-example")]
+
+
+@pytest.mark.asyncio
+async def test_fleet_model_rechecks_after_a_lost_create_reply_and_repairs_regional_drift(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    east: Final = ("east.test", "fleet-example")
+    west: Final = ("west.test", "fleet-example")
+    edge: Final = _RegionalModels(offline={"west.test"}, lose_first_create_response=True)
+    async with _fleet_replica(_fleet_settings(services), edge) as client:
+        response: Final = await client.put(_MODEL, json=_MODEL_BODY)
+        assert response.status_code == 200, response.text
+        revision: Final = response.json()["revision"]
+        await _wait_model(client, revision, ("applied", "unreachable"))
+        assert set(edge.rows) == {east}
+        edge.offline.clear()
+        await _wait_model(client, revision, ("applied", "applied"))
+        assert sorted(edge.create_attempts) == [east, west]
+        assert edge.rows[east] == edge.rows[west]
+        edge.rows[east] = edge.rows[east].model_copy(
+            update={"litellm_params": {**edge.rows[east].litellm_params, "tpm": 200, "temperature": 0}}
+        )
+        await _wait_model(client, revision, ("drifted", "applied"))
+        await _wait_model(client, revision, ("applied", "applied"))
+        assert edge.rows[east].litellm_params == {
+            "model": "openai/gpt-4.1",
+            "api_key": "os.environ/EXAMPLE_API_KEY",
+            "rpm": 20,
+            "tpm": 100,
+            "temperature": 0,
+        }
+        updated: Final = await client.put(_MODEL, json={**_MODEL_BODY, "dataplanes": ["east"], "tpm": 0, "rpm": None})
+        assert updated.status_code == 200, updated.text
+        await _wait_model(client, updated.json()["revision"], ("applied",))
+        assert edge.rows[east].litellm_params["tpm"] == 0
+        assert "rpm" not in edge.rows[east].litellm_params
+        assert edge.rows[west].litellm_params["tpm"] == 100
+
+
+@pytest.mark.asyncio
+async def test_managed_model_reads_include_config_only_for_authorized_targets(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    settings: Final = _fleet_settings(services)
+    policy: Final = build_policy({})
+    assert isinstance(policy, RolePolicy)
+    codec: Final = SessionTokenCodec(MASTER_KEY, settings.session_issuer, timedelta(minutes=5), policy)
+    viewer: Final = build_principal(
+        policy, "east-viewer", None, frozenset({VIEWER_ROLE}), None, frozenset({"east"}), "session"
+    )
+    headers: Final = {"Authorization": f"Bearer {codec.mint(viewer)}"}
+    async with _fleet_replica(settings, _RegionalModels(offline={"west.test"})) as client:
+        defined: Final = await client.put(_MODEL, json=_MODEL_BODY)
+        assert defined.status_code == 200, defined.text
+        summary: Final = {**defined.json(), "dataplanes": ["east", "west"]}
+        listing: Final = await client.get(f"{_MODELS}/managed")
+        detail: Final = await client.get(f"{_MODEL}/desired")
+        assert listing.status_code == 200, listing.text
+        assert listing.json() == [summary]
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == {
+            **summary,
+            "desired": {key: value for key, value in _MODEL_BODY.items() if key != "dataplanes"},
+        }
+        restricted: Final = await client.get(f"{_MODELS}/managed", headers=headers)
+        hidden: Final = await client.get(f"{_MODEL}/desired", headers=headers)
+        assert restricted.status_code == 200, restricted.text
+        assert restricted.json() == []
+        assert hidden.status_code == 404, hidden.text
+
+
+@pytest.mark.asyncio
+async def test_model_adoption_requires_one_exact_deployment_per_target(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    row: Final = _RegionalDeployment(model_name="match", litellm_params={"model": "openai/gpt-4.1"})
+    edge: Final = _RegionalModels(rows={("east.test", "one"): row, ("east.test", "two"): row})
+    async with _fleet_replica(_fleet_settings(services), edge) as client:
+        body: Final = {"model_name": "match", "dataplanes": ["east", "west"]}
+        rejected: Final = await client.post(f"{_MODELS}/adopt", json=body)
+        assert rejected.status_code == 409, rejected.text
+        assert [conflict["dataplane_id"] for conflict in rejected.json()["conflicts"]] == ["east", "west"]
+        edge.rows.pop(("east.test", "two"))
+        edge.rows[("west.test", "three")] = row
+        accepted: Final = await client.post(f"{_MODELS}/adopt", json=body)
+        assert accepted.status_code == 200, accepted.text
+        path: Final = f"{_MODELS}/{accepted.json()['fleet_model_id']}"
+        defined: Final = await client.put(path, json=_MODEL_BODY)
+        assert defined.status_code == 200, defined.text
+        await eventually(lambda: edge.rows[("east.test", "one")].model_name == _MODEL_BODY["model_name"])
+        status: Final = await client.get(f"{path}/status")
+        assert [target["model_id"] for target in status.json()["dataplanes"]] == ["one", "three"]
+        assert edge.create_attempts == []
+
+        reduced: Final = await client.put(path, json={**_MODEL_BODY, "dataplanes": ["east"], "rpm": 25})
+        assert reduced.status_code == 200, reduced.text
+        await eventually(lambda: edge.rows[("east.test", "one")].litellm_params.get("rpm") == 25)
+        removed: Final = await client.get(f"{path}/status")
+        assert removed.status_code == 200, removed.text
+        assert [target["model_id"] for target in removed.json()["dataplanes"]] == ["one"]
+        assert edge.rows[("west.test", "three")].litellm_params.get("rpm") != 25
+
+        restored: Final = await client.put(path, json={**_MODEL_BODY, "rpm": 30})
+        assert restored.status_code == 200, restored.text
+        resumed: Final = await client.get(f"{path}/status")
+        assert resumed.status_code == 200, resumed.text
+        assert [target["model_id"] for target in resumed.json()["dataplanes"]] == ["one", "three"]
+        await eventually(lambda: edge.rows[("west.test", "three")].litellm_params.get("rpm") == 30)
+        assert edge.create_attempts == []
 
 
 @pytest.mark.asyncio
