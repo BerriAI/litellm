@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm._internal_context import with_service_target
 from litellm.proxy.agent_endpoints.managed_identity import classify_agent_subject
+from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, resolve_okta_claims
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.redis.stores.auth_cache import AuthObject
@@ -99,6 +100,28 @@ class AgentIdentityStore:
                 return AgentIdentityFailure(message="This agent identity binding has been retired")
         return None
 
+    async def _find_identity_agent_id(
+        self,
+        provider: str,
+        tenant_id: str,
+        client_id: str,
+        where: "LiteLLM_AgentIdentityWhereUniqueInput",
+    ) -> str | None:
+        primary: Final = await self.identities.table.find_unique(where=where)
+        if primary is not None:
+            return primary.agent_id
+        if provider != "okta" or not client_id.startswith("wlp"):
+            return None
+        workload_where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
+            "provider_tenant_id_workload_principal_id": {
+                "provider": provider,
+                "tenant_id": tenant_id,
+                "workload_principal_id": client_id,
+            }
+        }
+        workload_row: Final = await self.identities.table.find_unique(where=workload_where)
+        return workload_row.agent_id if workload_row is not None else None
+
     @with_service_target(_AGENT_IDENTITIES_TARGET)
     async def _bound_agent_id(
         self, provider: str, tenant_id: str, client_id: str, *, check_retired: bool = True
@@ -119,23 +142,36 @@ class AgentIdentityStore:
             }
         }
         try:
-            row: Final = await self.identities.table.find_unique(where=where)
+            agent_id: Final = await self._find_identity_agent_id(provider, tenant_id, client_id, where)
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent identity could not be loaded")
-        if row is None:
+        if agent_id is None:
             if check_retired:
                 return await self.unbound_client(where)
             if self.cache is not None and lease is not None:
                 _ = await self.cache.async_set_leased(lease, _UNBOUND_CLIENT, _UNBOUND_CLIENT_TTL_SECONDS)
             return None
         if self.cache is not None and lease is not None:
-            _ = await self.cache.async_set_leased(lease, row.agent_id, get_management_object_ttl(self.cache))
-        return row.agent_id
+            _ = await self.cache.async_set_leased(lease, agent_id, get_management_object_ttl(self.cache))
+        return agent_id
+
+    async def okta_agent(
+        self, org: str, client_id: str, /, *, check_retired: bool
+    ) -> AgentResponse | AgentIdentityFailure | None:
+        agent_id: Final = await self._bound_agent_id("okta", org, client_id, check_retired=check_retired)
+        if agent_id is None or isinstance(agent_id, AgentIdentityFailure):
+            return agent_id
+        agent: Final = await self.agent(agent_id)
+        if agent is None:
+            return AgentIdentityFailure(message="Agent is disabled or no longer bound to an identity")
+        return agent
 
     async def resolve_verified_claims(
-        self, claims: Mapping[str, object]
+        self, claims: Mapping[str, object], okta: OktaAgents | None = None
     ) -> ManagedAgentContext | AgentIdentityFailure | None:
         issuer: Final = claims.get("iss")
+        if okta is not None and isinstance(issuer, str) and issuer in okta.issuers:
+            return await resolve_okta_claims(claims, okta.issuers[issuer], self.okta_agent, okta.person)
         tenant: Final = claims.get("tid")
         client: Final = claims.get("azp")
         if not isinstance(issuer, str) or not isinstance(tenant, str) or not isinstance(client, str):
@@ -249,12 +285,13 @@ async def resolve_managed_agent(
     client: object,
     *,
     cache: UserApiKeyCache | None = None,
+    okta: OktaAgents | None = None,
 ) -> ManagedAgentContext | None:
     from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 
     if client is None:
         return None
-    result: Final = await AgentIdentityStore.from_client(client, cache=cache).resolve_verified_claims(claims)
+    result: Final = await AgentIdentityStore.from_client(client, cache=cache).resolve_verified_claims(claims, okta)
     if isinstance(result, AgentIdentityFailure):
         raise_identity_failure(result)
     return result
