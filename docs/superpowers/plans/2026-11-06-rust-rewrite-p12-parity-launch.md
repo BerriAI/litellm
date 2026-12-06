@@ -306,7 +306,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces:
   - `live::skip_opportunistic(test: &str, skip_log: &Path) -> Result<(), SupportError>`（**新增**，写 `<test>\tmissing: no opportunistic sample (adr_010 §2)`，不分模式。第一步用 codegraph 核对 P3 Task 35 是否已落地同义函数，已有则复用并不新增）。
-  - `strict_scan::Violation { pub path: PathBuf, pub line: usize, pub rule: ScanRule }`，`ScanRule { IgnoreAttribute, DirectEnvRead, DirectSkipFileWrite, LiveTestWithoutGate }`，`strict_scan::scan(root: &Path) -> Result<Vec<Violation>, XtaskError>`。规则：`tests/test_suite` 与 `xtask` 的 `.rs` 中出现 `#[ignore` 即违规。**任何** `env::var(` 或 `env::var_os(` 调用（不看参数，因此常量间接引用 `PG_ADMIN_VAR` 也被捕获）只允许出现在允许清单内：`tests/test_suite/src/{live.rs, env.rs, sdk.rs}`、`tests/test_suite/bin/bench_hot_account.rs`（约 688 行直接读 `PG_ADMIN_VAR`）、`xtask/src/db.rs`（约 175 行读 `PG_ADMIN_VAR`），其余命中由实现者逐处改为 `live::require` 或加入清单并注明理由，清单以常量形式在 `strict_scan.rs` 内给出。字面量 `skipped.tsv` 只允许出现在 `live.rs`（经 `evaluate` 与 `skip_log()` 写入是合法路径，直接打开该文件写入是违规）。名称含 `_live` 或位于名为 `live` 的模块中的测试函数，函数体内必须出现 `live::`（否则 `LiveTestWithoutGate`）。
+  - `strict_scan::Violation { pub path: PathBuf, pub line: usize, pub rule: ScanRule }`，`ScanRule { IgnoreAttribute, DirectEnvRead, DirectSkipFileWrite, LiveTestWithoutGate }`，`strict_scan::scan(root: &Path) -> Result<Vec<Violation>, XtaskError>`。规则：`tests/test_suite` 与 `xtask` 的 `.rs` 中出现 `#[ignore` 即违规。**任何** `env::var(` 或 `env::var_os(` 调用（不看参数，因此常量间接引用 `PG_ADMIN_VAR` 也被捕获）只允许出现在允许清单内：`tests/test_suite/src/{live.rs, env.rs, sdk.rs}`、`tests/test_suite/bin/bench_hot_account.rs`（约 688 行直接读 `PG_ADMIN_VAR`）、`xtask/src/db.rs`（约 175 行读 `PG_ADMIN_VAR`），其余命中由实现者逐处改为 `live::require` 或加入清单并注明理由，清单以常量形式在 `strict_scan.rs` 内给出。**（复审 2026-12-06b N19 回写）**：needle 加 `env::vars(`、`env::vars_os(`；`crates/` 也按 DirectEnvRead 扫描，只放行 `CRATE_ENV_READS` 所列文件（路径、行数、设计依据），同一文件的读取行数超过登记数时该文件每一处读取都报出。字面量 `skipped.tsv` 只允许出现在 `live.rs`（经 `evaluate` 与 `skip_log()` 写入是合法路径，直接打开该文件写入是违规）。名称含 `_live` 或位于名为 `live` 的模块中的测试函数，函数体内必须出现 `live::`（否则 `LiveTestWithoutGate`）。
   - **残余风险（如实记录）**：suite 里有 67 处 `return;`，无法逐个判定它是否是 live 缺依赖时的提前返回，本扫描不覆盖不带 `_live` 命名、也不在 `live` 模块里的提前返回。补偿：release 运行语义（缺依赖在 `live::*` 处失败）、`LiveTestWithoutGate`、评审时对 `return;` 的审查。
 
 - [x] **Step 1: 写失败测试**：`strict_scan::ignore_attribute_is_rejected`、`strict_scan::env_reads_through_a_constant_are_rejected_outside_the_allowlist`、`strict_scan::allowlisted_files_may_read_the_env`、`strict_scan::skipped_tsv_literal_outside_live_is_rejected`、`strict_scan::a_live_test_without_a_live_call_is_rejected`、`strict_scan::the_real_repository_has_zero_violations`、`harness::skip_opportunistic_writes_the_fixed_reason_in_every_mode`、`harness::record_mode_fails_like_release`（既有用例只覆盖 `Local` 与 `Release`，补 `Record`：缺依赖返回 `SupportError::MissingLiveDependency`）。
@@ -1207,22 +1207,31 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | 设计条目 | 要求 | 任务 |
 |---|---|---|
 | §8.13 回写 URL 规则（ruling 92）：`postgres_rds_iam_invalid` 的启动步骤 | RDS IAM 的 URL、AWS 身份与签发器拒绝都记在 `step = postgres`，不记在 `secrets_kek`；用例 `server::p3_wiring::rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start` 断言 `step` | 37b |
+| §8.13 `secret://env/` secret 后端、附录 A.3.5 local 行（N19） | `infra-secrets/src/backends/env.rs` 的环境读取是 secret 后端，不是配置来源；登记 `CRATE_ENV_READS`（1 行） | 7 |
+| §8.13 宿主身份规则、附录 A.3.5 Azure AD 行（N19） | `infra-cloud-auth/src/azure.rs` 的 `default_chain` 读环境服务主体与 workload identity 文件，只服务平台全局凭证；登记（1 行） | 7 |
+| §8.14 与云 SDK 的边界：GCP ADC 只取环境变量指向的文件与元数据服务器（N19） | `infra-cloud-auth/src/gcp.rs` 的 `application_default_provider`；登记（1 行） | 7 |
+| §8.27.1 CLI 存储、P11 计划 S2 与 Task 14（N19） | `cli/src/store/mod.rs` 的 `ProcessEnv` 是 CLI 唯一的 `EnvSource`；登记（1 行） | 7 |
+| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行） | 7 |
+| §11 测试策略的 strict scan 的 DirectEnvRead 规则扩到 `crates/`（N19） | needle 加 `env::vars(`、`env::vars_os(`；`crates/` 按 `CRATE_ENV_READS`（路径、行数、理由）放行，同一文件多出一行即全部报出；`infra-postgres/build.rs` 的 cargo 变量（2 行）；`tests/test_suite/bin/stdio_mcp_fixture.rs` 加入 `ENV_ALLOWLIST` | 7 |
 
 反向（任务 -> 设计条目）。
 
 | 任务 | 来源 |
 |---|---|
 | 37b | §8.13 回写 URL 规则（N14 步骤字段） |
+| 7 | §8.13、§8.14、§8.19.7、§8.27.1、附录 A.3.5 的环境读取放行行与 §11 测试策略的 strict scan（N19） |
 
 ### 双向审查结论（复审 2026-12-06b N14、N19）
 
-**核对范围**：复审 2026-12-06b-p7-p12 的 N14 与"Checked and clean"中的 `std::env` 读取清单；设计 §8.13 URL 规则；本计划 Task 37b Step 4。
+**核对范围**：复审 2026-12-06b-p7-p12 的 N14 与"Checked and clean"中的 `std::env` 读取清单；设计 §8.13 URL 规则、§8.13 secret 后端与宿主身份、§8.14 云 SDK 边界、§8.19.7、§8.27.1、附录 A.3.5 的 local 与 Azure AD 行；P11 计划 S2 与 Task 14；用户裁定 1-112 中涉及环境变量的条目（40、54、98，均不放行也不禁止这五处）；本计划 Task 7、Task 37b Step 4。
 
-**正向（设计 → 计划）**：N14 的步骤字段要求落在 Task 37b Step 4，用例断言 `step`。无遗漏。
+**正向（设计 → 计划）**：N14 的步骤字段要求落在 Task 37b Step 4，用例断言 `step`。N19 的五处环境读取逐一对到设计条目（上表），全部放行登记，没有需要改为配置输入的；strict scan 规则扩到 `crates/` 落在 Task 7（strict scan）。无遗漏。
 
 **反向（计划 → 设计）**：本节改动的每一步都能追溯到上表条目，无超范围项。
 
 **不匹配清单与处理**：
 - [不匹配] §8.13 URL 规则只写 `error_kind` ↔ 代码把拒绝记在 `secrets_kek` 步骤：处理：设计补写 `step = postgres`，代码改为 `POSTGRES`，用例加断言。
+- [不匹配] §8.19.7 只写旧 `OTEL_*` 与配置键一一对应 ↔ 代码在启动时列举环境变量名并打 WARN：处理：设计补记已交付行为（P8 Task 36），代码不变；是否保留该提示请协调方确认（见 lane 报告）。
+- [不匹配] strict scan 的 DirectEnvRead 只扫 `tests/test_suite` 与 `xtask` ↔ 常设规则"配置不走环境变量"覆盖生产代码：处理：规则扩到 `crates/`，按行数放行。
 
 结论：双向无未处理项。

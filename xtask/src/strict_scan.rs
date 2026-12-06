@@ -19,7 +19,8 @@ pub struct Violation {
 }
 
 const SCAN_ROOTS: [&str; 2] = ["tests/test_suite", "xtask"];
-/// Roots scanned only for star projections in SQL; `SCAN_ROOTS` get every rule.
+/// Roots scanned only for star projections in SQL and direct environment reads; `SCAN_ROOTS` get
+/// every rule.
 const SQL_ONLY_ROOTS: [&str; 1] = ["crates"];
 /// Macros whose first string literal is SQL checked at compile time; spelled in two halves so
 /// this file does not match itself. `true` marks the macros whose first argument is a type.
@@ -31,7 +32,12 @@ const SQL_MACROS: [(&str, bool); 3] = [
 const STAR_PRECEDERS: [&str; 4] = ["SELECT", "DISTINCT", "RETURNING", ","];
 const SKIPPED_DIRS: [&str; 3] = ["target", "dist", ".git"];
 const IGNORE_NEEDLE: &str = concat!("#[", "ignore");
-const ENV_NEEDLES: [&str; 2] = [concat!("env::", "var("), concat!("env::", "var_os(")];
+const ENV_NEEDLES: [&str; 4] = [
+    concat!("env::", "var("),
+    concat!("env::", "var_os("),
+    concat!("env::", "vars("),
+    concat!("env::", "vars_os("),
+];
 const SKIP_FILE_NEEDLE: &str = concat!("skipped", ".tsv");
 const LIVE_CALLS: [&str; 2] = ["live::", "live_"];
 const LIVE_SUFFIX: &str = "_live";
@@ -42,7 +48,7 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "xtask/src/release.rs",
 ];
 
-pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
+pub const ENV_ALLOWLIST: [(&str, &str); 24] = [
     (
         "tests/test_suite/src/live.rs",
         "the live gate reads the mode and the required variables",
@@ -131,6 +137,46 @@ pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
     (
         "tests/test_suite/src/console.rs",
         "the frontend harness reads the network and browser opt-in switches and hands PATH and HOME to node and playwright",
+    ),
+    (
+        "tests/test_suite/bin/stdio_mcp_fixture.rs",
+        "stdio MCP stand-in dumps the environment it was launched with so tests see what the runner passed",
+    ),
+];
+
+/// Production files under `crates` that read the process environment, each with the number of
+/// lines that do and the design rule that allows it (the configuration itself never comes from
+/// the environment). A further read in a listed file fails the scan like one in any other file.
+pub const CRATE_ENV_READS: [(&str, usize, &str); 6] = [
+    (
+        "crates/infra-secrets/src/backends/env.rs",
+        1,
+        "the `secret://env/<VAR>` secret backend (design §8.13 bootstrap credentials of the cloud secret backends, appendix A.3.5 local row)",
+    ),
+    (
+        "crates/infra-cloud-auth/src/azure.rs",
+        1,
+        "Azure host credential chain: environment service principal, workload identity, managed identity (appendix A.3.5 Azure AD row, design §8.13 host identity rule)",
+    ),
+    (
+        "crates/infra-cloud-auth/src/gcp.rs",
+        1,
+        "GCP application default credentials take only the file the environment names and the metadata server (design §8.14 cloud SDK boundary)",
+    ),
+    (
+        "crates/cli/src/store/mod.rs",
+        1,
+        "`ProcessEnv`, the one `EnvSource` of the client CLI: `LITELLM_API_KEY`, `LITELLM_CONFIG_DIR`, `HOME`, `CODEX_HOME` (P11 plan S2 and Task 14, design §8.27.1)",
+    ),
+    (
+        "crates/server/src/startup.rs",
+        1,
+        "names of legacy `OTEL_*` variables reported as ignored; values are never read (design §8.19.7)",
+    ),
+    (
+        "crates/infra-postgres/build.rs",
+        2,
+        "cargo-provided `CARGO_MANIFEST_DIR` and `OUT_DIR` of the build script",
     ),
 ];
 
@@ -245,6 +291,31 @@ fn line_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Environment reads in production code beyond what `CRATE_ENV_READS` allows for the file.
+fn crate_env_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    let allowed = CRATE_ENV_READS
+        .iter()
+        .find(|(file, _, _)| *file == rel)
+        .map_or(0, |(_, reads, _)| *reads);
+    let reads: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| ENV_NEEDLES.iter().any(|needle| line.contains(needle)))
+        .map(|(index, _)| index + 1)
+        .collect();
+    if reads.len() <= allowed {
+        return Vec::new();
+    }
+    reads
+        .into_iter()
+        .map(|line| Violation {
+            path: path.to_path_buf(),
+            line,
+            rule: ScanRule::DirectEnvRead,
+        })
+        .collect()
 }
 
 struct TestFn<'a> {
@@ -468,6 +539,14 @@ fn sql_violations(text: &str, path: &Path) -> Vec<Violation> {
     out.sort_by_key(|violation| violation.line);
     out
 }
+
+fn relative(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut files = Vec::new();
     for scan_root in SCAN_ROOTS {
@@ -486,11 +565,7 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut violations = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file)?;
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = relative(root, &file);
         violations.extend(line_violations(&rel, &text, &file));
         violations.extend(gate_violations(&text, &file));
         violations.extend(sql_violations(&text, &file));
@@ -498,6 +573,7 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     for file in sql_only {
         let text = std::fs::read_to_string(&file)?;
         violations.extend(sql_violations(&text, &file));
+        violations.extend(crate_env_violations(&relative(root, &file), &text, &file));
     }
     Ok(violations)
 }

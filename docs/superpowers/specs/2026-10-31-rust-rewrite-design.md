@@ -4565,7 +4565,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 #### 8.19.7 OTel / Prometheus 映射到 infra-telemetry
 
-- **平台 OTel**（§8.9）：span 结构与 `gen_ai.*` semconv 不变，作为平台运维 trace，不含正文。旧 `OTEL_*` 环境变量在引导 TOML `[telemetry.otlp]` 中有一一对应的键（endpoint、protocol、headers、service_name、environment）；旧 `LITELLM_OTEL_INTEGRATION_ENABLE_METRICS/EVENTS` 对应 `[telemetry.otlp] metrics = true / events = true`。
+- **平台 OTel**（§8.9）：span 结构与 `gen_ai.*` semconv 不变，作为平台运维 trace，不含正文。旧 `OTEL_*` 环境变量在引导 TOML `[telemetry.otlp]` 中有一一对应的键（endpoint、protocol、headers、service_name、environment）；旧 `LITELLM_OTEL_INTEGRATION_ENABLE_METRICS/EVENTS` 对应 `[telemetry.otlp] metrics = true / events = true`。**[实现期回写，P8 Task 36 已交付，复审 2026-12-06b N19 补记]**：网关不读这些变量的值；启动时只列举进程环境中的变量名，对旧变量逐个打 WARN（`legacy_otel_variable_ignored` 带替代键，或 `legacy_otel_variable_unsupported`），值从不读取也不记录（用例 `infra_telemetry::platform_otel::legacy_otel_variables_are_reported_by_name_and_never_by_value`）。这是 `crates/` 中仅有的几处进程环境读取之一，登记在 strict scan 的 `CRATE_ENV_READS`。
 - **租户 OTel 导出**：`otel` 与全部 OTLP preset（arize、arize_phoenix、langfuse_otel、weave_otel、levo、signoz、agentops、langtrace、logfire、newrelic、traceloop）是 `integrations` 中 `family=tracing` 的一种驱动 `otlp`，由 §8.19.4 的事后合成产生 span，带 `preset` 字段决定端点默认值、鉴权头、属性映射器（genai / openinference / langfuse / weave / langtrace / legacy，对应旧 V2 mappers）。每个组织/team 的导出器按 `(endpoint, headers hash)` 复用 HTTP 连接池，不在网关进程中为每个租户创建 OTel SDK `TracerProvider`（旧 `get_tracer_to_use_for_request` 的 LRU 方案被淘汰）。可选租户指标：同一驱动可输出 OTLP metrics（delta temporality），属性可含 team/key/user，因为它只发往该租户自己的后端，不影响平台 `/metrics` 基数。
 - **Prometheus 指标名映射**：
 

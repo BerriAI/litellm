@@ -3946,6 +3946,8 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
 /// Names the old OpenTelemetry environment variables that are set. The gateway reads none of
 /// them: each one is reported with the `[telemetry.otlp]` key that replaces it, or as
 /// unsupported. Values are never read.
+/// Design §8.19.7: the old `OTEL_*` variables map to `[telemetry.otlp]` keys and are not read;
+/// only their names are, to say so. Listed in the strict scan's `CRATE_ENV_READS`.
 fn report_legacy_otel_variables() {
     for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
         match legacy_otel(&name) {

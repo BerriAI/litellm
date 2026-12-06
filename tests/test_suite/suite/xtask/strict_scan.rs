@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-use ::xtask::strict_scan::{ENV_ALLOWLIST, ScanRule, scan};
+use ::xtask::strict_scan::{CRATE_ENV_READS, ENV_ALLOWLIST, ScanRule, scan};
 use litellm_test_suite::{dist_dir, workspace_root};
 
 const IGNORE: &str = concat!("#[", "ignore");
 const ENV_VAR: &str = concat!("std::env::", "var(\"X\")");
 const ENV_VAR_OS: &str = concat!("std::env::", "var_os(NAME)");
+const ENV_VARS: &str = concat!("std::env::", "vars()");
+const ENV_VARS_OS: &str = concat!("std::env::", "vars_os()");
 const SKIP_FILE: &str = concat!("skipped", ".tsv");
 const QUERY: &str = concat!("sqlx::query", "!(");
 const QUERY_AS: &str = concat!("sqlx::query_as", "!(");
@@ -217,7 +219,7 @@ fn star_projections_in_sqlx_macro_text_are_rejected_and_other_stars_are_not() {
 }
 
 #[test]
-fn crates_are_scanned_only_for_star_projections() {
+fn crates_are_scanned_only_for_star_projections_and_env_reads() {
     let root = fixture(
         "strict_scan_select_star_only",
         &[(
@@ -225,7 +227,58 @@ fn crates_are_scanned_only_for_star_projections() {
             format!("{IGNORE}]\nfn f() {{ let _ = {ENV_VAR}; }}\n"),
         )],
     );
+    assert_eq!(
+        rules(&root),
+        [("crates/x/src/a.rs".to_owned(), 2, ScanRule::DirectEnvRead)]
+    );
+}
+
+#[test]
+fn whole_environment_reads_are_rejected_outside_the_allowlist() {
+    let root = fixture(
+        "strict_scan_env_vars",
+        &[(
+            "tests/test_suite/suite/a.rs",
+            format!("fn f() {{\n    let _ = {ENV_VARS};\n    let _ = {ENV_VARS_OS};\n}}\n"),
+        )],
+    );
+    let read = |line| {
+        (
+            "tests/test_suite/suite/a.rs".to_owned(),
+            line,
+            ScanRule::DirectEnvRead,
+        )
+    };
+    assert_eq!(rules(&root), [read(2), read(3)]);
+}
+
+#[test]
+fn a_listed_crate_file_may_read_the_env_up_to_its_count_and_one_more_read_rejects_every_read() {
+    let (listed, reads, _) = CRATE_ENV_READS[0];
+    let body = |count: usize| {
+        (0..count)
+            .map(|index| format!("fn f{index}() {{ let _ = {ENV_VAR_OS}; }}\n"))
+            .collect::<String>()
+    };
+    let root = fixture("strict_scan_crate_env_listed", &[(listed, body(reads))]);
     assert!(rules(&root).is_empty());
+
+    let root = fixture("strict_scan_crate_env_extra", &[(listed, body(reads + 1))]);
+    let flagged = rules(&root);
+    assert_eq!(flagged.len(), reads + 1, "{flagged:?}");
+    assert!(
+        flagged
+            .iter()
+            .all(|(rel, _, rule)| rel == listed && *rule == ScanRule::DirectEnvRead),
+        "{flagged:?}"
+    );
+}
+
+#[test]
+fn every_crate_env_read_entry_is_under_crates_with_a_count_and_a_reason() {
+    assert!(CRATE_ENV_READS.iter().all(|(path, reads, reason)| {
+        path.starts_with("crates/") && *reads > 0 && !reason.trim().is_empty()
+    }));
 }
 
 #[test]

@@ -103,6 +103,9 @@ impl AzureAuth {
     /// Host identity is for operator global-scope configuration only (see the crate docs). The
     /// service principal and workload identity authenticate against the public cloud's authority;
     /// `AZURE_AUTHORITY_HOST` is not read.
+    /// The environment is read only as this host credential chain (appendix A.3.5 Azure AD row;
+    /// design §8.13: host identity is for platform global credentials only). Listed in the strict
+    /// scan's `CRATE_ENV_READS`.
     pub fn default_chain() -> Result<Self, CloudAuthError> {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let mut sources: Vec<(&'static str, Arc<dyn TokenCredential>)> = Vec::new();
