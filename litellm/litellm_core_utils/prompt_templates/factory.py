@@ -1880,17 +1880,22 @@ def convert_to_gemini_tool_call_result(
 _TOOL_USE_ID_FALLBACK: Final = "tool_use_id"
 _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
 _BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
-_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = 64
-_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = 8
+_TOOL_CALL_ID_MAX_LEN: Final = 64
+_TOOL_CALL_ID_HASH_LEN: Final = 8
+_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = _TOOL_CALL_ID_MAX_LEN
+_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = _TOOL_CALL_ID_HASH_LEN
 
 
 def _replace_invalid_tool_use_id_chars(tool_use_id: str, invalid_chars: re.Pattern[str]) -> str:
     return invalid_chars.sub("_", tool_use_id) or _TOOL_USE_ID_FALLBACK
 
 
-def _sanitize_anthropic_tool_use_id(tool_use_id: str) -> str:
+def sanitize_anthropic_tool_use_id(tool_use_id: str) -> str:
     """Anthropic requires tool_use_id to match ^[a-zA-Z0-9_-]+$."""
     return _replace_invalid_tool_use_id_chars(tool_use_id, _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS)
+
+
+_sanitize_anthropic_tool_use_id: Final = sanitize_anthropic_tool_use_id
 
 
 def _callers_tool_use_id(tool_use_id: object) -> str:
@@ -1906,10 +1911,22 @@ def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     differ in a replaced char or past the cut still map to distinct values.
     """
     sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _BEDROCK_TOOL_USE_ID_INVALID_CHARS)
-    if sanitized == tool_use_id and len(sanitized) <= _BEDROCK_TOOL_USE_ID_MAX_LEN:
+    if sanitized == tool_use_id and len(sanitized) <= _TOOL_CALL_ID_MAX_LEN:
         return sanitized
-    digest: Final = hashlib.sha256(tool_use_id.encode()).hexdigest()[:_BEDROCK_TOOL_USE_ID_HASH_LEN]
-    return f"{sanitized[: _BEDROCK_TOOL_USE_ID_MAX_LEN - _BEDROCK_TOOL_USE_ID_HASH_LEN - 1]}_{digest}"
+    return _hash_suffixed_tool_call_id(sanitized, tool_use_id)
+
+
+def _hash_suffixed_tool_call_id(kept: str, original: str) -> str:
+    digest: Final = hashlib.sha256(original.encode()).hexdigest()[:_TOOL_CALL_ID_HASH_LEN]
+    return f"{kept[: _TOOL_CALL_ID_MAX_LEN - _TOOL_CALL_ID_HASH_LEN - 1]}_{digest}"
+
+
+def cap_tool_call_id_length(tool_call_id: str) -> str:
+    """Caps only the part before a Gemini thought signature, which a LiteLLM upstream serving Gemini needs whole."""
+    call_id, separator, thought_signature = tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if len(call_id) <= _TOOL_CALL_ID_MAX_LEN:
+        return tool_call_id
+    return f"{_hash_suffixed_tool_call_id(call_id, call_id)}{separator}{thought_signature}"
 
 
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
@@ -1929,7 +1946,7 @@ def _is_anthropic_document_data_uri(url: str) -> bool:
 def convert_to_anthropic_tool_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     force_base64: bool = False,
-    rename_tool_use_id: Callable[[str], str] = _sanitize_anthropic_tool_use_id,
+    rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
 ) -> AnthropicMessagesToolResultParam:
     """
     OpenAI message with a tool result looks like:
@@ -2188,7 +2205,7 @@ def convert_to_anthropic_tool_invoke(
     web_search_results: Sequence[object] | None = None,
     tool_results: Sequence[object] | None = None,
     answered_tool_ids: Container[str] = frozenset(),
-    rename_tool_use_id: Callable[[str], str] = _sanitize_anthropic_tool_use_id,
+    rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
 ) -> list[_AnthropicToolInvokeItem]:
     """
     OpenAI tool invokes:
@@ -2490,6 +2507,15 @@ def _sanitize_empty_text_content(
     return message
 
 
+def missing_tool_result_message(tool_call_id: str, tool_name: str | None) -> ChatCompletionToolMessage:
+    name: Final = tool_name or "unknown_tool"
+    return ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id=tool_call_id,
+        content=f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{name}'.]",
+    )
+
+
 def _add_missing_tool_results(
     current_message: AllMessageValues,
     messages: Sequence[AllMessageValues],
@@ -2513,7 +2539,7 @@ def _add_missing_tool_results(
         return ([current_message], 0)
 
     # Collect all tool_call_ids from this assistant message
-    expected_tool_call_ids: Final = set()
+    expected_tool_call_ids: Final = set[str]()
     for tool_call in cast(list, tool_calls):
         tool_call_id = None
         if isinstance(tool_call, dict):
@@ -2524,7 +2550,7 @@ def _add_missing_tool_results(
             expected_tool_call_ids.add(tool_call_id)
 
     # Collect actual tool result messages that follow this assistant message
-    found_tool_call_ids: Final = set()
+    found_tool_call_ids: Final = set[str]()
     actual_tool_results: Final[list[AllMessageValues]] = []
     j = current_index + 1
 
@@ -2580,12 +2606,9 @@ def _add_missing_tool_results(
                             tool_name = getattr(function, "name", "unknown_tool")
                     break
 
-            dummy_tool_result: ChatCompletionToolMessage = {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{tool_name}'.]",
-            }
-            result_messages.append(dummy_tool_result)
+            result_messages.append(
+                missing_tool_result_message(tool_call_id, tool_name if isinstance(tool_name, str) else None)
+            )
 
         # Return the messages and the number of original messages to skip
         return (result_messages, len(actual_tool_results))
@@ -2892,7 +2915,7 @@ def anthropic_messages_pt(
     messages = [_sanitize_empty_text_content(m) for m in messages]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
-    rename_tool_use_id: Final = _sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
+    rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
 
     # add role=tool support to allow function call result/error submission
     user_message_types: Final = {"user", "tool", "function"}
@@ -6279,7 +6302,7 @@ def _optional_tool_name(value: object) -> str | None:
 
 def _split_tool_call_ids(
     calls: Sequence[tuple[str | None, int]],
-    sanitize: Callable[[str], str] = _sanitize_anthropic_tool_use_id,
+    sanitize: Callable[[str], str] = sanitize_anthropic_tool_use_id,
     infix: str = "__concat_",
 ) -> tuple[tuple[str | None, ...], ...]:
     taken: Final = frozenset(sanitize(call_id) for call_id, _ in calls if call_id)

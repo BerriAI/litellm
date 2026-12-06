@@ -1621,6 +1621,27 @@ ALIAS_CASES: Final = (
         "get_thought_signature_from_tool",
         False,
     ),
+    (
+        "litellm.litellm_core_utils.prompt_templates.factory",
+        "",
+        "_sanitize_anthropic_tool_use_id",
+        "sanitize_anthropic_tool_use_id",
+        False,
+    ),
+    (
+        "litellm.litellm_core_utils.prompt_templates.factory",
+        "",
+        "_BEDROCK_TOOL_USE_ID_MAX_LEN",
+        "_TOOL_CALL_ID_MAX_LEN",
+        False,
+    ),
+    (
+        "litellm.litellm_core_utils.prompt_templates.factory",
+        "",
+        "_BEDROCK_TOOL_USE_ID_HASH_LEN",
+        "_TOOL_CALL_ID_HASH_LEN",
+        False,
+    ),
     ("litellm.litellm_core_utils.prompt_templates.factory", "", "_parse_mime_type", "parse_mime_type", False),
     (
         "litellm.litellm_core_utils.prompt_templates.huggingface_template_handler",

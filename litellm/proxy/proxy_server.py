@@ -204,7 +204,11 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     pricing_override_fields,
 )
-from litellm.utils import cost_map_omits_token_price, load_credentials_from_list
+from litellm.utils import (
+    cost_map_omits_token_price,
+    load_credentials_from_list,
+    messages_without_foreign_thought_signatures,
+)
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -14757,15 +14761,27 @@ def _count_drops_params(deployment: Mapping[str, object] | None, sent_params: Ma
     return _drops_params(deployment)
 
 
+_COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _model_and_provider(deployment: _TokenCountDeployment) -> tuple[str | None, str | None]:
+    params: Final = deployment.get("litellm_params", {})
+    return _non_empty_str(params.get("model")), _non_empty_str(params.get("custom_llm_provider"))
+
+
 def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     drops: bool,
+    targets: tuple[_TokenCountDeployment, ...],
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
     if messages_format != "anthropic":
-        return list(messages)
+        unsigned: Final = messages_without_foreign_thought_signatures(
+            messages, lambda: map(_model_and_provider, targets)
+        )
+        return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
     if user_text_error is not None:
         raise ProxyException(message=user_text_error, type="invalid_request_error", param="messages", code=400)
@@ -14954,7 +14970,9 @@ async def count_request_tokens(
         {} if llm_router is None else _router_default_litellm_params(llm_router)
     )
     count_drops: Final = _count_drops_params(deployment, {**router_defaults, **request_litellm_params})
-    request_messages: Final = _counted_request_messages(messages, messages_format, count_drops)
+    request_messages: Final = await asyncify(_counted_request_messages)(
+        messages, messages_format, count_drops, () if deployment is None else (deployment_view,)
+    )
     request_system: Final = _counted_request_system(system, messages_format, count_drops)
     bridged_system: Final = (
         system_without_claude_code_billing_header(request_system)
