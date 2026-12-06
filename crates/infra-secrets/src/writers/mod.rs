@@ -12,7 +12,7 @@ use futures_util::future::BoxFuture;
 use http::StatusCode;
 use litellm_domain::key_storage::BackendSettings;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
-use litellm_infra_cloud_auth::azure::AzureAuth;
+use litellm_infra_cloud_auth::azure::{AzureAuth, AzureCloud};
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_ports::secrets::{SecretError, SecretWriteError, SecretWriter, StorageTarget};
 use litellm_util::secret::SecretValue;
@@ -79,8 +79,9 @@ impl ExternalSecretWriter {
                 client_id,
             } => {
                 let secret = credential(credentials, "client_secret")?;
-                let auth = AzureAuth::client_secret(tenant_id, client_id, secret)
-                    .map_err(|_| SecretWriteError::InvalidTarget)?;
+                let auth =
+                    AzureAuth::client_secret(tenant_id, client_id, secret, AzureCloud::Public)
+                        .map_err(|_| SecretWriteError::InvalidTarget)?;
                 let token = auth
                     .token(AZURE_SCOPE)
                     .await

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
-use litellm_infra_cloud_auth::azure::AzureAuth;
+use litellm_infra_cloud_auth::azure::{AzureAuth, AzureCloud};
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_integrations_core::{CloudTokens, TokenError};
 use litellm_util::secret::SecretValue;
@@ -72,7 +72,8 @@ impl SdkTokens {
             return Ok(Arc::clone(found));
         }
         let built = Arc::new(
-            AzureAuth::client_secret(tenant, client_id, secret).map_err(|_| TokenError::Refused)?,
+            AzureAuth::client_secret(tenant, client_id, secret, AzureCloud::Public)
+                .map_err(|_| TokenError::Refused)?,
         );
         remember(&mut map, key, Arc::clone(&built));
         Ok(built)

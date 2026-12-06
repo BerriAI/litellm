@@ -7,10 +7,15 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use litellm_domain::credential::{WorkloadIdentityPayload, WorkloadProvider};
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
-use litellm_infra_cloud_auth::workload_identity::FederationTarget;
+use litellm_infra_cloud_auth::workload_identity::{
+    FederationRefusal, FederationTarget, federation_for,
+};
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, TrustRoots, UrlPolicy};
+use litellm_infra_providers_anthropic::PROVIDER_ID as ANTHROPIC_ID;
+use litellm_infra_providers_openai::OPENAI_ID;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -369,5 +374,146 @@ fn an_incomplete_federation_or_a_relative_token_file_builds_no_identity() {
                 std::path::Path::new("relative/identity.jwt"),
             )
             .is_err()
+    );
+}
+
+// ---- Which deployment a workload identity credential is served to (`federation_for`) ----
+
+const TOKEN_FILE: &str = "/var/run/secrets/tokens/identity.jwt";
+
+fn anthropic_payload() -> WorkloadIdentityPayload {
+    WorkloadIdentityPayload {
+        provider: WorkloadProvider::Anthropic,
+        audience: "https://api.anthropic.com".to_owned(),
+        token_file: TOKEN_FILE.to_owned(),
+        federation_rule_id: Some("fdrl_1".to_owned()),
+        organization_id: Some("org-uuid-1".to_owned()),
+        workspace_id: Some("wrkspc_1".to_owned()),
+        identity_provider_id: None,
+        service_account_id: Some("svac_1".to_owned()),
+    }
+}
+
+fn openai_payload() -> WorkloadIdentityPayload {
+    WorkloadIdentityPayload {
+        provider: WorkloadProvider::Openai,
+        audience: "https://auth.openai.com".to_owned(),
+        token_file: TOKEN_FILE.to_owned(),
+        federation_rule_id: None,
+        organization_id: None,
+        workspace_id: None,
+        identity_provider_id: Some("idp_1".to_owned()),
+        service_account_id: Some("sa_1".to_owned()),
+    }
+}
+
+#[test]
+fn a_gateway_wide_credential_is_served_to_a_deployment_of_the_provider_it_federates_with() {
+    let (target, file) = federation_for(anthropic_payload(), false, ANTHROPIC_ID).unwrap();
+    assert_eq!(
+        target,
+        FederationTarget::Anthropic {
+            federation_rule_id: "fdrl_1".to_owned(),
+            organization_id: "org-uuid-1".to_owned(),
+            service_account_id: "svac_1".to_owned(),
+            workspace_id: Some("wrkspc_1".to_owned()),
+        }
+    );
+    assert_eq!(file, std::path::PathBuf::from(TOKEN_FILE));
+
+    let (target, file) = federation_for(openai_payload(), false, OPENAI_ID).unwrap();
+    assert_eq!(
+        target,
+        FederationTarget::Openai {
+            identity_provider_id: "idp_1".to_owned(),
+            service_account_id: "sa_1".to_owned(),
+        }
+    );
+    assert_eq!(file, std::path::PathBuf::from(TOKEN_FILE));
+}
+
+#[test]
+fn the_federation_provider_ids_are_the_adapters_own() {
+    assert_eq!(anthropic_target("svac_1").provider(), ANTHROPIC_ID);
+    let openai = FederationTarget::Openai {
+        identity_provider_id: "idp_1".to_owned(),
+        service_account_id: "sa_1".to_owned(),
+    };
+    assert_eq!(openai.provider(), OPENAI_ID);
+}
+
+#[test]
+fn an_organization_owned_credential_or_deployment_is_refused_the_host_identity() {
+    for (payload, provider) in [
+        (anthropic_payload(), ANTHROPIC_ID),
+        (openai_payload(), OPENAI_ID),
+    ] {
+        assert_eq!(
+            federation_for(payload, true, provider),
+            Err(FederationRefusal::OrganizationOwned)
+        );
+    }
+    assert_eq!(
+        FederationRefusal::OrganizationOwned.reason(),
+        "an organization's deployment cannot use the gateway host's workload identity"
+    );
+}
+
+#[test]
+fn a_deployment_of_another_provider_is_refused_the_federation() {
+    for (payload, provider) in [
+        (anthropic_payload(), OPENAI_ID),
+        (openai_payload(), ANTHROPIC_ID),
+        (anthropic_payload(), "azure"),
+        (openai_payload(), "azure"),
+        (anthropic_payload(), "bedrock"),
+        (openai_payload(), ""),
+    ] {
+        assert_eq!(
+            federation_for(payload, false, provider),
+            Err(FederationRefusal::OtherProvider),
+            "{provider}"
+        );
+    }
+}
+
+#[test]
+fn a_federation_missing_a_required_id_is_refused_as_incomplete() {
+    type Clear = fn(&mut WorkloadIdentityPayload);
+    let anthropic_ids: [Clear; 3] = [
+        |p| p.federation_rule_id = None,
+        |p| p.organization_id = None,
+        |p| p.service_account_id = None,
+    ];
+    let openai_ids: [Clear; 2] = [
+        |p| p.identity_provider_id = None,
+        |p| p.service_account_id = None,
+    ];
+    let mut cases = Vec::new();
+    for clear in anthropic_ids {
+        let mut payload = anthropic_payload();
+        clear(&mut payload);
+        cases.push((payload, ANTHROPIC_ID));
+    }
+    for clear in openai_ids {
+        let mut payload = openai_payload();
+        clear(&mut payload);
+        cases.push((payload, OPENAI_ID));
+    }
+    for (payload, provider) in cases {
+        assert_eq!(
+            federation_for(payload, false, provider),
+            Err(FederationRefusal::Incomplete)
+        );
+    }
+}
+
+#[test]
+fn an_organization_owned_refusal_comes_before_any_other_reason() {
+    let mut payload = anthropic_payload();
+    payload.service_account_id = None;
+    assert_eq!(
+        federation_for(payload, true, OPENAI_ID),
+        Err(FederationRefusal::OrganizationOwned)
     );
 }

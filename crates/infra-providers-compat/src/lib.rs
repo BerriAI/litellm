@@ -211,16 +211,23 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ),
 ];
 
-/// One adapter per appended spec being served (§7.4.6).
+/// One adapter per appended spec being served (§7.4.6). Each adapter's cost bound reads `specs`
+/// for the breach state of the attestation its spec runs under ([用户裁定 2026-12-06：ruling 88]).
 pub fn appended(
     deps: &adapter::CompatDeps,
-    loaded: &spec_loader::LoadedSpecs,
+    specs: &std::sync::Arc<appended::AppendedSpecs>,
 ) -> Result<Vec<litellm_ports::provider::ProviderPorts>, adapter::UnregisteredQuirk> {
-    loaded
+    let trust: std::sync::Arc<dyn bound::CapTrust> =
+        std::sync::Arc::clone(specs) as std::sync::Arc<dyn bound::CapTrust>;
+    specs
+        .loaded()
         .iter()
         .map(|spec| {
-            adapter::CompatAdapter::new(deps.clone(), std::sync::Arc::clone(spec))
-                .map(adapter::CompatAdapter::ports)
+            adapter::CompatAdapter::new(deps.clone(), std::sync::Arc::clone(spec)).map(|adapter| {
+                adapter
+                    .with_cap_trust(std::sync::Arc::clone(&trust))
+                    .ports()
+            })
         })
         .collect()
 }

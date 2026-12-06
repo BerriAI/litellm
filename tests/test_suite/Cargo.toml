@@ -177,6 +177,9 @@ http-body-util.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
 serde_yaml.workspace = true
+# The fake Entra token endpoint of `infra_cloud_auth::azure`: an HTTP client of the Azure SDK pipeline.
+azure_core.workspace = true
+async-trait.workspace = true
 
 [lints]
 workspace = true

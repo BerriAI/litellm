@@ -932,7 +932,7 @@ async fn start(
     )?;
     check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
-    spec_reload_loop(&boot, attestations, life.tasks());
+    spec_reload_loop(&boot, attestations, p8_core.ops(), life.tasks());
     exchange_recording_notice(&boot, life.tasks());
     model_info_loop(
         cfg,
@@ -3087,7 +3087,12 @@ fn billing_loops(
 
 /// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so
 /// each serves the same view of the appended specs).
-fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks: Tasks<'_>) {
+fn spec_reload_loop(
+    boot: &Bootstrap,
+    attestations: PgSpecAttestationRepo,
+    ops: Arc<dyn OpsAlertWriter>,
+    tasks: Tasks<'_>,
+) {
     if boot.loaded.config.providers.spec_dirs.is_empty() {
         return;
     }
@@ -3095,6 +3100,7 @@ fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks
     set.spawn(providers::reload_appended_specs(
         Arc::clone(&boot.appended),
         attestations,
+        ops,
         stop.clone(),
     ));
 }
