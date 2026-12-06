@@ -3969,11 +3969,18 @@ class TestWebSocketTurnAdmission:
 
     @pytest.mark.asyncio
     @_RELAYS
+    @pytest.mark.parametrize(
+        "cached_tokens, uncached_history",
+        [(None, 600 + 200 - 200), (300, 600 + 200 - 300), (100, 600 + 200 - 200)],
+        ids=["nothing-cached", "instructions-and-history-cached", "part-of-the-instructions-cached"],
+    )
     async def test_a_chained_turn_that_resends_its_instructions_reserves_them_once(
-        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay, cached_tokens: int | None, uncached_history: int
     ) -> None:
         websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply_resending_its_instructions)
-        served_with_its_instructions: Final = partial(_turn_completed, 600, 200, _TWO_HUNDRED_TOKEN_INSTRUCTIONS)
+        served_with_its_instructions: Final = partial(
+            _turn_completed, 600, 200, _TWO_HUNDRED_TOKEN_INSTRUCTIONS, cached_tokens=cached_tokens
+        )
 
         outcome: Final = await _relay_on_a_tpm_limited_key(
             monkeypatch,
@@ -3985,7 +3992,7 @@ class TestWebSocketTurnAdmission:
         )
 
         assert _errors(websocket) == []
-        assert outcome == (2, 700 + 700 + (600 + 200 - 200))
+        assert outcome == (2, 700 + 700 + uncached_history)
 
     @pytest.mark.asyncio
     @_RELAYS

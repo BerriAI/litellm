@@ -2515,11 +2515,13 @@ def _with_served_history(
         len(instruction_text(response.get("instructions"))) // _FRAME_CHARS_PER_TOKEN_ESTIMATE
     )
     tokens_with_cached: Final = input_tokens + output_tokens - uncarried_instruction_tokens
+    cached_input_tokens: Final = cached_tokens if isinstance(cached_tokens, int) else 0
+    carried_cached_tokens: Final = max(cached_input_tokens - uncarried_instruction_tokens, 0)
     return MappingProxyType(
         {
             **served,
             _original_response_id(response_id): ResponsesWsTurnHistory(
-                uncached_tokens=max(tokens_with_cached - (cached_tokens if isinstance(cached_tokens, int) else 0), 0),
+                uncached_tokens=max(tokens_with_cached - carried_cached_tokens, 0),
                 tokens_with_cached=max(tokens_with_cached, 0),
             ),
         }
