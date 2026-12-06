@@ -1,6 +1,6 @@
-//! The retention job of the smart router tables (design §8.16, §8.24.7) over real PostgreSQL: it
-//! removes the expired baseline observations, comparisons and folded-event markers and nothing
-//! else, and a deposed leader removes nothing.
+//! The retention job of the smart router and telemetry tables (design §8.16, §8.24.7, §8.23.12) over
+//! real PostgreSQL: it removes the expired baseline observations, comparisons, folded-event markers
+//! and telemetry reports and nothing else, and a deposed leader removes nothing.
 
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
+use litellm_infra_postgres::telemetry_reports::PgTelemetryReportStore;
 use litellm_ports::autorouter_baseline::{AutorouterBaselineStore, NewObservation};
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
@@ -27,6 +28,7 @@ const JOB: JobName = JobName("platform_retention");
 const DAYS: PlatformRetentionDays = PlatformRetentionDays {
     autorouter_baseline: 30,
     smart_rollup_events: 30,
+    telemetry_reports: 30,
 };
 
 struct FixedClock(Timestamp);
@@ -156,10 +158,44 @@ impl Harness {
         event
     }
 
-    fn job(&self) -> PlatformRetention<PgAutorouterBaselineStore, PgSmartRollupStore, FixedClock> {
+    /// A telemetry report created `days` days ago over a window that ended then.
+    async fn report(&self, days: i64) -> Uuid {
+        let id = to_uuid(Ulid::new());
+        let at = self.days_ago(days).as_second();
+        sqlx::query!(
+            "INSERT INTO telemetry_reports (id, window_start, window_end, report, created_at)
+             VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 second' - interval '300 seconds',
+                     timestamptz 'epoch' + $2::bigint * interval '1 second',
+                     '{\"schema_version\": 1}'::jsonb,
+                     timestamptz 'epoch' + $2::bigint * interval '1 second')",
+            id,
+            at,
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn reports(&self) -> Vec<Uuid> {
+        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM telemetry_reports ORDER BY id"#)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    fn job(
+        &self,
+    ) -> PlatformRetention<
+        PgAutorouterBaselineStore,
+        PgSmartRollupStore,
+        PgTelemetryReportStore,
+        FixedClock,
+    > {
         PlatformRetention {
             baseline: PgAutorouterBaselineStore::new(&self.pools),
             rollups: PgSmartRollupStore::new(&self.pools),
+            telemetry: PgTelemetryReportStore::new(&self.pools),
             clock: FixedClock(self.now),
             days: DAYS,
         }
@@ -253,43 +289,22 @@ async fn retention_job_keeps_a_comparison_that_still_has_observations() {
 
 /// Design A.3.10 #3 and §8.23.12 (Telemetry): the table `telemetry_reports` (id,
 /// window_start, window_end, report JSONB, created_at) is cleaned by its retention in the same
-/// daily "导出产物清理" job as the baseline rows. Written to that contract: the schema has no
-/// `telemetry_reports` table and `PlatformRetention` no telemetry retention (design §8.16 says so),
-/// so the inserts below fail until the table and its purge exist. The SQL is unchecked because the
-/// table is absent from `scripts/schema.sql`, so `query!` could not compile.
+/// daily "导出产物清理" job as the baseline rows (ruling 130: `[retention] telemetry_report_days`,
+/// by `created_at`).
 #[tokio::test]
-#[allow(clippy::disallowed_methods)]
 async fn retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones() {
     bounded(async {
         let h = harness("platform_retention_telemetry").await;
-        let fresh = to_uuid(Ulid::new());
-        for (id, days) in [(to_uuid(Ulid::new()), 60), (fresh, 1)] {
-            let at = h.days_ago(days).as_second();
-            sqlx::query(
-                "INSERT INTO telemetry_reports (id, window_start, window_end, report, created_at)
-                 VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 second',
-                         timestamptz 'epoch' + $2::bigint * interval '1 second',
-                         '{\"schema_version\": 1}'::jsonb,
-                         timestamptz 'epoch' + $2::bigint * interval '1 second')",
-            )
-            .bind(id)
-            .bind(at)
-            .execute(&h.pool)
-            .await
-            .expect("telemetry_reports exists (design §8.23.12); code gap until it is added");
-        }
+        let old = h.report(60).await;
+        let fresh = h.report(1).await;
         let lease = h.elect(1).await;
 
         h.job().run_once(&lease).await.unwrap();
 
-        let left = sqlx::query_scalar::<_, Uuid>("SELECT id FROM telemetry_reports")
-            .fetch_all(&h.pool)
-            .await
-            .unwrap();
         assert_eq!(
-            left,
+            h.reports().await,
             vec![fresh],
-            "the report past its retention is gone, the fresh one stays"
+            "the report past its retention is gone, the fresh one stays, not {old}"
         );
         h.close().await;
     })

@@ -106,6 +106,7 @@ pub mod spend_exports;
 pub mod subscription_accounts;
 pub mod system_admin;
 pub mod team_deks;
+pub mod telemetry_reports;
 pub mod tenancy;
 pub mod traces;
 pub mod ui_plugins;

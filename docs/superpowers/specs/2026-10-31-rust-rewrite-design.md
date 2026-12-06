@@ -3253,7 +3253,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | OAuth 记录清理 | 每小时 | 过期的授权服务器 grant、30 天未使用的 `oauth_clients`、MCP 上游 DCR client 与 draft（§8.10.12、§8.10.15） |
 | billing 归档 | 每日 | 超过围栏期限的 operation 移入 `billing_operations_archive`（§8.7.1） |
 | 导出产物清理 | 每日 | 删除 7 天前的 `spend_export_chunks`；telemetry 报告、autorouter baseline、smart router rollup 的保留期清理 |
-| 平台数据保留 `platform_retention` | 每日 03:45 UTC，`admin_only` 选主 | autorouter baseline 的 observations 与无 observation 的 comparisons、smart router rollup 的已折叠事件标记按保留期删除（`[retention] autorouter_baseline_days`、`smart_rollup_event_days`，默认 30 天，至少 1；标记保留期不得短于 `integrations.event_log_retention`，否则重放的事件会被再折叠一次）；删除事务以 fence 开头，rollup 行本身永久保留。telemetry 报告尚无表，不在其中 |
+| 平台数据保留 `platform_retention` | 每日 03:45 UTC，`admin_only` 选主 | autorouter baseline 的 observations 与无 observation 的 comparisons、smart router rollup 的已折叠事件标记按保留期删除（`[retention] autorouter_baseline_days`、`smart_rollup_event_days`，默认 30 天，至少 1；标记保留期不得短于 `integrations.event_log_retention`，否则重放的事件会被再折叠一次）；删除事务以 fence 开头，rollup 行本身永久保留；产品遥测报告 `telemetry_reports` 按 `created_at` 删除（`[retention] telemetry_report_days`，默认 30 天，至少 1，同 Python 参考 `retention_days` 默认 30）[协调方按推荐裁定 2026-12-06：ruling 130]。表与清理已建，报告的生产与 `/telemetry/*` 路由仍按 §16.1 第 3 项不适用 |
 | agent 会话预算回收 `agent_session_budget_reclaim` | 每分钟，`admin_only` 选主 | 删除空闲超过 `[a2a] session_ttl`（默认 1 小时，60 秒至 30 天）且无 held 预占的 `agent_session` 预算账户及其已结清预占与调整；事务以 fence 开头，按最久未动的账户顺序加行锁并跳过被占用的行。**[实现期回写 2026-12-04，按 Python 参考，用户接受 2026-12-04]**（§8.23.7 D-S1 的回收机制） |
 | 延迟 crypto-shred `dek_crypto_shred` | 每小时 | 已删除且责任结清的 team 的 DEK（§6.1），前提是无未决 operation 且托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7）；**[实现期回写]** 效果行在 `deferred_effects`，与级联同事务写入，单事务检查并销毁，见 §6.1 回写；组织私有凭证的销毁未实现 **[实现期回写 2026-12-06：组织私有凭证 crypto-shred]** 已实现：同一任务在 team 一轮之后处理 `org_credential_shred` 效果，见 §6.1 回写 |
 | 实例心跳清理 | 每分钟 | 移除过期的 `instance_heartbeats` |
@@ -6279,7 +6279,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 **新设计**
 - `infra-telemetry::usage_reports` 实现完全相同的分组、依赖、consent 剥离规则、报告 JSON schema（`schema_version=1`）与 HMAC 规则（secret 存在 `system_settings` 中）。
 - 接口为 `/admin/v1/telemetry/*`（UI 事件上报为数据面 `POST /v1/telemetry/ui_events`），能力对等旧 `/telemetry/*`。RBAC 映射：PROXY_ADMIN → `platform_admin`，VIEW_ONLY → `platform_viewer`。
-- 表 `telemetry_reports`（id、window_start、window_end、report JSONB、created_at）。保留期清理并入 §8.16 的"导出产物清理"日任务。
+- 表 `telemetry_reports`（id、window_start、window_end、report JSONB、created_at）。保留期清理并入 §8.16 的"导出产物清理"日任务。[协调方按推荐裁定 2026-12-06：ruling 130]：表已建于 `scripts/schema.sql`（id uuid、window_start/window_end timestamptz、report jsonb、created_at，索引 `(window_end, id)` 与 `created_at`），清理由 `platform_retention` 执行（`PgTelemetryReportStore::purge_before`，fence 开头）；用例 `app::jobs::platform_retention::retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones`。
 - 每个实例各自聚合窗口并写入一行，`report.instance_id` 区分实例（对等：旧系统同样是每 worker 一份）。
 
 ---
@@ -7530,7 +7530,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `sandbox_profiles`、`sandbox_tools`、`harness_sessions` | sandbox profile、code interpreter 工具配置、harness 会话（§8.23.6） |
 | `agents`、`agent_identities`、`retired_agent_identities`、`retired_agents`、`verified_subjects` | agent registry 与身份（§8.23.7），`agents.visibility`、`agents.public` |
 | `search_tools` | search tool（§8.23.9） |
-| `telemetry_reports` | 未建表：产品遥测不适用（§16.1 第 3 项） |
+| `telemetry_reports` | 已建表 [协调方按推荐裁定 2026-12-06：ruling 130]：保留期由 `platform_retention` 清理（§8.16）；报告的生产与路由仍不适用（§16.1 第 3 项） |
 | `workflow_runs`、`workflow_events`、`workflow_messages` | workflow run（§8.23.14） |
 | `claude_code_plugins` | Claude Code 插件市场条目（§8.23.16） |
 | `subscription_accounts` | 订阅制 provider 账户的固定费用（§8.23.20） |
@@ -7563,7 +7563,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `tools`、`tool_policies`、`tool_policy_overrides` | 工具注册表与策略（§8.11.5） |
 | `compliance_reports` | 未建表：合规检查按请求即时计算（规则见 §8.23.22，`app::platform::compliance`），不落库 |
 
-**实现期回写（2026-12-05，收尾核对 `scripts/schema.sql`）** **[设计方决定，以 `scripts/schema.sql` 为准]**：上面各表未列、但 `scripts/schema.sql` 已建的 15 张表如下；另外 `model_price_overrides` 不单独建表（覆盖价存于 `price_override_versions` 的不可变版本行内容），`telemetry_reports`、`connected_apps`、`connected_app_nonces` 随 §16.1 第 3、4 项不适用而未建，`compliance_reports` 未建（合规检查按请求即时计算，`app::platform::compliance`，不落库）。
+**实现期回写（2026-12-05，收尾核对 `scripts/schema.sql`）** **[设计方决定，以 `scripts/schema.sql` 为准]**：上面各表未列、但 `scripts/schema.sql` 已建的 15 张表如下；另外 `model_price_overrides` 不单独建表（覆盖价存于 `price_override_versions` 的不可变版本行内容），`connected_apps`、`connected_app_nonces` 随 §16.1 第 4 项不适用而未建，`compliance_reports` 未建（合规检查按请求即时计算，`app::platform::compliance`，不落库）。[协调方按推荐裁定 2026-12-06：ruling 130]：`telemetry_reports` 已建（§8.23.12），不再列入未建。
 
 | 表 | 说明 |
 |---|---|
@@ -10197,7 +10197,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 |---|---|---|---|---|---|
 | 1 | `refresh_model_info`（`proxy_server.py:1851-1865`，300s） | 刷新 openai-like provider 的远程模型信息缓存（router 内存） | **每实例**任务"上游模型信息刷新"：周期 300s，只作用于声明了 `remote_model_info` 的 openai_compat deployment，结果进入实例内缓存，不写 DB。`disable_model_info_refresh` 对应部署配置开关 | 已验收（用例 `app::jobs::p5_model_info_refresh::only_deployments_declaring_remote_model_info_are_refreshed`） | — |
 | 2 | `SpendLogCleanup.cleanup_spend_logs_by_size`（`spend_log_cleanup.py:1431`，默认 1d） | 按总大小裁剪 spend logs | §8.16 "分区清理"的扩展：保留期之外，可选 `spend_events_max_bytes`。超出时按月 DETACH+DROP 最旧分区，直到不超出（**[设计方决定]** 粒度为分区，不做行级删除；跳过有未决 operation 的分区） | 已验收（用例 `app::jobs_p2::size_cap_drops_oldest_months_and_stops_at_open_operations`） | — |
-| 3 | `cleanup_old_spend_logs`（cron 或 1d） | 按保留期删除 spend logs 及其索引、健康检查、tag spend、autorouter rollup 等 | §8.16 "分区清理"（spend_events）加"导出产物清理"日任务（健康检查记录、autorouter baseline、telemetry 报告、smart router rollup 的保留期清理）。`spend_rollups` 与 `daily_*` 聚合永久保留（可配） | 实现中（用例 `app::request_log::jobs::retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition` 覆盖部分行为） | — |
+| 3 | `cleanup_old_spend_logs`（cron 或 1d） | 按保留期删除 spend logs 及其索引、健康检查、tag spend、autorouter rollup 等 | §8.16 "分区清理"（spend_events）加"导出产物清理"日任务（健康检查记录、autorouter baseline、telemetry 报告、smart router rollup 的保留期清理）。`spend_rollups` 与 `daily_*` 聚合永久保留（可配） | 实现中（用例 `app::request_log::jobs::retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition` 覆盖部分行为；telemetry 报告的保留期清理：用例 `app::jobs::platform_retention::retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones` [协调方按推荐裁定 2026-12-06：ruling 130]） | — |
 | 4 | `reset_budget`（约 600s） | 按 `budget_reset_at` 清零 key、user、team 等实体的 spend，并重置预算窗口 | **不适用**：预算周期是日历对齐的周期 ID（§6.1），新周期自动产生新的 `budget_accounts` 行，不需要重置。provider/deployment 的滚动窗口由 Redis 键的 TTL 自然过期（8.24.8） | 不适用（确认） | 新周期自动产生新的 `budget_accounts` 行（D4 的确定性 id 含 `period_start`），P2 没有任何重置任务；预算贷记经 `budget-adjustments`（§8.11.3） |
 | 5 | `_scheduled_fallback_stats`（每日 9:00 洛杉矶时间，查询 Prometheus） | 从 Prometheus 查询 fallback 指标并发到 Slack | §8.16 "告警报表"中的 fallback 日报。**[设计方决定]** 数据源改为 `spend_events` 中 `requested_group != served_group` 以及 `fallback_reason` 的统计（在只读副本上查询），不依赖外部 Prometheus。发送时间与时区可配，默认值对等 | 已验收（用例 `app::alerting::detectors_b::fallback_report_counts_requested_vs_served_without_prometheus`；`app::alerting::detectors_spend`） | — |
 | 6 | `_scheduled_monthly_spend_report`（每月 1 日；APScheduler 语义下会在当天每小时触发，靠锁去重） | 发送月度 spend 报告 | "告警报表"中的月报：每月 1 日 00:30 UTC（可配）执行一次，按 `job_runs` 记录去重，不再每小时触发 | 已验收（用例 `app::alerting::detectors_b::weekly_and_monthly_reports_dedup_by_period_start`；`app::alerting::detectors_spend`） | — |

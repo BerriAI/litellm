@@ -406,6 +406,8 @@ autorouter_baseline_days = 30
 # Days the folded-event markers of the smart router rollups are kept; at least 1 and not shorter
 # than integrations.event_log_retention, or a replayed event would be folded twice.
 smart_rollup_event_days = 30
+# Days the product telemetry reports are kept; at least 1.
+telemetry_report_days = 30
 
 [admin.rate_limit]
 # Management API calls per minute per principal: reads, writes, and the expensive operations

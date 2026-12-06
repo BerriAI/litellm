@@ -156,6 +156,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_postgres::telemetry_reports::PgTelemetryReportStore;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_providers_anthropic::{BetaPolicy, SkillsDeps};
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -3098,10 +3099,12 @@ fn scheduler(
     jobs.register(Box::new(PlatformRetention {
         baseline: PgAutorouterBaselineStore::new(pools),
         rollups: PgSmartRollupStore::new(pools),
+        telemetry: PgTelemetryReportStore::new(pools),
         clock: SystemClock,
         days: PlatformRetentionDays {
             autorouter_baseline: cfg.retention.autorouter_baseline_days,
             smart_rollup_events: cfg.retention.smart_rollup_event_days,
+            telemetry_reports: cfg.retention.telemetry_report_days,
         },
     }));
     jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
