@@ -49,7 +49,7 @@ use crate::support::bounded;
 
 const CHAT_GROUP: &str = "main";
 
-fn answer(chunks: &[&str]) -> SearchResponse {
+pub(super) fn answer(chunks: &[&str]) -> SearchResponse {
     SearchResponse {
         object: Some("vector_store.search_results.page".to_owned()),
         search_query: None,
@@ -149,7 +149,7 @@ async fn rag_world_with(
 }
 
 /// What the chat upstream received: the messages of its last request as JSON.
-fn upstream_messages(rig: &crate::app::inference::rig::Rig) -> Vec<Value> {
+pub(super) fn upstream_messages(rig: &crate::app::inference::rig::Rig) -> Vec<Value> {
     let seen = rig.stub.seen.lock().unwrap_or_else(PoisonError::into_inner);
     let last = seen.last().expect("the chat upstream was called");
     match serde_json::to_value(&last.messages).unwrap() {
@@ -295,7 +295,7 @@ async fn hard_budget_denial_blocks_the_whole_query_before_any_search() {
     .await;
 }
 
-fn call_of<'a>(
+pub(super) fn call_of<'a>(
     principal: &'a Principal,
     request: &'a Value,
     guardrails: &'a BoundGuardrails,
