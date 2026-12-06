@@ -50,6 +50,10 @@ class TextCompletionStreamWrapper:
             and stream_options.get("include_usage", False) is True
         )
 
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return self.source_stream is not None and self.source_stream.has_streamed_usage_to_record
+
     def record_streamed_usage_for_failure(self) -> bool:
         return self.source_stream is not None and self.source_stream.record_streamed_usage_for_failure()
 

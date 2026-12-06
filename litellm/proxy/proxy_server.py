@@ -124,6 +124,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
@@ -134,6 +135,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.litellm_core_utils.token_counter import (
     UnsupportedContentTypeError,
+    chat_template_tool_choice_count,
     deployment_openai_model,
     offload_token_count,
     sends_function_tools,
@@ -650,14 +652,17 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
-    headers_with_litellm_call_id,
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    relayable_headers,
     route_failure_proxy_exception,
+    sendable_headers,
+    under_caller_headers,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -2617,7 +2622,7 @@ class UserAPIKeyCacheTTLEnum(enum.Enum):
 async def openai_exception_handler(request: Request, exc: ProxyException):
     # NOTE: DO NOT MODIFY THIS, its crucial to map to Openai exceptions
     log_model_access_denial(exc)
-    headers: Final = exc.headers
+    headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
     error_dict: Final = with_call_id(
@@ -2643,30 +2648,35 @@ async def aws_error_type_exception_handler(request: Request, exc: AwsErrorTypePr
     return JSONResponse(
         status_code=response.status_code,
         content={"message": exc.error.message, **JSON_OBJECT.validate_json(bytes(response.body))},
-        headers={**exc.error.headers, AWS_ERROR_TYPE_HEADER: exc.aws_error_type},
+        headers=under_caller_headers(sendable_headers(exc.error.headers), {AWS_ERROR_TYPE_HEADER: exc.aws_error_type}),
     )
 
 
 @app.exception_handler(StarletteHTTPException)
 async def otlp_http_exception_handler(connection: Request | WebSocket, exc: StarletteHTTPException) -> Response | None:
+    headers: Final = (
+        sendable_headers(exc.headers or {})
+        if isinstance(exc, ProxyHeadersHTTPException)
+        else relayable_headers(exc.headers or {})
+    )
     if isinstance(connection, WebSocket):
-        return await _websocket_http_exception_response(connection, exc)
-    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, exc.headers)
+        return await _websocket_http_exception_response(connection, exc, headers)
+    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, headers)
     if response is not None:
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(
-            proxy_exception_from_http_exception(exc, dict(exc.headers or {})), connection
-        )
-    return await http_exception_handler(connection, exc)
+        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
+    return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 
-async def _websocket_http_exception_response(websocket: WebSocket, exc: StarletteHTTPException) -> Response | None:
+async def _websocket_http_exception_response(
+    websocket: WebSocket, exc: StarletteHTTPException, headers: Mapping[str, str]
+) -> Response | None:
     state: Final = websocket.application_state
     match state:
         case WebSocketState.CONNECTING:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
         case WebSocketState.CONNECTED:
             await websocket.close(code=_websocket_close_code(exc.status_code))
             return None
@@ -10587,6 +10597,7 @@ async def _apply_streaming_chunk_hooks(
     request_data: dict[str, object],
     str_so_far: str,
     stream: object,
+    dispatched_call_type: str | None = None,
 ) -> tuple[object, str]:
     try:
         chunk = await proxy_logging_obj.async_post_call_streaming_hook(
@@ -10595,8 +10606,18 @@ async def _apply_streaming_chunk_hooks(
             data=request_data,
             str_so_far=str_so_far if str_so_far else None,
         )
-    except Exception:
-        await ProxyLogging.bill_stream_ended_by_chunk_hook_error(request_data, stream)
+    except Exception as e:
+        await ProxyLogging.bill_stream_ended_by_chunk_hook_error(
+            request_data,
+            stream,
+            partial(
+                proxy_logging_obj.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+                dispatched_call_type=dispatched_call_type,
+            ),
+        )
         raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
@@ -10970,6 +10991,7 @@ async def async_data_generator(
                     request_data=request_data,
                     str_so_far=_str_so_far,
                     stream=provider_stream,
+                    dispatched_call_type=dispatched_call_type,
                 )
             stream_started = True
 
@@ -11107,11 +11129,14 @@ async def async_data_generator(
         raise
     except Exception as e:  # noqa: BLE001  # stream boundary: any failure must end the SSE body as an error event
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
-        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=request_data,
-            dispatched_call_type=dispatched_call_type,
+        replacement: Final = await ProxyLogging.shield_refused_stream_failure_report(
+            proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+                dispatched_call_type=dispatched_call_type,
+            ),
+            request_data.get("litellm_logging_obj"),
         )
         client_error: Final[Exception] = e if replacement is None else replacement
         verbose_proxy_logger.debug(
@@ -14181,7 +14206,9 @@ async def audio_speech(
             raise HTTPException(
                 status_code=e.status_code,
                 detail=e.detail,
-                headers=headers_with_litellm_call_id(e.headers, litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_headers(e.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
+                ),
             )
         raise route_failure_proxy_exception(
             e,
@@ -15555,6 +15582,37 @@ def _with_client_oauth_token(
     return AnthropicTokenCounter(client_oauth_token=client_oauth_token)
 
 
+def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
+    count_model: Final = settings.count_model
+    if count_model is None or not count_model.configured or count_model.litellm_provider != "xai":
+        return None
+    from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
+
+    return XAITokenCounter()
+
+
+def _counter_with_known_framing(
+    counter: BaseTokenCounter | None, settings: TokenCountSettings, model: str
+) -> BaseTokenCounter | None:
+    if counter is None and settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but no provider counts tokens for %s, so it counts with the local "
+            "estimate. Set litellm_provider in token_count_model to the provider that serves it",
+            model,
+            settings.count_model.model,
+        )
+    if counter is None or counter.includes_framing or settings.framing is not None:
+        return counter
+    if settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but its prompt overhead is unknown, so it counts with the local "
+            "estimate. Set model_info.token_count_framing to count with %s",
+            model,
+            settings.count_model.model,
+        )
+    return None
+
+
 def _get_provider_token_counter(
     deployment: dict, model_to_use: str
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
@@ -15798,6 +15856,10 @@ async def _try_native_responses_count(
     )
 
 
+def _bare_count_model(model: str, litellm_provider: str) -> str:
+    return model.removeprefix(f"{litellm_provider}/").removeprefix("bedrock/").removeprefix("bedrock_mantle/")
+
+
 async def _provider_token_count(
     count_with: Callable[
         [str, str | None],
@@ -15807,7 +15869,9 @@ async def _provider_token_count(
     request_model: str,
     settings: TokenCountSettings,
     local_estimate_allowed: bool,
+    added_framing: int = 0,
     forwards_request_fields: bool = False,
+    estimates_on_any_failure: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15820,15 +15884,18 @@ async def _provider_token_count(
         if count_model is None
         else count_model.model
         if count_model.litellm_provider is None
-        else f"{count_model.litellm_provider}/{count_model.model.removeprefix('bedrock/').removeprefix('bedrock_mantle/')}"
+        else f"{count_model.litellm_provider}/{_bare_count_model(count_model.model, count_model.litellm_provider)}"
     )
     counted: Final = await count_with(counting_model, None if count_model is None else count_model.region)
     if counted is None:
         return None
     if isinstance(counted, TokenCountResponse):
+        total_tokens: Final = counted.total_tokens + added_framing
         if count_model is None:
-            return counted.model_copy(update={"count_source": "provider"})
-        return counted.model_copy(update={"count_source": "token_count_model", "model_used": count_model.model})
+            return counted.model_copy(update={"total_tokens": total_tokens, "count_source": "provider"})
+        return counted.model_copy(
+            update={"total_tokens": total_tokens, "count_source": "token_count_model", "model_used": count_model.model}
+        )
     pinned_count_model: Final = None if count_model is None or count_model.region is None else count_model
     region_hint: Final = (
         None
@@ -15838,7 +15905,9 @@ async def _provider_token_count(
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
     framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
-        failure.cannot_count_model or (pinned_count_model is not None and failure.denied_in_region)
+        failure.cannot_count_model
+        or (estimates_on_any_failure and not failure.rejected_before_provider_call)
+        or (pinned_count_model is not None and failure.denied_in_region)
     )
     if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
         raise failure.to_proxy_exception()
@@ -16498,6 +16567,20 @@ def _xai_tool_choice_off_xai(
     )
 
 
+def _host_omits_tools(
+    tool_section: ChatTemplateToolSection | None, served_model: str | None, tool_choice: object
+) -> bool:
+    if tool_section is None or not tool_section.off_xai_omits_tools_on_tool_choice_none:
+        return False
+    if served_model is None or served_by_xai(served_model):
+        return False
+    match tool_choice:
+        case "none" | {"type": "none"}:
+            return True
+        case _:
+            return False
+
+
 def _serves_native_responses(
     deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
 ) -> bool:
@@ -16805,7 +16888,11 @@ async def _count_request_tokens(
     if call_endpoint is True and deployment is not None:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
-        provider_counter = _with_client_oauth_token(routed_counter, client_oauth_token)
+        provider_counter = _counter_with_known_framing(
+            _with_client_oauth_token(_count_model_counter(settings) or routed_counter, client_oauth_token),
+            settings,
+            request.model,
+        )
         if _model is not None:
             model_to_use = _model
 
@@ -16893,6 +16980,39 @@ async def _count_request_tokens(
     )
     if isinstance(chat_count, ChatCountBridgeError):
         raise ProxyException(message=chat_count.message, type="invalid_request_error", param=chat_count.param, code=400)
+    native_responses: Final = responses_request is not None and _serves_native_responses(
+        deployment_view, request.model, responses_request
+    )
+    count_tools: Final = _COUNT_TOOLS.validate_python(tools)
+    provider_carries_tools: Final = sends_function_tools(count_tools if chat_count is None else chat_count.tools)
+    openai_model: Final = deployment_openai_model(deployment_view)
+    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    tool_section: Final = chat_template_tool_section(template_model)
+    strict_by_default: Final = (
+        native_responses
+        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
+        and tool_section is not None
+        and tool_section.renders_strict_only_when_true
+    )
+    request_tools: Final = (
+        None
+        if count_tools is None
+        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
+    )
+    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
+    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
+    sent_tool_choice: Final = (
+        host_tool_choice
+        if isinstance(host_tool_choice, (str, Mapping))
+        and not _xai_tool_choice_off_xai(
+            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
+        )
+        else None
+    )
+    host_omits_tools: Final = _host_omits_tools(
+        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
+    )
+    counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         chat_count.params
         if chat_count is not None
@@ -16933,7 +17053,13 @@ async def _count_request_tokens(
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
-                tools=tools if chat_count is None else [dict(tool) for tool in chat_count.tools or ()] or None,
+                tools=(
+                    None
+                    if host_omits_tools
+                    else request_tools
+                    if chat_count is None
+                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
                     if messages_format == "anthropic"
@@ -16951,8 +17077,15 @@ async def _count_request_tokens(
             request_model=request.model,
             settings=settings,
             local_estimate_allowed=litellm.disable_token_counter is not True and contents_estimable,
+            added_framing=(
+                0
+                if provider_counter.includes_framing
+                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+            ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
+            estimates_on_any_failure=provider_counter.estimates_on_any_failure,
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -17012,34 +17145,10 @@ async def _count_request_tokens(
     counted_messages: Final = (
         typed_messages if typed_messages is None or system_message is None else (system_message, *typed_messages)
     )
-    native_responses: Final = responses_request is not None and _serves_native_responses(
-        deployment_view, request.model, responses_request
-    )
-    sent_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
-        list[ChatCompletionToolParam] | None, tools if counted_messages is not None else None
-    )
-    openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
-    tool_section: Final = chat_template_tool_section(template_model)
-    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    counted_tool_choice: Final = (
-        request.tool_choice
-        if counted_messages is not None
-        and isinstance(request.tool_choice, (str, Mapping))
-        and "tool_choice" not in count_policy.additional_drop_params
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
-        else None
-    )
-    counted_tools: Final = (
-        cast(list[ChatCompletionToolParam], list(_with_strict_by_default(sent_tools)))  # cast-ok: strict added
-        if sent_tools is not None
-        and native_responses
-        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
-        and tool_section is not None
-        and tool_section.renders_strict_only_when_true
-        else sent_tools
+    counted_tool_choice: Final = sent_tool_choice if counted_messages is not None else None
+    counted_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
+        list[ChatCompletionToolParam] | None,
+        request_tools if counted_messages is not None and not host_omits_tools else None,
     )
     framing: Final = (
         0
@@ -20341,7 +20450,7 @@ async def async_queue_request(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
         )
         failure: Final = _queued_call_failure(e)
-        failure.headers = {**failure.headers, LITELLM_CALL_ID_HEADER: litellm_call_id}
+        failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})
         if failure is e:
             raise
         raise failure from e

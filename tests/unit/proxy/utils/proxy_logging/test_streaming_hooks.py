@@ -1096,16 +1096,22 @@ async def _drain(
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "armed",
+    [pytest.param(True, id="success_dispatch_deferred"), pytest.param(False, id="success_dispatch_not_deferred")],
+)
 async def test_stream_blocked_mid_stream_bills_what_the_provider_already_streamed(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
     monkeypatch: pytest.MonkeyPatch,
     endpoint: str,
     error: Exception,
+    armed: bool,
 ) -> None:
     events: Final[list[str]] = []
     stream, logging_obj = await _mock_provider_stream(endpoint)
-    _arm_success_dispatch(logging_obj, events)
+    if armed:
+        _arm_success_dispatch(logging_obj, events)
     monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(error)])
 
     with pytest.raises(type(error)):
@@ -1143,15 +1149,14 @@ async def test_stream_cut_surfaces_its_own_error_and_bills_the_cut_when_billing_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("armed", "parked", "error", "shape", "expected_events"),
+    ("parked", "error", "shape", "expected_events"),
     [
-        pytest.param(False, None, HTTPException(status_code=400), "chat", [], id="success_dispatch_not_deferred"),
-        pytest.param(True, None, HTTPException(status_code=400), "raw", [], id="stream_without_recoverable_chunks"),
+        pytest.param(None, HTTPException(status_code=400), "raw", [], id="stream_without_recoverable_chunks"),
         pytest.param(
-            True, None, HTTPException(status_code=400), "text_without_provider_stream", [], id="text_without_source"
+            None, HTTPException(status_code=400), "text_without_provider_stream", [], id="text_without_source"
         ),
         pytest.param(
-            True, (None, False), HTTPException(status_code=400), "chat", ["success_dispatched"], id="stream_completed"
+            (None, False), HTTPException(status_code=400), "chat", ["success_dispatched"], id="stream_completed"
         ),
     ],
 )
@@ -1159,7 +1164,6 @@ async def test_stream_error_leaves_failure_usage_unset_unless_the_proxy_cut_a_re
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
     monkeypatch: pytest.MonkeyPatch,
-    armed: bool,
     parked: tuple[None, bool] | None,
     error: Exception,
     shape: str,
@@ -1167,8 +1171,7 @@ async def test_stream_error_leaves_failure_usage_unset_unless_the_proxy_cut_a_re
 ) -> None:
     events: Final[list[str]] = []
     stream, logging_obj = await _mock_provider_stream("chat")
-    if armed:
-        _arm_success_dispatch(logging_obj, events)
+    _arm_success_dispatch(logging_obj, events)
     logging_obj._deferred_stream_complete_args = parked
     monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(error)])
 
@@ -1258,28 +1261,38 @@ async def test_cache_hit_blocked_at_its_finish_frame_counts_the_streamed_text_an
 
 
 class _RecordsWhileTheLoopRuns:
-    def __init__(self, loop_ran: threading.Event) -> None:
-        self.loop_ran: Final = loop_ran
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop: Final = loop
         self.saw_the_loop_run: bool | None = None
 
+    def __aiter__(self) -> AsyncIterator[ModelResponseStream]:
+        return _raw_provider_stream()
+
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return True
+
     def record_streamed_usage_for_failure(self) -> bool:
-        self.saw_the_loop_run = self.loop_ran.wait(timeout=5)
+        loop_ran: Final = threading.Event()
+        self.loop.call_soon_threadsafe(loop_ran.set)
+        self.saw_the_loop_run = loop_ran.wait(timeout=5)
         return True
 
 
 @pytest.mark.asyncio
-async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requests() -> None:
+async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requests(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: Final[list[str]] = []
     _, logging_obj = await _mock_provider_stream("chat")
-    _arm_success_dispatch(logging_obj, [])
-    loop_ran: Final = threading.Event()
-    stream: Final = _RecordsWhileTheLoopRuns(loop_ran)
-    asyncio.get_running_loop().call_soon(loop_ran.set)
+    _arm_success_dispatch(logging_obj, events)
+    stream: Final = _RecordsWhileTheLoopRuns(asyncio.get_running_loop())
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksOnSecondChunk(HTTPException(status_code=400, detail="blocked"))])
 
-    flushed: Final = await ProxyLogging.bill_stream_ended_by_proxy_error(
-        {"litellm_logging_obj": logging_obj}, stream, HTTPException(status_code=400)
-    )
+    with pytest.raises(HTTPException):
+        await _drain(proxy_logging, stream, UserAPIKeyAuth(api_key="sk-test-1234"), logging_obj)
 
-    assert (stream.saw_the_loop_run, flushed) == (True, False)
+    assert (stream.saw_the_loop_run, events) == (True, [])
 
 
 _FALLBACK_MODEL: Final = "gpt-6.2-sol"

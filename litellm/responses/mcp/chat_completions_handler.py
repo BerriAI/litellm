@@ -627,6 +627,13 @@ async def acompletion_with_mcp(
                 self._custom_iterator.release_abandoned()
                 await super().aclose()
 
+            @property
+            def has_streamed_usage_to_record(self) -> bool:
+                return (
+                    self._custom_iterator.follow_up_stream is None
+                    and self._original_wrapper.has_streamed_usage_to_record
+                )
+
             def record_streamed_usage_for_failure(self) -> bool:
                 return (
                     self._custom_iterator.follow_up_stream is None

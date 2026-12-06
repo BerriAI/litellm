@@ -2560,6 +2560,67 @@ async def test_a_chunk_hook_error_after_a_native_stream_ended_still_runs_its_par
     await asyncio.wait_for(success_logged.wait(), timeout=5)
 
 
+@pytest.mark.asyncio
+async def test_a_chunk_hook_error_mid_stream_bills_what_was_sent_once_when_the_client_hangs_up_while_it_is_billed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+
+    crashed: Final = asyncio.Event()
+
+    class _SignalsItsCrash(_CrashesOnCedar):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            crashed.set()
+            await super().async_post_call_streaming_hook(user_api_key_dict, response)
+
+    logged: Final = _LoggedEvents()
+    error: Final = HTTPException(status_code=400, detail="cedar is not allowed")
+    monkeypatch.setattr(litellm, "callbacks", [_SignalsItsCrash(error), logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        mock_response=_FULL_REPLY,
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    assert await anext(stream)
+    counting_released: Final = threading.Event()
+    counts_in_flight: Final = [
+        asyncio.ensure_future(offload_token_count(counting_released.wait)())
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    ]
+    try:
+        hooks: Final = asyncio.ensure_future(
+            _apply_streaming_chunk_hooks(
+                chunk=_simple_chunk(content="cedar "),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/chat/completions"
+                ),
+                request_data={"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna"},
+                str_so_far="amber birch ",
+                stream=stream,
+            )
+        )
+        await asyncio.wait_for(crashed.wait(), timeout=10)
+        await asyncio.sleep(0.1)
+        hooks.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hooks
+    finally:
+        counting_released.set()
+        await asyncio.gather(*counts_in_flight)
+    await GLOBAL_LOGGING_WORKER.flush()
+    await drain_logging_tasks()
+
+    assert (len(logged.successes), len(logged.failures)) == (0, 1)
+    assert logged.failures[0]["completion_tokens"] > 0
+    assert logged.failures[0]["response_cost"] > 0
+
+
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk
 # ---------------------------------------------------------------------------
