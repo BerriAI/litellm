@@ -4472,6 +4472,24 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
     )
 
 
+def _scheduled_token_tier_overrides(
+    tier: Mapping[str, object], flat_prices: Mapping[str, object]
+) -> Mapping[str, object]:
+    # Materialize input only where the catalog tier prices it, so an output-only ladder stays inactive.
+    input_price: Final = flat_prices.get("input_cost_per_token")
+    input_rates: Final = (
+        {"input_cost_per_token": input_price}
+        if input_price is not None and RustPrices.is_unit_price(tier.get("input_cost_per_token"))
+        else {}
+    )
+    # Billing inherits the registered row's text output rather than falling back to image output
+    # when the override replaced a tier's billable text rate.
+    registered_output: Final = "output_cost_per_token" in flat_prices and RustPrices.is_unit_price(
+        tier.get("output_cost_per_token")
+    )
+    return {**input_rates, **({"_use_registered_text_output": True} if registered_output else {})}
+
+
 def _rate_table_with_flat_prices(
     name: str,
     table: object,
@@ -4483,16 +4501,14 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
-            # Scheduled token tiers inherit registered output and separate reasoning from the row.
-            # Billing must honor an inherited zero text rate even when the row also prices images.
-            token_tier_rates: Final = {
-                **{field: price for field, price in flat_prices.items() if field != "output_cost_per_token"},
-                **({"_use_registered_text_output": True} if "output_cost_per_token" in flat_prices else {}),
-            }
             return [
                 {
                     **_without_overridden_rates(tier, overridden_fields),
-                    **(token_tier_rates if preserve_scheduled_precedence and "range" in tier else flat_prices),
+                    **(
+                        _scheduled_token_tier_overrides(tier, flat_prices)
+                        if preserve_scheduled_precedence and "range" in tier
+                        else flat_prices
+                    ),
                 }
                 for tier in _RATE_TIERS.validate_python(table)
             ]

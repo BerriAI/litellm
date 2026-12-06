@@ -415,9 +415,54 @@ def test_invalid_registered_input_does_not_mask_a_scheduled_token_tier(registere
     assert billed == (4.0, 6.0)
 
 
+@pytest.mark.parametrize("registration_hour", [-1, 0], ids=["early-registration", "late-registration"])
+@pytest.mark.parametrize(
+    "tier_rates",
+    [
+        pytest.param({}, id="no-input"),
+        pytest.param({"input_cost_per_token": None}, id="null-input"),
+        pytest.param({"input_cost_per_token": False}, id="boolean-input"),
+    ],
+)
+def test_registered_flat_input_does_not_activate_an_output_only_tier(
+    tier_rates: Mapping[str, object], registration_hour: int
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": _SWITCH.isoformat(),
+                        "tiered_pricing": [{"range": [0, 100], "output_cost_per_token": 6.0, **tier_rates}],
+                    }
+                ),
+                "output_cost_per_token": 2.0,
+            },
+        }
+    )
+    with time_machine.travel(_SWITCH + timedelta(hours=registration_hour), tick=False):
+        litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(
+            _MODEL, Usage(prompt_tokens=1, completion_tokens=1), "openai", current_time=_SWITCH
+        )
+
+    assert billed == (7.0, 2.0)
+
+
 @pytest.mark.parametrize(("service_tier", "expected_reasoning"), [(None, 4.0), ("priority", 5.0)])
-def test_scheduled_token_tier_keeps_registered_zero_text_output_with_image_pricing(
-    service_tier: str | None, expected_reasoning: float
+@pytest.mark.parametrize(
+    ("tier_output", "expected_text"),
+    [
+        pytest.param({"output_cost_per_token": 2.0}, 0.0, id="tier-prices-output"),
+        pytest.param({"output_cost_per_token": "0"}, 0.0, id="tier-prices-output-at-zero"),
+        pytest.param({}, 9.0, id="input-only-tier"),
+        pytest.param({"output_cost_per_token": False}, 9.0, id="invalid-tier-output"),
+    ],
+)
+def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_output(
+    service_tier: str | None, expected_reasoning: float, tier_output: Mapping[str, object], expected_text: float
 ) -> None:
     publish(
         {
@@ -427,8 +472,8 @@ def test_scheduled_token_tier_keeps_registered_zero_text_output_with_image_prici
                     {
                         "effective_at": _SWITCH.isoformat(),
                         "tiered_pricing": [
-                            {"range": [0, 2], "input_cost_per_token": 1.0, "output_cost_per_token": 2.0},
-                            {"range": [2, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 0.0},
+                            {"range": [0, 2], "input_cost_per_token": 1.0, **tier_output},
+                            {"range": [2, 100], "input_cost_per_token": 4.0, **tier_output},
                         ],
                     }
                 ),
@@ -454,7 +499,7 @@ def test_scheduled_token_tier_keeps_registered_zero_text_output_with_image_prici
     with time_machine.travel(_SWITCH, tick=False):
         billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH)
 
-    assert billed == (12.0, expected_reasoning)
+    assert billed == (12.0, expected_text + expected_reasoning)
 
 
 @pytest.mark.parametrize(("window_reasoning_rate", "expected"), [(3.0, 8.0), ("unknown", 9.0)])
