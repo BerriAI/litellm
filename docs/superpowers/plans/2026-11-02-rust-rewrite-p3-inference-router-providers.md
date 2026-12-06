@@ -582,10 +582,10 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 ### Task 13: 桥接器 B7–B10 请求方向（§7.5.3，D18、D19）
 
-**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b10.rs`
+**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b9.rs`
 **Interfaces:** 同 Task 12 的桥接器形态；`b7::fan_out(prompts: &[String]) -> Vec<FanOutPart>`（字符串数组 → 每元素一个 part，D32 同一机制）。
 - [x] **Step 1: 写失败测试**：`b7_string_array_fans_out_in_order`、`b7_token_array_unsupported`、`b7_n_gt_1_only_to_chat`；`b8_safety_settings_unsupported_never_silent`、`b8_topk_only_to_messages`、`b8_gs_uri_unsupported`；`b9_agent_unsupported`、`b9_background_unsupported`；`b10_data_part_lossy_json_text`、`b10_push_notification_unsupported`。
-- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b10`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
+- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b9`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
 
 ### Task 14: `CacheStore` 端口、L1 内存缓存与 L2 Redis 缓存（§8.5，§12 cache-memory 行，A.3.4 local/redis，D23 路线图）——轨 B
 

@@ -1881,7 +1881,7 @@ rows = [
   "A1:text-completion-openai",
 ]
 tests = [
-  "app::bridge::recorded_b6_b10::b6_service_tier_reaches_the_responses_body_under_its_openai_name",
+  "app::bridge::recorded_b6_b9::b6_service_tier_reaches_the_responses_body_under_its_openai_name",
   "infra_cloud_auth::p5_token_providers::openai_exchange_posts_the_token_exchange_grant_as_json_to_the_fixed_endpoint",
   "infra_providers::azure_ai::a_chat_response_normalizes_the_openai_usage",
 ]
@@ -3303,7 +3303,7 @@ rows = [
   "A1:vertex_ai",
 ]
 tests = [
-  "app::bridge::b7_b10::b8_google_search_needs_a_builtin_tool_target",
+  "app::bridge::b7_b9::b8_google_search_needs_a_builtin_tool_target",
   "infra_cloud_auth::gcp::credentials_file_token_uri_must_be_a_google_https_endpoint",
   "infra_cloud_auth::gcp::token_uri_must_be_a_google_https_endpoint",
 ]
