@@ -817,3 +817,52 @@ def test_gpt_name_behind_the_chat_completions_route_keeps_sampling_at_an_effort_
     )
 
     assert params == request
+
+
+def _bedrock_gpt_row_beside_an_openai_row_allowing_effort_none(
+    monkeypatch: pytest.MonkeyPatch, bedrock_flags: Mapping[str, bool]
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.98-example",
+        {"litellm_provider": "openai", "mode": "responses", "supports_none_reasoning_effort": True},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "us.openai.gpt-6.98-example",
+        _converse_row({"supports_reasoning": True, **bedrock_flags}),
+    )
+    monkeypatch.setattr(
+        litellm, "bedrock_converse_models", {*litellm.bedrock_converse_models, "us.openai.gpt-6.98-example"}
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.98-example"}
+    )
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-6.98-example", "chat_completions/us.openai.gpt-6.98-example"],
+    ids=["converse-route", "chat-completions-route"],
+)
+def test_gpt_row_silent_on_effort_none_keeps_sampling_when_the_openai_model_allows_it(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bedrock_gpt_row_beside_an_openai_row_allowing_effort_none(monkeypatch, {})
+    request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+    params: Final = _cfg().map_openai_params(response_api_optional_params=request, model=model, drop_params=False)
+
+    assert params == request
+
+
+def test_gpt_row_refusing_effort_none_wins_over_the_openai_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    _bedrock_gpt_row_beside_an_openai_row_allowing_effort_none(monkeypatch, {"supports_none_reasoning_effort": False})
+
+    params: Final = _cfg().map_openai_params(
+        response_api_optional_params={"temperature": 0.2, "reasoning": {"effort": "none"}},
+        model="chat_completions/us.openai.gpt-6.98-example",
+        drop_params=True,
+    )
+
+    assert "temperature" not in params
