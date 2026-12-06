@@ -915,6 +915,8 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §13 门禁 1（[用户裁定 2026-12-05：ruling 57]） | `approvers.toml` 只列用户一人；单人名单下一人可兼任提议、批准、引入提交、录制与审阅，两人以上恢复两两不同（adr_050 决定 7） | 3（`Approvers::holds_every_role`、`parse_waivers`）、5（R4）、6（作者校验）、26（`RecorderIsReviewer`、`WaiverApproverIsProposer`） |
 | §13 门禁 2 | 零 Python | 8、39 |
 | §13 门禁 3 | 严格发布模式全部通过，含压测、SDK 契约与故障注入 | 8、21、23、24、31 至 36、40b |
+| §11 Provider 与发布门禁（live-debt-gate 回写 2026-12-06） | skip 行 id 等于 libtest id（`test_id!()` 派生）；live skip 无欠账行或 id 不在测试清单即阻断（rc 与 cutover） | 8、40b（`live_skip_findings`，`live_debts.toml` 208 条） |
+| §13 门禁 3（live-debt-gate 回写 2026-12-06） | 基准裁决须恰含 G1–G9 全部门槛（g6a、g6b、g6c 与 g6 聚合），缺少、重复或未知即不通过 | 8、21（`Verdict::gate_set_problems`、`bench_verdicts_stage`） |
 | §13 门禁 4 | 离线回放加有状态族预发演练 | 25 至 29 |
 | §13 门禁 5 | 全部组织、模型、凭证、授权文件就绪，内部灰度 | 39（runbook 与清单）、5（`rc` 档） |
 | §13 对等基线冻结 | 基线 `a713ed6bab`，冻结日 | 1（基线提交核对）、29（排期）、OD-7 |
