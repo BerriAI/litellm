@@ -183,12 +183,16 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
+    relayable_headers,
     relayed_provider_specific_fields,
+    sendable_headers,
+    under_caller_headers,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -1235,7 +1239,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         param=openai_error_param(exc),
         code=error_status,
         provider_specific_fields=merged_fields,
-        headers=headers,
+        headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
     )
 
 
@@ -1879,6 +1883,29 @@ class _CarriesProviderResponseHeaders(Protocol):
 
 def _response_headers_of(source: object) -> Mapping[str, str] | None:
     return source.headers if has_attributes(source, _CarriesResponseHeaders, "headers") else None
+
+
+def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
+    raised: Final = _response_headers_of(failure)
+    if raised:
+        return raised
+    provider_headers: Final = _response_headers_of(attribute_of(failure, "response")) or (
+        failure.litellm_response_headers
+        if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
+        else None
+    )
+    return get_response_headers(dict(provider_headers)) if provider_headers else {}
+
+
+def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    carried: Final = _headers_the_failure_carries(failure)
+    if isinstance(failure, ProxyException):
+        return _safe_proxy_set_headers(sendable_headers(carried))
+    return relayable_headers(carried)
+
+
+def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    return {name: str(value) for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
 
 
 def _openai_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -5736,6 +5763,19 @@ class ProxyBaseLLMRequestProcessing:
             if isinstance(e, HTTPException) and hasattr(captured_logging_obj, "model_call_details"):
                 captured_logging_obj.model_call_details.setdefault("metadata", {})["guardrail_blocked"] = True
 
+    async def _failure_response_headers_from_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    ) -> Mapping[str, str]:
+        try:
+            return await proxy_logging_obj.post_call_response_headers_hook(
+                data=self.data,
+                user_api_key_dict=user_api_key_dict,
+                response=None,
+                request_headers=(self.data.get("proxy_server_request") or {}).get("headers", {}),
+            )
+        except Exception:
+            return {}
+
     def _apply_router_cooldown_retry_after(self, headers: dict[str, str], e: Exception) -> None:
         if isinstance(e, RouterRateLimitError) and e.cooldown_time > 0:
             headers["retry-after"] = str(math.ceil(e.cooldown_time))
@@ -5796,41 +5836,19 @@ class ProxyBaseLLMRequestProcessing:
             # a failed request reports no timing, matching /v1/chat/completions
             read_timing_from_logging_obj=False,
         )
-        headers = getattr(failure, "headers", None) or {}
-        if not headers:
-            _response: Final = attribute_of(failure, "response")
-            _response_headers: Final = _response_headers_of(_response)
-            _provider_headers: Final = _response_headers or (
-                failure.litellm_response_headers
-                if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
-                else None
-            )
-            if _provider_headers:
-                headers = get_response_headers(dict(_provider_headers))
-        headers.update(custom_headers)
-
-        # Call response headers hook for failure
-        try:
-            callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-                data=self.data,
-                user_api_key_dict=user_api_key_dict,
-                response=None,
-                request_headers=(self.data.get("proxy_server_request") or {}).get("headers", {}),
-            )
-            if callback_headers:
-                headers.update(callback_headers)
-        except Exception:
-            pass
-
-        safe_headers: Final = {k: v for k, v in headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+        callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        relayed_headers: Final = _relayed_failure_headers(failure)
+        proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
+        safe_headers: Final = (
+            {**relayed_headers, **proxy_set_headers}
+            if isinstance(failure, ProxyException)
+            else under_caller_headers(relayed_headers, proxy_set_headers)
+        )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 
         if isinstance(failure, ProxyException):
-            failure.headers = {
-                **{k: v for k, v in failure.headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS},
-                **{k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()},
-            }
+            failure.headers = safe_headers
             raise failure
 
         if isinstance(failure, HTTPException):
@@ -5842,11 +5860,10 @@ class ProxyBaseLLMRequestProcessing:
             error_body: Final = await http_status_error.response.aread()
             error_text: Final = error_body.decode("utf-8")
 
-            error_headers: Final = {k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()}
-            raise HTTPException(
+            raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
                 detail={"error": error_text},
-                headers=error_headers,
+                headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
         # Check for AttributeError in the exception chain.
@@ -5897,7 +5914,7 @@ class ProxyBaseLLMRequestProcessing:
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
                 message=redacted_client_message,
-                headers=cast(dict[str, str], safe_headers),  # cast-ok: ProxyException coerces header values to strings
+                headers=safe_headers,
                 provider_specific_fields=provider_specific_fields,
             )
         raise ProxyException(

@@ -3559,6 +3559,19 @@ def test_handle_exception_on_proxy_preserves_status_code():
     assert int(result.code) == 429, f"Expected 429, got {result.code}"
 
 
+def test_handle_exception_on_proxy_answers_only_the_proxys_call_id_when_the_raised_error_carries_one():
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    raised: Final = HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+    )
+
+    assert handle_exception_on_proxy(raised, "proxy-call-id").headers == {
+        "Retry-After": "3",
+        "x-litellm-call-id": "proxy-call-id",
+    }
+
+
 def test_handle_exception_on_proxy_defaults_to_500_for_unknown_exceptions():
     """
     Generic exceptions with no status_code should still return 500.
