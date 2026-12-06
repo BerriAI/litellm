@@ -249,16 +249,13 @@ def _resolve_sandbox_tool(sandbox_tool_name: str | None) -> SandboxToolParams | 
         from litellm.sandbox.sandbox_tools import resolve_sandbox_tool
     except ImportError:
         return None
-    resolved: Final[dict[str, object] | None] = resolve_sandbox_tool(sandbox_tool_name)
+    resolved: Final = resolve_sandbox_tool(sandbox_tool_name)
     if resolved is None:
         return None
-    provider: Final = resolved.get("sandbox_provider")
-    api_key: Final = resolved.get("api_key")
-    api_base: Final = resolved.get("api_base")
     return SandboxToolParams(
-        sandbox_provider=provider if isinstance(provider, str) else "",
-        api_key=api_key if isinstance(api_key, str) else None,
-        api_base=api_base if isinstance(api_base, str) else None,
+        sandbox_provider=resolved["sandbox_provider"],
+        api_key=resolved["api_key"],
+        api_base=resolved["api_base"],
     )
 
 

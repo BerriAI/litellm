@@ -16074,6 +16074,187 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sandbox_tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Sandbox Tool
+         * @description Connect a sandbox provider under a name apps can use on /v1/sandboxes.
+         */
+        post: operations["create_sandbox_tool_sandbox_tools_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandbox_tools/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Sandbox Tools Endpoint
+         * @description List every sandbox tool, from the DB and from config.yaml. API keys are never returned.
+         */
+        get: operations["list_sandbox_tools_endpoint_sandbox_tools_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandbox_tools/test_connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Sandbox Tool Connection
+         * @description Create a sandbox with these credentials, run one line of code in it, and delete it.
+         *
+         *     With `sandbox_tool_id` and no `api_key`, the key stored for that tool is used.
+         */
+        post: operations["test_sandbox_tool_connection_sandbox_tools_test_connection_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandbox_tools/ui/available_providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Available Sandbox Providers */
+        get: operations["get_available_sandbox_providers_sandbox_tools_ui_available_providers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandbox_tools/{sandbox_tool_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update Sandbox Tool
+         * @description Update a sandbox tool. Leave `api_key` out to keep the stored key.
+         */
+        put: operations["update_sandbox_tool_sandbox_tools__sandbox_tool_id__put"];
+        post?: never;
+        /** Delete Sandbox Tool */
+        delete: operations["delete_sandbox_tool_sandbox_tools__sandbox_tool_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandboxes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Sandbox
+         * @description Create a sandbox on the provider behind `sandbox_tool_name`. If that provider fails, each of the
+         *     tool's `fallbacks` is tried in order. The returned `id` is what the other sandbox routes take.
+         */
+        post: operations["create_sandbox_sandboxes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandboxes/{sandbox_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Sandbox
+         * @description Delete the sandbox. Its final cost is returned and written to the calling key's spend.
+         */
+        delete: operations["delete_sandbox_sandboxes__sandbox_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandboxes/{sandbox_id}/cost": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Sandbox Cost
+         * @description What the sandbox has cost so far.
+         */
+        get: operations["get_sandbox_cost_sandboxes__sandbox_id__cost_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandboxes/{sandbox_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Code In Sandbox
+         * @description Run `code` in the sandbox and return its stdout, stderr, results and error.
+         */
+        post: operations["run_code_in_sandbox_sandboxes__sandbox_id__run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/schedule/anthropic_beta_headers_reload": {
         parameters: {
             query?: never;
@@ -24322,6 +24503,87 @@ export interface paths {
          *     is a trusted internal route, not a public surface.
          */
         post: operations["ingest_callback_logs_v1_rust_control_plane_logs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Sandbox
+         * @description Create a sandbox on the provider behind `sandbox_tool_name`. If that provider fails, each of the
+         *     tool's `fallbacks` is tried in order. The returned `id` is what the other sandbox routes take.
+         */
+        post: operations["create_sandbox_v1_sandboxes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{sandbox_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Sandbox
+         * @description Delete the sandbox. Its final cost is returned and written to the calling key's spend.
+         */
+        delete: operations["delete_sandbox_v1_sandboxes__sandbox_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{sandbox_id}/cost": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Sandbox Cost
+         * @description What the sandbox has cost so far.
+         */
+        get: operations["get_sandbox_cost_v1_sandboxes__sandbox_id__cost_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{sandbox_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Code In Sandbox
+         * @description Run `code` in the sandbox and return its stdout, stderr, results and error.
+         */
+        post: operations["run_code_in_sandbox_v1_sandboxes__sandbox_id__run_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -33025,6 +33287,39 @@ export interface components {
             timezone?: string | null;
         };
         /**
+         * CodeExecutionResult
+         * @description Passthrough of the sandbox's own execution output.
+         */
+        CodeExecutionResult: {
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
+            /** Execution Count */
+            execution_count?: number | null;
+            /**
+             * Object
+             * @default code_execution
+             */
+            object: string;
+            /** Results */
+            results?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Stderr
+             * @default
+             */
+            stderr: string;
+            /**
+             * Stdout
+             * @default
+             */
+            stdout: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * CodeInterpreter
          * @description A tool that runs Python code to help generate a response to a prompt.
          */
@@ -34875,6 +35170,17 @@ export interface components {
             key?: string | null;
             /** Token */
             token?: string | null;
+        };
+        /** CreateSandboxRequest */
+        CreateSandboxRequest: {
+            /** Allow Internet Access */
+            allow_internet_access?: boolean | null;
+            /** Sandbox Tool Name */
+            sandbox_tool_name: string;
+            /** Template */
+            template?: string | null;
+            /** Timeout */
+            timeout?: number | null;
         };
         /** CreateSearchToolRequest */
         CreateSearchToolRequest: {
@@ -49806,6 +50112,13 @@ export interface components {
              */
             status: "queued" | "running" | "completed" | "failed" | "cancelled";
         };
+        /** RunCodeRequest */
+        RunCodeRequest: {
+            /** Code */
+            code: string;
+            /** Language */
+            language?: string | null;
+        };
         /**
          * RunDeleteResponse
          * @description Response from deleting a run
@@ -50222,6 +50535,89 @@ export interface components {
             values: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * SandboxCost
+         * @description What a sandbox has cost so far. `cost_usd` is None when it cannot be known, never a guessed 0.
+         */
+        SandboxCost: {
+            /** Cost Usd */
+            cost_usd?: number | null;
+            /** Seconds */
+            seconds?: number | null;
+            /**
+             * Source
+             * @default unknown
+             * @enum {string}
+             */
+            source: "provider" | "estimate" | "unknown";
+        };
+        /** SandboxDeletedResponse */
+        SandboxDeletedResponse: {
+            cost?: components["schemas"]["SandboxCost"] | null;
+            /**
+             * Deleted
+             * @default true
+             */
+            deleted: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Object
+             * @default sandbox.deleted
+             */
+            object: string;
+        };
+        /** SandboxResponse */
+        SandboxResponse: {
+            /** Created At */
+            created_at?: number | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Id */
+            id: string;
+            /**
+             * Object
+             * @default sandbox
+             */
+            object: string;
+            /** Provider */
+            provider: string;
+            /** Sandbox Tool Name */
+            sandbox_tool_name: string;
+        };
+        /** SandboxTool */
+        SandboxTool: {
+            /** Created At */
+            created_at?: string;
+            litellm_params: components["schemas"]["SandboxToolLiteLLMParams"];
+            /** Sandbox Tool Id */
+            sandbox_tool_id?: string;
+            sandbox_tool_info?: components["schemas"]["SandboxToolInfo"] | null;
+            /** Sandbox Tool Name */
+            sandbox_tool_name: string;
+            /** Updated At */
+            updated_at?: string;
+        };
+        /** SandboxToolInfo */
+        SandboxToolInfo: {
+            /** Description */
+            description?: string;
+        };
+        /** SandboxToolLiteLLMParams */
+        SandboxToolLiteLLMParams: {
+            /** Api Base */
+            api_base?: string | null;
+            /** Api Key */
+            api_key?: string | null;
+            /** Fallbacks */
+            fallbacks?: string[];
+            /** Sandbox Provider */
+            sandbox_provider: string;
+        };
+        /** SandboxToolRequest */
+        SandboxToolRequest: {
+            sandbox_tool: components["schemas"]["SandboxTool"];
         };
         /**
          * ScheduledJobStaggerSettings
@@ -52346,7 +52742,7 @@ export interface components {
          *     Use in general_settings.supported_db_objects to specify which objects to load from DB.
          * @enum {string}
          */
-        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "tools" | "config_overrides" | "websearch_interception_settings";
+        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "tools" | "config_overrides" | "websearch_interception_settings" | "sandbox_tools";
         /** SupportedEndpoint */
         SupportedEndpoint: {
             /** Endpoint */
@@ -53455,6 +53851,12 @@ export interface components {
             prompt_variables?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** TestSandboxToolConnectionRequest */
+        TestSandboxToolConnectionRequest: {
+            litellm_params: components["schemas"]["SandboxToolLiteLLMParams"];
+            /** Sandbox Tool Id */
+            sandbox_tool_id?: string | null;
         };
         /** TestSearchToolConnectionRequest */
         TestSearchToolConnectionRequest: {
@@ -81281,6 +81683,324 @@ export interface operations {
             };
         };
     };
+    create_sandbox_tool_sandbox_tools_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SandboxToolRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_sandbox_tools_endpoint_sandbox_tools_list_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: {
+                            [key: string]: unknown;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    test_sandbox_tool_connection_sandbox_tools_test_connection_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestSandboxToolConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_available_sandbox_providers_sandbox_tools_ui_available_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: {
+                            [key: string]: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    update_sandbox_tool_sandbox_tools__sandbox_tool_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_tool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SandboxToolRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_sandbox_tool_sandbox_tools__sandbox_tool_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_tool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_sandbox_sandboxes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSandboxRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_sandbox_sandboxes__sandbox_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxDeletedResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_sandbox_cost_sandboxes__sandbox_id__cost_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxCost"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_code_in_sandbox_sandboxes__sandbox_id__run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunCodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodeExecutionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     schedule_anthropic_beta_headers_reload_schedule_anthropic_beta_headers_reload_post: {
         parameters: {
             query: {
@@ -93492,6 +94212,136 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CallbackLogsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_sandbox_v1_sandboxes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSandboxRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_sandbox_v1_sandboxes__sandbox_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxDeletedResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_sandbox_cost_v1_sandboxes__sandbox_id__cost_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxCost"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_code_in_sandbox_v1_sandboxes__sandbox_id__run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sandbox_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunCodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodeExecutionResult"];
                 };
             };
             /** @description Validation Error */

@@ -4856,6 +4856,30 @@ export const testSearchToolConnection = async (accessToken: string, litellmParam
   }
 };
 
+// Sandbox Tools API calls
+export const fetchSandboxTools = async (accessToken: string) => apiClient.get(`/sandbox_tools/list`, { accessToken });
+
+export const fetchAvailableSandboxProviders = async (accessToken: string) =>
+  apiClient.get(`/sandbox_tools/ui/available_providers`, { accessToken });
+
+export const createSandboxTool = async (accessToken: string, sandboxTool: object) =>
+  apiClient.post(`/sandbox_tools`, { accessToken, body: { sandbox_tool: sandboxTool } });
+
+export const updateSandboxTool = async (accessToken: string, sandboxToolId: string, sandboxTool: object) =>
+  apiClient.put(`/sandbox_tools/${sandboxToolId}`, { accessToken, body: { sandbox_tool: sandboxTool } });
+
+export const deleteSandboxTool = async (accessToken: string, sandboxToolId: string) =>
+  apiClient.delete(`/sandbox_tools/${sandboxToolId}`, { accessToken });
+
+export const testSandboxToolConnection = async (
+  accessToken: string,
+  litellmParams: object,
+  sandboxToolId?: string | null,
+) => {
+  const body = { litellm_params: litellmParams, ...(sandboxToolId ? { sandbox_tool_id: sandboxToolId } : {}) };
+  return apiClient.post(`/sandbox_tools/test_connection`, { accessToken, body });
+};
+
 export const listMCPTools = async (
   accessToken: string,
   serverId: string,

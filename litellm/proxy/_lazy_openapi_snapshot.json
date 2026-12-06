@@ -58776,6 +58776,471 @@
       }
     }
   },
+  "sandbox_tools": {
+    "components": {
+      "schemas": {
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "SandboxTool": {
+          "properties": {
+            "created_at": {
+              "title": "Created At",
+              "type": "string"
+            },
+            "litellm_params": {
+              "$ref": "#/components/schemas/SandboxToolLiteLLMParams"
+            },
+            "sandbox_tool_id": {
+              "title": "Sandbox Tool Id",
+              "type": "string"
+            },
+            "sandbox_tool_info": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SandboxToolInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "sandbox_tool_name": {
+              "title": "Sandbox Tool Name",
+              "type": "string"
+            },
+            "updated_at": {
+              "title": "Updated At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sandbox_tool_name",
+            "litellm_params"
+          ],
+          "title": "SandboxTool",
+          "type": "object"
+        },
+        "SandboxToolInfo": {
+          "properties": {
+            "description": {
+              "title": "Description",
+              "type": "string"
+            }
+          },
+          "title": "SandboxToolInfo",
+          "type": "object"
+        },
+        "SandboxToolLiteLLMParams": {
+          "properties": {
+            "api_base": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Api Base"
+            },
+            "api_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Api Key"
+            },
+            "fallbacks": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Fallbacks",
+              "type": "array"
+            },
+            "sandbox_provider": {
+              "title": "Sandbox Provider",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sandbox_provider"
+          ],
+          "title": "SandboxToolLiteLLMParams",
+          "type": "object"
+        },
+        "SandboxToolRequest": {
+          "properties": {
+            "sandbox_tool": {
+              "$ref": "#/components/schemas/SandboxTool"
+            }
+          },
+          "required": [
+            "sandbox_tool"
+          ],
+          "title": "SandboxToolRequest",
+          "type": "object"
+        },
+        "TestSandboxToolConnectionRequest": {
+          "properties": {
+            "litellm_params": {
+              "$ref": "#/components/schemas/SandboxToolLiteLLMParams"
+            },
+            "sandbox_tool_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sandbox Tool Id"
+            }
+          },
+          "required": [
+            "litellm_params"
+          ],
+          "title": "TestSandboxToolConnectionRequest",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/sandbox_tools": {
+        "post": {
+          "description": "Connect a sandbox provider under a name apps can use on /v1/sandboxes.",
+          "operationId": "create_sandbox_tool_sandbox_tools_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxToolRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Create Sandbox Tool Sandbox Tools Post",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Create Sandbox Tool",
+          "tags": [
+            "sandbox_tools"
+          ]
+        }
+      },
+      "/sandbox_tools/list": {
+        "get": {
+          "description": "List every sandbox tool, from the DB and from config.yaml. API keys are never returned.",
+          "operationId": "list_sandbox_tools_endpoint_sandbox_tools_list_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": {
+                      "items": {
+                        "additionalProperties": true,
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "title": "Response List Sandbox Tools Endpoint Sandbox Tools List Get",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Sandbox Tools Endpoint",
+          "tags": [
+            "sandbox_tools"
+          ]
+        }
+      },
+      "/sandbox_tools/test_connection": {
+        "post": {
+          "description": "Create a sandbox with these credentials, run one line of code in it, and delete it.\n\nWith `sandbox_tool_id` and no `api_key`, the key stored for that tool is used.",
+          "operationId": "test_sandbox_tool_connection_sandbox_tools_test_connection_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestSandboxToolConnectionRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Test Sandbox Tool Connection Sandbox Tools Test Connection Post",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Test Sandbox Tool Connection",
+          "tags": [
+            "sandbox_tools"
+          ]
+        }
+      },
+      "/sandbox_tools/ui/available_providers": {
+        "get": {
+          "operationId": "get_available_sandbox_providers_sandbox_tools_ui_available_providers_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": {
+                      "items": {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "title": "Response Get Available Sandbox Providers Sandbox Tools Ui Available Providers Get",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Available Sandbox Providers",
+          "tags": [
+            "sandbox_tools"
+          ]
+        }
+      },
+      "/sandbox_tools/{sandbox_tool_id}": {
+        "delete": {
+          "operationId": "delete_sandbox_tool_sandbox_tools__sandbox_tool_id__delete",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "sandbox_tool_id",
+              "required": true,
+              "schema": {
+                "title": "Sandbox Tool Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "title": "Response Delete Sandbox Tool Sandbox Tools  Sandbox Tool Id  Delete",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Delete Sandbox Tool",
+          "tags": [
+            "sandbox_tools"
+          ]
+        },
+        "put": {
+          "description": "Update a sandbox tool. Leave `api_key` out to keep the stored key.",
+          "operationId": "update_sandbox_tool_sandbox_tools__sandbox_tool_id__put",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "sandbox_tool_id",
+              "required": true,
+              "schema": {
+                "title": "Sandbox Tool Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxToolRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Update Sandbox Tool Sandbox Tools  Sandbox Tool Id  Put",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Update Sandbox Tool",
+          "tags": [
+            "sandbox_tools"
+          ]
+        }
+      }
+    }
+  },
   "scim": {
     "components": {
       "schemas": {
