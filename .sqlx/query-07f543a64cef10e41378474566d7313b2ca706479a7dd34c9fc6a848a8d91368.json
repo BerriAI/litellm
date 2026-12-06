@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE credentials\n                SET ciphertext = ''::bytea, wrapped_dek = ''::bytea, shredded_at = now(),\n                    version = version + 1, updated_at = now()\n              WHERE owner_org = $1 AND shredded_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07f543a64cef10e41378474566d7313b2ca706479a7dd34c9fc6a848a8d91368"
+}

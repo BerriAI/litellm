@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.job_id AS \"job_id!\", a.tier, a.real_model, a.router_group_id,\n                      count(*) AS \"turns!\",\n                      count(*) FILTER (WHERE a.outcome = 'real') AS \"real_wins!\",\n                      count(*) FILTER (WHERE a.outcome = 'shadow') AS \"shadow_wins!\",\n                      count(*) FILTER (WHERE a.outcome = 'tie') AS \"ties!\",\n                      COALESCE(sum(a.confidence), 0) AS \"confidence_sum!\",\n                      count(a.confidence) AS \"confidences!\",\n                      COALESCE(sum(a.real_cost + COALESCE(a.real_classifier_cost, 0))\n                        FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS \"real_spend!\",\n                      COALESCE(sum(a.shadow_cost + COALESCE(a.shadow_classifier_cost, 0))\n                        FILTER (WHERE a.real_cost IS NOT NULL AND NOT a.real_cache_hit), 0) AS \"shadow_spend!\",\n                      count(*) FILTER (WHERE a.real_cache_hit) AS \"cache_hit_turns!\",\n                      count(*) FILTER (WHERE a.real_classifier_cost IS NULL) AS \"unpriced_turns!\"\n               FROM shadow_eval_attempts a\n               JOIN shadow_eval_jobs j ON j.id = a.job_id\n               WHERE j.group_id = $1 AND a.outcome <> 'error'\n               GROUP BY a.job_id, a.tier, a.real_model, a.router_group_id\n               ORDER BY a.job_id, a.tier, a.real_model, a.router_group_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "tier",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "real_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "router_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "real_wins!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "shadow_wins!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "ties!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "confidence_sum!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 9,
+        "name": "confidences!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "real_spend!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 11,
+        "name": "shadow_spend!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 12,
+        "name": "cache_hit_turns!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "unpriced_turns!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f875c9fd463bcde9b4627b533ab17946368815387d4097535cdef60ec5b824b3"
+}

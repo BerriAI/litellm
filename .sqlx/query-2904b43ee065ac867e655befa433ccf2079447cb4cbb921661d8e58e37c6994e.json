@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deferred_effects (kind, org_id) VALUES ('org_credential_shred', $1)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2904b43ee065ac867e655befa433ccf2079447cb4cbb921661d8e58e37c6994e"
+}

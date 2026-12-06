@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT completed_at IS NOT NULL AS \"completed!\" FROM deferred_effects\n                WHERE kind = 'org_credential_shred' AND org_id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "completed!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "80d1ac775132f8d829661cebbbce1c98db275b24443adbb389c82438a791b0c0"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox_profiles SET price_per_second = NULL, price_per_session = NULL WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d9c0e9a55d6e2e09b5e63d3f85ce9a9dd064af5081757c66ec280811345bf6d"
+}

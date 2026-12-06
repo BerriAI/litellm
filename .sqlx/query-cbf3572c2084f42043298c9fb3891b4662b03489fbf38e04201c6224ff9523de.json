@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE lost_provider_copies SET attempts = attempts + 1, updated_at = now()\n                  WHERE id = $1 AND state = 'pending' AND attempts = $2\n              RETURNING attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cbf3572c2084f42043298c9fb3891b4662b03489fbf38e04201c6224ff9523de"
+}

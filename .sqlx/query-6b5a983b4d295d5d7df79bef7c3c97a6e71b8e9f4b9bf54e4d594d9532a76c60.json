@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO organizations (id, name)\n             SELECT o.id, o.name FROM unnest($1::uuid[], $2::text[]) AS o(id, name)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b5a983b4d295d5d7df79bef7c3c97a6e71b8e9f4b9bf54e4d594d9532a76c60"
+}

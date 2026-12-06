@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH g AS (\n                     SELECT r.user_id AS id, u.email AS label, sum(r.requests)::bigint AS requests\n                       FROM request_rollups r LEFT JOIN users u ON u.id = r.user_id\n                      WHERE r.day >= $1::text::date AND r.day < $2::text::date AND r.user_id IS NOT NULL\n                        AND ($3 OR r.org_id = ANY($4) OR r.team_id = ANY($5) OR r.project_id = ANY($6)\n                             OR (r.user_id = $7 AND r.team_id = ANY($8)))\n                        AND ($9::text IS NULL OR u.email ILIKE $9 ESCAPE '\\')\n                      GROUP BY r.user_id, u.email),\n                   page AS (SELECT id, label, requests FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)\n                   SELECT (SELECT count(*) FROM g)::bigint AS \"total!\", page.id AS \"id?\",\n                          page.label AS \"label?\", page.requests AS \"requests?\"\n                     FROM (SELECT 1) AS one LEFT JOIN page ON true\n                    ORDER BY page.requests DESC, page.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "total!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "label?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "requests?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "2bb0ab96b21f29b0360fe518a7ec345f207a5f2252324bb93e36be4c3e8d755c"
+}

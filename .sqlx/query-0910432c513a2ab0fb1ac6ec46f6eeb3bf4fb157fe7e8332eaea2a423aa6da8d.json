@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deferred_effects (kind, org_id) VALUES ('org_credential_shred', $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0910432c513a2ab0fb1ac6ec46f6eeb3bf4fb157fe7e8332eaea2a423aa6da8d"
+}

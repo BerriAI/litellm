@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE lost_provider_copies SET created_at = now() - interval '8 days' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "687913dad168ec8fb7add5eee135a319fe30e9228919498a093aea7744ebecc4"
+}

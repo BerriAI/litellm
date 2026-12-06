@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.resource_id, c.kind, c.team_id, t.org_id, c.deployment_id,\n                          c.provider_object_enc, c.attempts,\n                          (extract(epoch from c.created_at) * 1000000)::bigint AS \"created_us!\"\n                     FROM lost_provider_copies c\n                     JOIN teams t ON t.id = c.team_id\n                    WHERE c.state = 'pending'\n                      AND c.next_attempt_at\n                          <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                    ORDER BY c.next_attempt_at\n                    LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "provider_object_enc",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 7,
+        "name": "attempts",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "c6ad4f84f9c4205a97121a0ddaca9794eaf2ecf3231beaa0a625f374bfb25a38"
+}

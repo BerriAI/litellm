@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM deferred_effects e JOIN teams t ON t.id = e.team_id\n                WHERE e.kind = 'dek_crypto_shred' AND e.completed_at IS NULL AND t.org_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e6cce021ccc36cb2bbba11b3c53c2eef6a03c6c652136cd6a39e94ed696783fd"
+}

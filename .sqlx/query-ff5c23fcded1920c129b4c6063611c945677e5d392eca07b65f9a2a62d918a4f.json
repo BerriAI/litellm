@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $$ BEGIN\n               EXECUTE format('ALTER DATABASE %I RESET default_transaction_read_only', current_database());\n             END $$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ff5c23fcded1920c129b4c6063611c945677e5d392eca07b65f9a2a62d918a4f"
+}

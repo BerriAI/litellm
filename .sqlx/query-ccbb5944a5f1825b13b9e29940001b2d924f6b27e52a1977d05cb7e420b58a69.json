@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DROP TRIGGER refuse_org_completion ON deferred_effects",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ccbb5944a5f1825b13b9e29940001b2d924f6b27e52a1977d05cb7e420b58a69"
+}

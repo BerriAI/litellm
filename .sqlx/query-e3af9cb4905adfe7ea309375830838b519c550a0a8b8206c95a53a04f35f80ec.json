@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_log\n               (id, actor_kind, actor_id, action, target_kind, target_id, org_id, details)\n             VALUES (gen_random_uuid(), 'system', 'dek_crypto_shred',\n                     'organization.credential_shred', 'organization', $1, $2,\n                     jsonb_build_object('credentials', $3::bigint))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e3af9cb4905adfe7ea309375830838b519c550a0a8b8206c95a53a04f35f80ec"
+}

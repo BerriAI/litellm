@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deferred_effects SET completed_at = now()\n              WHERE kind = 'org_credential_shred' AND org_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b8d5d9102764770e9aa22f36284625a0f3570fa32776fe1ce557cadf3206e07"
+}

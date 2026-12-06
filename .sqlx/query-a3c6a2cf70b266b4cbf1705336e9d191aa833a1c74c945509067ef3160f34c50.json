@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lost_provider_copies\n               (id, resource_id, kind, team_id, owner_org, deployment_id, provider,\n                provider_object_enc, next_attempt_at)\n             VALUES ($1, $2, 'file', $3, $4, $5, 'openai', '\\x01', now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3c6a2cf70b266b4cbf1705336e9d191aa833a1c74c945509067ef3160f34c50"
+}

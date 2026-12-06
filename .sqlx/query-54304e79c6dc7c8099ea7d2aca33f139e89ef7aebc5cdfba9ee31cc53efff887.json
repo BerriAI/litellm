@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO users (id, email, home_org_id)\n             SELECT u.id, u.email, u.home_org_id\n               FROM unnest($1::uuid[], $2::text[], $3::uuid[]) AS u(id, email, home_org_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "54304e79c6dc7c8099ea7d2aca33f139e89ef7aebc5cdfba9ee31cc53efff887"
+}

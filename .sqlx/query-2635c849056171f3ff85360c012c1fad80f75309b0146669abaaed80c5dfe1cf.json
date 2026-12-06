@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE lost_provider_copies c\n                      SET state = $3, last_error = $5, updated_at = now(),\n                          next_attempt_at = COALESCE(\n                              timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                              c.next_attempt_at)\n                     FROM teams t\n                    WHERE c.id = $1 AND c.attempts = $2 AND c.state = 'pending'\n                      AND t.id = c.team_id\n                RETURNING c.resource_id, c.deployment_id, t.org_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2635c849056171f3ff85360c012c1fad80f75309b0146669abaaed80c5dfe1cf"
+}

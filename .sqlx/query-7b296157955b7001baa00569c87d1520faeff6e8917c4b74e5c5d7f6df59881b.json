@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lost_provider_copies\n                   (id, resource_id, kind, team_id, owner_org, deployment_id, provider,\n                    provider_object_enc, last_error, next_attempt_at)\n                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,\n                         timestamptz 'epoch' + $10::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7b296157955b7001baa00569c87d1520faeff6e8917c4b74e5c5d7f6df59881b"
+}

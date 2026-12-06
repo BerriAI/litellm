@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO managed_resource_bindings\n               (resource_id, deployment_id, provider_resource_id_enc, state)\n             VALUES ($1, $2, '\\x01', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a84ce1784d11ec1fd704941a21b348c8ea3af5fce214acc0872a2f118741cfe3"
+}

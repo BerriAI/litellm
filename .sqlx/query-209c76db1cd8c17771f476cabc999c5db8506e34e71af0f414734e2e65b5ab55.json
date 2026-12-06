@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_log\n                       (id, actor_kind, actor_id, action, target_kind, target_id, org_id, details)\n                     VALUES (gen_random_uuid(), 'system', 'managed_resource_reconcile',\n                             'managed_resource.lost_copy_deleted', 'managed_resource', $1, $2,\n                             jsonb_build_object('deployment', $3::text))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "209c76db1cd8c17771f476cabc999c5db8506e34e71af0f414734e2e65b5ab55"
+}
