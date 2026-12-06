@@ -1541,7 +1541,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | §8.10.13 ruling 95 段：docker 与 kubernetes 后端豁免、启动拒绝（fail closed） | Task 35（豁免，用户裁定 2026-12-06 第 95 条）；lane test-debt；用例 `sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start`；跟进 D8 |
 | §8.10.13 ruling 95 段：G18、G19 live 用例（skip） | Task 35 Step 1 的 4 个 live 用例名；lane test-debt；欠账 id 交 lane live-debt-gate 登记 |
 | §8.10.13 ruling 95 段：local 后端 Linux rlimit | Task 34（OD-3、E-T34-3 的欠账）；lane test-debt；用例 `sandbox_runner::backends::resource_limits_are_enforced_on_linux` |
-| 附录 A.3 "harness 与 sandbox" 行的 ruling 95 标注 | Task 35（豁免）；lane test-debt |
+| 附录 A.3.9 新行 `sandbox docker 与 kubernetes 后端`（不适用，ruling 95；从 "harness 与 sandbox" 行拆出，A.3.9 项数 26 改 27）与豁免 `A3.9:sandbox docker 与 kubernetes 后端` | Task 35（豁免）；协调方按推荐裁定 2026-12-06 第 103 条；lane test-debt |
 
 反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
 

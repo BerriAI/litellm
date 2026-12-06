@@ -10098,7 +10098,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.9 平台功能
 
-共 26 项。
+共 27 项。
 
 | 项 | 状态 |
 |---|---|
@@ -10107,7 +10107,8 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | decisions | 已验收（用例 `app::platform::decisions::hard_budget_denies_before_any_upstream_call`；`app::platform::decisions::hard_budget_denies_before_any_upstream_call`） |
 | skills | 已验收（用例 `app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`；`app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`） |
 | memory | 已验收（A.2 g18 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
-| harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider） | 实现中（`sandbox-runner`、`infra-sandbox-client`；**[用户裁定 2026-12-06：ruling 95]** docker 与 kubernetes sandbox 后端本次发布豁免：理由是无可连的 Docker 与集群，发布只带 `local` 与托管 e2b、opensandbox，runner 选这两个后端时启动失败（fail closed，用例 `sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start`）；live 用例 `sandbox_runner::backends::{docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges, docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked, kubernetes_pod_security_context_and_network_policy_are_applied, kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed}` 已写并 skip；跟进任务 2026-12-06 审计 D8，见 §8.10.13） |
+| harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider） | 实现中（`sandbox-runner`、`infra-sandbox-client`；本行只含 local sandbox 与托管 e2b、opensandbox，docker 与 kubernetes 后端见下一行 **[协调方按推荐裁定 2026-12-06：ruling 103]**） |
+| sandbox docker 与 kubernetes 后端 | 不适用（ruling 95：本次发布不提供，启动时拒绝；后续 D8）。**[用户裁定 2026-12-06：ruling 95]** 理由是无可连的 Docker 与集群；runner 选这两个后端时启动失败（fail closed，用例 `sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start`）；live 用例 `sandbox_runner::backends::{docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges, docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked, kubernetes_pod_security_context_and_network_policy_are_applied, kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed}` 已写并 skip，欠账以豁免 `A3.9:sandbox docker 与 kubernetes 后端` 记账；跟进任务 2026-12-06 审计 D8，见 §8.10.13。**[协调方按推荐裁定 2026-12-06：ruling 103]** 从上一行拆出 |
 | A2A 协议 | 实现中（`infra-a2a`） |
 | agent registry（kill switch、managed identity、Databricks OAuth） | 已验收（用例 `app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`；`app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`、`app::agents::identity::an_org_agent_refuses_another_orgs_issuer`；Databricks OAuth 是 credential 种类） |
 | RAG | 已验收（用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`；`/v1/rag/ingest`、`/v1/rag/query`：`crates/app/src/inference/rag/ingest.rs:374`、`crates/api-http/src/rag.rs`；用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`、`app::resources::vector_stores::rag_retrieval::vector_store_of_another_team_is_404`、`api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths`） |

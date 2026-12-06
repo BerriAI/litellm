@@ -359,3 +359,10 @@ reason = "AWS deployment is covered by the Terraform module (deploy/terraform/aw
 proposer = "aidenpan"
 approver = "aidenpan"
 anchor = "design 2.4; appendix A.4 理由 column"
+
+[[waiver]]
+row = "A3.9:sandbox docker 与 kubernetes 后端"
+reason = "the docker and kubernetes sandbox backends are not offered in this launch (user ruling 95, 2026-12-06): no Docker daemon or cluster to run against; the runner refuses either backend at start (fail closed), so launch ships the local backend plus hosted e2b and opensandbox; follow-up D8 of the 2026-12-06 audit builds them. [协调方按推荐裁定 2026-12-06：ruling 103]"
+proposer = "aidenpan"
+approver = "aidenpan"
+anchor = "design 8.10.13 ruling 95 paragraph; appendix A.3.9 row `sandbox docker 与 kubernetes 后端`; crates/sandbox-runner/src/server.rs backend_for; test sandbox_runner::backends::docker_and_kubernetes_backends_are_refused_at_start"
