@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import sys
+from collections.abc import AsyncIterator
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.ollama.common_utils import OllamaError
 from litellm.llms.ollama.completion.transformation import (
     OllamaConfig,
     OllamaTextCompletionResponseIterator,
@@ -600,6 +602,27 @@ class TestOllamaConfig:
 
 
 class TestOllamaTextCompletionResponseIterator:
+    def test_non_json_line_in_a_sync_response_surfaces_an_upstream_error(self) -> None:
+        lines: Final = iter(['{"response":"Hello","done":false}', "", "upstream disconnected"])
+        stream: Final = iter(OllamaTextCompletionResponseIterator(lines, sync_stream=True))
+
+        assert next(stream).choices[0].delta.content == "Hello"
+        with pytest.raises(OllamaError, match="Invalid JSON in Ollama response stream"):
+            next(stream)
+
+    @pytest.mark.asyncio
+    async def test_non_json_line_in_an_async_response_surfaces_an_upstream_error(self) -> None:
+        async def lines() -> AsyncIterator[str]:
+            yield '{"response":"Hello","done":false}'
+            yield ""
+            yield "upstream disconnected"
+
+        stream: Final = aiter(OllamaTextCompletionResponseIterator(lines(), sync_stream=False))
+
+        assert (await anext(stream)).choices[0].delta.content == "Hello"
+        with pytest.raises(OllamaError, match="Invalid JSON in Ollama response stream"):
+            await anext(stream)
+
     def test_every_chunk_of_one_stream_carries_the_same_response_id(self):
         iterator: Final = OllamaTextCompletionResponseIterator(
             streaming_response=iter([]), sync_stream=True, json_mode=False

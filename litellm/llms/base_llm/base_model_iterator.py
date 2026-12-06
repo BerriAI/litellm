@@ -176,6 +176,9 @@ class BaseModelResponseIterator:
     def __iter__(self):
         return self
 
+    def _should_parse_line(self, line: str) -> bool:
+        return is_sse_payload_line(line)
+
     @staticmethod
     def _string_to_dict_parser(str_line: str) -> dict[str, object] | None:
         stripped_chunk: Final = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(str_line)
@@ -236,7 +239,7 @@ class BaseModelResponseIterator:
 
                 # Only apply to str chunks — non-string objects (e.g. Pydantic
                 # BaseModel events from the Responses API) must pass through.
-                if isinstance(str_line, str) and not is_sse_payload_line(str_line):
+                if isinstance(str_line, str) and not self._should_parse_line(str_line):
                     continue
 
                 # chunk is a str at this point
@@ -271,7 +274,7 @@ class BaseModelResponseIterator:
 
                 # Only apply to str chunks — non-string objects (e.g. Pydantic
                 # BaseModel events from the Responses API) must pass through.
-                if isinstance(str_line, str) and not is_sse_payload_line(str_line):
+                if isinstance(str_line, str) and not self._should_parse_line(str_line):
                     continue
 
                 # chunk is a str at this point

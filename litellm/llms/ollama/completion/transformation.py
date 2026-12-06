@@ -585,8 +585,15 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
             )
         return GenericStreamingChunk(text=held, is_finished=True, finish_reason="stop", usage=usage)
 
+    def _should_parse_line(self, line: str) -> bool:
+        return bool(line.strip())
+
     def _handle_string_chunk(self, str_line: str) -> GenericStreamingChunk | ModelResponseStream:
-        return self.chunk_parser(json.loads(str_line))
+        try:
+            chunk: Final = json.loads(str_line)
+        except json.JSONDecodeError:
+            raise OllamaError(status_code=502, message="Invalid JSON in Ollama response stream", headers={}) from None
+        return self.chunk_parser(chunk)
 
     def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
         try:
