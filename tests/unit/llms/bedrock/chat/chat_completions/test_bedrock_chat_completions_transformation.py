@@ -1152,6 +1152,31 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "logprobs", "reasoning_effort"),
         ),
+        (
+            "qwen.qwen3-32b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.mistral-large-3-675b-instruct",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "us.qwen.qwen3-coder-30b-a3b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "qwen.qwen3-235b-a22b-2507-v1:0",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.devstral-2-123b",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
     ],
 )
 def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, model, refused, kept):
@@ -1165,6 +1190,8 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/qwen.qwen3-32b-v1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/mistral.mistral-large-3-675b-instruct", {"logit_bias": {"1": 1}}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )
@@ -1265,6 +1292,7 @@ def test_split_reasoning_tag_drops_an_empty_tag():
         "<reas",
         "Hello <reasoning>later</reasoning>",
         "<reasoning></reasoning>",
+        "<reasoning>91 is 7</reasoning><reasoning> times 1</reasoning>\n<reasoning>3</reasoning>\n\nNo.",
     ],
 )
 @pytest.mark.parametrize("chunk_size", [1, 3, 7])
@@ -1298,6 +1326,11 @@ def _run_splitter(chunks):
 
 def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
     assert _run_splitter(["<reas", "oning>I think", " so</reas", "oning>\n\nHel", "lo"]) == ("I think so", "Hello")
+
+
+def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
+    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
+    assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 
 def test_reasoning_tag_splitter_passes_plain_content_through():
