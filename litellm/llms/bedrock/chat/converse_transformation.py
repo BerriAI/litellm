@@ -1679,12 +1679,11 @@ class AmazonConverseConfig(BaseConfig):
         if "type" in value and value["type"] == "text":
             return optional_params
 
-        thinking_requested: Final = self.is_thinking_requested(REQUEST_PARAMS.validate_python(non_default_params))
         native_schema: Final = (
             self._native_output_schema(
                 model,
                 json_schema,
-                thinking_requested,
+                self.is_thinking_requested(REQUEST_PARAMS.validate_python(non_default_params)),
                 model_info,
             )
             if json_schema is not None
@@ -1704,23 +1703,28 @@ class AmazonConverseConfig(BaseConfig):
         elif json_schema is not None:
             # Fallback: translate to a synthetic tool call
             # https://docs.anthropic.com/en/docs/build-with-claude/tool-use#json-mode
-            tool_is_forced: Final = (
-                litellm.utils.supports_tool_choice(model=model, custom_llm_provider=self.custom_llm_provider)
-                and not is_thinking_enabled
-                and not AnthropicModelInfo.forced_tool_use_unsupported(model)
+            base_model_id: Final = BedrockModelInfo.get_base_model(model)
+            text_description: Final = description if isinstance(description, str) else None
+            asks_to_be_called: Final = (
+                "." in base_model_id
+                and not base_model_id.startswith("anthropic")
+                and (description is None or text_description is not None)
             )
-            schema_description: Final = description if isinstance(description, str) else None
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
                 description=(
-                    schema_description
-                    if BedrockModelInfo.get_base_model(model).startswith("anthropic")
-                    else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+                    " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, text_description)))
+                    if asks_to_be_called
+                    else description
                 ),
             )
             optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=[_tool])
 
-            if tool_is_forced:
+            if (
+                litellm.utils.supports_tool_choice(model=model, custom_llm_provider=self.custom_llm_provider)
+                and not is_thinking_enabled
+                and not AnthropicModelInfo.forced_tool_use_unsupported(model)
+            ):
                 optional_params["tool_choice"] = ToolChoiceValuesBlock(
                     tool=SpecificToolChoiceBlock(name=RESPONSE_FORMAT_TOOL_NAME)
                 )
