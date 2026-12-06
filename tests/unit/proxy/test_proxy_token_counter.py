@@ -4280,6 +4280,14 @@ _THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "fireworks-flat": {"model": _FIREWORKS_DEEPSEEK_V4_1},
     "fireworks-serverless": {"model": "fireworks_ai/deepseek-v4p1-flash"},
     "deepinfra": {"model": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "nebius-1017": {"model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+    "nebius-1017-allows-effort": {
+        "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    "together-allows-thinking": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["thinking"]},
+    "empiriolabs": {"model": "empiriolabs/deepseek-v4-1-flash-1017"},
+    "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
 }
 
 
@@ -4483,6 +4491,7 @@ _COUNT_KEYS_RELEASED_PROXIES_IGNORE: Final = frozenset(
         "token_count_non_thinking_framing",
         "token_count_thinking_on_by_default",
         "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
     }
 )
 _COST_MAP_ROWS: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
@@ -4510,10 +4519,6 @@ def cost_map_as_a_released_proxy_reads_it() -> None:
         ("fireworks-flat", (_GET_WEATHER,), 304),
         ("fireworks-serverless", (), 37),
         ("fireworks-serverless", (_GET_WEATHER,), 304),
-        ("baseten", (), 38),
-        ("baseten", (_GET_WEATHER,), 305),
-        ("together", (), 37),
-        ("together", (_GET_WEATHER,), 304),
     ],
 )
 async def test_a_proxy_that_reads_only_the_released_count_keys_still_counts_a_default_request_at_the_bill(
@@ -4529,6 +4534,83 @@ async def test_a_proxy_that_reads_only_the_released_count_keys_still_counts_a_de
     counted: Final = await route_count(model, {}, tools)
 
     assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+# usage.prompt_tokens Baseten and Together billed on 2026-12-04 for the user turn "What is the weather in Paris?" with
+# thinking turned off. A released proxy cannot tell thinking on from off on these rows, so it counts every request there
+# at the thinking-off bill rather than a thinking-off request over its bill
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize("switches", [{}, _TEMPLATE_THINKING_OFF])
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_while_not_thinking"),
+    [
+        ("baseten", (), 12),
+        ("baseten", (_GET_WEATHER,), 281),
+        ("together", (), 11),
+        ("together", (_GET_WEATHER,), 280),
+    ],
+)
+async def test_a_proxy_that_reads_only_the_released_count_keys_counts_a_thinking_row_at_the_bill_without_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_while_not_thinking: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    assert 0 <= counted - billed_while_not_thinking <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "allowing", "plain", "switches"),
+    [
+        (_chat_route_thinking_count, "nebius-1017-allows-effort", "nebius-1017", {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, "together-allows-thinking", "together", _THINKING_DISABLED),
+        (_messages_route_thinking_count, "nebius-1017-allows-effort", "nebius-1017", _THINKING_DISABLED),
+    ],
+)
+async def test_a_thinking_switch_the_deployment_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    allowing: str,
+    plain: str,
+    switches: Mapping[str, JsonValue],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count(plain, {}, ())
+    thinking_off: Final = await route_count(plain, _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(allowing, switches, ()) == thinking_off
+    assert await route_count(plain, switches, ()) == thinking_on
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "reads_enabled"), [("empiriolabs", True), ("sail", False)])
+async def test_a_native_responses_count_reads_reasoning_enabled_only_on_a_host_that_reads_it_on_responses(
+    monkeypatch: pytest.MonkeyPatch, model: str, reads_enabled: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await _responses_route_thinking_count(model, {}, ())
+    thinking_off: Final = await _responses_route_thinking_count(model, {"reasoning": {"effort": "none"}}, ())
+    enabled_false: Final = await _responses_route_thinking_count(model, {"reasoning": {"enabled": False}}, ())
+
+    assert thinking_off < thinking_on
+    assert enabled_false == (thinking_off if reads_enabled else thinking_on)
 
 
 # usage.prompt_tokens Baseten and Fireworks billed on 2026-12-04 for the user turn "What is the weather in Paris?", with

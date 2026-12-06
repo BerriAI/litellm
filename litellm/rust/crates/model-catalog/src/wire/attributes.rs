@@ -52,6 +52,7 @@ attributes! {
     /// Other names this entry is served under.
     aliases: Vec<String>,
     audio_transcription_config: String,
+    bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
@@ -67,6 +68,8 @@ attributes! {
     input_dbu_cost_per_token: Dbu,
     /// LiteLLM provider slug; one of https://docs.litellm.ai/docs/providers.
     litellm_provider: String,
+    /// Maximum input plus output tokens of one request, when the provider counts both against one shared window.
+    max_context_tokens: u64 as Count,
     /// Maximum prompt/context tokens the model accepts.
     max_input_tokens: u64 as Count,
     /// Maximum tokens the model can generate in one response.
@@ -120,6 +123,8 @@ attributes! {
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
+    /// The request fields this host reads on a native /v1/responses request, only reasoning.effort when absent.
+    token_count_responses_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_thinking_framing: u64 as NumericCount,
     token_count_thinking_on_by_default: bool,
@@ -177,7 +182,7 @@ pub enum TokenCountTokenizer {
 
 /// A request field a host reads to turn thinking on or off.
 #[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Eq, Hash)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
 pub enum TokenCountThinkingSwitch {
     #[serde(rename = "reasoning_effort")]
     ReasoningEffort,
@@ -328,6 +333,7 @@ mod schema {
 mod tests {
     use rstest::rstest;
     use serde_json::json;
+    use strum::VariantArray;
 
     use super::*;
 
@@ -351,6 +357,8 @@ mod tests {
     #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
     #[case::routes_to_successor("routes_to_successor", json!(true), true)]
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
+    #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
+    #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
@@ -392,6 +400,12 @@ mod tests {
     #[case::no_thinking_switches("token_count_thinking_switches", json!([]), true)]
     #[case::unknown_thinking_switch("token_count_thinking_switches", json!(["reasoning"]), false)]
     #[case::thinking_switches_not_a_list("token_count_thinking_switches", json!("reasoning_effort"), false)]
+    #[case::responses_thinking_switches(
+        "token_count_responses_thinking_switches",
+        json!(["reasoning.effort", "reasoning.enabled"]),
+        true
+    )]
+    #[case::unknown_responses_thinking_switch("token_count_responses_thinking_switches", json!(["enabled"]), false)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
@@ -404,6 +418,66 @@ mod tests {
                 .read(key, &value)
                 .map(|read| read.is_ok()),
             Some(valid)
+        );
+    }
+
+    #[rstest]
+    #[case::reasoning_effort("reasoning_effort", TokenCountThinkingSwitch::ReasoningEffort)]
+    #[case::thinking("thinking", TokenCountThinkingSwitch::Thinking)]
+    #[case::reasoning_object_effort(
+        "reasoning.effort",
+        TokenCountThinkingSwitch::ReasoningObjectEffort
+    )]
+    #[case::reasoning_object_enabled(
+        "reasoning.enabled",
+        TokenCountThinkingSwitch::ReasoningObjectEnabled
+    )]
+    #[case::chat_template_thinking(
+        "chat_template_kwargs.thinking",
+        TokenCountThinkingSwitch::ChatTemplateThinking
+    )]
+    #[case::chat_template_enable_thinking(
+        "chat_template_kwargs.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    fn each_thinking_switch_reads_and_writes_its_field_name(
+        #[case] name: &str,
+        #[case] switch: TokenCountThinkingSwitch,
+    ) {
+        assert_eq!(
+            serde_json::from_value::<TokenCountThinkingSwitch>(json!(name)).unwrap(),
+            switch
+        );
+        assert_eq!(serde_json::to_value(switch).unwrap(), json!(name));
+    }
+
+    #[rstest]
+    fn every_thinking_switch_survives_a_round_trip() {
+        for switch in TokenCountThinkingSwitch::VARIANTS {
+            let written = serde_json::to_value(switch).unwrap();
+            assert_eq!(
+                serde_json::from_value::<TokenCountThinkingSwitch>(written).unwrap(),
+                *switch
+            );
+        }
+    }
+
+    #[rstest]
+    fn thinking_switches_are_retained_in_order() {
+        let mut attributes = Attributes::default();
+        attributes
+            .read(
+                "token_count_thinking_switches",
+                &json!(["chat_template_kwargs.thinking", "reasoning_effort"]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attributes.token_count_thinking_switches.unwrap(),
+            [
+                TokenCountThinkingSwitch::ChatTemplateThinking,
+                TokenCountThinkingSwitch::ReasoningEffort,
+            ]
         );
     }
 

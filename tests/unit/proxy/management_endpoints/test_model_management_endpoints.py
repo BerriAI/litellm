@@ -5215,6 +5215,7 @@ class TestModelInfoCostMapEchoFilter:
             ("refuseless/deepseek-v4.1-flash-abliterated", "token_count_non_thinking_framing", 0),
             ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_on_by_default", False),
             ("deepinfra/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_switches", ["reasoning_effort"]),
+            ("empiriolabs/deepseek-v4-1-flash-1017", "token_count_responses_thinking_switches", ["reasoning.effort"]),
         ],
     )
     def test_token_count_setting_is_stored_only_when_the_operator_changed_it(

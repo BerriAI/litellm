@@ -1000,6 +1000,21 @@ def validate_model_cost_values(model_data, exceptions=None):
     return len(violations) == 0, violations
 
 
+_THINKING_SWITCHES_SCHEMA: Final = {
+    "type": "array",
+    "items": {
+        "type": "string",
+        "enum": [
+            "reasoning_effort",
+            "thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "chat_template_kwargs.thinking",
+            "chat_template_kwargs.enable_thinking",
+        ],
+    },
+    "uniqueItems": True,
+}
 _COST_MAP_ROW_SCHEMA: Final = {
     "type": "object",
     "additionalProperties": {
@@ -1290,21 +1305,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_thinking_framing": {"type": "integer"},
             "token_count_non_thinking_framing": {"type": "integer"},
             "token_count_thinking_on_by_default": {"type": "boolean"},
-            "token_count_thinking_switches": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "enum": [
-                        "reasoning_effort",
-                        "thinking",
-                        "reasoning.effort",
-                        "reasoning.enabled",
-                        "chat_template_kwargs.thinking",
-                        "chat_template_kwargs.enable_thinking",
-                    ],
-                },
-                "uniqueItems": True,
-            },
+            "token_count_thinking_switches": _THINKING_SWITCHES_SCHEMA,
+            "token_count_responses_thinking_switches": _THINKING_SWITCHES_SCHEMA,
             "token_count_model": {
                 "type": "object",
                 "properties": {"model": {"type": "string"}, "region": {"type": "string"}},

@@ -8375,6 +8375,9 @@ def _look_up_model_info(
                 token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
                 token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
                 token_count_thinking_switches=_model_info.get("token_count_thinking_switches", None),
+                token_count_responses_thinking_switches=_model_info.get(
+                    "token_count_responses_thinking_switches", None
+                ),
                 token_count_model=_model_info.get("token_count_model", None),
                 token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
                 vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),

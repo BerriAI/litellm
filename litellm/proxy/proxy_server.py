@@ -230,7 +230,6 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     tuning_limit_violation,
 )
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
-from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
     CallTypes,
@@ -430,6 +429,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
 )
 from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -16666,8 +16666,7 @@ def _counted_thinking_deployment(
     request_model: str,
     responses_request: Mapping[str, object] | None,
     policy: DropPolicy,
-    thinks_by_default: bool,
-    host_switches: frozenset[TokenCountThinkingSwitch],
+    settings: TokenCountSettings,
 ) -> CountedDeployment:
     resolved: Final = _deployment_llm_provider(deployment, request_model, responses_request)
     return CountedDeployment(
@@ -16676,8 +16675,10 @@ def _counted_thinking_deployment(
         params=params,
         model_info=deployment.get("model_info"),
         additional_drop_params=tuple(sorted(policy.additional_drop_params)),
-        thinks_by_default=thinks_by_default,
-        host_switches=host_switches,
+        allowed_openai_params=allowed_openai_param_names(params.get("allowed_openai_params")),
+        thinks_by_default=settings.thinks_by_default,
+        host_switches=settings.host_switches,
+        responses_host_switches=settings.responses_host_switches,
     )
 
 
@@ -16998,8 +16999,7 @@ async def _count_request_tokens(
                     request.model,
                     responses_request,
                     count_policy,
-                    settings.thinks_by_default,
-                    settings.host_switches,
+                    settings,
                 ),
             ),
         )

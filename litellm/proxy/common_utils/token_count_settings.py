@@ -31,7 +31,9 @@ _FRAMING_KEYS: Final = (
 _THINKING_FRAMING_KEYS: Final = ("token_count_thinking_framing", "token_count_non_thinking_framing")
 _THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
 _THINKING_SWITCHES_KEY: Final = "token_count_thinking_switches"
+_RESPONSES_THINKING_SWITCHES_KEY: Final = "token_count_responses_thinking_switches"
 ALL_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(get_args(TokenCountThinkingSwitch))
+DEFAULT_RESPONSES_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset({"reasoning.effort"})
 _LAX_BOOL: Final = TypeAdapter(bool)
 _THINKING_SWITCH_SET: Final = TypeAdapter(frozenset[TokenCountThinkingSwitch])
 
@@ -74,6 +76,7 @@ class ThinkingFraming:
     not_thinking: int
     thinks_by_default: bool
     host_switches: frozenset[TokenCountThinkingSwitch] = ALL_THINKING_SWITCHES
+    responses_host_switches: frozenset[TokenCountThinkingSwitch] = DEFAULT_RESPONSES_THINKING_SWITCHES
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +107,10 @@ class TokenCountSettings:
     @property
     def host_switches(self) -> frozenset[TokenCountThinkingSwitch]:
         return ALL_THINKING_SWITCHES if self.thinking is None else self.thinking.host_switches
+
+    @property
+    def responses_host_switches(self) -> frozenset[TokenCountThinkingSwitch]:
+        return DEFAULT_RESPONSES_THINKING_SWITCHES if self.thinking is None else self.thinking.responses_host_switches
 
     def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool, thinking: bool) -> int:
         chat: Final = self.tool_framing if carries_tools else None
@@ -240,13 +247,16 @@ def _thinking_switch_set(value: object) -> frozenset[TokenCountThinkingSwitch] |
 
 
 def _host_switches(
-    configured: Mapping[str, object], default: Mapping[str, object]
+    configured: Mapping[str, object],
+    default: Mapping[str, object],
+    key: str,
+    fallback: frozenset[TokenCountThinkingSwitch],
 ) -> frozenset[TokenCountThinkingSwitch]:
-    from_deployment: Final = _thinking_switch_set(configured.get(_THINKING_SWITCHES_KEY))
-    from_cost_map: Final = _thinking_switch_set(default.get(_THINKING_SWITCHES_KEY))
+    from_deployment: Final = _thinking_switch_set(configured.get(key))
+    from_cost_map: Final = _thinking_switch_set(default.get(key))
     if from_deployment is not None:
         return from_deployment
-    return ALL_THINKING_SWITCHES if from_cost_map is None else from_cost_map
+    return fallback if from_cost_map is None else from_cost_map
 
 
 def _framing_by_thinking_state(
@@ -261,7 +271,17 @@ def _framing_by_thinking_state(
 
 def _thinking_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
     framing: Final = _framing_by_thinking_state(configured, default)
-    return None if framing is None else replace(framing, host_switches=_host_switches(configured, default))
+    return (
+        None
+        if framing is None
+        else replace(
+            framing,
+            host_switches=_host_switches(configured, default, _THINKING_SWITCHES_KEY, ALL_THINKING_SWITCHES),
+            responses_host_switches=_host_switches(
+                configured, default, _RESPONSES_THINKING_SWITCHES_KEY, DEFAULT_RESPONSES_THINKING_SWITCHES
+            ),
+        )
+    )
 
 
 def _non_blank(value: object) -> str | None:

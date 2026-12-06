@@ -392,6 +392,48 @@ def test_a_row_with_no_thinking_framing_reads_every_thinking_switch() -> None:
     )
 
 
+_RESPONSES_SWITCHES_KEY: Final = "token_count_responses_thinking_switches"
+_REASONING_EFFORT_ONLY: Final = frozenset({"reasoning.effort"})
+
+
+@pytest.mark.parametrize(
+    ("configured", "default", "expected"),
+    [
+        ({}, {}, _REASONING_EFFORT_ONLY),
+        (
+            {},
+            {_RESPONSES_SWITCHES_KEY: ["reasoning.effort", "reasoning.enabled"]},
+            frozenset({"reasoning.effort", "reasoning.enabled"}),
+        ),
+        ({}, {_RESPONSES_SWITCHES_KEY: []}, frozenset()),
+        (
+            {_RESPONSES_SWITCHES_KEY: ["reasoning.enabled"]},
+            {_RESPONSES_SWITCHES_KEY: ["reasoning.effort"]},
+            frozenset({"reasoning.enabled"}),
+        ),
+        (
+            {_RESPONSES_SWITCHES_KEY: ["enabled"]},
+            {_RESPONSES_SWITCHES_KEY: ["reasoning.enabled"]},
+            frozenset({"reasoning.enabled"}),
+        ),
+        ({_RESPONSES_SWITCHES_KEY: "reasoning.enabled"}, {}, _REASONING_EFFORT_ONLY),
+        ({}, {_RESPONSES_SWITCHES_KEY: ["reasoning.enabled", "bogus"]}, _REASONING_EFFORT_ONLY),
+        ({}, {"token_count_thinking_switches": ["reasoning.enabled"]}, _REASONING_EFFORT_ONLY),
+    ],
+)
+def test_the_responses_thinking_switches_come_from_the_deployment_before_the_cost_map(
+    configured: dict[str, object], default: dict[str, object], expected: frozenset[str]
+) -> None:
+    assert (
+        resolve_token_count_settings(
+            configured=configured,
+            default={"token_count_thinking_framing": 23, **default},
+            deployment_region=_in_us_west_2,
+        ).responses_host_switches
+        == expected
+    )
+
+
 @pytest.mark.parametrize(
     ("configured", "expected"),
     [

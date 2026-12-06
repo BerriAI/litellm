@@ -21,7 +21,6 @@ _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
 _OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
 _NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning", "extra_body")
-_NATIVE_RESPONSES_HOST_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(("reasoning.effort",))
 _FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
 _OBJECT_SWITCHES: Final = (
     ("reasoning", ("effort", "enabled")),
@@ -73,8 +72,10 @@ class CountedDeployment:
     params: Mapping[str, object]
     model_info: Mapping[str, object] | None
     additional_drop_params: tuple[str, ...]
+    allowed_openai_params: tuple[str, ...]
     thinks_by_default: bool
     host_switches: frozenset[TokenCountThinkingSwitch]
+    responses_host_switches: frozenset[TokenCountThinkingSwitch]
 
 
 def _well_formed(name: str, value: object) -> bool:
@@ -114,6 +115,7 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
             thinking=_chat_thinking(switches.get("thinking")),
             drop_params=True,
             additional_drop_params=list(deployment.additional_drop_params) or None,
+            allowed_openai_params=list(deployment.allowed_openai_params) or None,
             model_info=deployment.model_info,
             _litellm_reasoning_drop_logger=_DiscardedWarnings(),
             **special_params,
@@ -195,7 +197,7 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
 
 def _native_responses_thinking(request: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
     return requested_thinking(
-        _read_by_host(_native_responses_sent(request, deployment), _NATIVE_RESPONSES_HOST_SWITCHES)
+        _read_by_host(_native_responses_sent(request, deployment), deployment.responses_host_switches)
     )
 
 
