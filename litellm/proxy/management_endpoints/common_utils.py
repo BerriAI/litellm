@@ -938,6 +938,18 @@ def _has_non_empty_value(value: object) -> bool:
     return True
 
 
+def _drop_cleared_key_duration(
+    updated_kv: dict[str, object],  # mutable-ok: update_metadata_fields edits this dict in place
+) -> None:
+    field: Final = "team_member_key_duration"
+    cleared: Final = field in updated_kv and updated_kv[field] is None
+    if cleared:
+        del updated_kv[field]  # rebind-ok: update_metadata_fields edits the caller's update dict in place
+    metadata: Final = updated_kv.get("metadata")
+    if cleared and isinstance(metadata, dict):
+        metadata.pop(field, None)  # pyright: ignore[reportUnknownMemberType]  # metadata is the request's raw JSON dict
+
+
 def update_metadata_fields(updated_kv: dict) -> None:
     """
     Helper function to update all metadata fields (both premium and standard).
@@ -945,6 +957,8 @@ def update_metadata_fields(updated_kv: dict) -> None:
     Args:
         updated_kv: The key-value dict being used for the update
     """
+    _drop_cleared_key_duration(updated_kv)  # pyright: ignore[reportUnknownArgumentType]  # updated_kv is the caller's untyped model dump
+
     for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
         if field in updated_kv and updated_kv[field] is not None:
             _update_metadata_field(updated_kv=updated_kv, field_name=field)
