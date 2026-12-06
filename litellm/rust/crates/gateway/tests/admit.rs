@@ -362,6 +362,7 @@ impl Sent {
     "request_timeout_beside_router_request_timeout"
 )]
 #[case::pre_call_checks("pre_call_checks")]
+#[case::api_key_secret_references("api_key_secret_references")]
 #[case::claude_only_providers("claude_only_providers")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
