@@ -1,4 +1,7 @@
-//! `secret://env/<VAR>`: reads the process environment.
+//! `secret://env/<VAR>`: reads the process environment. This is a secret backend, not a
+//! configuration source: design §8.13 keeps `secret://env/` as the only reference the bootstrap
+//! credentials of the cloud secret backends accept, and appendix A.3.5 lists it as the `local`
+//! backend. Listed in the strict scan's `CRATE_ENV_READS`.
 
 use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;

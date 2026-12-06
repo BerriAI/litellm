@@ -83,6 +83,8 @@ fn read_service_account(path: &std::path::Path) -> Result<Arc<dyn TokenProvider>
 /// `GOOGLE_APPLICATION_CREDENTIALS` key file first, then the metadata server: the two sources
 /// of `gcp_auth::provider()` that need no child process (it would also fall back to the
 /// `gcloud` CLI).
+/// Design §8.14 (cloud SDK boundary): GCP ADC takes only the file the environment names and the
+/// metadata server. Listed in the strict scan's `CRATE_ENV_READS`.
 async fn application_default_provider() -> Result<Arc<dyn TokenProvider>, CloudAuthError> {
     if let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").filter(|p| !p.is_empty())
     {
