@@ -737,3 +737,35 @@ def _export_cursor_clause(
         f"> (${first_cursor_index}, ${cursor_indexes[1]}, ${cursor_indexes[2]})"
     )
     return clause, (after.date, after.entity_id, after.group_key)
+
+
+# The user and team rollups do not store both IDs together. Attribute a key-day
+# only when the ledger records one user and one team covering the full key-day.
+BATCH_DAILY_USER_SPEND_SQL: Final = """
+    WITH user_days AS (
+        SELECT user_id, date, api_key,
+               SUM(spend::numeric) AS spend, SUM(api_requests) AS api_requests
+        FROM "LiteLLM_DailyUserSpend"
+        WHERE user_id = ANY($1::text[]) AND date BETWEEN $2 AND $3
+        GROUP BY user_id, date, api_key
+    ), attributed AS (
+        SELECT u.user_id, u.spend,
+               CASE WHEN u.api_key <> '' AND u.api_requests > 0 AND NOT EXISTS (
+                   SELECT 1 FROM "LiteLLM_DailyUserSpend" other
+                   WHERE other.api_key = u.api_key AND other.date = u.date
+                     AND other.user_id IS DISTINCT FROM u.user_id
+               ) THEN (
+                   SELECT MIN(t.team_id) FROM "LiteLLM_DailyTeamSpend" t
+                   WHERE t.api_key = u.api_key AND t.date = u.date AND t.team_id IS NOT NULL
+                   HAVING COUNT(DISTINCT t.team_id) = 1
+                       AND SUM(t.api_requests) = u.api_requests
+                       AND ABS(SUM(t.spend::numeric) - u.spend) <= 0.000000001
+               ) END AS team_id
+        FROM user_days u
+    )
+    SELECT user_id, team_id, SUM(spend)::double precision AS spend
+    FROM attributed
+    GROUP BY user_id, team_id
+    ORDER BY user_id, team_id NULLS LAST
+    LIMIT $4 OFFSET $5
+"""

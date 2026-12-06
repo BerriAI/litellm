@@ -8,6 +8,7 @@ from typing import Annotated, Final, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from pydantic import TypeAdapter
 
 from litellm import constants
 from litellm._logging import verbose_proxy_logger
@@ -40,11 +41,15 @@ from litellm.proxy.management_endpoints.daily_activity_scopes import (
 from litellm.proxy.management_endpoints.ptu_consumption import single_team_id, with_ptu_consumption
 from litellm.proxy.management_endpoints.team_endpoints import aggregated_date_range_error
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
-from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw
+from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw, query_raw_within_statement_timeout
 from litellm.repositories.daily_activity_buckets import api_key_bucket
 from litellm.repositories.daily_activity_repository import DailyActivityRepository
+from litellm.repositories.daily_activity_sql import BATCH_DAILY_USER_SPEND_SQL
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
+    BatchDailyUserSpendRequest,
+    BatchDailyUserSpendResponse,
+    BatchDailyUserSpendRow,
     CacheLeakageKeysResponse,
     DailyActivityKeyPageResponse,
     DailyActivityKeySearchResponse,
@@ -69,9 +74,46 @@ from litellm.types.repositories.daily_activity import (
 
 router = APIRouter()
 
+_BATCH_DAILY_USER_SPEND_ROWS: Final = TypeAdapter(tuple[BatchDailyUserSpendRow, ...])
+
 
 def get_daily_activity_prisma_client() -> PrismaClient:
     return get_prisma_client_or_throw(CommonProxyErrors.db_not_connected_error.value)
+
+
+@router.post(
+    "/user/daily/activity/batch",
+    tags=["Budget & Spend Tracking", "Internal User management"],
+    response_model=BatchDailyUserSpendResponse,
+)
+@management_endpoint_wrapper
+async def batch_daily_user_spend(
+    payload: BatchDailyUserSpendRequest,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    prisma_client: Annotated[PrismaClient, Depends(get_daily_activity_prisma_client)],
+) -> BatchDailyUserSpendResponse:
+    """Read spend for selected users and teams from the daily rollups over up to 31 UTC days."""
+    if not user_api_key_has_admin_view(user_api_key_dict):
+        raise HTTPException(status_code=403, detail={"error": "Batch user spend is restricted to proxy admins"})
+    date_range: Final = parse_canonical_date_range(payload.start_date, payload.end_date)
+    if isinstance(date_range, InvalidDateRange):
+        raise_public(date_range)
+    if (date_range.end - date_range.start).days >= 31:
+        raise HTTPException(status_code=400, detail={"error": "Use a date range of at most 31 days"})
+    rows: Final = await query_raw_within_statement_timeout(
+        prisma_client,
+        BATCH_DAILY_USER_SPEND_SQL,
+        list(payload.user_ids),
+        payload.start_date,
+        payload.end_date,
+        payload.limit + 1,
+        payload.offset,
+        what="Batch daily user spend",
+        hint="Use fewer user IDs or a shorter date range",
+    )
+    return BatchDailyUserSpendResponse(
+        data=_BATCH_DAILY_USER_SPEND_ROWS.validate_python(rows[: payload.limit]), has_more=len(rows) > payload.limit
+    )
 
 
 def get_daily_activity_repository() -> DailyActivityRepository:

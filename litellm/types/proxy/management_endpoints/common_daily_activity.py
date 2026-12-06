@@ -51,6 +51,25 @@ class SpendMetrics(LiteLLMBaseModel):
     timed_requests: int = Field(default=0)
 
 
+class BatchDailyUserSpendRequest(LiteLLMBaseModel):
+    user_ids: tuple[str, ...] = Field(min_length=1, max_length=100)
+    start_date: str = Field(description="First UTC day to include, in YYYY-MM-DD format")
+    end_date: str = Field(description="Last UTC day to include, in YYYY-MM-DD format")
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class BatchDailyUserSpendRow(LiteLLMBaseModel):
+    user_id: str
+    team_id: str | None = Field(description="Null when the team cannot be identified from the daily rollups")
+    spend: float
+
+
+class BatchDailyUserSpendResponse(LiteLLMBaseModel):
+    data: tuple[BatchDailyUserSpendRow, ...]
+    has_more: bool
+
+
 class MetricBase(LiteLLMBaseModel):
     metrics: SpendMetrics
 
