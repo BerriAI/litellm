@@ -225,6 +225,7 @@ class SpendCounterReseed:
         spend_counter_cache: "DualCache",
         counter_key: str,
         require_cache_warm: bool = False,
+        read_end_user: bool = False,
     ) -> float | None:
         """
         Reseed a cold spend counter from the DB and warm the cache,
@@ -255,7 +256,11 @@ class SpendCounterReseed:
                 if val is not None:
                     return float(val)
 
-            db_spend: Final = await SpendCounterReseed.from_db(prisma_client, counter_key)
+            db_spend: Final = (
+                await SpendCounterReseed.end_user_from_db(prisma_client, counter_key)
+                if read_end_user
+                else await SpendCounterReseed.from_db(prisma_client, counter_key)
+            )
             if db_spend is None:
                 return None
             # Warm even when 0 so subsequent reads hit cache, not DB.
