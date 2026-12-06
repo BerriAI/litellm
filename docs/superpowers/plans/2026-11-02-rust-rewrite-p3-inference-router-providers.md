@@ -1288,3 +1288,14 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
 
 **双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `model` 逗号分隔（批量多模型）拒绝：模型组解析之前 400 `invalid_request`，错误信息点名 `model`，不发上游 | Task 8 补丁：`app::inference::pipeline` `freeze` 在 `resolve_requested_model` 之前调用 `names_several_models`；测试 `app::inference::request_control_rows::a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves` | 已实现，待编译验证 |
+| §A.3.13.1 名字解析不命中含逗号的名字，通配符 `*` 永不捕获逗号（所有解析路径：推理、count_tokens、models 读取、agents） | `domain::admission::models::{names_several_models, resolve_model_group}`；测试 `domain::models::a_comma_separated_model_resolves_to_no_group_even_under_a_matching_wildcard` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1"`model` 逗号分隔"行的 ruling 130 注。**正向**：拒绝时点与解析不命中各一行。**反向**：改动文件（`domain/admission/models.rs`、`app/inference/pipeline.rs`、上述两个测试）都追溯到上表。**不匹配清单**：无。

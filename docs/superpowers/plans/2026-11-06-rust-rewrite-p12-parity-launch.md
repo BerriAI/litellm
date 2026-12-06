@@ -1275,3 +1275,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
 
 结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §13 第 4 项 离线回放验收：批次 O2 记录缺失、`pending` 或不完整时切换门禁拒绝（adr_010 §6） | `xtask::replay_gate::manifest::Manifest::reconciliation_gap`（唯一判定）、`ReplayRule::BatchUnreconciled`（`manifest_findings`）；测试 `xtask::replay_gate::gate::a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover`、`xtask::replay_gate::gate::a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence`；`every_recorded_batch_is_reconciled_with_the_providers_own_export` 复用判定并另查 `o2/` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §13 第 4 项的 ruling 130 注与 adr_010 §6 批次判定。正向一行覆盖缺失、pending、不完整三种拒绝；反向改动文件（`xtask/src/replay_gate/{manifest,mod}.rs`、`suite/xtask/replay_gate.rs`）都追溯到本行。不匹配清单：无。

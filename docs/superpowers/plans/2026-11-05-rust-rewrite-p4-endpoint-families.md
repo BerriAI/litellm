@@ -1210,3 +1210,13 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 114 补行）
 
 **核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.6.8 `awaiting_input` 属"进行中"：读取回读、删除 409 `ResourceNotReady`（interactions 删除先于 provider 删除拒绝） | `domain::state::async_job::AsyncJobState::in_flight`（唯一列表），`app::jobs::async_jobs::{observe, delete}` 与 `app::jobs::runs`（删除 `running_states`）改用；测试 `domain::state_lifecycle::a_job_is_in_flight_while_running_awaiting_input_cancelling_or_finalizing_and_only_then`、`app::async_jobs::runs::deleting_an_interaction_awaiting_input_is_refused_before_the_provider_is_asked` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节一行与设计 §8.18.6.8 第 2 点的 ruling 130 注。**正向**：进行中列表、读取、删除与提交 tool outputs 的拒绝由一行覆盖。**反向**：改动文件（`domain/state/async_job.rs`、`app/jobs/{async_jobs,runs}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。

@@ -1652,3 +1652,17 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.26 生成产物 | `console/openapi/admin.json` 与客户端 ops 由生成命令重建，不手改 | Task 32 补丁（已在合并中重新生成） |
 
 **双向审查结论**：核对范围为设计 §8.23.26 `search-tools` 行的 ruling 86 段与提交 29eb3fe3445。正向，ruling 86 的路由、可见范围、字段收窄、拒绝角色与写操作归属各有一行；反向，该提交的每处改动都追溯到上表，无超范围项。不匹配项：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.23.12 表 `telemetry_reports`（id、window_start、window_end、report JSONB、created_at） | `scripts/schema.sql`（DDL 先行，索引 `(window_end, id)` 与 `created_at`） | 已实现，待编译验证 |
+| §8.16 `platform_retention`：telemetry 报告按 `created_at` 过保留期删除，fence 开头 | Task 54/45 补丁：`ports::telemetry_reports::TelemetryReportStore`、`infra_postgres::telemetry_reports::PgTelemetryReportStore::purge_before`（query!）、`app::jobs::PlatformRetention.telemetry`、`server::startup` 装配；测试 `app::jobs::platform_retention::retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones`（改用 query!，去掉 `allow(clippy::disallowed_methods)`） | 已实现，待编译验证 |
+| §8.16 `[retention] telemetry_report_days`（默认 30，至少 1） | `server::config::PlatformRetentionSection`、`config/litellm.example.toml`；测试 `server::config::telemetry_report_retention_of_zero_days_is_refused_naming_the_key` | 已实现，待编译验证 |
+| §A.3.10 #3 `cleanup_old_spend_logs` 的 telemetry 报告部分 | 同上用例写入该格 | 已回写 |
+| §8.23.2 `enrich/stream` 开流前校验：权限、模板、enrichment、100 名上限、brand，拒绝 403/404/400，不开流、不调模型 | Task 13b 补丁：`PolicyTemplates::check_enrich`（一次性路由与流式共用），`PolicyTemplateFlows::check_enrich`，`api_http::admin::policy_templates::enrich_stream` 先调用；测试 `http_identity::admin_policy_templates::enrich_stream_refuses_a_member_an_unknown_template_and_bad_input_with_a_status_before_the_stream_opens` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节五行与设计 §8.23.12、§8.16 `platform_retention` 行、§9 `telemetry_reports` 行与 §9 末"未建表"段、§A.3.10 #3、§8.23.2 SSE 段的 ruling 130 注。**正向**：DDL、清理、配置、对等格、流式校验各一行。**反向**：改动文件（`scripts/schema.sql`、`ports/telemetry_reports.rs`、`infra-postgres/telemetry_reports.rs`、`app/jobs/platform_retention.rs`、`server/{config,startup}.rs`、`config/litellm.example.toml`、`app/policy/templates.rs`、`api-http/admin/policy_templates.rs`、上述测试）都追溯到上表。**不匹配清单**：无；报告的生产与 `/telemetry/*` 路由仍按 §16.1 第 3 项不适用，不在本计划内。
