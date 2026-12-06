@@ -918,6 +918,7 @@ class AmazonBedrockGlobalConfig:
             + self.get_ap_regions()
             + self.get_ca_regions()
             + self.get_sa_regions()
+            + list(self.get_me_regions())
         )
 
     def get_ap_regions(self) -> list[str]:
@@ -932,6 +933,12 @@ class AmazonBedrockGlobalConfig:
             "ap-south-2",  # Asia Pacific (Hyderabad)
             "ap-southeast-1",  # Asia Pacific (Singapore)
             "ap-southeast-2",  # Asia Pacific (Sydney)
+            "ap-southeast-3",  # Asia Pacific (Jakarta)
+            "ap-southeast-4",  # Asia Pacific (Melbourne)
+            "ap-southeast-5",  # Asia Pacific (Malaysia)
+            "ap-southeast-6",  # Asia Pacific (New Zealand)
+            "ap-southeast-7",  # Asia Pacific (Thailand)
+            "ap-east-2",  # Asia Pacific (Taipei)
         ]
 
     def get_sa_regions(self) -> list[str]:
@@ -953,7 +960,10 @@ class AmazonBedrockGlobalConfig:
         ]
 
     def get_ca_regions(self) -> list[str]:
-        return ["ca-central-1"]
+        return ["ca-central-1", "ca-west-1"]
+
+    def get_me_regions(self) -> tuple[str, ...]:
+        return ("il-central-1", "me-central-1")
 
     def get_us_regions(self) -> list[str]:
         """
