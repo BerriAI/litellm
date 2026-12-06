@@ -75,6 +75,14 @@
     "base_url": "https://api.abliteration.ai/v1",
     "api_key_env": "ABLITERATION_API_KEY"
   },
+  "abliterator": {
+    "base_url": "https://abliterator.ai/v1",
+    "api_key_env": "ABL_API_KEY",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/messages"
+    ]
+  },
   "llamagate": {
     "base_url": "https://api.llamagate.dev/v1",
     "api_key_env": "LLAMAGATE_API_KEY",
