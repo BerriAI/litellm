@@ -121,6 +121,10 @@ fn required_org(query: &Option<String>) -> Result<OrgId, AdminError> {
         .ok_or_else(|| AdminError::bad_request("`org_id` is required"))
 }
 
+/// `GET /admin/v1/mcp-sessions[?org_id=]`: one page of one organization's sessions. `org_id` may
+/// be left out only when the caller's visible scope holds exactly one organization; a platform
+/// reader or an admin of several organizations must name one (400), because sessions are stored
+/// per organization and no cursor spans organizations (ruling 139).
 async fn list<Au: AdminAuthority, S: SessionAdminFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
