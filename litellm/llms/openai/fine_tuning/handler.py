@@ -2,7 +2,7 @@ from collections.abc import Coroutine, Mapping
 from typing import Final, cast
 
 import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI, omit
+from openai import NOT_GIVEN, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI, omit
 from openai.types.fine_tuning import FineTuningJob
 
 from litellm._logging import verbose_logger
@@ -62,6 +62,8 @@ def _body_wider_than_the_sdk_types(request: CreateFineTuningJobRequest) -> Mappi
     return {
         **({"hyperparameters": request["hyperparameters"]} if "hyperparameters" in request else {}),
         **({"integrations": request["integrations"]} if "integrations" in request else {}),
+        **({"metadata": request["metadata"]} if "metadata" in request else {}),
+        **({"method": request["method"]} if "method" in request else {}),
         **request.get("extra_body", {}),
     }
 
@@ -74,7 +76,9 @@ def create_job_once(client: OpenAI, request: CreateFineTuningJobRequest) -> Fine
         validation_file=request.get("validation_file", omit),
         seed=request.get("seed", omit),
         extra_headers=request.get("extra_headers"),
+        extra_query=request.get("extra_query"),
         extra_body=_body_wider_than_the_sdk_types(request),
+        timeout=request.get("timeout", NOT_GIVEN),
     )
 
 
@@ -86,7 +90,9 @@ async def acreate_job_once(client: AsyncOpenAI, request: CreateFineTuningJobRequ
         validation_file=request.get("validation_file", omit),
         seed=request.get("seed", omit),
         extra_headers=request.get("extra_headers"),
+        extra_query=request.get("extra_query"),
         extra_body=_body_wider_than_the_sdk_types(request),
+        timeout=request.get("timeout", NOT_GIVEN),
     )
 
 
