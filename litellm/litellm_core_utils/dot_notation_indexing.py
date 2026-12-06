@@ -86,6 +86,7 @@ def _parse_path_segments(path: str) -> list[str]:
 
     Handles:
     - Dot notation: "a.b.c" → ["a", "b", "c"]
+    - Escaped dots in keys: "a\\.b.c" → ["a.b", "c"]
     - Array wildcards: "a[*].b" → ["a", "[*]", "b"]
     - Array indices: "a[0].b" → ["a", "[0]", "b"]
 
@@ -101,11 +102,14 @@ def _parse_path_segments(path: str) -> list[str]:
     """
     import re
 
+    # Hide escaped dots so they stay inside a key, matching get_nested_value.
+    placeholder: Final = "\x00"
+    normalized: Final = path.replace("\\.", placeholder)
     # Match field names OR bracket expressions
     # Pattern: field_name (anything except . or [) | [anything_in_brackets except [ or ]]
     pattern: Final = r"[^\.\[]+|\[[^\]\[]*\]"
-    segments: Final = re.findall(pattern, path)
-    return segments
+    segments: Final = re.findall(pattern, normalized)
+    return [segment.replace(placeholder, ".") for segment in segments]
 
 
 def _delete_nested_value_custom(
@@ -195,6 +199,7 @@ def delete_nested_value(
     Supports:
     - "field" - top-level field
     - "parent.child" - nested field
+    - "parent\\.with\\.dots.child" - keys containing dots (escape with backslash)
     - "array[*]" - all array elements (wildcard)
     - "array[0]" - specific array element (index)
     - "array[*].field" - field in all array elements
