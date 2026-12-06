@@ -319,10 +319,14 @@ def test_max_input_tokens_skip_a_value_a_saved_model_info_copied_from_the_cost_m
             deployment(
                 "echo", "e2", model="openai/gpt-4o", model_info={"key": "gpt-4o", "max_input_tokens": catalog_limit - 1}
             ),
+            deployment(
+                "echo", "e3", model="openai/gpt-4o", model_info={"key": "gpt-4o", "max_input_tokens": catalog_limit + 1}
+            ),
+            deployment("echo", "e4", model="openai/gpt-4o", model_info={"max_input_tokens": catalog_limit + 1}),
         ]
     )
 
-    assert core.registry().group("echo", field="max_input_tokens") == (None, catalog_limit - 1)
+    assert core.registry().group("echo", field="max_input_tokens") == (None, catalog_limit - 1, None, catalog_limit + 1)
 
 
 # -- deployment model info --------------------------------------------------------------------------
