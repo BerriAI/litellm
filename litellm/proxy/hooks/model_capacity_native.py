@@ -702,6 +702,7 @@ class NativeDynamicRateLimiter(RustLogger):
             native=engine,
             batch_enqueued_token_store=NativeBatchEnqueuedTokenStore(usage_cache, engine),
             memory_lock=asyncio.Lock(),
+            policy=limiter_policy,
         )
         delegate: Final = CapacityHost(internal_usage_cache, post_call, window_size, media_model_resolver)
         capacity: Final = ModelCapacity(

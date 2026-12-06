@@ -59,6 +59,7 @@
   "team_models": [],
   "team_object_permission_id": null,
   "team_rpm_limit": null,
+  "team_max_parallel_requests": null,
   "team_soft_budget": null,
   "team_spend": null,
   "team_tpd_limit": null,

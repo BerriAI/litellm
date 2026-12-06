@@ -2136,7 +2136,11 @@ async def _reject_from_headers_before_reading_body(
     if not isinstance(limiter, ParallelRequestLimiterHook):
         return
     team_fields: Final = await _cached_team_fields_for_key(cached_key, user_api_key_cache, parent_otel_span)
-    team_limits: Final = {"team_rpm_limit": None, "team_tpm_limit": None} if team_fields is None else team_fields
+    team_limits: Final = (
+        {"team_rpm_limit": None, "team_tpm_limit": None, "team_max_parallel_requests": None}
+        if team_fields is None
+        else team_fields
+    )
     rate_limited: Final = cached_key.model_copy(
         update={
             **team_limits,
@@ -2606,6 +2610,7 @@ def _team_obj_from_token(valid_token: UserAPIKeyAuth) -> LiteLLM_TeamRebuiltFrom
         spend=valid_token.team_spend,
         tpm_limit=valid_token.team_tpm_limit,
         rpm_limit=valid_token.team_rpm_limit,
+        max_parallel_requests=valid_token.team_max_parallel_requests,
         tpd_limit=valid_token.team_tpd_limit,
         blocked=valid_token.team_blocked,
         models=token_team_models,

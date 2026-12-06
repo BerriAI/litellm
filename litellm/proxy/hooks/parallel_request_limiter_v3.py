@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1597,11 +1598,14 @@ _PROXY_MaxParallelRequestsHandler_v3 = ParallelRequestLimiterHook
 
 
 def limiter_post_call(limiter: ParallelRequestLimiterHook) -> "LimiterPostCall":
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import limiter_policy
+
     return LimiterPostCall(
         rate_limits=limiter.rate_limits,
         native=limiter.native_companion,
         batch_enqueued_token_store=limiter.batch_enqueued_token_store,
         memory_lock=limiter.check_and_increment_lock,
+        policy=partial(limiter_policy, limiter),
     )
 
 
@@ -3021,6 +3025,7 @@ class LimiterPostCall:
     native: "ParallelRequestLimiter | None"
     batch_enqueued_token_store: BatchEnqueuedTokenStore
     memory_lock: asyncio.Lock
+    policy: Callable[[], Mapping[str, object]]
 
 
 SlotRelease = Callable[[ParallelSlotAcquisition, "Span | None"], Awaitable[None]]
@@ -3077,6 +3082,7 @@ async def release_parallel_request_slots(limiter: LimiterPostCall, acquisition: 
         await limiter.native.release_slots(
             acquisition["slot_id"],
             [(scope.descriptor_key, scope.descriptor_value) for scope in acquisition["gauges"]],
+            json.dumps(limiter.policy()),
         )
         return
     gauges: Final = acquisition["gauges"]

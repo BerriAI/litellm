@@ -9,8 +9,8 @@ use std::{
 use litellm_callbacks::Abort;
 use litellm_callbacks_parallel_request_limiter::{
     Candidate, Ceiling, Code, Ctx, Descriptor, Engine, FailureFacts, LimiterState, LoggedCall,
-    ModelFacts, ParallelRequestLimiter, Policy, PostCallFailureFacts, PreCallFacts, PriorResponse,
-    RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts, TargetFacts,
+    ModelFacts, ParallelRequestLimiter, Policy, PolicyFacts, PostCallFailureFacts, PreCallFacts,
+    PriorResponse, RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts, TargetFacts,
     TokenRateLimitType,
 };
 use litellm_redis_client::{
@@ -1047,6 +1047,71 @@ fn tokens_of(descriptor: &str, value: &str, amount: i64) -> Increment {
         amount: Number::Int(amount),
         ttl: Some(Duration::from_secs(60)),
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Release {
+    PostCallSuccess,
+    PostCallFailure,
+    Disconnect,
+    Settlement,
+}
+
+#[rstest]
+#[case::post_call_success(Release::PostCallSuccess)]
+#[case::post_call_failure(Release::PostCallFailure)]
+#[case::disconnect(Release::Disconnect)]
+#[case::settlement(Release::Settlement)]
+#[tokio::test]
+async fn a_release_under_forced_grouping_frees_the_team_slot_on_a_server_that_refuses_cross_slot_scripts(
+    #[case] release: Release,
+) {
+    let server = RedisServer::start_owning_every_cluster_slot()
+        .await
+        .unwrap();
+    let remote = Remote {
+        client: client_of(&server),
+        default_ttl: Duration::from_secs(60),
+    };
+    let (limiter, store, _) = limiter_over(false, |_| RateLimits::new(Some(remote), None));
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 5}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 1}},
+    ]));
+    let gauges: Vec<Scope> = key_and_team.iter().map(Descriptor::scope).collect();
+    assert_eq!(store.slot_groups(&gauges, true).len(), 2);
+    let forced = |descriptors: Vec<Descriptor>| PreCallFacts {
+        policy: PolicyFacts {
+            force_grouping: true,
+            ..PolicyFacts::default()
+        },
+        ..facts(descriptors, None)
+    };
+    let first = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(&first, forced(key_and_team.clone()), None)
+            .await,
+        None
+    );
+
+    match release {
+        Release::PostCallSuccess => limiter.post_call_success(&first, Default::default()).await,
+        Release::PostCallFailure => limiter.post_call_failure(&first, Default::default()).await,
+        Release::Disconnect => limiter.release_on_disconnect(&first).await,
+        Release::Settlement => {
+            limiter
+                .release_for_settlement(&first, Some("call"), None)
+                .await
+        }
+    }
+
+    assert_eq!(
+        limiter
+            .pre_call(&LimiterState::default(), forced(key_and_team), None)
+            .await,
+        None
+    );
 }
 
 #[rstest]

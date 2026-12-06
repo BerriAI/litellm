@@ -37,7 +37,7 @@ const TEAM_ENTRY: &str = concat!(
     r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}, "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,"#,
     r#" "rotation_interval": null, "last_rotation_at": null, "key_rotation_at": null,"#,
     r#" "router_settings": null, "budget_limits": null, "team_spend": 2.25, "team_alias": "Team KV","#,
-    r#" "team_tpm_limit": null, "team_rpm_limit": null, "team_tpd_limit": null,"#,
+    r#" "team_tpm_limit": null, "team_rpm_limit": null, "team_max_parallel_requests": null, "team_tpd_limit": null,"#,
     r#" "team_max_budget": 12.0, "team_soft_budget": null, "team_model_max_budget": {},"#,
     r#" "team_models": ["gpt-4o"], "team_blocked": true, "soft_budget": 4.5,"#,
     r#" "team_model_aliases": null, "team_member": {"user_id": "kv-user", "user_email": null,"#,

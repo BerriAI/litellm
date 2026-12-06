@@ -4,13 +4,14 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 
 import asyncio
 import contextvars
+import json
 import logging
 import socket
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Final
@@ -66,8 +67,10 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     fallback_target_allowed,
     get_or_create_request_stash,
     increment_reservation_aware_tokens,
+    limiter_post_call,
     no_max_tokens_output_floor,
     raise_if_over_limit_before_body,
+    release_parallel_request_slots,
     request_capacity,
     resolve_deployment_id_group,
     should_rate_limit,
@@ -1083,6 +1086,41 @@ async def test_rejected_request_does_not_consume_parallel_slot_v3():
         cache=local_cache,
         data={"model": "gpt-3.5-turbo"},
         call_type="",
+    )
+
+
+@pytest.mark.asyncio
+async def test_team_max_parallel_requests_is_shared_across_the_team_keys_v3():
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    first_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-team-a-1"), team_id="team-a", team_max_parallel_requests=1)
+    second_key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-team-a-2"), team_id="team-a", team_max_parallel_requests=1
+    )
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=first_key, cache=local_cache, data={"model": "gpt-3.5-turbo"}, call_type=""
+    )
+    first_acquisition: Final = get_request_stash().parallel_slot
+    assert first_acquisition is not None
+    assert first_acquisition["gauges"] == (RateLimitScope("team", "team-a"),)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=second_key, cache=local_cache, data={"model": "gpt-3.5-turbo"}, call_type=""
+        )
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers["rate_limit_type"] == "max_parallel_requests"
+
+    await handler.async_log_failure_event(
+        kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": first_key.api_key}}},
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=second_key, cache=local_cache, data={"model": "gpt-3.5-turbo"}, call_type=""
     )
 
 
@@ -6944,6 +6982,34 @@ def test_default_hash_tag_grouping_resolver_uses_litellm_setting(monkeypatch: py
 
     monkeypatch.setattr(litellm, "force_redis_hash_tag_grouping", False)
     assert slot_groups() == ((0, 1, 2),)
+
+
+@dataclass
+class _RecordedSlotReleases:
+    policies: list[Mapping[str, object]]
+
+    async def release_slots(self, slot_id: str, gauges: Sequence[tuple[str, str]], policy: str) -> None:
+        self.policies.append(json.loads(policy))
+
+
+@pytest.mark.parametrize("forced", [True, False])
+@pytest.mark.asyncio
+async def test_post_call_release_groups_by_hash_tag_when_the_setting_forces_it(forced: bool):
+    handler: Final = PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), force_hash_tag_grouping_resolver=lambda: forced
+    )
+    releases: Final = _RecordedSlotReleases(policies=[])
+    post_call: Final = replace(
+        limiter_post_call(handler),
+        native=releases,  # pyright: ignore[reportArgumentType]  # records the release the Rust limiter would run
+    )
+
+    await release_parallel_request_slots(
+        post_call,
+        ParallelSlotAcquisition(slot_id="s", gauges=(RateLimitScope("api_key", "k"), RateLimitScope("team", "t"))),
+    )
+
+    assert [policy["force_grouping"] for policy in releases.policies] == [forced]
 
 
 @pytest.mark.parametrize(
