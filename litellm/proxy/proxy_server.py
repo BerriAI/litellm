@@ -11948,6 +11948,16 @@ class ProxyStartupEvent:
                     replace_existing=True,
                     misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
                 )
+                await proxy_config._init_guardrails_in_db(prisma_client=prisma_client)
+                scheduler.add_job(
+                    traced_background_job("guardrails_reload", proxy_config._init_guardrails_in_db),
+                    "interval",
+                    seconds=config_reload_interval_seconds,
+                    args=[prisma_client],
+                    id="reload_guardrails_job",
+                    replace_existing=True,
+                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+                )
 
         heuristic_v1_tuning_baselines = await cls.enforce_heuristic_v1_tuning_baseline(
             prisma_client=prisma_client,
