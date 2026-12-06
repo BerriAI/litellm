@@ -16,6 +16,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -3452,6 +3453,29 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
     )
 
 
+def _has_finite_scheduled_rate(value: object) -> bool:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import parse_off_peak_rate
+
+    rate: Final = parse_off_peak_rate(value)
+    return rate is not None and math.isfinite(rate)
+
+
+def _scheduled_tier_with_flat_prices(
+    tier: Mapping[str, object],
+    overridden_fields: tuple[str, ...],
+    rates: Mapping[str, object],
+    exact_output: Mapping[str, object],
+) -> Mapping[str, object]:
+    input_key: Final = "input_cost_per_token"
+    has_input: Final = _has_finite_scheduled_rate(tier.get(input_key))
+    removed_fields: Final = overridden_fields if has_input else (*overridden_fields, input_key)
+    return {
+        **_without_overridden_rates(tier, removed_fields),
+        **{key: price for key, price in rates.items() if key in overridden_fields and (has_input or key != input_key)},
+        "_registered_output_by_tier": dict(exact_output),
+    }
+
+
 def _rate_table_with_flat_prices(
     name: str,
     table: object,
@@ -3462,20 +3486,17 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
-            tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
-            exact_output: Final = {rate: price for rate, price in tier_rates.items() if rate not in overridden_fields}
+            tiers: Final = _RATE_TIERS.validate_python(table)
+            if scheduled_rates is None:
+                return [{**_without_overridden_rates(tier, overridden_fields), **flat_prices} for tier in tiers]
+            if not scheduled_rates:
+                return table
+            exact_output: Final = {
+                rate: price for rate, price in scheduled_rates.items() if rate not in overridden_fields
+            }
             return [
-                {
-                    **_without_overridden_rates(tier, overridden_fields),
-                    **{
-                        rate: price
-                        for rate, price in tier_rates.items()
-                        if rate in overridden_fields
-                        and (rate != "input_cost_per_token" or scheduled_rates is None or rate in tier)
-                    },
-                    **({"_registered_output_by_tier": exact_output} if exact_output else {}),
-                }
-                for tier in _RATE_TIERS.validate_python(table)
+                _scheduled_tier_with_flat_prices(tier, overridden_fields, scheduled_rates, exact_output)
+                for tier in tiers
             ]
         if name == "off_peak_pricing":
             rates: Final = _RATE_TABLE.validate_python(table)
@@ -3485,7 +3506,6 @@ def _rate_table_with_flat_prices(
 
             from litellm.litellm_core_utils.llm_cost_calc.utils import (
                 SERVICE_TIER_COST_KEY_SUFFIXES,
-                parse_off_peak_rate,
                 parse_registered_schedule_rate,
             )
 
@@ -3496,7 +3516,7 @@ def _rate_table_with_flat_prices(
             active: Final = {
                 rate: scheduled_rates.get(rate, price)
                 for rate, price in overrides
-                if parse_off_peak_rate(rates.get(rate)) is not None
+                if _has_finite_scheduled_rate(rates.get(rate))
             }
             service_rates: Final = {
                 suffix.removeprefix("_"): price

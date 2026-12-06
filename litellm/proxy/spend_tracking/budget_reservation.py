@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import chain, product
 from types import MappingProxyType
 from typing import Final, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, cast
 
@@ -1401,7 +1401,7 @@ def _input_cost_for_cost_info(
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if isinstance(tiered_pricing, list) and tiered_pricing:
         tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
-        if tier is not None:
+        if tier is not None and ("_registered_output_by_tier" not in tier or "input_cost_per_token" in tier):
             return estimated_input_tokens * tier_rate(tier, "input_cost_per_token")
     input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))
     if input_cost_per_token is None:
@@ -1510,20 +1510,38 @@ def _scheduled_cost_estimate(
     requested_tier: Final = request_body.get("service_tier") or model_info.get("_deployment_service_tier")
     service_tier: Final = requested_tier if isinstance(requested_tier, str) else None
     provider: Final = model_info.get("litellm_provider")
-    rates: Final = get_billed_token_rates(
-        model=model,
-        custom_llm_provider=provider if isinstance(provider, str) else None,
-        usage=Usage(
-            prompt_tokens=input_tokens, completion_tokens=output_tokens, total_tokens=input_tokens + output_tokens
-        ),
-        service_tier=service_tier,
-        model_info=cast(ModelInfo, model_info),  # cast-ok: pricing comes from model info or its Router projection
+    # A Flex request can be served at the default tier, which billing then uses.
+    tiers: Final = (
+        (service_tier, None) if service_tier is not None and service_tier.lower() == "flex" else (service_tier,)
     )
-    if rates is None:
-        return None
-    return input_tokens * rates.input_cost_per_token + output_tokens * max(
-        rates.output_cost_per_token,
-        rates.output_cost_per_reasoning_token,
+    usage: Final = Usage(
+        prompt_tokens=input_tokens, completion_tokens=output_tokens, total_tokens=input_tokens + output_tokens
+    )
+    # Billing uses completion time, so the window can close after admission.
+    prices: Final = cast(ModelInfo, model_info)  # cast-ok: pricing comes from model info or its Router projection
+    price_tables: Final[tuple[ModelInfo, ...]] = (
+        (prices, {**prices, "off_peak_pricing": None})
+        if is_active_scheduled_price_window(prices.get("off_peak_pricing"))
+        else (prices,)
+    )
+    quotes: Final = (
+        get_billed_token_rates(
+            model=model,
+            custom_llm_provider=provider if isinstance(provider, str) else None,
+            usage=usage,
+            service_tier=tier,
+            model_info=price_table,
+        )
+        for tier, price_table in product(tiers, price_tables)
+    )
+    return max(
+        (
+            input_tokens * rates.input_cost_per_token
+            + output_tokens * max(rates.output_cost_per_token, rates.output_cost_per_reasoning_token)
+            for rates in quotes
+            if rates is not None
+        ),
+        default=None,
     )
 
 

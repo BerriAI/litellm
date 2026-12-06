@@ -1377,6 +1377,10 @@ def register_custom_pricing_for_request(
 
 
 def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, object]) -> ModelInfo | None:
+    # The pricing override uses the shared token calculator. Dedicated provider
+    # calculators can bill citation tokens, request fees or provider-reported spend.
+    if provider not in ("openai", "vertex_ai", "vertex_ai_beta"):
+        return None
     if _get_router_deployment_id(kwargs) is not None:
         return None
     if kwargs.get("output_cost_per_token") is None:
