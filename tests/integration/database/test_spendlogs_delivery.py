@@ -330,11 +330,15 @@ async def delivery_client(delivery_database: psycopg.Connection[tuple[object, ..
 
 
 @pytest.mark.asyncio
-async def test_two_workers_claim_disjoint_rows_and_apply_once(
+@pytest.mark.parametrize("retry_only", [False, True], ids=["fresh", "retry"])
+async def test_two_workers_apply_in_parallel_and_the_third_leaves_its_batch_pending(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
+    retry_only: bool,
 ) -> None:
-    _insert(delivery_database, (_row("first"), _row("second")))
+    _insert(delivery_database, (_row("first"), _row("second"), _row("third")))
+    if retry_only:
+        delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1')
     entered: Final[asyncio.Queue[str]] = asyncio.Queue()
     release: Final = asyncio.Event()
 
@@ -342,23 +346,36 @@ async def test_two_workers_claim_disjoint_rows_and_apply_once(
         assert len(rows) == 1
         await entered.put(str(rows[0].row["request_id"]))
         await release.wait()
+        await charge(transaction, rows)
+
+    async def charge(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
         await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
 
     repository: Final = AccountingDeliveryRepository(delivery_client)
-    first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
-    first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
-    second: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
+    first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1, retry_only=retry_only))
+    second: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1, retry_only=retry_only))
     try:
+        first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
         second_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
         assert first_id != second_id
+        third: Final = await asyncio.wait_for(
+            repository.apply_pending(charge, batch_size=1, retry_only=retry_only), timeout=10
+        )
+        assert third.applied == 0
+        assert third.failed == 0
     finally:
         release.set()
         results: Final = await asyncio.gather(first, second)
     assert sum(result.applied for result in results) == 2
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+    pending: Final = delivery_database.execute(
+        """SELECT attempts FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending'"""
+    ).fetchall()
+    assert pending == [(int(retry_only),)]
+    assert (await repository.apply_pending(charge, batch_size=1, retry_only=retry_only)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
     assert delivery_database.execute(
         "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
-    ).fetchone() == (2,)
+    ).fetchone() == (3,)
 
 
 @pytest.mark.asyncio
