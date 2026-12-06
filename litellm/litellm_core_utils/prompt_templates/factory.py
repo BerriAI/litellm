@@ -6099,6 +6099,16 @@ def default_response_schema_prompt(response_schema: dict) -> str:
 
 
 # Custom prompt template
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: dict,
     messages: list,
@@ -6128,11 +6138,7 @@ def custom_prompt(
             case str() as text:
                 prompt += pre_message_str + text + post_message_str
             case list() as parts:
-                text_str = ""
-                for content in parts:
-                    if "text" in content and isinstance(content["text"], str):
-                        text_str += content["text"]
-                prompt += pre_message_str + text_str + post_message_str
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
             case _:
                 pass
 
