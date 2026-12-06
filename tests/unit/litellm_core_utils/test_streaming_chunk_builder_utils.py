@@ -2894,7 +2894,7 @@ def test_stream_chunk_builder_keeps_the_vllm_stop_reason_and_every_token_id_of_e
     ]
 
 
-def test_stream_chunk_builder_keeps_the_vllm_fields_of_a_sole_choice_streamed_on_a_nonzero_index() -> None:
+def test_stream_chunk_builder_keeps_the_index_and_vllm_fields_of_a_sole_choice() -> None:
     built: Final = stream_chunk_builder(
         chunks=[
             _vllm_chat_chunk(1, "7,", stop_reason=None, token_ids=[22, 11]),
@@ -2903,10 +2903,10 @@ def test_stream_chunk_builder_keeps_the_vllm_fields_of_a_sole_choice_streamed_on
     )
 
     assert built is not None
-    assert {field: built.model_dump()["choices"][0].get(field) for field in ("stop_reason", "token_ids")} == {
-        "stop_reason": ",9",
-        "token_ids": [22, 11, 23],
-    }
+    assert [
+        (choice["index"], choice["message"]["content"], choice.get("stop_reason"), choice.get("token_ids"))
+        for choice in built.model_dump()["choices"]
+    ] == [(1, "7,8", ",9", [22, 11, 23])]
 
 
 def test_stream_chunk_builder_keeps_null_vllm_fields_and_adds_none_for_other_providers() -> None:

@@ -15,6 +15,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import certifi
+import httpcore
 import httpx
 import pytest
 import respx
@@ -1562,6 +1563,35 @@ async def test_connection_error_retry_forwards_content(method: str):
         await getattr(handler, method)("https://api.example.com/runs/batch", content=body)
 
         assert captured == [(method.upper(), body)]
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+async def test_connection_retry_uses_the_callers_tls_context(method: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    context: Final = ssl.create_default_context()
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+    attempts: Final = iter((False, True))
+
+    class ConnectionPool(httpcore.AsyncConnectionPool):
+        def __init__(self, *, ssl_context: ssl.SSLContext, **kwargs: object) -> None:
+            assert ssl_context is context
+            super().__init__(ssl_context=ssl_context)
+
+        async def handle_async_request(self, request: httpcore.Request) -> httpcore.Response:
+            if not next(attempts):
+                raise httpcore.ConnectError("connection dropped")
+            return httpcore.Response(200)
+
+    monkeypatch.setattr(httpcore, "AsyncConnectionPool", ConnectionPool)
+    handler: Final = AsyncHTTPHandler(ssl_verify=context)
+    try:
+        assert (await getattr(handler, method)("https://api.example.test/")).status_code == 200
+    finally:
         await handler.close()
 
 

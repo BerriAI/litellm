@@ -78,6 +78,7 @@ def _transient_exceptions() -> List[BaseException]:
     return [
         httpx.ConnectError("boom", request=req),
         httpx.ConnectTimeout("boom", request=req),
+        httpx.ReadError("boom", request=req),
         httpx.ReadTimeout("boom", request=req),
         httpx.RemoteProtocolError("boom", request=req),
         LiteLLMTimeout(message="t", model="m", llm_provider="vigil_guard"),

@@ -362,6 +362,14 @@ async def test_aimage_generation_routes_a_bare_model_name_to_its_explicit_provid
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_model", (False, True), ids=("omitted", "none"))
+async def test_aimage_generation_requires_a_model(include_model: bool) -> None:
+    model_params: Final = {"model": None} if include_model else {}
+    with pytest.raises(litellm.BadRequestError, match="model is required"):
+        await litellm.aimage_generation(prompt="a red circle", **model_params)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hint", ["custom_llm_provider", "api_base"])
 async def test_aimage_generation_answers_a_non_string_provider_hint_with_a_bad_request(
     hint: str, respx_mock: respx.MockRouter

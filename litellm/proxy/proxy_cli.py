@@ -516,7 +516,7 @@ class ProxyInitializationHelpers:
     def apply_worker_log_config(environ: Mapping[str, str]) -> None:
         log_config: Final = environ.get(WORKER_LOG_CONFIG_ENV)
         if log_config is not None:
-            ProxyInitializationHelpers.apply_log_config(_LOG_CONFIG.validate_json(log_config))
+            ProxyInitializationHelpers.apply_log_config(_LOG_CONFIG.validate_python(json.loads(log_config)))
 
     @staticmethod
     def get_default_unvicorn_init_args(

@@ -22,7 +22,8 @@ from litellm.types.utils import Message, ModelResponse, ModelResponseStream
 
 
 class TestOllamaConfig:
-    def test_transform_response_standard(self):
+    @pytest.mark.parametrize("count_type", [int, float])
+    def test_transform_response_standard(self, count_type):
         # Initialize config
         config = OllamaConfig()
 
@@ -30,8 +31,8 @@ class TestOllamaConfig:
         raw_response = MagicMock()
         raw_response.json.return_value = {
             "response": "Hello, I am an AI assistant",
-            "prompt_eval_count": 10,
-            "eval_count": 5,
+            "prompt_eval_count": count_type(10),
+            "eval_count": count_type(5),
         }
 
         # Create properly structured model response object

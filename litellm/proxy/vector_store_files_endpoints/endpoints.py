@@ -95,15 +95,12 @@ def _with_managed_file_ids(
     if not data:
         return response
 
-    first_id: Final = response.get("first_id")
-    last_id: Final = response.get("last_id")
     mapped_data: Final = [_with_managed_file_id(file, id_map) for file in data]
-    mapped_response: Final[VectorStoreFileListResponse] = {
-        **response,
-        "data": mapped_data,
-        "first_id": _managed_file_id_or_original(first_id, id_map),
-        "last_id": _managed_file_id_or_original(last_id, id_map),
-    }
+    mapped_response: Final[VectorStoreFileListResponse] = {**response, "data": mapped_data}
+    if "first_id" in response:
+        mapped_response["first_id"] = _managed_file_id_or_original(response["first_id"], id_map)
+    if "last_id" in response:
+        mapped_response["last_id"] = _managed_file_id_or_original(response["last_id"], id_map)
     return mapped_response
 
 
