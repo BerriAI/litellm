@@ -9,6 +9,8 @@ import pytest
 
 import litellm
 from litellm.proxy.common_utils.codex_catalog_source import (
+    CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
+    CODEX_FETCH_TIMEOUT_SECONDS,
     CODEX_OPENAI_CATALOG_URL,
     CODEX_RELEASE_FILE_URL,
     CodexCatalogSource,
@@ -431,6 +433,10 @@ async def test_a_catalog_pushed_out_by_others_is_fetched_again_and_still_served(
     assert [key for _, key in openai.asked] == ["sk-0", "sk-1", "sk-2", "sk-0"]
 
 
+_TIME_SCALE: Final = 1 / 60
+_HALF_PAST_THE_DEADLINE: Final = CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS * _TIME_SCALE * 1.5
+
+
 def _timed_source(github: _GitHub, openai: _OpenAI, *, github_delay: float, openai_delay: float) -> CodexCatalogSource:
     async def handle(request: httpx.Request) -> httpx.Response:
         on_openai: Final = request.url.host == httpx.URL(CODEX_OPENAI_CATALOG_URL).host
@@ -439,13 +445,20 @@ def _timed_source(github: _GitHub, openai: _OpenAI, *, github_delay: float, open
 
     client: Final = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     return CodexCatalogSource(
-        lambda: client, offline=lambda: False, openai_disabled=lambda: False, clock=_Clock(), deadline=0.05
+        lambda: client,
+        offline=lambda: False,
+        openai_disabled=lambda: False,
+        clock=_Clock(),
+        deadline=CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS * _TIME_SCALE,
+        timeout=CODEX_FETCH_TIMEOUT_SECONDS * _TIME_SCALE,
     )
 
 
 async def test_a_slow_openai_answer_serves_the_release_by_the_deadline_and_fills_in_for_the_next_listing() -> None:
     openai: Final = _OpenAI({"sk-a": _catalog(_entry("gpt-openai-only"))})
-    source: Final = _timed_source(_release_with(_entry("gpt-release-only")), openai, github_delay=0.0, openai_delay=0.5)
+    source: Final = _timed_source(
+        _release_with(_entry("gpt-release-only")), openai, github_delay=0.0, openai_delay=_HALF_PAST_THE_DEADLINE
+    )
 
     first: Final = await asyncio.wait_for(source.stock("0.170.0", _route("sk-a")), timeout=0.4)
     await _refreshed()
@@ -460,7 +473,7 @@ async def test_a_slow_openai_answer_serves_the_release_by_the_deadline_and_fills
 
 async def test_a_slow_release_serves_the_bundled_catalog_by_the_deadline_and_fills_in_for_the_next_listing() -> None:
     github: Final = _release_with(_entry("gpt-release-only"))
-    source: Final = _timed_source(github, _OpenAI({}), github_delay=0.5, openai_delay=0.0)
+    source: Final = _timed_source(github, _OpenAI({}), github_delay=_HALF_PAST_THE_DEADLINE, openai_delay=0.0)
 
     first: Final = await asyncio.wait_for(source.stock("0.170.0"), timeout=0.4)
     await _refreshed()
