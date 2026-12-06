@@ -5,11 +5,15 @@ Tests the transformation of OpenAI-compatible requests/responses to Stability AI
 """
 
 import json
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
+
+import litellm
 
 from litellm.llms.stability.image_generation import StabilityImageGenerationConfig
 from litellm.types.llms.stability import (
@@ -337,3 +341,33 @@ def test_transform_image_generation_response_rejects_non_object_bodies(payload: 
         _transform(payload)
 
     assert "base64encodedimage" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [
+        ("stability/sd3.5-medium", b"sd3.5-medium"),
+        ("stability/sd3.5-large-turbo", b"sd3.5-large-turbo"),
+        ("stability/sd3-medium", b"sd3-medium"),
+    ],
+)
+def test_sd3_image_generation_sends_the_requested_model_to_stability(
+    respx_mock: respx.MockRouter, model: str, sent_model: bytes
+) -> None:
+    route: Final = respx_mock.post("https://api.stability.ai/v2beta/stable-image/generate/sd3").mock(
+        return_value=httpx.Response(200, json={"image": "aW1n", "finish_reason": "SUCCESS", "seed": 1})
+    )
+
+    litellm.image_generation(model=model, prompt="a red fox", api_key="test-key")
+
+    assert b'name="model"\r\n\r\n' + sent_model + b"\r\n" in route.calls.last.request.content
+
+
+def test_ultra_image_generation_sends_no_model_field(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.stability.ai/v2beta/stable-image/generate/ultra").mock(
+        return_value=httpx.Response(200, json={"image": "aW1n", "finish_reason": "SUCCESS", "seed": 1})
+    )
+
+    litellm.image_generation(model="stability/stable-image-ultra", prompt="a red fox", api_key="test-key")
+
+    assert b'name="model"' not in route.calls.last.request.content

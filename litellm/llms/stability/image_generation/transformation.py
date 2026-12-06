@@ -201,6 +201,11 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
             ]:
                 stability_request[key] = value
 
+        model_name: Final = model.lower().removeprefix("stability/")
+        if model_name.startswith("sd3") and "model" not in stability_request:
+            # The sd3 endpoint picks the model from this field and falls back to sd3.5-large without it.
+            stability_request["model"] = model_name
+
         return dict(stability_request)
 
     def transform_image_generation_response(
