@@ -17,6 +17,7 @@ from litellm._logging import (
     redact_internal_details_from_client_message,
 )
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
+from litellm.exceptions import MODEL_BLOCKED_ERROR_CODE, ModelBlockedError
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
@@ -81,6 +82,31 @@ class OverloadedProxyException(ProxyException):
                 super().to_dict()  # pyright: ignore[reportUnknownMemberType]  # ProxyException omits generic arguments
             ),
             "code": _SERVER_IS_OVERLOADED_CODE,
+        }
+
+
+class ModelBlockedProxyException(ProxyException):
+    def __init__(
+        self,
+        message: str,
+        headers: dict[str, str] | None,  # mutable-ok: matches ProxyException's constructor
+        provider_specific_fields: dict[str, object] | None,  # mutable-ok: matches ProxyException's constructor
+    ) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # ProxyException omits generic arguments
+            message=message,
+            type=openai_error_type_for_status(status.HTTP_403_FORBIDDEN),
+            param=None,
+            code=status.HTTP_403_FORBIDDEN,
+            headers=None if headers is None else dict(headers),
+            provider_specific_fields=provider_specific_fields,
+        )
+
+    def to_dict(self) -> dict[str, object]:  # mutable-ok: matches ProxyException.to_dict
+        return {
+            **_ERROR_BODY.validate_python(
+                super().to_dict()  # pyright: ignore[reportUnknownMemberType]  # ProxyException omits generic arguments
+            ),
+            "code": MODEL_BLOCKED_ERROR_CODE,
         }
 
 
@@ -239,6 +265,10 @@ def route_failure_proxy_exception(
     headers: dict[str, str] | None = None,  # mutable-ok: ProxyException.headers
     openai_code: str | None = None,
 ) -> ProxyException:
+    if isinstance(exc, ModelBlockedError):
+        return ModelBlockedProxyException(
+            message=message, headers=headers, provider_specific_fields=relayed_provider_specific_fields(exc)
+        )
     raised_status: Final = error_status_code(exc, default_status_code)
     answered_status: Final = answered_status_code(message, raised_status)
     return ProxyException(

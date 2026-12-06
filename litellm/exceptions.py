@@ -563,6 +563,36 @@ class PermissionDeniedError(openai.PermissionDeniedError):
         return _message
 
 
+MODEL_BLOCKED_ERROR_CODE: Final = "model_blocked"
+
+
+class ModelBlockedError(PermissionDeniedError):
+    """
+    LiteLLM refused the request because an admin blocked every deployment of the model.
+
+    A ``PermissionDeniedError`` subclass, so existing ``except PermissionDeniedError`` handlers keep
+    working. A provider's own 403 stays a plain ``PermissionDeniedError``, so ``isinstance(e, ModelBlockedError)``
+    or ``e.code == "model_blocked"`` tells the two apart. Loggers and Prometheus keep naming it
+    ``PermissionDeniedError``, as they named this refusal before.
+    """
+
+    logged_error_class: Final = "PermissionDeniedError"
+    prometheus_exception_class_name: Final = "PermissionDeniedError"
+
+    def __init__(self, model: str | None, litellm_debug_info: str | None = None) -> None:
+        super().__init__(
+            message="Model is blocked",
+            llm_provider="",
+            model=model,
+            response=httpx.Response(
+                status_code=403,
+                request=httpx.Request(method="POST", url=_PROVIDER_REPLY_FALLBACK_URL),
+            ),
+            litellm_debug_info=litellm_debug_info,
+        )
+        self.code = MODEL_BLOCKED_ERROR_CODE
+
+
 class RateLimitError(openai.RateLimitError):
     """
     Unified rate-limit error.

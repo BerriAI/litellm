@@ -1549,6 +1549,7 @@ from .exceptions import (
     MissingMessageRoleError as MissingMessageRoleError,
     VectorStoreSearchError,
     NotFoundError,
+    ModelBlockedError as ModelBlockedError,
     PermissionDeniedError,
     RateLimitError,
     RateLimitErrorCategory,

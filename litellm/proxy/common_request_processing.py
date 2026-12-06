@@ -182,6 +182,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    ModelBlockedProxyException,
     OverloadedProxyException,
     attribute_of,
     error_status_code,
@@ -1248,10 +1249,17 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     message: Final = attribute_of(exc, "message", str(exc))
     carried_code: Final = attribute_of(exc, "code")
     provider_fields: Final = attribute_of(exc, "provider_specific_fields")
+    client_message: Final = redact_internal_details_from_client_message(
+        strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
+    )
+    if isinstance(exc, litellm.ModelBlockedError):
+        return ModelBlockedProxyException(
+            message=client_message,
+            headers=None,
+            provider_specific_fields=redacted_provider_specific_fields(provider_fields),
+        )
     return ProxyException(
-        message=redact_internal_details_from_client_message(
-            strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
-        ),
+        message=client_message,
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc),
         code=error_status,
@@ -5894,6 +5902,12 @@ class ProxyBaseLLMRequestProcessing:
             strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
         )
         provider_specific_fields: Final = relayed_provider_specific_fields(failure)
+        if isinstance(failure, litellm.ModelBlockedError):
+            raise ModelBlockedProxyException(
+                message=redacted_client_message,
+                headers=cast(dict[str, str], safe_headers),  # cast-ok: ProxyException coerces header values to strings
+                provider_specific_fields=provider_specific_fields,
+            )
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
                 message=redacted_client_message,

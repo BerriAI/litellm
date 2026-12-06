@@ -21,6 +21,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayed_provider_specific_fields,
+    route_failure_proxy_exception,
     with_litellm_call_id,
 )
 from litellm.types.router import RouterErrors
@@ -878,3 +879,39 @@ def test_relayed_provider_specific_fields_keep_clean_json_text_byte_for_byte() -
     )
 
     assert relayed_provider_specific_fields(rejected) == {"metadata": {"raw": raw}}
+
+
+def test_a_blocked_model_answers_403_and_names_model_blocked_in_the_body_code() -> None:
+    blocked: Final = litellm.ModelBlockedError(model="gpt-4o")
+
+    answered: Final = route_failure_proxy_exception(blocked, str(blocked), 500)
+
+    assert answered.code == "403"
+    assert answered.to_dict() == {
+        "message": "litellm.PermissionDeniedError: Model is blocked",
+        "type": "permission_error",
+        "param": None,
+        "code": "model_blocked",
+    }
+
+
+def test_a_provider_403_that_sends_the_blocked_code_string_keeps_the_numeric_code() -> None:
+    provider_denial: Final = litellm.PermissionDeniedError(
+        message="denied",
+        llm_provider="openai",
+        model="gpt-4o",
+        response=httpx.Response(
+            status_code=403, request=httpx.Request(method="POST", url="https://example.invalid/v1/chat/completions")
+        ),
+        body={"message": "denied", "type": "permission_error", "param": None, "code": "model_blocked"},
+    )
+
+    answered: Final = route_failure_proxy_exception(provider_denial, str(provider_denial), 500)
+
+    assert answered.to_dict() == {
+        "message": "litellm.PermissionDeniedError: denied",
+        "type": "permission_error",
+        "param": None,
+        "code": "403",
+        "provider_specific_fields": {"code": "model_blocked"},
+    }

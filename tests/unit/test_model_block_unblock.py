@@ -207,6 +207,79 @@ async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_route_request_raises_model_blocked_error_with_a_stable_code_and_no_deployment_details(monkeypatch):
+    from litellm.proxy.route_llm_request import route_request
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"id": "marker-deployment-id", "blocked": True},
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.route_llm_request.add_shared_session_to_data",
+        AsyncMock(return_value=None),
+    )
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await route_request(
+            data={"model": "gpt-4o", "data_source_config": {"type": "custom"}, "testing_criteria": []},
+            llm_router=router,
+            user_model=None,
+            route_type="acreate_eval",
+        )
+
+    blocked = exc_info.value
+    assert isinstance(blocked, litellm.ModelBlockedError)
+    assert (blocked.status_code, blocked.code, blocked.model) == (403, "model_blocked", "gpt-4o")
+    assert str(blocked) == "litellm.PermissionDeniedError: Model is blocked"
+
+
+def _router_with_deployments(*blocked_flags: bool) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": f"openai/gpt-4o-{index}"},
+                "model_info": {"id": f"dep-{index}", "blocked": blocked},
+            }
+            for index, blocked in enumerate(blocked_flags)
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "blocked_flags"),
+    [
+        pytest.param(None, (True,), id="model-missing-from-request"),
+        pytest.param("", (True,), id="model-empty"),
+        pytest.param(123, (True,), id="model-not-a-string"),
+        pytest.param("not-a-deployed-model", (True,), id="model-unknown-to-router"),
+        pytest.param("gpt-4o", (True, False), id="one-deployment-still-serving"),
+        pytest.param("gpt-4o", (False,), id="nothing-blocked"),
+    ],
+)
+def test_only_a_model_with_every_deployment_blocked_raises_model_blocked_error(model_name, blocked_flags):
+    from litellm.proxy.route_llm_request import _raise_if_model_fully_blocked
+
+    _raise_if_model_fully_blocked(
+        llm_router=_router_with_deployments(*blocked_flags), model_name=model_name, team_id=None
+    )
+
+
+def test_model_blocked_error_is_raised_when_every_deployment_of_the_model_is_blocked():
+    from litellm.proxy.route_llm_request import _raise_if_model_fully_blocked
+
+    with pytest.raises(litellm.ModelBlockedError):
+        _raise_if_model_fully_blocked(
+            llm_router=_router_with_deployments(True, True), model_name="gpt-4o", team_id=None
+        )
+
+
+@pytest.mark.asyncio
 async def test_model_block_surfaces_wholesale_reload_failure(monkeypatch):
     """The write endpoints owe the caller an error when the pod failed to reload at all;
     the DB row is saved but this pod is not serving the change."""
