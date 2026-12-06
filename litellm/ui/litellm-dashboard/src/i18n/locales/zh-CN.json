@@ -20276,6 +20276,8 @@
     "modelsTableColumns": {
       "unknownProvider": "未知提供商",
       "information": {
+        "deploymentCount_one": "{{count}} 个部署",
+        "deploymentCount_other": "{{count}} 个部署",
         "publicModelName": "公开模型名称",
         "litellmModelName": "LiteLLM 模型名称",
         "copyLitellmModelName": "复制 LiteLLM 模型名称",
@@ -20314,6 +20316,7 @@
         "pause": "暂停模型"
       },
       "columns": {
+        "apiBase": "API 基础地址",
         "modelId": "模型 ID",
         "modelInformation": "模型信息",
         "credentials": "凭据",

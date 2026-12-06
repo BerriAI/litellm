@@ -62,6 +62,7 @@ export interface ModelsTableTeamOption {
 
 interface AllModelsTableProps {
   data: ModelData[];
+  deploymentCounts?: ReadonlyMap<string, number>;
   rowCount: number;
   isLoading: boolean;
   isRefreshing: boolean;
@@ -114,6 +115,7 @@ function EmptyState() {
 
 export function AllModelsTable({
   data,
+  deploymentCounts,
   rowCount,
   isLoading,
   isRefreshing,
@@ -160,8 +162,9 @@ export function AllModelsTable({
       onTogglePauseClick,
       pausingModelId,
       credentialLabels,
+      deploymentCounts,
     };
-    return getModelsTableColumns(columnDeps);
+    return getModelsTableColumns(columnDeps, t);
   }, [
     userRole,
     userID,
@@ -172,6 +175,8 @@ export function AllModelsTable({
     onTogglePauseClick,
     pausingModelId,
     credentialLabels,
+    deploymentCounts,
+    t,
   ]);
 
   const modelGroupOptions = useMemo(

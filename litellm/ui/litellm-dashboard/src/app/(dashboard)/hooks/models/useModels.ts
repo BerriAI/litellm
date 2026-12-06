@@ -247,6 +247,21 @@ export const usePlainChatModelGroups = (): ReadonlySet<string> =>
 export const usePlainChatModelDeployments = (): AutoRouterDeployment[] =>
   useDeployments(selectPlainChatModelDeployments).data ?? NO_DEPLOYMENTS;
 
+export const countDeploymentsByModelName = (
+  deployments: readonly AutoRouterCandidateDeployment[],
+): ReadonlyMap<string, number> => {
+  const counts = new Map<string, number>();
+  for (const deployment of deployments) {
+    const name = deployment.model_name;
+    if (name && !isAutoRouterDeployment(deployment)) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  return counts;
+};
+
+export const useModelDeploymentCounts = () => useDeployments(countDeploymentsByModelName);
+
 export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> =>
   useDeployments(selectAutoRouterDeployments);
 

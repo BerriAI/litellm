@@ -42,6 +42,7 @@ interface ModelsInfoArgs {
 
 const modelsInfoCalls: ModelsInfoArgs[] = [];
 const mockRefetch = vi.fn();
+const mockUseModelDeploymentCounts = vi.hoisted(() => vi.fn());
 let modelsInfoResult: Record<string, unknown> = {};
 
 type UseModelsInfoArgs = [
@@ -59,6 +60,7 @@ type UseModelsInfoArgs = [
 ];
 
 vi.mock("../../hooks/models/useModels", () => ({
+  useModelDeploymentCounts: mockUseModelDeploymentCounts,
   useModelsInfo: (...args: UseModelsInfoArgs) => {
     const [page, size, search, , teamId, sortBy, sortOrder, , modelName, accessGroup, wildcardOnly] = args;
     const call: ModelsInfoArgs = {
@@ -159,11 +161,32 @@ describe("AllModelsTab", () => {
     vi.clearAllMocks();
     modelsInfoCalls.length = 0;
     setModelsInfo([makeRow()]);
+    mockUseModelDeploymentCounts.mockReturnValue({ refetch: vi.fn() });
     vi.spyOn(useAuthorizedModule, "default").mockReturnValue(MOCK_AUTHORIZED);
     mockUseCredentials.mockImplementation(({ enabled = true }: { enabled?: boolean } = {}) => ({
       data: enabled ? { credentials: mockCredentials } : undefined,
       isLoading: false,
     }));
+  });
+
+  it("uses the full model count and only renders the upstream for a writable proxy admin", () => {
+    const row = makeRow();
+    const apiBase = "https://relay.example.test/v1";
+    setModelsInfo([{ ...row, litellm_params: { ...row.litellm_params, api_base: apiBase } }], 2);
+    mockUseModelDeploymentCounts.mockReturnValue({ data: new Map([["gpt-4", 2]]), refetch: vi.fn() });
+
+    const { rerender } = renderWithProviders(<AllModelsTab {...defaultProps} />, { searchParams: "?page_size=1" });
+
+    expect(screen.getByText("2 deployments")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "API Base" })).toBeInTheDocument();
+    expect(screen.getByText(apiBase)).toBeInTheDocument();
+
+    vi.spyOn(useAuthorizedModule, "default").mockReturnValue({ ...MOCK_AUTHORIZED, isViewOnly: true });
+    rerender(<AllModelsTab {...defaultProps} />);
+
+    expect(screen.getByText("2 deployments")).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "API Base" })).not.toBeInTheDocument();
+    expect(screen.queryByText(apiBase)).not.toBeInTheDocument();
   });
 
   describe("credential labels", () => {
