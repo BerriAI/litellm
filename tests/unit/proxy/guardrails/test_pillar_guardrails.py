@@ -7,6 +7,7 @@ and following LiteLLM testing patterns and best practices.
 
 # Standard library imports
 import importlib
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, Final
 from unittest.mock import Mock, patch
 
@@ -1603,3 +1604,70 @@ async def test_messages_that_are_not_a_list_take_the_api_error_fallback_without_
 
     assert excinfo.value.status_code == 503
     assert pillar_client.posted == []
+
+
+_TOOL_CALL_MESSAGES: Final = [{"role": "user", "content": "Tool: lookup_ticket\nArguments: {'id': '42'}"}]
+_KEY: Final = UserAPIKeyAuth(key_alias="prod-key", team_id="team-456", user_id="user-123")
+_KEY_HEADERS: Final = {
+    "X-LiteLLM-Key-Alias": "prod-key",
+    "X-LiteLLM-Team-Id": "team-456",
+    "X-LiteLLM-User-Id": "user-123",
+}
+_NO_KEY_HEADERS: Final = {"X-LiteLLM-Key-Alias": None, "X-LiteLLM-Team-Id": None, "X-LiteLLM-User-Id": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "phase", "call_type", "key", "scans"),
+    [
+        ("pre_mcp_call", "pre", "call_mcp_tool", _KEY, [(_TOOL_CALL_MESSAGES, _KEY_HEADERS)]),
+        ("during_mcp_call", "during", "call_mcp_tool", _KEY, [(_TOOL_CALL_MESSAGES, _KEY_HEADERS)]),
+        ("pre_mcp_call", "pre", "list_mcp_tools", None, [(_TOOL_CALL_MESSAGES, _NO_KEY_HEADERS)]),
+        ("pre_call", "pre", "call_mcp_tool", _KEY, []),
+        ("pre_call", "pre", "completion", _KEY, [(_TOOL_CALL_MESSAGES, _KEY_HEADERS)]),
+        ("during_call", "during", "completion", _KEY, [(_TOOL_CALL_MESSAGES, _KEY_HEADERS)]),
+    ],
+    ids=[
+        "pre-mcp-mode-scans-the-tool-call-with-the-key-context",
+        "during-mcp-mode-scans-the-tool-call-with-the-key-context",
+        "pre-mcp-mode-scans-a-keyless-tool-list",
+        "pre-call-mode-skips-the-tool-call",
+        "pre-call-mode-scans-a-chat-request",
+        "during-call-mode-scans-a-chat-request",
+    ],
+)
+async def test_pillar_scans_an_mcp_tool_call_in_the_mode_set_for_it(
+    env_setup: None,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    phase: str,
+    call_type: str,
+    key: UserAPIKeyAuth | None,
+    scans: Sequence[tuple[Sequence[Mapping[str, str]], Mapping[str, str | None]]],
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    guardrail: Final = PillarGuardrail(
+        guardrail_name="pillar-mcp",
+        api_key="test-pillar-key",
+        api_base="https://api.pillar.security",
+        on_flagged_action="block",
+        event_hook=mode,
+        default_on=True,
+    )
+    pillar_client: Final = _RecordingPillarClient()
+    guardrail.async_handler = pillar_client
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    data: Final = {"model": "mcp-tool-call", "messages": list(_TOOL_CALL_MESSAGES), "metadata": {}}
+    run_phase: Final = {
+        "pre": lambda: proxy_logging.pre_call_hook(user_api_key_dict=key, data=data, call_type=call_type),
+        "during": lambda: proxy_logging.during_call_hook(data=data, user_api_key_dict=key, call_type=call_type),
+    }[phase]
+
+    await run_phase()
+
+    assert [
+        (post["json"]["messages"], {name: post["headers"].get(name) for name in _KEY_HEADERS})
+        for post in pillar_client.posted
+    ] == list(scans)

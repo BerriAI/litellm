@@ -8,7 +8,7 @@
 # Standard library imports
 import json
 import os
-from collections.abc import Sized
+from collections.abc import Mapping, Sized
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import quote
 
@@ -39,7 +39,7 @@ from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import LLMResponseTypes
+from litellm.types.utils import MCP_GUARDRAIL_CALL_TYPES, LLMResponseTypes
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.pillar import PillarGuardrailConfigModel
@@ -354,7 +354,9 @@ class PillarGuardrail(CustomGuardrail):
         Raises:
             HTTPException: If request should be blocked due to security threats
         """
-        event_type: Final = GuardrailEventHooks.pre_call
+        event_type: Final = (
+            GuardrailEventHooks.pre_mcp_call if call_type in MCP_GUARDRAIL_CALL_TYPES else GuardrailEventHooks.pre_call
+        )
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             verbose_proxy_logger.debug("Pillar Guardrail: Pre-call scanning disabled for %s", self.guardrail_name)
             return data
@@ -371,7 +373,7 @@ class PillarGuardrail(CustomGuardrail):
     async def async_moderation_hook(
         self,
         data: dict[str, object],
-        user_api_key_dict: UserAPIKeyAuth,
+        user_api_key_dict: UserAPIKeyAuth | Mapping[str, object],
         call_type: Literal[
             "completion",
             "embeddings",
@@ -397,7 +399,11 @@ class PillarGuardrail(CustomGuardrail):
         Raises:
             HTTPException: If request should be blocked due to security threats
         """
-        event_type: Final = GuardrailEventHooks.during_call
+        event_type: Final = (
+            GuardrailEventHooks.during_mcp_call
+            if call_type in MCP_GUARDRAIL_CALL_TYPES
+            else GuardrailEventHooks.during_call
+        )
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             verbose_proxy_logger.debug("Pillar Guardrail: During-call scanning disabled for %s", self.guardrail_name)
             return data
@@ -467,7 +473,9 @@ class PillarGuardrail(CustomGuardrail):
     # =========================================================================
 
     async def run_pillar_guardrail(
-        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth
+        self,
+        data: dict[str, object],  # mutable-ok: masking rewrites data["messages"] in place
+        user_api_key_dict: UserAPIKeyAuth | Mapping[str, object] | None,
     ) -> dict[str, object]:
         """
         Core method to run the Pillar guardrail scan.
@@ -487,8 +495,13 @@ class PillarGuardrail(CustomGuardrail):
             verbose_proxy_logger.debug("Pillar Guardrail: No messages detected, bypassing security scan")
             return data
 
+        key_auth: Final = (
+            user_api_key_dict
+            if isinstance(user_api_key_dict, UserAPIKeyAuth)
+            else UserAPIKeyAuth.model_validate(user_api_key_dict or {})
+        )
         try:
-            headers: Final = self._prepare_headers(user_api_key_dict)
+            headers: Final = self._prepare_headers(key_auth)
             payload: Final = self._prepare_payload(data)
 
             response: Final = await self._call_pillar_api(
