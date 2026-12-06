@@ -11636,3 +11636,194 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-savings-baseline"
+rows = [
+  "A3.6:savings_baseline",
+]
+tests = [
+  "domain::smart_quality::savings_baseline_picks_the_priciest_with_the_total_order_tie_break",
+  "domain::smart_quality::savings_baseline_excludes_unpriced_and_returns_none_without_error",
+  "domain::smart_quality::savings_baseline_is_cached_per_profile_and_price_version",
+  "app::inference::smart_complexity::a_decision_records_the_savings_baseline_of_the_hardest_tier",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-lar1-routing"
+rows = [
+  "A3.6:lar1_routing（§8.24.6）",
+]
+tests = [
+  "domain::smart_quality::lar1_target_type_table_incl_unverified_mem_and_threshold_edges",
+  "domain::smart_quality::lar1_invalid_meta_uses_defaults_and_invalid_thresholds_are_rejected_at_write",
+  "domain::smart_quality::lar1_falls_back_to_first_healthy_with_a_warning",
+  "domain::router::policy::lar1_strategy_arguments_must_keep_the_confidence_thresholds_ordered",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-auto-router"
+rows = [
+  "A3.6:auto_router",
+]
+tests = [
+  "app::router::smart_semantic::the_strategy_candidates_are_the_routes_and_the_default_target",
+  "app::router::smart_semantic::embedding_failure_falls_back_to_default_with_semantic_error_and_reason",
+  "app::router::smart_semantic::utterance_vectors_are_never_computed_on_the_request_path",
+  "app::router::smart_semantic::query_embedding_is_attached_and_billed_to_the_caller",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-complexity-router"
+rows = [
+  "A3.6:complexity_router",
+]
+tests = [
+  "app::inference::smart_complexity::a_short_greeting_is_simple_and_goes_to_the_simple_tier_target",
+  "app::inference::smart_complexity::a_tier_target_the_caller_may_not_use_goes_to_the_default_target",
+  "app::inference::smart_complexity::a_pool_tier_serves_from_its_first_model_the_caller_may_use",
+  "app::inference::smart_complexity::a_keyword_tier_rule_forces_its_tier_before_the_scorer_is_asked",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-adaptive-router"
+rows = [
+  "A3.6:adaptive_router",
+]
+tests = [
+  "app::inference::smart_adaptive::the_callers_tier_floor_leaves_only_the_models_that_reach_it",
+  "app::inference::smart_adaptive::a_floor_no_model_reaches_is_refused_without_an_upstream_call",
+  "app::inference::smart_adaptive::a_model_the_caller_may_not_use_is_never_a_candidate",
+  "app::inference::smart_adaptive::cells_are_read_once_per_refresh_and_a_failing_store_leaves_the_priors",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-quality-router"
+rows = [
+  "A3.6:quality_router",
+]
+tests = [
+  "app::inference::smart_quality::a_keyword_a_group_declares_picks_that_group_and_the_headers_name_only_labels",
+  "app::inference::smart_quality::a_short_request_goes_to_the_lowest_tier_model",
+  "app::inference::smart_quality::a_keyword_of_a_group_the_caller_may_not_use_never_routes_there",
+  "app::inference::smart_quality::a_tie_between_a_priced_and_an_unpriced_group_goes_to_the_priced_one",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-autorouter-baseline-cache"
+rows = [
+  "A3.3:autorouter_baseline_cache",
+]
+tests = [
+  "app::inference::smart_baseline::a_complete_anthropic_answer_records_the_baseline_input_tokens_usage_and_digests",
+  "app::inference::smart_baseline::an_observation_holds_digests_and_counts_and_never_message_content",
+  "app::inference::smart_baseline::a_failed_stream_or_non_anthropic_call_is_recorded_uncertain_without_counting",
+  "app::inference::smart_baseline::the_same_baseline_request_is_counted_once_within_the_hour",
+  "domain::smart_baseline::comparison_scope_binds_key_session_router_deployment_params_and_prices",
+  "domain::smart_baseline::the_count_cache_expires_after_an_hour_and_keeps_at_most_4096_oldest_dropped_first",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-1-vector-store-pre-call"
+rows = [
+  "A3.1:vector_store_pre_call_hook",
+]
+tests = [
+  "app::resources::vector_stores::precall::vector_store_ids_add_fenced_user_context_before_the_question_and_never_go_upstream",
+  "app::resources::vector_stores::precall::retrieved_text_cannot_close_the_fence_or_change_the_system_message",
+  "app::resources::vector_stores::precall::a_foreign_store_and_an_unknown_store_are_refused_identically_before_any_search",
+  "app::resources::vector_stores::precall::an_unpriced_search_is_refused_at_admission_under_no_soft_and_hard_budgets",
+  "app::resources::vector_stores::precall::the_search_is_a_billed_attached_operation_admitted_and_settled_with_the_completion",
+  "app::resources::vector_stores::precall::two_stores_get_one_billed_search_and_one_context_message_each_in_the_order_named",
+  "app::resources::vector_stores::precall::a_file_search_tool_naming_stores_is_consumed_with_its_settings_and_never_goes_upstream",
+  "app::resources::vector_stores::precall::retrieved_context_over_the_caps_refuses_the_request_instead_of_truncating_it",
+  "app::resources::vector_stores::precall::malformed_or_combined_store_settings_are_refused_and_a_request_naming_none_is_untouched",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-4-redis-batch"
+rows = [
+  "A3.4:redis batch（L2 写缓冲）",
+]
+tests = [
+  "infra_cache::redis::a_batched_cache_honours_the_store_contract",
+  "infra_cache::redis::a_full_buffer_is_written_at_once_and_a_partial_one_waits",
+  "infra_cache::redis::the_interval_and_the_shutdown_write_the_buffer_and_later_writes_go_straight_through",
+  "infra_cache::redis::a_get_sees_the_buffered_write_over_an_older_stored_entry",
+  "infra_cache::redis::a_spent_buffered_write_is_neither_returned_nor_written",
+  "infra_cache::redis::a_namespace_flush_keeps_every_instances_buffered_writes_of_the_team_out",
+  "infra_cache::redis::a_deleted_key_is_not_brought_back_by_another_instances_buffered_write",
+  "infra_cache::redis::a_fence_outlives_the_longest_wait_of_a_buffered_write",
+  "server::config::redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-5-file-secret-backend"
+rows = [
+  "A3.5:file（宿主文件，新增）",
+]
+tests = [
+  "infra_secrets::resolver::bootstrap_view_reads_a_file_reference_and_trims_one_newline",
+  "infra_secrets::resolver::runtime_resolver_and_probe_refuse_a_file_reference_that_exists",
+  "domain::credential::file_reference_in_a_credential_is_refused_in_every_scope",
+  "app::credentials::credential_with_a_host_file_reference_is_rejected_before_db_in_every_scope",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-6-responses-api-deployment"
+rows = [
+  "A3.6:responses_api_deployment",
+]
+tests = [
+  "domain::router::select::origin_target_comes_before_affinity_only_when_it_passes_every_filter",
+  "app::router::affinity::a_continuation_returns_to_the_parents_deployment_while_it_is_healthy",
+  "app::router::affinity::a_continuation_routes_normally_when_the_parents_deployment_is_cooling",
+  "app::router::affinity::a_continuation_ignores_a_parent_deployment_outside_the_group_or_gone",
+  "app::router::affinity::a_continuation_never_leaves_the_continuity_domain_for_the_parents_deployment",
+  "app::router::affinity::a_parent_deployment_the_caller_may_not_use_is_never_chosen",
+  "app::responses::continuation::a_continuation_chain_stays_on_the_deployment_that_served_its_parent",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-compliance"
+rows = [
+  "A3.9:compliance",
+]
+tests = [
+  "http_identity::admin_workflows_compliance::a_check_follows_the_visibility_of_spend_events",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-onboarding"
+rows = [
+  "A3.9:onboarding",
+]
+tests = [
+  "app::identity::onboarding::claim_is_single_use_under_concurrency",
+]
+kind = "local"
+fresh = "hours72"
