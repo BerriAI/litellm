@@ -695,7 +695,7 @@ def test_registering_boolean_removes_active_exact_window_reasoning(
         prompt_tokens=1, completion_tokens=1, total_tokens=2, completion_tokens_details={"reasoning_tokens": 1}
     )
     quote: Final = partial(
-        litellm.cost_per_token, model=model, custom_llm_provider="openai", usage=usage, service_tier="priority"
+        litellm.cost_per_token, model=model, custom_llm_provider="openai", usage_object=usage, service_tier="priority"
     )
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
