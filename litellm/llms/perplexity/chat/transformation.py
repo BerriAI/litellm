@@ -2,12 +2,12 @@
 Translate from OpenAI's `/v1/chat/completions` to Perplexity's `/v1/chat/completions`
 """
 
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -81,6 +81,19 @@ def _with_empty_content_as_text_part(message: AllMessageValues) -> AllMessageVal
     text_part: Final[ChatCompletionTextObject] = {"type": "text", "text": ""}
     accepted: Final[ChatCompletionAssistantMessage] = {**message, "content": [text_part]}
     return accepted
+
+
+class _StreamedSearchSources(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+    citations: tuple[str, ...] | None = None
+    search_results: tuple[Mapping[str, object], ...] | None = None
+
+
+def _streamed_search_sources(chunk: object) -> _StreamedSearchSources:
+    try:
+        return _StreamedSearchSources.model_validate(chunk)
+    except ValidationError:
+        return _StreamedSearchSources()
 
 
 class PerplexityChatConfig(OpenAIGPTConfig):
@@ -184,6 +197,18 @@ class PerplexityChatConfig(OpenAIGPTConfig):
             verbose_logger.debug("Error extracting Perplexity-specific usage fields: %s", e)
 
         return model_response
+
+    def apply_assembled_streaming_response_metadata(self, response: ModelResponse, chunks: Sequence[object]) -> None:
+        sources: Final = tuple(map(_streamed_search_sources, reversed(chunks)))
+        citations: Final = next((source.citations for source in sources if source.citations), ())
+        search_results: Final = next((source.search_results for source in sources if source.search_results), ())
+        fields: Final = (
+            ("citations", list(citations)),
+            ("search_results", [dict(result) for result in search_results]),
+        )
+        for field_name, value in fields:
+            if value:
+                setattr(response, field_name, value)
 
     def _enhance_usage_with_perplexity_fields(self, model_response: ModelResponse, raw_response_json: dict) -> None:
         """
