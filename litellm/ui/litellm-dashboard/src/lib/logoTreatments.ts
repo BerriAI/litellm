@@ -36,6 +36,7 @@ const TREATMENT_BY_ASSET: Readonly<Record<string, LogoTreatment>> = {
   "aiand.svg": "plate",
   "aiml_api.svg": "plate",
   "akto.svg": "plate",
+  "authentik.svg": "plate",
   "aws.svg": "plate",
   "collieai.svg": "plate",
   "deepkeep.svg": "plate",
