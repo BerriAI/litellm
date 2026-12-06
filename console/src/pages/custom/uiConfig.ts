@@ -39,7 +39,7 @@ export const navigationOf = (config: UiConfigState): UiNavigation | undefined =>
 
 /** The permission that edits the UI settings. Its holder sees and opens every page its other
  * permissions allow, so the navigation settings can never lock it out of the page that changes them. */
-export const UI_SETTINGS_WRITE = 'ui_settings:write';
+const UI_SETTINGS_WRITE = 'ui_settings:write';
 
 const allows = (list: readonly string[], id: string) => list.length === 0 || list.includes(id);
 
