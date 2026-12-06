@@ -1134,7 +1134,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         than overwriting it with whichever deployment served the retrieve.
 
         persist_attribution is set only by the batch and background response creates,
-        the callers that can speak for the creator; it gates the api_key, request_tags, and,
+        the callers that can speak for the creator; it gates the api_key, project_id, request_tags, and,
         for a response, end_user_id columns that the cost poll jobs bill against, so a later poll or
         retrieve of the same object cannot record itself as the paying key. Like created_by and team_id,
         they are written only in the upsert create branch, never on update.
@@ -1187,6 +1187,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         attribution_columns = (
             {
                 **({"api_key": api_key} if api_key is not None else {}),
+                **({"project_id": user_api_key_dict.project_id} if user_api_key_dict.project_id else {}),
                 **({"request_tags": Json([_storable_text(tag) for tag in request_tags])} if request_tags else {}),
                 **({"end_user_id": end_user_id} if end_user_id else {}),
                 **({"creator_billing_context": Json(dict(billing_context))} if billing_context is not None else {}),
@@ -1254,6 +1255,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     "org_id": await self._resolve_creator_org_id(user_api_key_dict),
                     "updated_by": user_api_key_dict.user_id,
                     **({"api_key": api_key} if api_key is not None else {}),
+                    **({"project_id": user_api_key_dict.project_id} if user_api_key_dict.project_id else {}),
                     **({"end_user_id": user_api_key_dict.end_user_id} if user_api_key_dict.end_user_id else {}),
                     **({"request_tags": Json([_storable_text(tag) for tag in request_tags])} if request_tags else {}),
                 }
