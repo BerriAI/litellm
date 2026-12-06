@@ -4534,6 +4534,42 @@ async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
+    monkeypatch,
+):
+    success_log_masking: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+
+    class PiiBlockAtTheEnd(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER")
+
+        async def async_logging_hook(self, kwargs, result, call_type):
+            if not success_log_masking.is_set():
+                success_log_masking.set()
+                await success_log_released.wait()
+            return kwargs, result
+
+    spend_rows: Final = _SpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, _PricedChatProvider(), [PiiBlockAtTheEnd(), spend_rows], drained_on_disconnect=False
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(success_log_masking.wait(), timeout=10)
+    await asyncio.wait((client,), timeout=1)
+    success_log_released.set()
+    await client
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
 async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch,
 ):

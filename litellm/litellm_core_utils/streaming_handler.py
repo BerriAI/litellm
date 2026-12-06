@@ -3195,16 +3195,18 @@ class CustomStreamWrapper:
                 # prefer_async_handlers routes CustomLogger to async_success_handler
                 # when consumers use ``async for`` on sync-SDK streams. Legacy string
                 # callbacks still run via executor.submit inside dispatch_success_handlers.
-                spawn_logging_task(
-                    asyncio.get_running_loop(),
-                    self.logging_obj.dispatch_success_handlers(
-                        complete_streaming_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    ),
-                    task_name="Chat completions stream success log",
+                self.logging_obj.track_stream_success_log(
+                    spawn_logging_task(
+                        asyncio.get_running_loop(),
+                        self.logging_obj.dispatch_success_handlers(
+                            complete_streaming_response,
+                            cache_hit=cache_hit,
+                            start_time=None,
+                            end_time=None,
+                            prefer_async_handlers=True,
+                        ),
+                        task_name="Chat completions stream success log",
+                    )
                 )
 
             await self.aclose()
