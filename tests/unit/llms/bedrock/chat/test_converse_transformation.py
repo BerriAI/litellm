@@ -15,6 +15,7 @@ import respx
 
 import litellm
 from litellm import ModelResponse, Router, completion
+from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
@@ -481,7 +482,159 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
     )
     request_body: Final = json.loads(route.calls[0].request.content)
 
-    assert request_body["toolConfig"]["tools"][0]["toolSpec"]["description"] == description
+    assert (
+        request_body["toolConfig"]["tools"][0]["toolSpec"]["description"]
+        == f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} {description}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "request_params", "schema_description", "forced", "instructed"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False, True),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True, True),
+        ("openai.gpt-oss-120b-1:0", {}, None, True, True),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True, True),
+        (
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            "The capital of a country",
+            False,
+            False,
+        ),
+        (
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+            {"thinking": {"type": "adaptive"}},
+            "The capital of a country",
+            False,
+            False,
+        ),
+        ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", {}, "The capital of a country", True, False),
+        ("us.anthropic.claude-opus-4-7", {"thinking": {"type": "adaptive"}}, "The capital of a country", True, False),
+    ],
+    ids=[
+        "llama-cannot-force",
+        "gpt-oss-reasoning",
+        "gpt-oss-reasoning-no-schema-description",
+        "gpt-oss-forced",
+        "gpt-oss-forced-no-schema-description",
+        "nova-forced",
+        "claude-thinking",
+        "claude-adaptive-thinking-downgraded-to-legacy",
+        "claude-forced",
+        "claude-adaptive-thinking-forced",
+    ],
+)
+def test_json_tool_asks_to_be_called_unless_the_model_is_claude_or_unnamed(
+    set_native_structured_output: Callable[[str, None], None],
+    model: str,
+    request_params: Mapping[str, object],
+    schema_description: str | None,
+    forced: bool,
+    instructed: bool,
+) -> None:
+    set_native_structured_output(model, None)
+    config: Final = AmazonConverseConfig()
+    schema: Final = {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}
+    json_schema: Final = {
+        "name": "capital",
+        "schema": schema,
+        **({"description": schema_description} if schema_description else {}),
+    }
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}, **request_params},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert "outputConfig" not in request
+    assert (request["toolConfig"].get("toolChoice") == {"tool": {"name": "json_tool_call"}}) is forced
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
+        " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+        if instructed
+        else schema_description
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "instructed"),
+    [
+        ("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123", False),
+        ("arn:aws:bedrock:us-west-2::foundation-model/openai.gpt-oss-120b-1:0", True),
+    ],
+    ids=["arn-that-hides-its-model", "arn-that-names-gpt-oss"],
+)
+def test_json_tool_asks_to_be_called_only_when_the_arn_names_its_model(model: str, instructed: bool) -> None:
+    schema_description: Final = "The capital of a country"
+    config: Final = AmazonConverseConfig()
+    json_schema: Final = {
+        "name": "capital",
+        "description": schema_description,
+        "schema": {"type": "object", "properties": {"capital": {"type": "string"}}},
+    }
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert "outputConfig" not in request
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
+        f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} {schema_description}" if instructed else schema_description
+    ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.anthropic.claude-3-7-sonnet-20250219-v1:0", "openai.gpt-oss-120b-1:0"],
+    ids=["claude-forced", "gpt-oss-forced"],
+)
+def test_json_tool_sends_a_schema_description_that_is_not_a_string_unchanged(
+    set_native_structured_output: Callable[[str, None], None], model: str
+) -> None:
+    set_native_structured_output(model, None)
+    config: Final = AmazonConverseConfig()
+    json_schema: Final = {
+        "name": "capital",
+        "description": 123,
+        "schema": {"type": "object", "properties": {"capital": {"type": "string"}}},
+    }
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [123]
 
 
 def test_bedrock_empty_text_block_is_removed_from_converse_request() -> None:

@@ -20,6 +20,7 @@ from litellm.constants import (
     BEDROCK_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_MAX_RECURSE_DEPTH,
     RESPONSE_FORMAT_TOOL_NAME,
+    RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
@@ -1710,9 +1711,20 @@ class AmazonConverseConfig(BaseConfig):
         elif json_schema is not None:
             # Fallback: translate to a synthetic tool call
             # https://docs.anthropic.com/en/docs/build-with-claude/tool-use#json-mode
+            base_model_id: Final = BedrockModelInfo.get_base_model(model)
+            text_description: Final = description if isinstance(description, str) else None
+            asks_to_be_called: Final = (
+                "." in base_model_id
+                and not base_model_id.startswith("anthropic")
+                and (description is None or text_description is not None)
+            )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
-                description=description,
+                description=(
+                    " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, text_description)))
+                    if asks_to_be_called
+                    else description
+                ),
             )
             optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=[_tool])
 
