@@ -3998,9 +3998,7 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
     assert spend_rows.rows[0][3] > 0
 
 
-def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows):
-    from litellm.litellm_core_utils.litellm_logging import Logging
-
+def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows) -> Logging:
     logging_obj: Final = Logging(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "Repeat my phone number"}],
@@ -4020,7 +4018,7 @@ def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows):
         custom_llm_provider="openai",
     )
 
-    async def run_parked(*parked) -> None:
+    async def run_parked(*parked: object) -> None:
         return None
 
     logging_obj._on_deferred_stream_complete = run_parked
@@ -4030,7 +4028,7 @@ def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows):
 class _DeferredChatProviderStream:
     """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release."""
 
-    def __init__(self, logging_obj) -> None:
+    def __init__(self, logging_obj: Logging) -> None:
         self.logging_obj = logging_obj
         self.chunks: list[object] = []
 
@@ -4068,7 +4066,7 @@ class _UnassemblableChatProviderStream(_DeferredChatProviderStream):
 
 
 def _relayed_chat_stream(
-    logging_obj,
+    logging_obj: Logging,
     user_api_key_dict: UserAPIKeyAuth,
     provider_stream_type: type[_DeferredChatProviderStream] = _DeferredChatProviderStream,
 ) -> AsyncIterator[object]:
@@ -4098,7 +4096,7 @@ async def _eventually(condition: Callable[[], bool]) -> None:
 
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_only_its_failure_when_the_client_disconnects_while_it_is_logged(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     class RefusingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
@@ -4137,7 +4135,7 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(monkeypatch):
+async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(monkeypatch: pytest.MonkeyPatch):
     class BlockingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
             async for chunk in response:
@@ -4162,7 +4160,7 @@ async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_
 
 @pytest.mark.asyncio
 async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     class BlockingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
@@ -4215,7 +4213,7 @@ class _PricedChatProvider(litellm.CustomLLM):
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(monkeypatch):
+async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy import proxy_server
 
     class BlockingAtTheEnd(CustomLogger):
@@ -4257,7 +4255,7 @@ async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once
 
 @pytest.mark.asyncio
 async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from litellm.proxy import proxy_server
 
@@ -4316,7 +4314,7 @@ async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_suc
 
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_its_failure_once_when_the_client_disconnects_before_the_refusal_is_logged(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     import threading
 
