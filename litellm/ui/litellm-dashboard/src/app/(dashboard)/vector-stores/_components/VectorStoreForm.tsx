@@ -40,6 +40,7 @@ import { useZodForm } from "@/lib/forms/useZodForm";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { credentialOptions } from "@/components/shared/credentialOptions";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { untestedConnectionMessage } from "./vector_store_info_utils";
 
 const EMBEDDING_MODEL_RENAME_PROVIDERS = new Set(["milvus", "valkey", "mongodb", "opensearch"]);
 
@@ -282,7 +283,7 @@ const VectorStoreForm: React.FC<VectorStoreFormProps> = ({
         return;
       }
 
-      await vectorStoreCreateCall(accessToken, {
+      const response = await vectorStoreCreateCall(accessToken, {
         vector_store_id: formValues.vector_store_id,
         custom_llm_provider: formValues.custom_llm_provider,
         vector_store_name: formValues.vector_store_name,
@@ -291,7 +292,12 @@ const VectorStoreForm: React.FC<VectorStoreFormProps> = ({
         litellm_credential_name: formValues.litellm_credential_name,
         litellm_params: buildVectorStoreLitellmParams(formValues.custom_llm_provider, formValues),
       });
-      toast.success(t("vectorStores.form.toasts.created"));
+      const notTested = untestedConnectionMessage(response);
+      if (notTested) {
+        toast.warning(t("vectorStores.form.toasts.createdNotTested"), { description: notTested });
+      } else {
+        toast.success(t("vectorStores.form.toasts.created"));
+      }
       form.reset(EMPTY_VALUES);
       setMetadataJson("{}");
       onSuccess();

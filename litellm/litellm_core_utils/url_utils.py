@@ -104,6 +104,16 @@ class SSRFError(ValueError):
     """Raised when a URL targets a blocked network."""
 
 
+class BlockedDestinationError(SSRFError):
+    def __init__(self, hostname: str, resolved_ip: str) -> None:
+        super().__init__(
+            f"URL targets a blocked address ({resolved_ip}). "
+            "If this is a legitimate internal service, add the host "
+            "to `user_url_allowed_hosts` in litellm_settings."
+        )
+        self.hostname: Final = hostname
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)
@@ -394,11 +404,7 @@ def validate_url(url: str) -> tuple[str, str]:
         for addrinfo_entry in addrinfo:
             resolved_ip = _sockaddr_host(addrinfo_entry[4])
             if _is_blocked_ip(resolved_ip):
-                raise SSRFError(
-                    f"URL targets a blocked address ({resolved_ip}). "
-                    "If this is a legitimate internal service, add the host "
-                    "to `user_url_allowed_hosts` in litellm_settings."
-                )
+                raise BlockedDestinationError(hostname, resolved_ip)
 
     # For HTTPS with SSL verification enabled, TLS certificate validation
     # binds the connection to the hostname — DNS rebinding can't redirect

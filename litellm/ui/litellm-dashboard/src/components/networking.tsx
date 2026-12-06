@@ -5239,7 +5239,7 @@ export const sessionSpendLogsCall = async (
   }
 };
 
-export const vectorStoreCreateCall = async (accessToken: string, formValues: Record<string, any>): Promise<void> => {
+export const vectorStoreCreateCall = async (accessToken: string, formValues: Record<string, any>): Promise<unknown> => {
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/vector_store/new` : `/vector_store/new`;
 
