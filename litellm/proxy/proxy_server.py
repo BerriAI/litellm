@@ -7906,13 +7906,11 @@ class ProxyConfig:
             echoed_pricing: Final = echoed_cost_map_pricing_fields(model.model_info)
             if echoed_pricing:
                 _log_ignored_cost_map_copy(str(model.model_info["id"]), echoed_pricing)
-            _model_info = RouterModelInfo(
-                **MappingProxyType({k: v for k, v in model.model_info.items() if k not in echoed_pricing})
+            return RouterModelInfo.from_stored_model_info(
+                {k: v for k, v in model.model_info.items() if k not in echoed_pricing}
             )
 
-        else:
-            _model_info = RouterModelInfo(id=model.model_id, db_model=db_model)
-        return _model_info
+        return RouterModelInfo(id=model.model_id, db_model=db_model)
 
     async def _delete_deployment(self, db_models: list) -> frozenset[str] | None:
         """

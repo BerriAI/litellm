@@ -3734,6 +3734,24 @@ def test_ProxyConfig_get_model_info_with_id_keeps_pricing_typed_into_model_info(
     assert (out["input_cost_per_token"], out["output_cost_per_token"]) == (7e-06, 9e-06)
 
 
+@pytest.mark.parametrize(("stored_limit", "expected_limit"), [("unlimited", None), (5000, 5000)])
+def test_stored_model_info_keeps_deployment_metadata_when_reading_batch_settings(
+    stored_limit: str | int, expected_limit: int | None
+) -> None:
+    model = SimpleNamespace(
+        model_id="existing-deployment",
+        model_info={"batch_enqueued_token_limit": stored_limit, "description": "Main deployment"},
+    )
+
+    info = ProxyConfig().get_model_info_with_id(model, db_model=True)
+
+    assert (info.id, info.get("description"), info.batch_enqueued_token_limit) == (
+        "existing-deployment",
+        "Main deployment",
+        expected_limit,
+    )
+
+
 def test_ProxyConfig__add_deployment_pinned_row_follows_the_cost_map_across_reloads(monkeypatch, local_model_cost_map):
     """The customer's symptom end to end: a row pinned before 1.102 must bill at the live cost
     map price on boot and again after Reload Price Data, while a price typed on

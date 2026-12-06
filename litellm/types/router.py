@@ -301,6 +301,10 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+_BatchEnqueuedTokenLimit: TypeAlias = Annotated[int, Field(gt=0)]
+_BATCH_ENQUEUED_LIMIT_ADAPTER: Final[TypeAdapter[int | None]] = TypeAdapter(_BatchEnqueuedTokenLimit | None)
+
+
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -364,7 +368,7 @@ class ModelInfo(MirroredPricingParams):
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
 
-    batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
+    batch_enqueued_token_limit: _BatchEnqueuedTokenLimit | None = None
 
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
     # minted on one can be replayed to another (e.g. regional endpoints of one OpenAI organization)
@@ -376,6 +380,16 @@ class ModelInfo(MirroredPricingParams):
         elif isinstance(id, int):
             id = str(id)
         super().__init__(id=id, **params)
+
+    @classmethod
+    def from_stored_model_info(cls, metadata: Mapping[str, object]) -> "ModelInfo":
+        field: Final = "batch_enqueued_token_limit"
+        try:
+            _BATCH_ENQUEUED_LIMIT_ADAPTER.validate_python(metadata.get(field))
+        except ValidationError:
+            verbose_logger.warning("Ignoring invalid stored model metadata for %s", field)
+            return cls.model_validate({key: value for key, value in metadata.items() if key != field})
+        return cls.model_validate(metadata)
 
     @model_validator(mode="after")
     def _validate_ptu_bounds(self) -> "ModelInfo":
