@@ -145,7 +145,7 @@ def rerank(
     # typed named param there would trip the basedpyright budget gate without
     # adding real safety; it stays typed downstream via get_optional_rerank_params.
     instruction: Final = str_param(kwargs, "instruction")
-    raw_headers: Final = kwargs.get("headers")
+    raw_headers: Final = kwargs.get("headers") or kwargs.get("extra_headers")
     headers: Final = require_attributes(raw_headers, dict[str, object], "keys") if raw_headers else None
     raw_logging_obj: Final = kwargs.get("litellm_logging_obj")
     litellm_call_id: Final = kwargs.get("litellm_call_id", None)

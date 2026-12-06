@@ -222,6 +222,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OpenAIDecisionsConfig": (".llms.openai.decisions.transformation", "OpenAIDecisionsConfig"),
                 "AzureDecisionsConfig": (".llms.azure.decisions.transformation", "AzureDecisionsConfig"),
                 "AzureAIDecisionsConfig": (".llms.azure_ai.decisions.transformation", "AzureAIDecisionsConfig"),
+                "CortecsDecisionsConfig": (".llms.cortecs.decisions.transformation", "CortecsDecisionsConfig"),
                 "VercelAIGatewayDecisionsConfig": (
                     ".llms.vercel_ai_gateway.decisions.transformation",
                     "VercelAIGatewayDecisionsConfig",

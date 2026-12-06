@@ -11112,12 +11112,15 @@ class ProviderConfigManager:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
             return litellm.InfinityRerankConfig()
-        elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY):
-            return (
-                litellm.ScalewayRerankConfig()
-                if provider == litellm.LlmProviders.SCALEWAY
-                else litellm.JinaAIRerankConfig()
-            )
+        elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY, litellm.LlmProviders.CORTECS):
+            from litellm.llms.cortecs.rerank.transformation import CortecsRerankConfig
+
+            configs: Final = {
+                litellm.LlmProviders.JINA_AI: litellm.JinaAIRerankConfig,
+                litellm.LlmProviders.SCALEWAY: litellm.ScalewayRerankConfig,
+                litellm.LlmProviders.CORTECS: CortecsRerankConfig,
+            }
+            return configs[provider]()
         elif litellm.LlmProviders.HOSTED_VLLM == provider:
             return litellm.HostedVLLMRerankConfig()
         elif litellm.LlmProviders.HUGGINGFACE == provider:
@@ -11191,6 +11194,7 @@ class ProviderConfigManager:
             LlmProviders.OPENAI,
             LlmProviders.AZURE,
             LlmProviders.AZURE_AI,
+            LlmProviders.CORTECS,
             LlmProviders.EU_JEV,
             LlmProviders.PARALLEL_AI,
             LlmProviders.VERCEL_AI_GATEWAY,
@@ -11201,6 +11205,7 @@ class ProviderConfigManager:
                 LlmProviders.OPENAI: litellm.OpenAIDecisionsConfig,
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,
                 LlmProviders.AZURE_AI: litellm.AzureAIDecisionsConfig,
+                LlmProviders.CORTECS: litellm.CortecsDecisionsConfig,
                 LlmProviders.EU_JEV: litellm.EuJevDecisionsConfig,
                 LlmProviders.PARALLEL_AI: litellm.ParallelAIDecisionsConfig,
                 LlmProviders.VERCEL_AI_GATEWAY: litellm.VercelAIGatewayDecisionsConfig,
