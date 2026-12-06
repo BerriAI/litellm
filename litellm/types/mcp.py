@@ -141,6 +141,11 @@ class MCPToolSearchSettings(LiteLLMBaseModel):
         default=None,
         description="Embedding model from model_list used to rank tools by meaning. Unset keeps keyword matching.",
     )
+    rerank_model: str | None = Field(
+        default=None,
+        description="Rerank model from model_list that re-orders the best matches before top_k is applied. "
+        "Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.",
+    )
     top_k: int = Field(
         default=5,
         ge=1,
@@ -410,7 +415,7 @@ def credential_redirect_hook(
 
 MCP_ADMIN_CONFIG_CREDENTIAL_KEYS: Final[tuple[str, ...]] = ("upstream_resource", "upstream_token_header")
 """Non-secret credential keys returned on read so the admin form can show and clear them. Mirrors
-``ADMIN_CONFIG_CREDENTIAL_KEYS`` in ``ui/litellm-dashboard/src/components/mcp_tools/types.tsx``."""
+``ADMIN_CONFIG_CREDENTIAL_KEYS`` in ``litellm/ui/litellm-dashboard/src/components/mcp_tools/types.tsx``."""
 
 
 class MCPServerCostInfo(TypedDict, total=False):

@@ -16,15 +16,24 @@ fails the test; a pricing or token-count drift does not.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from math import isclose
 from typing import Final
 
 import pytest
+from cost_rows import poll_cost_row
 from e2e_http import RateLimitedError, Success
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
-from lifecycle import ResourceManager
-from models import KeyGenerateBody, LiteLLMParamsBody, SpendLogs, SpendLogsParams
+from lifecycle import ResourceManager, owned_resources
+from models import KeyGenerateBody, LiteLLMParamsBody, SpendLogs, SpendLogsParams, default_token_charge
+from proxy_client import (
+    ObservedChat,
+    loaded_rows,
+    require_standard_tier,
+    require_uncached_usage,
+    selected_rates,
+    stable_prices,
+)
 from spend_e2e_client import (
     ClientAttributionHeaders,
     SpendClient,
@@ -38,6 +47,7 @@ from spend_reconciliation import BACKEND as TRAFFIC_BACKEND
 pytestmark = pytest.mark.e2e
 
 GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
 CLAUDE_MODEL = "claude-haiku-4-5"
 CODEX_MODEL = "openai-responses-codex"
 EMBEDDING_MODEL = "openai-text-embedding-3-small"
@@ -78,6 +88,17 @@ def _require_row(
     return matches[0]
 
 
+@pytest.fixture(scope="module")
+def gemini_chat(client: SpendClient) -> Iterator[ObservedChat]:
+    with owned_resources(client.proxy) as resources:
+        key: Final = resources.key()
+        yield client.proxy.observe_chat(
+            key,
+            lambda name: name == GEMINI_BACKEND,
+            lambda: client.chat(key, GEMINI_MODEL, f"reply with one word {unique_marker()}", max_tokens=16),
+        )
+
+
 @pytest.mark.covers("quota_management.spend_tracking.chat_completions.logs_cost")
 @meta(
     Subject(
@@ -88,17 +109,9 @@ def _require_row(
         mode=Mode.NONSTREAM,
     )
 )
-def test_chat_completion_writes_nonzero_spend_row(
-    client: SpendClient, scoped_key: str
-) -> None:
-    chat = unwrap(
-        client.chat(
-            scoped_key,
-            GEMINI_MODEL,
-            f"reply with one word {unique_marker()}",
-            max_tokens=16,
-        )
-    )
+def test_chat_completion_writes_nonzero_spend_row(gemini_chat: ObservedChat, client: SpendClient) -> None:
+    scoped_key: Final = gemini_chat.key
+    chat = unwrap(gemini_chat.response)
 
     rows = client.poll_logs_for_key(
         scoped_key, predicate=lambda rs: any(r.status == "success" for r in rs)
@@ -120,6 +133,44 @@ def test_chat_completion_writes_nonzero_spend_row(
         assert any(
             r.request_id == chat.id for r in rows
         ), f"row request_id != client response.id ({chat.id})"
+
+
+@meta(
+    Subject(
+        domain=Domain.COST_MAP,
+        route=Route.SPEND_REPORTING,
+        providers=(Provider.GEMINI,),
+        models=(GEMINI_MODEL,),
+        mode=Mode.NONSTREAM,
+    )
+)
+def test_chat_completion_bills_at_loaded_default_price(gemini_chat: ObservedChat, client: SpendClient) -> None:
+    chat: Final = unwrap(gemini_chat.response)
+    deployments: Final = [entry for entry in client.proxy.model_info() if entry.model_name == GEMINI_MODEL]
+    assert deployments and not any(entry.litellm_params.overrides() for entry in deployments), (
+        f"{GEMINI_MODEL} must bill at the default cost map price with no custom override: {deployments}"
+    )
+    rates: Final = selected_rates(loaded_rows(stable_prices(gemini_chat.before, gemini_chat.after)), GEMINI_BACKEND)
+    request_id: Final = chat.id
+    assert request_id, f"the response carried no id to find its bill by: {chat}"
+    usage: Final = require_uncached_usage(chat.usage)
+    expected: Final = default_token_charge(usage, rates)
+    row: Final = poll_cost_row(client.proxy, request_id)
+    assert row is not None, f"no cost breakdown landed for {request_id} before the deadline"
+    assert (row.prompt_tokens, row.completion_tokens) == (usage.prompt_tokens, usage.completion_tokens), (
+        f"logged tokens ({row.prompt_tokens}, {row.completion_tokens}) disagree with the returned usage {usage}"
+    )
+    breakdown: Final = row.breakdown
+    require_standard_tier(breakdown.service_tier)
+    assert breakdown.input_cost is not None and isclose(breakdown.input_cost, expected.input_cost, rel_tol=1e-6), (
+        f"input_cost {breakdown.input_cost} != expected {expected.input_cost} for usage {usage}"
+    )
+    assert breakdown.output_cost is not None and isclose(breakdown.output_cost, expected.output_cost, rel_tol=1e-6), (
+        f"output_cost {breakdown.output_cost} != expected {expected.output_cost} for usage {usage}"
+    )
+    assert row.spend is not None and isclose(row.spend, expected.total, rel_tol=1e-6), (
+        f"persisted spend {row.spend} != expected {expected.total} ({expected}) for usage {usage}"
+    )
 
 
 @pytest.mark.covers("quota_management.spend_tracking.stream.logs_cost")
@@ -287,8 +338,12 @@ def test_cache_hit_is_zero_cost_and_suffixed(
     # populated. The marker keeps each run isolated - a fixed prompt would persist
     # in the shared response cache across runs and make both calls hit (flaky).
     prompt = f"What is the capital of France? Answer in one word. {unique_marker()}"
-    _ = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=16, cache=None))
-    _ = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=16, cache=None))
+    first = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=512, cache=None))
+    answered = first.choices and first.choices[0].message and first.choices[0].message.content
+    assert answered, (
+        f"{GEMINI_MODEL} returned no text, and a reply with no output is never cached: {first}"
+    )
+    _ = unwrap(client.chat(scoped_key, GEMINI_MODEL, prompt, max_tokens=512, cache=None))
 
     rows = client.poll_logs_for_key(
         scoped_key,

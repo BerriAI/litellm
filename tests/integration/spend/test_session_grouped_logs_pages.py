@@ -32,24 +32,25 @@ class _Row:
     second: int
     status: str = "success"
     model: str = "m-a"
+    spend: float = 0.0
 
 
 _ROWS: Final = (
     _Row("z1", "z", "key-1", -1),
-    _Row("a1", "a", "key-1", 10),
-    _Row("a2", "a", "key-1", 50),
-    _Row("b1", "b", "key-1", 20, model="m-b"),
-    _Row("b2", "b", "key-1", 60),
-    _Row("b3", "b", "key-1", 30),
-    _Row("c1", "c", "key-2", 60),
-    _Row("d1", "b", "key-2", 40, model="m-b"),
-    _Row("e1", None, "key-1", 55, model="m-b"),
-    _Row("f1", "", "key-1", 45),
-    _Row("g1", "g", "key-3", 5, status="failure"),
-    _Row("g2", "g", "key-3", 15, status="failure"),
-    *(_Row(f"h{second - 69}", "h", "key-1", second) for second in range(70, 76)),
-    _Row("i1", "i", "key-3", 35, status="failure"),
-    _Row("i2", "i", "key-3", _WINDOW_SECONDS + 1),
+    _Row("a1", "a", "key-1", 10, spend=0.10),
+    _Row("a2", "a", "key-1", 50, spend=0.10),
+    _Row("b1", "b", "key-1", 20, model="m-b", spend=0.05),
+    _Row("b2", "b", "key-1", 60, spend=0.05),
+    _Row("b3", "b", "key-1", 30, spend=0.05),
+    _Row("c1", "c", "key-2", 60, spend=0.12),
+    _Row("d1", "b", "key-2", 40, model="m-b", spend=0.04),
+    _Row("e1", None, "key-1", 55, model="m-b", spend=0.11),
+    _Row("f1", "", "key-1", 45, spend=0.035),
+    _Row("g1", "g", "key-3", 5, status="failure", spend=0.01),
+    _Row("g2", "g", "key-3", 15, status="failure", spend=0.01),
+    *(_Row(f"h{second - 69}", "h", "key-1", second, spend=0.03) for second in range(70, 76)),
+    _Row("i1", "i", "key-3", 35, status="failure", spend=0.06),
+    _Row("i2", "i", "key-3", _WINDOW_SECONDS + 1, spend=0.10),
 )
 _NEWEST_FIRST: Final = (
     ("h", "key-1"),
@@ -62,6 +63,17 @@ _NEWEST_FIRST: Final = (
     ("i", "key-3"),
     ("g", "key-3"),
 )
+_COSTLIEST_FIRST: Final = (
+    (("a", "key-1"), 0.20),
+    (("h", "key-1"), 0.18),
+    (("i", "key-3"), 0.16),
+    (("b", "key-1"), 0.15),
+    (("c", "key-2"), 0.12),
+    (("e1", "key-1"), 0.11),
+    (("b", "key-2"), 0.04),
+    (("f1", "key-1"), 0.035),
+    (("g", "key-3"), 0.02),
+)
 
 
 class _LogRow(BaseModel):
@@ -70,7 +82,13 @@ class _LogRow(BaseModel):
     request_id: str
     session_id: str | None
     api_key: str
+    spend: float
     session_total_count: int
+    session_total_spend: float | None = None
+
+    @property
+    def shown_cost(self) -> float:
+        return self.spend if self.session_total_spend is None else self.session_total_spend
 
 
 class _Page(BaseModel):
@@ -106,6 +124,7 @@ def seeded(gateway: Gateway) -> Iterator[_Seeded]:
             "start_time": (start + timedelta(seconds=row.second)).isoformat(),
             "status": row.status,
             "model": row.model,
+            "spend": row.spend,
         }
         for row in _ROWS
     ]
@@ -115,9 +134,9 @@ def seeded(gateway: Gateway) -> Iterator[_Seeded]:
         )
         write_rows(
             'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, "startTime", "endTime", model, '
-            "session_id, status) SELECT request_id, 'acompletion', api_key, start_time, start_time, model, session_id, "
-            "status FROM jsonb_to_recordset(%s::jsonb) AS seeded(request_id text, session_id text, api_key text, "
-            "start_time timestamp, status text, model text)",
+            "session_id, status, spend) SELECT request_id, 'acompletion', api_key, start_time, start_time, model, "
+            "session_id, status, spend FROM jsonb_to_recordset(%s::jsonb) AS seeded(request_id text, session_id text, "
+            "api_key text, start_time timestamp, status text, model text, spend double precision)",
             (json.dumps(rows),),
         )
         yield _Seeded(
@@ -202,6 +221,20 @@ def test_model_filter_ranks_each_session_by_its_matching_rows_only(gateway: Gate
     assert _sessions(seeded, pages) == (("e1", "key-1"), ("b", "key-2"), ("b", "key-1"))
     assert tuple(row.request_id.removeprefix(seeded.prefix) for row in _rows(pages)) == ("e1", "d1", "b1")
     assert pages[0].total == 3
+
+
+@pytest.mark.parametrize(
+    "sort_order, expected",
+    [("desc", _COSTLIEST_FIRST), ("asc", tuple(reversed(_COSTLIEST_FIRST)))],
+    ids=["costliest-first", "cheapest-first"],
+)
+def test_cost_sort_ranks_each_session_by_the_total_its_row_shows(
+    gateway: Gateway, seeded: _Seeded, sort_order: str, expected: tuple[tuple[tuple[str, str], float], ...]
+) -> None:
+    params: Final = {**seeded.window, "page": "1", "page_size": "50", "sort_by": "spend", "sort_order": sort_order}
+    rows: Final = tuple(_LogRow.model_validate(row) for row in gateway.get(_URL, params)["data"])
+    assert tuple(seeded.session(row) for row in rows) == tuple(session for session, _ in expected)
+    assert [row.shown_cost for row in rows] == pytest.approx([total for _, total in expected])
 
 
 _COPIED_ROWS: Final = 20_000
@@ -319,6 +352,18 @@ class _ExplainedReads:
         self.database: Final = database
         self.rows_scanned: tuple[int, ...] = ()
 
+    @asynccontextmanager
+    async def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AsyncIterator["_ExplainedReads"]:
+        async with self.database.tx(max_wait=max_wait, timeout=timeout) as transaction:
+            reads: Final = _ExplainedReads(transaction)
+            try:
+                yield reads
+            finally:
+                self.rows_scanned = (*self.rows_scanned, *reads.rows_scanned)
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        return await self.database.execute_raw(query, *args)
+
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         explained: Final = await self.database.query_raw(f"EXPLAIN (ANALYZE, FORMAT JSON) {query}", *args)
         plan: Final = _Explained.model_validate(explained[0]["QUERY PLAN"][0]).plan
@@ -384,14 +429,14 @@ async def test_a_page_cut_inside_a_tie_reads_on_until_the_tie_is_whole() -> None
 
 @dataclass(frozen=True, slots=True)
 class _ExplainedPrisma:
-    db: _ExplainedReads
+    read_db: _ExplainedReads
 
 
 async def test_a_pages_representatives_are_found_by_session_not_by_scanning_the_window() -> None:
     async with _spend_logs_copy(*_generated_sessions(rows_per_session=10)) as database:
         reads: Final = _ExplainedReads(database)
         representatives: Final = await _fetch_session_representatives(
-            prisma_client=_ExplainedPrisma(reads),  # pyright: ignore[reportArgumentType]  # only .db is used
+            prisma_client=_ExplainedPrisma(reads),  # pyright: ignore[reportArgumentType]  # only .read_db is used
             where_clause=_COPY_WINDOW,
             sql_params=_COPY_WINDOW_PARAMS,
             next_param_index=len(_COPY_WINDOW_PARAMS) + 1,
