@@ -476,7 +476,7 @@ impl AwsAuthService {
         }
         self.credentials.invalidate(resolved).await;
         let refetched = self.cached_credentials(resolved, flow).await?;
-        if fresh(&refetched) {
+        if unexpired(&refetched) {
             return Ok(refetched);
         }
         self.credentials.invalidate(resolved).await;
@@ -532,6 +532,12 @@ fn fresh(credentials: &Credentials) -> bool {
     credentials
         .expiry()
         .is_none_or(|expiry| expiry > SystemTime::now() + EXPIRY_BUFFER)
+}
+
+fn unexpired(credentials: &Credentials) -> bool {
+    credentials
+        .expiry()
+        .is_none_or(|expiry| expiry > SystemTime::now())
 }
 
 impl AwsAuthFlow {
@@ -1879,6 +1885,29 @@ mod tests {
             session
         );
         assert!(session.is_some() || matches!(result, Err(Error::ExpiredCredentials)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn near_expiry_credentials_are_used_when_the_refetch_is_no_fresher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = AwsAuthService::new(Arc::new(CountingLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            calls: calls.clone(),
+            short_lifetime: Duration::from_secs(30),
+            short_calls: usize::MAX,
+        }));
+        let config = AwsAuthConfig {
+            access_key_id: Some("identity".into()),
+            ..Default::default()
+        };
+        let credentials = auth
+            .resolve_credentials(config, &no_env)
+            .await
+            .expect("unexpired credentials inside the refresh buffer");
+        assert_eq!(credentials.session_token(), Some("session-1"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
