@@ -7,16 +7,16 @@ from typing import Optional
 import pytest
 
 from litellm.interactions.background_cost_polling import (
-    _create_context,
-    _poll_intervals,
-    _rebuild_logging_obj,
     BackgroundInteractionPollContext,
     InMemoryBackgroundSettlementStore,
+    PendingBackgroundInteraction,
+    PollSchedule,
+    _create_context,
+    _rebuild_logging_obj,
+    background_cost_poll_intervals,
     maybe_schedule_background_interaction_cost_polling,
     maybe_settle_background_interaction_before_delete,
-    PendingBackgroundInteraction,
     poll_and_log_background_interaction_cost,
-    PollSchedule,
     resume_unsettled_background_interactions,
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
@@ -115,7 +115,7 @@ def _fetch_sequence(*responses):
     [(0.0, 0.002), (0.001, 0.0), (-1.0, 0.002), (0.0, 0.0)],
 )
 def test_poll_intervals_stops_instead_of_looping_on_a_non_positive_interval(initial, maximum):
-    intervals = list(islice(_poll_intervals(initial=initial, maximum=maximum, timeout=3600.0), 10))
+    intervals = list(islice(background_cost_poll_intervals(initial=initial, maximum=maximum, timeout=3600.0), 10))
 
     assert len(intervals) < 10
     assert all(interval > 0 for interval in intervals)
@@ -571,7 +571,7 @@ def test_poll_intervals_double_up_to_the_cap_and_stay_inside_the_timeout():
     actually ships, so an off-by-one in the doubling or in the remaining-budget
     check cannot pass green.
     """
-    intervals = list(_poll_intervals(initial=5.0, maximum=60.0, timeout=3600.0))
+    intervals = list(background_cost_poll_intervals(initial=5.0, maximum=60.0, timeout=3600.0))
 
     assert intervals[:6] == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
     assert max(intervals) == 60.0
@@ -594,9 +594,7 @@ async def test_giving_up_on_an_unrecognized_status_says_which_status_it_was(monk
     logging_obj = _logging_obj()
     fetch, _ = _fetch_sequence(_response("halted_for_review", with_usage=False))
 
-    await poll_and_log_background_interaction_cost(
-        _context(logging_obj, timeout_seconds=0.01), fetch_interaction=fetch
-    )
+    await poll_and_log_background_interaction_cost(_context(logging_obj, timeout_seconds=0.01), fetch_interaction=fetch)
 
     assert len(errors) == 1
     assert "halted_for_review" in errors[0]

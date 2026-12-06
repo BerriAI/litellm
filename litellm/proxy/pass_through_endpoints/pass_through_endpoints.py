@@ -143,6 +143,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, Usage
 
+from .llm_provider_handlers.fal_ai_job_settlement import fal_ai_job_settlement
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
 )
@@ -1861,6 +1862,13 @@ async def pass_through_request(
         passthrough_logging_payload["response_body"] = response_body
         end_time: Final = datetime.now()
         if response.status_code < 400:
+            if custom_llm_provider == "fal_ai":
+                await fal_ai_job_settlement.observe(
+                    response,
+                    response_body,  # pyright: ignore[reportUnknownArgumentType]  # the observer validates the raw body
+                    logging_obj,
+                    start_time,
+                )
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=pass_through_endpoint_logging.pass_through_async_success_handler(
                     httpx_response=response,
