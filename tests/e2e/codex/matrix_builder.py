@@ -239,7 +239,7 @@ def _build(args: BuildArgs) -> int:
 
 def _litellm_version(tested: frozenset[str | None], typed: str | None) -> str | _Refusal:
     match tuple(tested), typed:
-        case (None,), str() as version:
+        case () | (None,), str() as version:
             return version
         case (str() as revision,), None:
             return revision
@@ -247,7 +247,7 @@ def _litellm_version(tested: frozenset[str | None], typed: str | None) -> str | 
             return revision
         case (str() as revision,), str() as version:
             return _Refusal(f"The results tested LiteLLM {revision}, not the {version} that --litellm-version names")
-        case (None,), None:
+        case () | (None,), None:
             return _Refusal(
                 "The results name no LiteLLM commit, so pass the one the build tested with --litellm-version"
             )

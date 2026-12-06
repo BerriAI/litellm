@@ -178,6 +178,7 @@ def test_cli_build_keeps_the_last_attempt_across_the_results_files_of_a_build(tm
 
 
 def _results_file(path: Path, *revisions: str | None) -> Path:
+    path.touch()
     for setup, revision in zip(("openai", "vertex_ai"), revisions, strict=False):
         append_result(
             path, _result(f"vision[{setup}]", Passed(), setup=setup).model_copy(update={"litellm_revision": revision})
@@ -191,6 +192,7 @@ def _results_file(path: Path, *revisions: str | None) -> Path:
         ((PUBLISHED_COMMIT,), (PUBLISHED_COMMIT,), None, PUBLISHED_COMMIT),
         ((PUBLISHED_COMMIT,), (PUBLISHED_COMMIT,), PUBLISHED_COMMIT, PUBLISHED_COMMIT),
         ((None,), (None,), "1.2.3", "1.2.3"),
+        ((), (), "1.2.3", "1.2.3"),
     ),
 )
 def test_cli_build_names_the_litellm_commit_the_results_tested(
@@ -229,6 +231,7 @@ def test_cli_build_names_the_litellm_commit_the_results_tested(
         ((PUBLISHED_COMMIT,), (None,), PUBLISHED_COMMIT, f"several LiteLLM commits ({PUBLISHED_COMMIT}, none)"),
         ((PUBLISHED_COMMIT, None), (PUBLISHED_COMMIT,), None, f"several LiteLLM commits ({PUBLISHED_COMMIT}, none)"),
         ((None,), (None,), None, "The results name no LiteLLM commit"),
+        ((), (), None, "The results name no LiteLLM commit"),
     ),
 )
 def test_cli_build_refuses_results_that_do_not_prove_one_litellm_commit(
