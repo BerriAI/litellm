@@ -64,3 +64,30 @@ def test_image_user_is_a_numeric_non_root_uid(flavor: str):
         "See https://kubernetes.io/docs/tasks/configure-pod-container/security-context/"
     )
     assert int(image_user) != 0, f"the {flavor} image's USER is {image_user} (root); it must run as a non-zero UID."
+
+
+_RUNTIME_OWNED_PATHS: Final = ("/app", "/var/lib/litellm")
+
+
+def _runtime_stage_bodies(dockerfile_text: str) -> tuple[str, ...]:
+    return tuple(body for _, name, body in _stages(dockerfile_text) if name and name.startswith("runtime"))
+
+
+def test_runtime_stages_set_ownership_at_copy_time():
+    """
+    A chown in a later layer makes overlayfs store a second full copy of every file it touches,
+    which doubled the image's venv (https://github.com/BerriAI/litellm/issues/55018).
+    """
+    with open(DOCKERFILE_PATH, "r", encoding="utf-8") as f:
+        runtime: Final = "\n".join(_runtime_stage_bodies(f.read()))
+
+    assert runtime, "Dockerfile has no runtime stage"
+    assert not re.search(r"\bchown\s+(?:-\w+\s+)*-\w*R", runtime), "runtime stages must not chown recursively"
+
+    copies: Final = re.findall(r"^COPY\s+(.*)$", runtime, re.MULTILINE)
+    unowned: Final = tuple(
+        line
+        for line in copies
+        if line.split()[-1].startswith(_RUNTIME_OWNED_PATHS) and not re.search(r"--chown=\d+:0\b", line)
+    )
+    assert not unowned, f"COPY into a path the runtime user owns must carry --chown: {unowned}"
