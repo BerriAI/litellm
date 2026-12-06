@@ -10650,6 +10650,16 @@ def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
+def test_trimming_never_returns_a_newest_text_turn_over_the_limit() -> None:
+    system: Final = {"role": "system", "content": "You answer questions about package deliveries."}
+    limit: Final = litellm.token_counter(model="gpt-4o", messages=[system]) + 8
+    history: Final = [system, {"role": "user", "content": "Where is my package and when will it arrive? " * 40}]
+
+    trimmed: Final = trim_messages(history, model="gpt-4o", max_tokens=limit)
+
+    assert litellm.token_counter(model="gpt-4o", messages=trimmed) <= limit
+
+
 @pytest.fixture
 def reset_mock_cache() -> None:
     from litellm.utils import _model_cache

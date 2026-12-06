@@ -15,7 +15,7 @@ import httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
@@ -12312,8 +12312,22 @@ def test_predictive_cost_prices_all_gemini_input_audio_at_the_audio_token_rate(
     )
 
 
-def test_predictive_cost_prices_input_audio_the_same_when_messages_are_a_tuple(
-    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+class _SpokenTurn(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    role: str
+    content: list[dict[str, object]]
+
+
+def _as_pydantic_turns(messages: Sequence[Mapping[str, object]]) -> list[BaseModel]:
+    return [_SpokenTurn.model_validate(message) for message in messages]
+
+
+@pytest.mark.parametrize("reshape", [tuple, _as_pydantic_turns], ids=["tuple", "pydantic"])
+def test_predictive_cost_prices_input_audio_the_same_for_tuple_or_pydantic_messages(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    reshape: Callable[[Sequence[Mapping[str, object]]], Sequence[object]],
 ) -> None:
     model: Final = "gemini/gemini-cc-spoken-question"
     monkeypatch.setitem(
@@ -12330,7 +12344,7 @@ def test_predictive_cost_prices_input_audio_the_same_when_messages_are_a_tuple(
     clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
     spoken: Final = [{"role": "user", "content": [{"type": "text", "text": "What does the audio say?"}, clip]}]
 
-    assert completion_cost(model=model, messages=tuple(spoken)) == pytest.approx(
+    assert completion_cost(model=model, messages=reshape(spoken)) == pytest.approx(
         completion_cost(model=model, messages=spoken)
     )
 

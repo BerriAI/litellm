@@ -2066,7 +2066,8 @@ def _counted_visit(
 
 
 def _message_parts(message: object) -> Iterator[tuple[object, frozenset[int]]]:
-    content: Final = (as_str_mapping(message) or {}).get("content")
+    fields: Final = as_str_mapping(message.model_dump(exclude_none=True) if isinstance(message, BaseModel) else message)
+    content: Final = (fields or {}).get("content")
     return ((part, frozenset({id(message)})) for part in as_object_list(content) or ())
 
 
