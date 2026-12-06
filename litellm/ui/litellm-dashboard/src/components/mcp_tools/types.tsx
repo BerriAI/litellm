@@ -505,7 +505,32 @@ export interface MCPServer {
    * Stored as a list so the UI can preserve admin-entered ordering.
    */
   env_vars?: MCPEnvVar[] | null;
+
+  /** Named upstream credentials besides the default one; reads never carry their secrets. */
+  additional_auth?: AdditionalAuthProfile[] | null;
 }
+
+export type StaticProfileAuthType = "api_key" | "bearer_token" | "basic" | "token" | "authorization";
+
+export type TokenEndpointAuthMethod = "client_secret_basic" | "client_secret_post";
+
+/** One named credential of a server. Secret fields are write-only: the API never returns them. */
+export type AdditionalAuthProfile =
+  | {
+      id: string;
+      auth_type: StaticProfileAuthType;
+      authentication_token?: string;
+    }
+  | {
+      id: string;
+      auth_type: "oauth2";
+      oauth2_flow: "client_credentials";
+      client_id?: string;
+      client_secret?: string;
+      token_url?: string | null;
+      scopes?: string[] | null;
+      token_endpoint_auth_method?: TokenEndpointAuthMethod | null;
+    };
 
 /** One environment variable entry on an MCP server. */
 export type MCPEnvVarScope = "global" | "user";
