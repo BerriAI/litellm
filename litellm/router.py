@@ -212,6 +212,7 @@ from litellm.router_utils.clientside_credential_handler import (
     is_clientside_credential,
 )
 from litellm.router_utils.common_utils import (
+    detached,
     filter_team_based_models,
     filter_web_search_deployments,
     format_fallback_outcome_message,
@@ -10718,7 +10719,7 @@ class Router:
         return model_info_is_active_for_environment(model_info=deployment.model_info)
 
     def set_model_list(self, model_list: list):
-        original_model_list: Final = copy.deepcopy(model_list)
+        original_model_list: Final[Sequence[Any]] = copy.deepcopy([detached(entry) for entry in model_list])
         self._discovered_model_info_cache.flush_cache()
         self.model_list = []
         self.model_id_to_deployment_index_map = {}  # Reset the index

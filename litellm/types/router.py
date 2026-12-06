@@ -22,7 +22,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from openai import Timeout as SDKTimeout
-from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictInt, field_validator, model_validator
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictInt,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_checkable
 
 from litellm._logging import verbose_logger
@@ -779,6 +788,7 @@ class DeploymentTypedDict(TypedDict, total=False):
 
 
 SPECIAL_MODEL_INFO_PARAMS = tuple(MirroredPricingParams.model_fields)
+_MODEL_INFO_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
 class Deployment(LiteLLMBaseModel):
@@ -795,21 +805,27 @@ class Deployment(LiteLLMBaseModel):
         self,
         model_name: str,
         litellm_params: LiteLLM_Params,
-        model_info: ModelInfo | dict | None = None,
+        model_info: object = None,
         **params,
     ) -> None:
-        if model_info is None:
-            model_info = ModelInfo()
-        elif isinstance(model_info, dict):
-            model_info = ModelInfo(**model_info)
+        own_model_info: Final = (
+            ModelInfo()
+            if model_info is None
+            else model_info.model_copy()
+            if isinstance(model_info, ModelInfo)
+            else ModelInfo(**_MODEL_INFO_FIELDS.validate_python(model_info))  # pyright: ignore[reportArgumentType]  # pydantic validates a mapping's id
+            if isinstance(model_info, Mapping)
+            else model_info
+        )
 
-        for key in SPECIAL_MODEL_INFO_PARAMS:  # ensures custom pricing info is consistently in 'model_info'
-            field = getattr(litellm_params, key, None)
-            if field is not None:
-                setattr(model_info, key, field)
+        if isinstance(own_model_info, ModelInfo):
+            for key in SPECIAL_MODEL_INFO_PARAMS:  # ensures custom pricing info is consistently in 'model_info'
+                field = getattr(litellm_params, key, None)
+                if field is not None:
+                    setattr(own_model_info, key, field)
 
         super().__init__(
-            model_info=model_info,
+            model_info=own_model_info,
             model_name=model_name,
             litellm_params=litellm_params,
             **params,

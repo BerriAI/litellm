@@ -4,6 +4,7 @@ import os
 IGNORE_FUNCTIONS = [
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "detached",  # copies only the plain containers of a router model_list, once per set_model_list
     "_format_type",
     "remove_additional_properties",
     "remove_strict_from_schema",

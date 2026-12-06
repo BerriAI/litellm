@@ -16,19 +16,25 @@ import queue
 import re
 import sys
 import threading
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import yaml
+from pydantic import ValidationError
 
 import litellm
 from litellm import Router
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.types.router import (
@@ -4727,3 +4733,211 @@ def test_router_capacity_reads_a_model_info_base_model_before_a_litellm_params_o
     assert _effective_max_input_tokens(router) == 1024
     assert _deployments_allowed_for_2048_input_tokens(router) == 0
     _invalidate_model_cost_lowercase_map()
+
+
+class _SimpleOnceClassifier:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def classify(self, context: object) -> str:
+        self.calls += 1
+        return "SIMPLE" if self.calls == 1 else "COMPLEX"
+
+
+def _complexity_router_entry(name: str, classifier: _SimpleOnceClassifier) -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "auto_router/complexity_router",
+            "complexity_router_config": {
+                "classifier_type": "custom",
+                "classifier_plugin": classifier,
+                "tiers": {
+                    "SIMPLE": "small-model",
+                    "MEDIUM": "small-model",
+                    "COMPLEX": "large-model",
+                    "REASONING": "large-model",
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+async def test_complexity_routers_sharing_one_classifier_plugin_keep_sharing_its_state(load: str) -> None:
+    classifier: Final = _SimpleOnceClassifier()
+    model_list: Final = [
+        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "<API_KEY>"}},
+        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "<API_KEY>"}},
+        _complexity_router_entry("router-a", classifier),
+        _complexity_router_entry("router-b", classifier),
+    ]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+    served: Final = [
+        (await router.acompletion(model=name, messages=[{"role": "user", "content": "hi"}], mock_response="ok")).model
+        for name in ("router-a", "router-b")
+    ]
+    assert served == ["small-model", "large-model"]
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+def test_router_serves_a_model_whose_yaml_model_info_anchor_refers_to_itself(load: str) -> None:
+    model_list: Final = yaml.safe_load(
+        """
+- model_name: self-referencing
+  litellm_params:
+    model: openai/gpt-x
+    api_key: <API_KEY>
+  model_info: &mi {mode: chat, me: *mi}
+"""
+    )
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+    response: Final = router.completion(
+        model="self-referencing", messages=[{"role": "user", "content": "hi"}], mock_response="ok"
+    )
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "ok"
+
+
+class _LoggedCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[float, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        cost: Final = kwargs.get("response_cost")
+        if isinstance(cost, float):
+            self.costs = (*self.costs, cost)
+
+
+async def test_set_model_list_with_shared_yaml_model_info_alias_isolates_deployment_ids_and_pricing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    recorder: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    cfg: Final = """
+model_list:
+  - model_name: claude-sonnet-5
+    litellm_params:
+      model: anthropic/claude-sonnet-5
+      api_key: <API_KEY>
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.000010
+    model_info: &anth_info
+      mode: chat
+      supports_vision: true
+  - model_name: claude-opus-5-5
+    litellm_params:
+      model: anthropic/claude-opus-5.5
+      api_key: <API_KEY>
+      input_cost_per_token: 0.000004
+      output_cost_per_token: 0.000020
+    model_info: *anth_info
+  - model_name: claude-haiku-5-5
+    litellm_params:
+      model: anthropic/claude-haiku-5.5
+      api_key: <API_KEY>
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000005
+    model_info: *anth_info
+"""
+    router: Final = Router(model_list=[])
+    router.set_model_list(yaml.safe_load(cfg)["model_list"])
+
+    assert len({str(d["model_info"]["id"]) for d in router.get_model_list() or []}) == 3
+
+    response: Final = await router.aanthropic_messages(
+        model="claude-opus-5-5", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="hi"
+    )
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert isinstance(response, dict)
+    usage: Final = response["usage"]
+    assert recorder.costs == (pytest.approx(usage["input_tokens"] * 0.000004 + usage["output_tokens"] * 0.000020),)
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+def test_a_deployment_id_is_the_hash_of_the_litellm_params_as_passed(load: str) -> None:
+    litellm_params: Final = {
+        "model": "openai/gpt-x",
+        "api_key": "<API_KEY>",
+        "tools": [OrderedDict([("type", "function"), ("function", {"name": "f"})])],
+    }
+    model_list: Final = [{"model_name": "gpt-x", "litellm_params": litellm_params}]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+
+    assert [d["model_info"]["id"] for d in router.get_model_list() or []] == [
+        Router.generate_model_id("gpt-x", litellm_params)
+    ]
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+@pytest.mark.parametrize(
+    "new_info",
+    (lambda: OrderedDict(mode="chat"), lambda: defaultdict(None, mode="chat")),
+    ids=("OrderedDict", "defaultdict"),
+)
+def test_models_sharing_one_model_info_dict_subclass_each_get_their_own_id(
+    load: str, new_info: Callable[[], dict[str, str]]
+) -> None:
+    shared_info: Final = new_info()
+    model_list: Final = [
+        {
+            "model_name": name,
+            "litellm_params": {"model": f"openai/{name}", "api_key": "<API_KEY>"},
+            "model_info": shared_info,
+        }
+        for name in ("gpt-a", "gpt-b", "gpt-c")
+    ]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+
+    assert len({d["model_info"]["id"] for d in router.get_model_list() or []}) == 3
+
+
+@pytest.mark.parametrize(
+    "shared_info",
+    (
+        pytest.param(ModelInfo(mode="chat"), id="ModelInfo"),
+        pytest.param(MappingProxyType({"mode": "chat"}), id="read-only mapping"),
+    ),
+)
+def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
+    shared_info: ModelInfo | Mapping[str, str],
+) -> None:
+    opus: Final = Deployment(
+        model_name="claude-opus-5-5",
+        litellm_params=LiteLLM_Params(
+            model="anthropic/claude-opus-5-5", api_key="<API_KEY>", input_cost_per_token=0.000004
+        ),
+        model_info=shared_info,
+    )
+    haiku: Final = Deployment(
+        model_name="claude-haiku-5-5",
+        litellm_params=LiteLLM_Params(
+            model="anthropic/claude-haiku-5-5", api_key="<API_KEY>", input_cost_per_token=0.0000001
+        ),
+        model_info=shared_info,
+    )
+
+    assert (opus.model_info.input_cost_per_token, haiku.model_info.input_cost_per_token) == (0.000004, 0.0000001)
+
+
+@pytest.mark.parametrize("model_info", ("chat", ["mode", "chat"], 42), ids=("string", "list", "number"))
+def test_a_model_info_that_is_not_an_object_fails_validation_on_that_field(model_info: object) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Deployment.model_validate(
+            {"model_name": "junk", "litellm_params": {"model": "anthropic/claude-haiku-5-5"}, "model_info": model_info}
+        )
+
+    assert [error["loc"] for error in caught.value.errors()] == [("model_info",)]

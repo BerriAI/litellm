@@ -35,6 +35,16 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
     return {key: value for key, value in kwargs.items() if key not in ROUTER_ONLY_CALL_KWARGS}
 
 
+def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
+    """``value`` with every dict reachable through dicts rebuilt as a new plain dict, so models that share one
+    YAML anchor each get their own copy. Everything else is left to the caller's deep copy."""
+    identity: Final = id(value)
+    if identity in ancestors or not isinstance(value, dict):
+        return value
+    path: Final = ancestors | {identity}
+    return {key: detached(item, path) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()}
+
+
 def request_user_api_key_auth(request_kwargs: Mapping[str, object]) -> object:
     """The caller's auth object, from whichever metadata bucket this surface writes to."""
     metadata_value: Final = request_kwargs.get("metadata")
