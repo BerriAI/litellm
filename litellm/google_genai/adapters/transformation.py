@@ -225,16 +225,19 @@ class _PendingToolCalls:
     def __init__(self) -> None:
         self._unmatched: Final = dict[str, str | None]()
         self._queues: Final = defaultdict[tuple[_PendingQueueKind, str], deque[str]](deque)
+        self._first_call_by_explicit_id: Final = dict[str, str]()
 
     def clear(self) -> None:
         self._unmatched.clear()
         self._queues.clear()
+        self._first_call_by_explicit_id.clear()
 
     def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
         self._unmatched[call_id] = name
         self._queues[_PendingQueueKind.DEFAULT, default_id].append(call_id)
         if explicit_id is not None:
             self._queues[_PendingQueueKind.EXPLICIT, explicit_id].append(call_id)
+            self._first_call_by_explicit_id.setdefault(explicit_id, call_id)
 
     def _claim(self, call_id: str) -> str | None:
         if call_id not in self._unmatched:
@@ -256,7 +259,11 @@ class _PendingToolCalls:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
             return None
-        return self._pop(_PendingQueueKind.EXPLICIT, client_id) or self._claim(cap_tool_call_id_length(client_id))
+        return (
+            self._pop(_PendingQueueKind.EXPLICIT, client_id)
+            or self._claim(cap_tool_call_id_length(client_id))
+            or self._first_call_by_explicit_id.get(client_id)
+        )
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))

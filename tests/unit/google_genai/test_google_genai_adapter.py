@@ -2289,6 +2289,32 @@ def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
 
 
+def test_repeated_result_for_an_answered_call_keeps_that_call_id() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "a", "name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": "b", "name": "get_weather", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "a", "name": "get_weather", "response": {"temp_c": 18}}},
+                {"functionResponse": {"id": "a", "name": "get_weather", "response": {"temp_c": 18}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("a", '{"temp_c": 18}'),
+        ("a", '{"temp_c": 18}'),
+        ("b", missing_tool_result_message("b", "get_weather")["content"]),
+    ]
+
+
 def test_reply_with_no_function_response_gets_no_made_up_results() -> None:
     contents: Final = _two_weather_calls_then({"role": "user", "parts": [{"text": "Never mind."}]})
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
