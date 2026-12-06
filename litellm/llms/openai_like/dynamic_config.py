@@ -25,7 +25,7 @@ from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
 
-from .json_loader import AcceptedValue, SimpleProviderConfig
+from .json_loader import AcceptedValue, JSONProviderRegistry, SimpleProviderConfig
 
 if TYPE_CHECKING:
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
@@ -294,7 +294,7 @@ def create_config_class(provider: SimpleProviderConfig):
                 or (get_secret_str(provider.api_base_env) if provider.api_base_env else None)
                 or provider.default_base_url(model)
             )
-            resolved_key: Final = api_key or provider.api_key_from(get_secret_str)
+            resolved_key: Final = provider.resolve_api_key(api_key)
             return resolved_base, resolved_key
 
         def get_complete_url(
@@ -449,6 +449,28 @@ def create_config_class(provider: SimpleProviderConfig):
 _responses_config_cache: Final[dict[str, "type[OpenAILikeResponsesConfig]"]] = {}
 
 
+def provider_chat_config(
+    *, model: str, custom_llm_provider: str | None, base_model: str | None = None
+) -> BaseConfig | None:
+    """Chat config for an enum provider, or for a JSON provider that is not in the enum."""
+    if custom_llm_provider is None:
+        return None
+    from litellm.types.utils import LlmProviders, LlmProvidersSet
+
+    if custom_llm_provider in LlmProvidersSet:
+        from litellm.utils import ProviderConfigManager
+
+        return ProviderConfigManager.get_provider_chat_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
+            base_model=base_model,
+        )
+    loaded: Final = JSONProviderRegistry.get(custom_llm_provider)
+    if loaded is None:
+        return None
+    return create_config_class(loaded)()
+
+
 def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenAILikeResponsesConfig]":
     """Generate a Responses API config class dynamically from JSON configuration.
 
@@ -477,7 +499,7 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             litellm_params: GenericLiteLLMParams | None,
         ) -> dict[str, object]:
             litellm_params = litellm_params or GenericLiteLLMParams()
-            api_key: Final = litellm_params.api_key or provider.api_key_from(get_secret_str)
+            api_key: Final = provider.resolve_api_key(litellm_params.api_key)
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             return headers

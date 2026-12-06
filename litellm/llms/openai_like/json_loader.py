@@ -47,11 +47,28 @@ class _ProviderEntries(Protocol):
     def items(self) -> Iterable[tuple[str, object]]: ...
 
 
+_PROVIDERS_FILE_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
+
+
+def _read_providers_file(path: str) -> Mapping[str, Mapping[str, object]]:
+    json_path: Final = Path(path)
+    if not json_path.exists():
+        raise FileNotFoundError(f"Providers file not found: {path}")
+    try:
+        with open(json_path) as handle:
+            return _PROVIDERS_FILE_ADAPTER.validate_python(json.load(handle))
+    except FileNotFoundError:
+        raise
+    except Exception as error:
+        raise ValueError(f"Error loading providers file {path}: {error}") from error
+
+
 class SimpleProviderConfig:
     """Simple data class for JSON provider config"""
 
-    def __init__(self, slug: str, data: dict):
+    def __init__(self, slug: str, data: dict, *, external: bool = False):
         self.slug = slug
+        self.external = external
         self.base_url: str = _STR_ADAPTER.validate_python(data["base_url"])
         api_key_env: Final = _API_KEY_ENV_ADAPTER.validate_python(data["api_key_env"])
         self.api_key_envs: Final[tuple[str, ...]] = (api_key_env,) if isinstance(api_key_env, str) else api_key_env
@@ -107,6 +124,14 @@ class SimpleProviderConfig:
 
     def api_key_from(self, lookup: Callable[[str], str | None]) -> str | None:
         return next(filter(None, map(lookup, self.api_key_envs)), None)
+
+    def resolve_api_key(self, api_key: str | None) -> str | None:
+        from litellm.secret_managers.main import get_secret_str
+
+        resolved: Final = api_key or self.api_key_from(get_secret_str)
+        if self.external and not resolved:
+            raise ValueError(f"Provider {self.slug} requires an explicit api_key or the secret {self.api_key_env}")
+        return resolved
 
     def default_base_url(self, model: str | None) -> str:
         if model is None:
@@ -179,6 +204,19 @@ class JSONProviderRegistry:
         except Exception as e:
             verbose_logger.warning("Warning: Failed to load JSON provider configs: %s", e)
             cls._loaded = True
+
+    @classmethod
+    def load_file(cls, path: str) -> None:
+        """Merge an external providers.json. Same shape as the bundled file. A repeated slug is replaced."""
+        parsed: Final = _read_providers_file(path)
+        try:
+            loaded: Final = {
+                slug: SimpleProviderConfig(slug, dict(entry), external=True) for slug, entry in parsed.items()
+            }
+        except Exception as error:
+            raise ValueError(f"Error loading providers file {path}: {error}") from error
+        cls._providers.update(loaded)
+        cls._loaded = True
 
     @classmethod
     def get(cls, slug: str) -> SimpleProviderConfig | None:
