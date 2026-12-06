@@ -69,7 +69,8 @@ pub fn control_context(
 }
 
 /// The timeouts, retries and request budget of one call: the group's policy narrowed by the
-/// request's `timeout` and `num_retries` (both `Narrow`, so never wider than the group's).
+/// request's `timeout`, `stream_timeout` and `num_retries` (all `Narrow`, so never wider than the
+/// group's).
 #[derive(Debug, Clone)]
 pub struct CallPolicy {
     pub timeouts: Timeouts,
@@ -90,6 +91,13 @@ pub fn call_policy(settings: &GroupSettings, c: &RequestControls) -> CallPolicy 
     if let Some(total) = c.timeout {
         timeouts.total_non_stream = total;
         timeouts.ttft = timeouts.ttft.min(total);
+    }
+    // `stream_timeout` narrows the first-token and the between-frames waits (A.3.13.1, `Narrow`
+    // over `ttft` and `idle`; ruling 138): validated against both, it reaches the outbound call
+    // through `CallPolicy.timeouts` like `timeout` does.
+    if let Some(stream) = c.stream_timeout {
+        timeouts.ttft = timeouts.ttft.min(stream);
+        timeouts.idle = timeouts.idle.min(stream);
     }
     let mut retry = settings.routing.retry.clone();
     retry
