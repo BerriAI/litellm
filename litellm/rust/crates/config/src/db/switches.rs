@@ -55,7 +55,7 @@ pub fn store_model_in_db(
     rows: &SettingsRows,
 ) -> bool {
     file == Some(true)
-        || environment.enabled(STORE_MODEL_IN_DB) == Some(true)
+        || environment.is_enabled(STORE_MODEL_IN_DB) == Some(true)
         || match rows.general_settings.get(STORE_MODEL_IN_DB_KEY) {
             Some(Value::Bool(on)) => *on,
             Some(Value::String(text)) => lower_is_true(text),
@@ -121,11 +121,11 @@ impl SupportedDbObjects {
     /// The setting in `settings`, which is the config with the database already layered in, since
     /// the proxy reads it from its live `general_settings`.
     pub fn of(settings: &GeneralSettings) -> Self {
-        Self::written(settings.additional_fields.get(SUPPORTED_DB_OBJECTS))
+        Self::from_yaml_value(settings.additional_fields.get(SUPPORTED_DB_OBJECTS))
     }
 
     /// The setting as a config document writes it, before it is typed.
-    pub fn written(value: Option<&Value>) -> Self {
+    pub fn from_yaml_value(value: Option<&Value>) -> Self {
         match value {
             None | Some(Value::Null) => Self::All,
             Some(Value::Sequence(names)) => Self::Only(

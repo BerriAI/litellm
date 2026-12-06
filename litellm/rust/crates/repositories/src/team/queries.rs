@@ -50,6 +50,16 @@ pub struct Team {
     pub allow_team_guardrail_config: bool,
     pub object_permission_id: Option<String>,
     pub litellm_model_table: Option<RawJson>,
+    /// The budget scopes this team's requests can fall under, each with its budget's limit.
+    #[serde(skip)]
+    pub budget_scopes: RawJson,
+}
+
+impl Team {
+    /// The `spend` column, what a budget counter for this row is seeded and floored from.
+    pub fn spend(&self) -> f64 {
+        self.spend
+    }
 }
 
 /// The team `team_id`, or `None` when no row has that id.

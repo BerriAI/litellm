@@ -6,8 +6,8 @@ mod python;
 use serde_json::{Map, Value};
 
 use self::python::{
-    Py, big_int_as_float, json_length, length, py, python_float_text, python_int_text, str_length,
-    text, truncated, truthy,
+    Py, big_int_as_float, float_to_int, json_length, length, py, python_float_text,
+    python_int_text, str_length, text, truthy,
 };
 use crate::{arithmetic::no_max_tokens_output_floor, limiter::CapSettings};
 
@@ -89,14 +89,14 @@ fn is_embedding_request(request: &Map<String, Value>, call_type: &str) -> bool {
 
 fn output_cap_value(raw: &Value) -> Out<Option<i128>> {
     match py(raw)? {
-        Py::Int(int) => truncated(int as f64),
+        Py::Int(int) => float_to_int(int as f64),
         Py::BigInt(digits) => match big_int_as_float(digits) {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => match python_float_text(text)? {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
         Py::None | Py::Bool(_) | Py::List(_) | Py::Dict(_) => Ok(None),
@@ -149,7 +149,7 @@ fn candidate_value(value: &Value) -> Out<Option<i128>> {
         Py::Bool(_) => Ok(Some(1)),
         Py::Int(int) => Ok(Some(int)),
         Py::BigInt(_) => Err(PythonServed),
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => python_int_text(text),
         Py::None | Py::List(_) | Py::Dict(_) => Ok(None),
     }
