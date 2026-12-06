@@ -8570,6 +8570,12 @@ class TestAllmPassthroughStreamingProviderGate:
         return guardrail
 
     @classmethod
+    def _release_on_scan_without_explicit_buffer_guardrail(cls):
+        guardrail = cls._apply_guardrail()
+        guardrail.streaming_buffer_release_on_scan = True
+        return guardrail
+
+    @classmethod
     def _parallel_guardrail(cls):
         return cls._apply_guardrail(run_in_parallel=True)
 
@@ -8684,6 +8690,7 @@ class TestAllmPassthroughStreamingProviderGate:
             "_native_hooks_guardrail",
             "_mask_response_guardrail",
             "_release_on_scan_guardrail",
+            "_release_on_scan_without_explicit_buffer_guardrail",
             "_holding_release_on_scan_guardrail",
             "_parallel_guardrail",
         ],
@@ -8740,14 +8747,13 @@ class TestAllmPassthroughStreamingProviderGate:
         "streaming_flags",
         [
             {},
-            {"streaming_buffer_release_on_scan": True},
             {
                 "streaming_buffer_until_moderated": True,
                 "streaming_buffer_release_on_scan": True,
                 "streaming_end_of_stream_only": True,
             },
         ],
-        ids=["sampled", "release-on-scan-while-sampled", "release-on-scan-at-end-of-stream-only"],
+        ids=["default-holds-until-moderated", "release-on-scan-at-end-of-stream-only"],
     )
     async def test_bedrock_converse_stream_relays_frames_for_an_apply_guardrail_guardrail(
         self, monkeypatch, streaming_flags
@@ -8764,7 +8770,7 @@ class TestAllmPassthroughStreamingProviderGate:
         assert isinstance(result, _UpstreamClosingStreamingResponse)
         assert result.headers["content-type"] == "application/vnd.amazon.eventstream"
         assert body == stream
-        assert recorded == {"guardrails": [(guardrail, False)]}
+        assert recorded == {"guardrails": [(guardrail, True)]}
         mock_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -9085,7 +9091,7 @@ class TestAllmPassthroughStreamingProviderGate:
         assert isinstance(result, _UpstreamClosingStreamingResponse)
         assert result.headers["content-type"] == "application/vnd.amazon.eventstream"
         assert body == stream
-        assert scanned == {"guardrails": [(guardrail, False)], "texts": ("Hello",)}
+        assert scanned == {"guardrails": [(guardrail, True)], "texts": ("Hello",)}
         mock_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
