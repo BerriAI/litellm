@@ -9372,6 +9372,7 @@ def transcription(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
         static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
+        optional_params["extra_headers"] = extra_headers or {}
         response = openai_audio_transcriptions.audio_transcriptions(
             model=model,
             audio_file=file,

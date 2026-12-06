@@ -12393,3 +12393,33 @@ async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_di
 
     assert client_scope.cancel_called
     assert len(recorder.responses) == 1
+
+
+@pytest.mark.parametrize("builder", ["usage", "response"])
+@pytest.mark.parametrize("as_mapping", [False, True])
+def test_stream_usage_preserves_latest_provider_cost_details(builder: str, as_mapping: bool) -> None:
+    from litellm.litellm_core_utils.streaming_handler import calculate_total_usage
+
+    details: Final = {"prompt_cost": 0.0001, "completion_cost": 0.0002, "routing_fee_cost": 0.00001}
+    chunks: Final = [
+        ModelResponseStream(
+            id="cost-details",
+            model="test-model",
+            choices=[StreamingChoices(index=0, delta=Delta(content="OK"), finish_reason="stop")],
+            usage=Usage(
+                prompt_tokens=5, completion_tokens=2, total_tokens=7, cost=0.0001, cost_details={"prompt_cost": 0.0001}
+            ),
+        ),
+        ModelResponseStream(
+            id="cost-details",
+            model="test-model",
+            choices=[],
+            usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7, cost=0.0003, cost_details=details),
+        ),
+    ]
+    inputs: Final = [chunk.model_dump() for chunk in chunks] if as_mapping else chunks
+    usage: Final = calculate_total_usage(inputs) if builder == "usage" else litellm.stream_chunk_builder(inputs).usage
+
+    assert usage.model_dump()["cost_details"] == details
+    assert usage.cost == pytest.approx(0.0003)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (5, 2, 7)

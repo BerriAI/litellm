@@ -3497,3 +3497,35 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 )
 def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
     assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+@pytest.mark.parametrize(
+    "provider_cost_fields",
+    [
+        {},
+        {"cost": 0.0, "cost_details": {"prompt_cost": 0.0, "routing_fee_cost": 0.00001}},
+        {"cost": 0.0003, "cost_details": {"prompt_cost": 0.0003, "routing_fee_cost": 0.00001}},
+    ],
+)
+def test_embedding_conversion_keeps_existing_usage_and_adds_provider_cost_fields(
+    provider_cost_fields: dict[str, object],
+) -> None:
+    existing_usage: Final = Usage(prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=3))
+    response: Final = convert_to_model_response_object(
+        response_object={
+            "model": "test-embedding",
+            "object": "list",
+            "data": [{"index": 0, "object": "embedding", "embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5, "ignored_field": 1, **provider_cost_fields},
+        },
+        model_response_object=litellm.EmbeddingResponse(usage=existing_usage),
+        response_type="embedding",
+    )
+
+    dumped: Final = response.usage.model_dump()
+    assert response.usage is existing_usage
+    assert dumped["prompt_tokens_details"]["cached_tokens"] == 3
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (5, 0, 5)
+    assert getattr(response.usage, "cost", None) == provider_cost_fields.get("cost")
+    assert dumped.get("cost_details") == provider_cost_fields.get("cost_details")
+    assert "ignored_field" not in dumped

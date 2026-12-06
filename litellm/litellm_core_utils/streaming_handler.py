@@ -3584,6 +3584,7 @@ def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream])
     from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
         attach_cache_creation_token_details,
         capture_cache_creation_token_details,
+        provider_cost_details,
     )
 
     prompt_tokens: int = 0
@@ -3630,7 +3631,12 @@ def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream])
         if latest_cost is not None:
             returned_usage_chunk.cost = latest_cost
 
-    return returned_usage_chunk
+    details: Final = provider_cost_details(chunks)
+    return (
+        returned_usage_chunk.model_copy(update={"cost_details": details})
+        if details is not None
+        else returned_usage_chunk
+    )
 
 
 def generic_chunk_has_all_required_fields(chunk: Mapping[str, object]) -> bool:

@@ -54377,6 +54377,8 @@ export interface components {
              * @constant
              */
             type: "duration";
+        } & {
+            [key: string]: unknown;
         };
         /** TranscriptionUsageInputTokenDetailsObject */
         TranscriptionUsageInputTokenDetailsObject: {
@@ -54399,6 +54401,8 @@ export interface components {
              * @constant
              */
             type: "tokens";
+        } & {
+            [key: string]: unknown;
         };
         /** TransformRequestBody */
         TransformRequestBody: {
