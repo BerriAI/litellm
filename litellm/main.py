@@ -83,7 +83,7 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     calculate_request_duration,
     get_audio_file_for_health_check,
 )
-from litellm.litellm_core_utils.aws_partition import get_aws_region_from_host
+from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.bridged_audio_output import (
     AudioOnlyModel,
     AudioRequested,
@@ -140,6 +140,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_att
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
+    BedrockRoute,
     NativeOutputFallback,
     bedrock_route_for_request,
     deployment_model_info,
@@ -4347,6 +4348,28 @@ def _converse_native_output_fallback(
     return None if AmazonConverseConfig.sends_native_text_format(fallback.optional_params) else fallback
 
 
+_RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "chat_completions"})
+
+
+def _bedrock_host_price_region(
+    route: BedrockRoute, api_base: str | None, optional_params: Mapping[str, object]
+) -> str | None:
+    caller_region: Final = optional_params.get("aws_region_name")
+    if route == "claude_platform" or not isinstance(caller_region, str):
+        return None
+    configured_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")
+    runtime_endpoint: Final = (configured_endpoint if isinstance(configured_endpoint, str) else None) or get_secret_str(
+        "AWS_BEDROCK_RUNTIME_ENDPOINT"
+    )
+    served_endpoint: Final = (
+        runtime_endpoint or api_base
+        if route in _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES
+        else api_base or runtime_endpoint
+    )
+    host_region: Final = get_bedrock_host_region(served_endpoint)
+    return None if host_region == caller_region else host_region
+
+
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
@@ -4367,16 +4390,17 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
-    configured_endpoint: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params).get(
-        "aws_bedrock_runtime_endpoint"
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
+        if ctx.kwargs.get("additional_drop_params") is not None
+        else None
     )
-    served_region: Final = get_aws_region_from_host(
-        api_base
-        or (configured_endpoint if isinstance(configured_endpoint, str) else None)
-        or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
+    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
+    host_price_region: Final = _bedrock_host_price_region(
+        bedrock_route, api_base, _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
     )
-    if served_region is not None:
-        set_hidden_param(model_response, "region_name", served_region)
+    if host_price_region is not None:
+        set_hidden_param(model_response, "region_name", host_price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4395,12 +4419,6 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,

@@ -25,7 +25,9 @@ _PARTITIONS_BY_REGION_PREFIX: Final = MappingProxyType(
 _BEDROCK_ARN_PATTERN: Final = re.compile(r"arn:aws(?:-[a-z0-9-]+)?:bedrock")
 _BEDROCK_ARN_PREFIX_PATTERN: Final = re.compile(r"\Aarn:aws(?:-[a-z0-9-]+)?:bedrock:")
 _AWS_ARN_PATTERN: Final = re.compile(r"arn:aws(?:-[a-z0-9-]+)?:")
-_AWS_HOST_REGION_PATTERN: Final = re.compile(r"\.([a-z]{2}(?:-[a-z]+)+-\d+)\.(?:vpce\.)?amazonaws\.com(?:\.cn)?\Z")
+_BEDROCK_HOST_PATTERN: Final = re.compile(
+    r"(?:vpce-[a-z0-9-]+\.)?bedrock[a-z0-9-]*\.(?P<region>[a-z]{2}(?:-[a-z]+)+-\d+)\.(?:vpce\.)?(?P<dns_suffix>.+)"
+)
 
 
 def get_aws_partition(aws_region_name: str | None) -> AwsPartition:
@@ -41,11 +43,13 @@ def get_aws_dns_suffix(aws_region_name: str | None) -> str:
     return get_aws_partition(aws_region_name).dns_suffix
 
 
-def get_aws_region_from_host(url: str | None) -> str | None:
+def get_bedrock_host_region(url: str | None) -> str | None:
     if not url:
         return None
-    match: Final = _AWS_HOST_REGION_PATTERN.search(urllib.parse.urlparse(url).hostname or "")
-    return match.group(1) if match else None
+    match: Final = _BEDROCK_HOST_PATTERN.fullmatch(urllib.parse.urlparse(url).hostname or "")
+    if match is None or get_aws_dns_suffix(match["region"]) != match["dns_suffix"]:
+        return None
+    return match["region"]
 
 
 def get_aws_arn_prefix(aws_region_name: str | None) -> str:

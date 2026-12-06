@@ -74,7 +74,7 @@ def test_openai_custom_model_arn_reaches_aws_as_one_path_segment(arn: str, encod
         api_key=None,
         model=f"bedrock/openai/{arn}",
         optional_params={
-            "aws_access_key_id": "AKIAUNITTESTKEY",
+            "aws_access_key_id": "test-access-key-id",
             "aws_secret_access_key": "unit-test-secret",
             "aws_region_name": "us-east-1",
         },

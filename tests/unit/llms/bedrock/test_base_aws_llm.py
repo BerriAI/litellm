@@ -4290,8 +4290,10 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
         ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
         ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
         ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
+        ("https://bedrock-runtime.us-iso-west-1.c2s.ic.gov/model/m/invoke", "us-iso-west-1"),
         ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
         ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", "us-west-2"),
     ],
 )
 def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
@@ -4300,7 +4302,7 @@ def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
     headers, _ = base_aws_llm._sign_request(
         service_name="bedrock",
         headers={},
-        optional_params={"aws_access_key_id": "AKIAHOSTKEY", "aws_secret_access_key": "host-secret"},
+        optional_params={"aws_access_key_id": "test-access-key-id", "aws_secret_access_key": "host-secret"},
         request_data={"messages": []},
         api_base=api_base,
         model="us-west-2/us.anthropic.claude-sonnet-5-5",
@@ -4356,6 +4358,15 @@ _INVOKE_SIGNED_RESPONSE: Final = {
             "us-west-2",
             id="invoke-gateway-host-keeps-the-model-path-region",
         ),
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "eu-central-1"},
+            "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "eu-central-1",
+            id="converse-api-gateway-host-keeps-aws-region-name",
+        ),
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
@@ -4374,7 +4385,7 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         api_base=api_base,
-        aws_access_key_id="AKIAHOSTKEY",
+        aws_access_key_id="test-access-key-id",
         aws_secret_access_key="host-secret",
         client=HTTPHandler(),
         **region_params,
@@ -4384,25 +4395,65 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
     assert f"/{signing_region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
 
 
+@pytest.mark.parametrize(
+    ("endpoint_params", "url_pattern", "priced_model"),
+    [
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.us-east-1.amazonaws.com", "aws_region_name": "eu-central-1"},
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-east-1/minimax.minimax-m2.5",
+            id="aws-host-differs-from-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com",
+                "aws_bedrock_runtime_endpoint": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/eu-west-2/minimax.minimax-m2.5",
+            id="converse-runtime-endpoint-beats-api-base",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+                "aws_region_name": "eu-central-1",
+            },
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            "bedrock/eu-central-1/minimax.minimax-m2.5",
+            id="api-gateway-host-keeps-aws-region-name",
+        ),
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com"},
+            r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/[^/]+/converse",
+            "minimax.minimax-m2.5",
+            id="no-aws-region-name-keeps-the-model-price",
+        ),
+    ],
+)
 @pytest.mark.respx(assert_all_called=True)
-def test_a_chat_call_is_priced_for_its_aws_host_region(respx_mock: respx.Router) -> None:
-    respx_mock.post(re.compile(r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse")).mock(
-        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
-    )
+def test_a_chat_call_is_priced_for_its_aws_host_region_only_when_it_overrides_aws_region_name(
+    endpoint_params: dict[str, str],
+    url_pattern: str,
+    priced_model: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
 
     response: Final = litellm.completion(
         model="bedrock/minimax.minimax-m2.5",
         messages=[{"role": "user", "content": "hi"}],
-        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
-        aws_region_name="eu-central-1",
-        aws_access_key_id="AKIAHOSTKEY",
+        aws_access_key_id="test-access-key-id",
         aws_secret_access_key="host-secret",
         client=HTTPHandler(),
+        **endpoint_params,
     )
-    host_price: Final = litellm.model_cost["bedrock/us-east-1/minimax.minimax-m2.5"]
+    price: Final = litellm.model_cost[priced_model]
 
     assert response._hidden_params["response_cost"] == pytest.approx(
-        host_price["input_cost_per_token"] + host_price["output_cost_per_token"]
+        price["input_cost_per_token"] + price["output_cost_per_token"]
     )
 
 
@@ -4417,7 +4468,7 @@ def test_an_embedding_signs_for_its_aws_host_over_aws_region_name(respx_mock: re
         input=["hi"],
         api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
         aws_region_name="us-west-2",
-        aws_access_key_id="AKIAHOSTKEY",
+        aws_access_key_id="test-access-key-id",
         aws_secret_access_key="host-secret",
         client=HTTPHandler(),
     )

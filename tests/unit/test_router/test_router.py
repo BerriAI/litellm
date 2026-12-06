@@ -7532,7 +7532,7 @@ async def test_bedrock_passthrough_sends_the_model_id_without_route_marker_or_re
                 "model_name": "bedrock-group",
                 "litellm_params": {
                     "model": deployment_model,
-                    "aws_access_key_id": "AKIAEXAMPLE",
+                    "aws_access_key_id": "test-access-key-id",
                     "aws_secret_access_key": "example-secret",
                     "aws_region_name": "us-east-1",
                 },

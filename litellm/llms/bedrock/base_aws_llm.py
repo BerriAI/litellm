@@ -33,7 +33,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.aws_partition import (
     contains_bedrock_arn,
     get_aws_dns_suffix,
-    get_aws_region_from_host,
+    get_bedrock_host_region,
 )
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
@@ -1654,7 +1654,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", get_aws_region_from_host(endpoint_url) or aws_region_name)
+            sigv4: Final = SigV4Auth(credentials, "bedrock", get_bedrock_host_region(endpoint_url) or aws_region_name)
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1745,7 +1745,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = get_aws_region_from_host(api_base) or self._get_aws_region_name(
+        aws_region_name: Final = get_bedrock_host_region(api_base) or self._get_aws_region_name(
             optional_params=optional_params, model=model
         )
         credentials: Final[Credentials] = self.resolve_credentials(auth_params, aws_region_name)
