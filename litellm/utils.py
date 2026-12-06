@@ -41,6 +41,7 @@ from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
 
+import anyio
 import dotenv
 import httpx
 import openai
@@ -3091,8 +3092,6 @@ def client(original_function):
 
             return _replayed_when_run_unstreamed(result, transcription_runs_unstreamed)
         except asyncio.CancelledError as e:
-            import anyio
-
             traceback_exception_cancel: Final = traceback.format_exc()
             end_time = _deployment_call_end_time if _deployment_call_end_time is not None else datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
             with anyio.CancelScope(shield=True):
