@@ -18,6 +18,7 @@ from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    in_during_call_scan,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -3404,6 +3405,55 @@ async def test_pass_through_guardrail_text_is_the_client_body_without_the_inject
     texts: Final = [call["inputs"]["texts"] for call in guardrail.apply_calls]
     assert [[json.loads(text) for text in call_texts] for call_texts in texts] == [[body]], texts
     assert data["litellm_metadata"]["user_api_key_user_email"] == "someone@example.com", data["litellm_metadata"]
+
+
+class _BlockingDuringCallProbe(RecordingGuardrail):
+    """Records whether each scan ran as a during_call scan, then blocks the request."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.during_call_scans: tuple[bool, ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: CustomGuardrail.apply_guardrail contract
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.during_call_scans = (*self.during_call_scans, in_during_call_scan())
+        raise unified_module.HTTPException(status_code=400, detail="blocked")
+
+
+@pytest.mark.parametrize(
+    ("hook", "during_call_scan"), [("async_pre_call_hook", False), ("async_moderation_hook", True)]
+)
+@pytest.mark.asyncio
+async def test_guardrail_sees_a_during_call_scan_only_inside_the_moderation_hook(
+    monkeypatch: pytest.MonkeyPatch, hook: str, during_call_scan: bool
+) -> None:
+    _patch_translation_mappings(monkeypatch, {CallTypes.acompletion: OpenAIChatCompletionsHandler})
+    guardrail: Final = _BlockingDuringCallProbe()
+    data: Final = {
+        "guardrail_to_apply": guardrail,
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="test-key")
+    scan: Final = (
+        UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=DualCache(), data=data, call_type=CallTypes.acompletion.value
+        )
+        if hook == "async_pre_call_hook"
+        else UnifiedLLMGuardrails().async_moderation_hook(
+            data=data, user_api_key_dict=user_api_key_dict, call_type=CallTypes.acompletion.value
+        )
+    )
+
+    with pytest.raises(unified_module.HTTPException):
+        await scan
+
+    assert (guardrail.during_call_scans, in_during_call_scan()) == ((during_call_scan,), False)
 
 
 @pytest.mark.asyncio
