@@ -21,7 +21,7 @@ use litellm_test_suite::http_fixture::HttpFixture;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 
-use super::rig::{Rig, base_of, chat, closed_base, closed_port};
+use super::rig::{Rig, STUB, base_of, chat, closed_base, closed_port};
 use crate::app::admission::e2e::{Setup, policy, rates};
 use crate::infra_postgres::billing::{money, monthly};
 use crate::support::bounded;
@@ -867,6 +867,61 @@ async fn unknown_control_names_fold_into_one_metric_label() {
             "{text}"
         );
         assert!(!text.contains("invented"), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06: a group whose deployments refuse the bound for a reason other than a
+/// price (refused under a hard budget only) and for a missing price is refused under every scope,
+/// whichever deployment comes first, so the router never picks the unpriced one on a zero bound.
+#[tokio::test]
+async fn a_group_with_an_unpriced_deployment_is_refused_whatever_the_deployment_order() {
+    bounded(async {
+        let mut rig = Rig::open("inf_mixed_refusals", Setup::default()).await;
+        *rig.stub.bound_refusal.lock().unwrap() = Some(litellm_domain::cost::bound::Unboundable {
+            unit: "output_text",
+            reason: "output_cap_not_enforced",
+        });
+        let proxy = recorder().await;
+        let stub_first = rig
+            .group("stub-first", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(stub_first, STUB, closed_base(), "stub-model")
+            .await;
+        rig.deployment(
+            stub_first,
+            "mistral",
+            base_of(proxy.addr()),
+            "model-nobody-prices",
+        )
+        .await;
+        let unpriced_first = rig
+            .group("unpriced-first", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            unpriced_first,
+            "mistral",
+            base_of(proxy.addr()),
+            "model-nobody-prices",
+        )
+        .await;
+        rig.deployment(unpriced_first, STUB, closed_base(), "stub-model")
+            .await;
+        rig.publish().await;
+        for group in ["stub-first", "unpriced-first"] {
+            let refused = rig.call(chat(group), &[]).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AppError::Admission(AdmissionFailure::Unboundable(refusal)))
+                        if refusal.reason == PRICE_MISSING
+                ),
+                "{group}: {refused:?}"
+            );
+        }
+        assert!(proxy.captured_requests().is_empty());
+        assert_eq!(rig.stack.operations().await, 0);
         rig.close().await;
     })
     .await;

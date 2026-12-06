@@ -1922,6 +1922,8 @@ pub(crate) struct StubChat {
     pub(in crate::app) no_prefill: AtomicBool,
     /// What each input token adds to the cost bound the stub reports (zero: a fixed bound).
     pub(in crate::app) bound_per_input_token: Mutex<rust_decimal::Decimal>,
+    /// The refusal the cost bound answers instead of a bound (`None`: it bounds the call).
+    pub(in crate::app) bound_refusal: Mutex<Option<litellm_domain::cost::bound::Unboundable>>,
     /// The assistant messages the next complete calls answer with, one per call (a message that
     /// carries `tool_calls` makes the call a tool-calling turn); a call with none left answers
     /// with the plain text `original`.
@@ -2011,6 +2013,7 @@ impl Default for StubChat {
             stream_options: AtomicBool::new(true),
             no_prefill: AtomicBool::new(false),
             bound_per_input_token: Mutex::new(rust_decimal::Decimal::ZERO),
+            bound_refusal: Mutex::new(None),
             answers: Mutex::new(VecDeque::new()),
         }
     }
@@ -2092,6 +2095,13 @@ impl litellm_ports::provider::CostBoundProvider for StubChat {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(frozen.raw.clone());
+        if let Some(refusal) = *self
+            .bound_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(refusal);
+        }
         let per_token = *self
             .bound_per_input_token
             .lock()
