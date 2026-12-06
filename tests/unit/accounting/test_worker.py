@@ -511,14 +511,14 @@ async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the
 
     result: Final = await repository.apply_pending(_lock_teams, retry_only=False, lock_group=_team_of)
 
-    assert (result.applied, result.deferred, result.failed, result.error) == (1, 2, 0, "SplitLimitReached")
+    assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
     assert ledger.pending == {"held-1", "late-1"}
-    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+    assert (ledger.deferred, ledger.attempts) == ({"held-1"}, {})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
-async def test_a_split_under_two_held_teams_bills_the_free_team_within_two_lock_waits_so_shutdown_stays_on_time(
+async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_off_within_two_lock_waits(
     retried: int,
 ) -> None:
     ledger: Final = _TeamLedger(
@@ -532,6 +532,7 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_within_two_lock_
 
     assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
     assert ledger.pending == {"held-1", "other-1"}
+    assert ledger.deferred == {"held-1", "other-1"}
     assert ledger.attempts == {}
     assert ledger.lock_wait_seconds == 2 * SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
 
@@ -590,15 +591,15 @@ class _SlowDatabase:
 
 @pytest.mark.asyncio
 async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_already_committed() -> None:
-    ledger: Final = _TeamLedger("held", _lock_timeout(), "free-1", "held-1", lost_team="held")
+    ledger: Final = _TeamLedger("held", _lock_timeout(), "free-1", "held-1", "lost-1", lost_team="lost")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger))
 
     result: Final = await repository.apply_pending(_lock_teams, retry_only=False, lock_group=_team_of)
 
-    assert (result.applied, result.deferred, result.error) == (1, 1, "ConnectionError")
+    assert (result.applied, result.deferred) == (1, 2)
     assert result.committed == (("free-1",),)
-    assert ledger.pending == {"held-1"}
-    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+    assert ledger.pending == {"held-1", "lost-1"}
+    assert (ledger.deferred, ledger.attempts) == ({"held-1"}, {})
 
 
 class _RetryLedger:

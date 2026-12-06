@@ -231,14 +231,11 @@ def _one_lock_group(delivery: DeliveryProjection) -> tuple[str, ...]:
     return ()
 
 
-def _lock_groups(
-    claimed: tuple[_Claim, ...], lock_group: LockGroup, error: Exception
-) -> tuple[tuple[_Claim, ...], ...]:
-    """The group whose lock just timed out goes last, so waiting on it again cannot use up the others' split time."""
-    held: Final = error.group if isinstance(error, GroupLockTimeout) else None
+def _lock_groups(claimed: tuple[_Claim, ...], lock_group: LockGroup) -> tuple[tuple[_Claim, ...], ...]:
     keyed: Final = tuple((lock_group(projection), (row, projection)) for row, projection in claimed)
-    keys: Final = sorted(dict.fromkeys(key for key, _ in keyed), key=lambda key: held in key)
-    return tuple(tuple(claim for key, claim in keyed if key == group) for group in keys)
+    return tuple(
+        tuple(claim for key, claim in keyed if key == group) for group in dict.fromkeys(key for key, _ in keyed)
+    )
 
 
 def _claim_lost(result: DeliveryBatchResult[object]) -> bool:
@@ -338,9 +335,9 @@ class AccountingDeliveryRepository:
                 raise
             retries: Final = len(claimed) > 1 and all(row.attempts for row, _ in claimed)
             splits: Final = _is_lock_timeout(error) if retries else _is_contention(error)
-            groups: Final = _lock_groups(claimed, lock_group, error) if splits else ()
+            groups: Final = _lock_groups(claimed, lock_group) if splits else ()
             if len(groups) > 1:
-                split: Final = self._apply_groups(groups, apply, max_attempts, lock_group)
+                split: Final = self._apply_groups(groups, apply, max_attempts, lock_group, error)
                 return _combined(tuple([result async for result in split]))
             if _is_lock_timeout(error) and (not retries or isinstance(error, GroupLockTimeout)):
                 return await self._defer(claimed, error)
@@ -349,11 +346,23 @@ class AccountingDeliveryRepository:
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
-        self, groups: tuple[tuple[_Claim, ...], ...], apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
+        self,
+        groups: tuple[tuple[_Claim, ...], ...],
+        apply: _Apply[_Applied],
+        max_attempts: int,
+        lock_group: LockGroup,
+        error: Exception,
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        """Groups that need the lock that just timed out step aside without waiting on it again and count as the
+        first held group, so a split waits on no more locks than one that tried them again."""
+        held: Final = error.group if isinstance(error, GroupLockTimeout) else None
+        timed_out: Final = tuple(group for group in groups if held in lock_group(group[0][1]))
+        for aside in timed_out:
+            yield await self._defer(aside, error)
         deadline: Final = self._clock() + _SPLIT_SECONDS
-        contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
-        for group in groups:
+        waiting: Final = tuple(group for group in groups if held not in lock_group(group[0][1]))
+        contended = int(bool(timed_out))  # rebind-ok: each held group costs the remaining ones another lock wait
+        for group in waiting:
             if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
