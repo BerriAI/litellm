@@ -27,6 +27,8 @@ import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPSer
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
+import { MCPCatalogTab } from "./MCPCatalogTab";
+import { MCPAccessRequestsTab } from "./MCPAccessRequestsTab";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
@@ -464,6 +466,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             <TabsTrigger value="servers" className="flex-none rounded-none px-4 py-2">
               {t("mcpServers.servers.tabs.allServers")}
             </TabsTrigger>
+            <TabsTrigger value="catalog" className="flex-none rounded-none px-4 py-2">
+              {t("mcpServers.selfServe.catalog")}
+            </TabsTrigger>
+            <TabsTrigger value="access-requests" className="flex-none rounded-none px-4 py-2">
+              {t("mcpServers.selfServe.requests")}
+            </TabsTrigger>
             <TabsTrigger value="toolsets" className="flex-none rounded-none px-4 py-2">
               {t("mcpServers.servers.tabs.toolsets")}
             </TabsTrigger>
@@ -659,6 +667,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           </TabsContent>
           <TabsContent value="toolsets" keepMounted>
             <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
+          </TabsContent>
+          <TabsContent value="catalog">
+            <MCPCatalogTab accessToken={accessToken} userId={userID} isProxyAdmin={isProxyAdminRole(userRole)} />
+          </TabsContent>
+          <TabsContent value="access-requests">
+            <MCPAccessRequestsTab accessToken={accessToken} />
           </TabsContent>
           <TabsContent value="connect" keepMounted>
             <MCPConnect />

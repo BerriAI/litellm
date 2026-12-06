@@ -233,6 +233,16 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
 
           <div className="flex items-start justify-between gap-4">
             <div>
+              <span className="text-sm font-medium">{t("mcpServers.selfServe.discoverable")}</span>
+              <p className="mt-1 text-sm text-muted-foreground">{t("mcpServers.selfServe.discoverableHelp")}</p>
+            </div>
+            <MountedFormField name="discoverable" defaultValue={mcpServer?.discoverable ?? false} className="mb-0">
+              {(control) => <Switch aria-label={t("mcpServers.selfServe.discoverable")} {...switchControl(control)} />}
+            </MountedFormField>
+          </div>
+
+          <div className="flex items-start justify-between gap-4">
+            <div>
               <span className="text-sm font-medium text-foreground flex items-center">
                 {t("mcpServers.permissionManagement.internalNetworkOnly.label")}
                 <SimpleTooltip content={t("mcpServers.permissionManagement.internalNetworkOnly.tooltip")}>
