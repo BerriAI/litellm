@@ -323,39 +323,84 @@ async def test_a_lock_held_on_one_team_leaves_only_that_teams_deliveries_for_a_l
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("attempts", [0, 1], ids=["split-by-team", "retry-singly"])
-async def test_slots_taken_after_rollback_defer_all_known_rows_without_more_transactions(
-    delivery_database: psycopg.Connection[tuple[object, ...]],
-    delivery_client: Prisma,
-    attempts: int,
-) -> None:
-    _team_totals(delivery_database, ("a", "b", "c"))
-    _insert(delivery_database, tuple(_row(name) for name in ("a-1", "a-2", "b-1", "c-1")))
-    delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = %s', (attempts,))
+def _take_both_drain_slots(connection: psycopg.Connection[tuple[object, ...]]) -> tuple[bool, ...]:
+    return tuple(
+        bool(
+            connection.execute(
+                """SELECT pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, %s::integer)""",
+                (slot,),
+            ).fetchall()[0][0]
+        )
+        for slot in (1, 2)
+    )
+
+
+def _slots_taken_on_transaction(
+    connection: psycopg.Connection[tuple[object, ...]], client: Prisma, taken_at: int
+) -> AccountingDeliveryRepository:
     transactions: Final = count(1)
 
     class CompetingDatabase:
         def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
-            if next(transactions) == 2:
-                for slot in (1, 2):
-                    assert delivery_database.execute(
-                        """SELECT pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, %s::integer)""",
-                        (slot,),
-                    ).fetchone() == (True,)
-            return delivery_client.tx(timeout=timeout)
+            if next(transactions) == taken_at:
+                assert _take_both_drain_slots(connection) == (True, True)
+            return client.tx(timeout=timeout)
 
-    with _teams_locked_elsewhere(delivery_database, ("a",)), delivery_database.transaction():
-        repository: Final = AccountingDeliveryRepository(CompetingDatabase())
-        first: Final = await asyncio.wait_for(
-            repository.apply_pending(_charge_teams, lock_group=_team, retry_batch_size=4), timeout=10
+    return AccountingDeliveryRepository(CompetingDatabase())
+
+
+@pytest.mark.asyncio
+async def test_slots_taken_after_a_contended_rollback_move_the_batch_back_so_newer_deliveries_apply_first(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("a", "b", "c", "d"))
+    _insert(delivery_database, tuple(_row(name) for name in ("a-1", "a-2", "b-1", "c-1")))
+
+    with _teams_locked_elsewhere(delivery_database, ("a",)):
+        with delivery_database.transaction():
+            first: Final = await asyncio.wait_for(
+                _slots_taken_on_transaction(delivery_database, delivery_client, 2).apply_pending(
+                    _charge_teams, lock_group=_team
+                ),
+                timeout=10,
+            )
+        _insert(delivery_database, (_row("d-1"),))
+        after_first: Final = _utc_now(delivery_database)
+        second: Final = await AccountingDeliveryRepository(delivery_client).apply_pending(
+            _charge_teams, lock_group=_team
         )
 
     assert (first.applied, first.failed, first.deferred, first.error) == (0, 0, 4, "DrainSlotsBusy")
-    assert next(transactions) == 3, "one batch transaction and one slot probe after rollback"
+    assert (second.applied, second.deferred) == (1, 0), "the newer delivery applies without waiting on team a"
+    assert _deliveries(delivery_database, after_first) == [
+        ("a-1", "pending", 0, True),
+        ("a-2", "pending", 0, True),
+        ("b-1", "pending", 0, True),
+        ("c-1", "pending", 0, True),
+        ("d-1", "applied", 0, False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_slots_taken_while_retrying_singly_leave_every_retry_due_and_unchanged(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("a", "b", "c"))
+    _insert(delivery_database, tuple(_row(name) for name in ("a-1", "a-2", "b-1", "c-1")))
+    delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1')
+
+    with _teams_locked_elsewhere(delivery_database, ("a",)), delivery_database.transaction():
+        first: Final = await asyncio.wait_for(
+            _slots_taken_on_transaction(delivery_database, delivery_client, 2).apply_pending(
+                _charge_teams, lock_group=_team, retry_batch_size=4
+            ),
+            timeout=10,
+        )
+
+    assert (first.applied, first.failed, first.deferred, first.error) == (0, 0, 4, "DrainSlotsBusy")
     assert delivery_database.execute(
         'SELECT DISTINCT state::text, attempts FROM "LiteLLM_SpendLogDelivery"'
-    ).fetchall() == [("pending", attempts)]
+    ).fetchall() == [("pending", 1)]
     assert (
         await AccountingDeliveryRepository(delivery_client).apply_pending(_charge_teams, retry_batch_size=4)
     ).applied == 4
@@ -518,7 +563,7 @@ async def test_two_workers_apply_in_parallel_and_the_third_leaves_its_batch_pend
         second_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
         assert first_id != second_id
         skipped: Final = await asyncio.wait_for(repository.apply_pending(charge, batch_size=1), timeout=10)
-        assert skipped == DeliveryBatchResult()
+        assert skipped == DeliveryBatchResult(error="DrainSlotsBusy")
     finally:
         release.set()
         results: Final = await asyncio.gather(first, second)
@@ -528,6 +573,7 @@ async def test_two_workers_apply_in_parallel_and_the_third_leaves_its_batch_pend
     assert delivery_database.execute(
         "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
     ).fetchone() == (3,)
+    assert _take_both_drain_slots(delivery_database) == (True, True), "a finished batch frees its drain slot"
 
 
 @pytest.mark.asyncio

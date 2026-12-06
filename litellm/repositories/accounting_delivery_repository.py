@@ -161,7 +161,7 @@ _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
-_DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
+DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -302,7 +302,9 @@ class AccountingDeliveryRepository:
                 await transaction.execute_raw(_UNDECODABLE, undecodable)
             return tuple((row, projection) for row, projection in decoded if projection is not None), undecodable
 
-        return await self._apply_claimed(claim, apply, max_attempts, lock_group) or DeliveryBatchResult()
+        return await self._apply_claimed(claim, apply, max_attempts, lock_group) or DeliveryBatchResult(
+            error=DRAIN_SLOTS_BUSY
+        )
 
     async def _apply_claimed(
         self, claim: _Claimer, apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
@@ -325,7 +327,7 @@ class AccountingDeliveryRepository:
             if len(groups) > 1:
                 return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
             if fresh_contention and _is_lock_timeout(error):
-                return await self._defer(claimed, error)
+                return await self._defer(claimed, type(error).__name__)
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
@@ -339,7 +341,7 @@ class AccountingDeliveryRepository:
                 continue
             result = await self._apply_group(group, apply, max_attempts)
             if result is None:
-                yield DeliveryBatchResult(deferred=sum(len(rest) for rest in groups[index:]), error=_DRAIN_SLOTS_BUSY)
+                yield await self._defer(tuple(chain.from_iterable(groups[index:])), DRAIN_SLOTS_BUSY)
                 return
             contended += int(result.deferred > 0)
             yield result
@@ -383,7 +385,7 @@ class AccountingDeliveryRepository:
                 return
             result = await self._apply_one(claim, apply, max_attempts)
             if result is None:
-                yield DeliveryBatchResult(deferred=1, error=_DRAIN_SLOTS_BUSY)
+                yield DeliveryBatchResult(deferred=1, error=DRAIN_SLOTS_BUSY)
                 return
             yield result
             if _claim_lost(result):
@@ -405,10 +407,10 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # deliveries already retried in this pass keep their outcome
             return DeliveryBatchResult(deferred=1, error=type(error).__name__)
 
-    async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
+    async def _defer(self, claimed: tuple[_Claim, ...], error: str) -> DeliveryBatchResult[Never]:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
             await transaction.execute_raw(_DEFERRED, tuple(row.delivery_id for row, _ in claimed))
-        return DeliveryBatchResult(deferred=len(claimed), error=type(error).__name__)
+        return DeliveryBatchResult(deferred=len(claimed), error=error)
 
     async def _record_failure(
         self, claimed: tuple[_Delivery, ...], error: Exception, max_attempts: int

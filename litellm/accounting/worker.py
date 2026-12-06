@@ -15,6 +15,7 @@ from litellm.accounting.metrics import record_backlog, record_deferred, record_s
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
+    DRAIN_SLOTS_BUSY,
     AccountingDeliveryRepository,
     DeliveryBatchResult,
     DeliveryProjection,
@@ -75,6 +76,10 @@ async def flush_accounting_deliveries(
                 prisma_client,
                 proxy_logging_obj.internal_usage_cache.dual_cache,
                 windows=applied.windows,
+            )
+        if result.error == DRAIN_SLOTS_BUSY and not result.deferred:
+            verbose_proxy_logger.debug(
+                "Accounting delivery skipped a batch because two other workers hold the drain slots"
             )
         if result.deferred:
             record_deferred(result.deferred)
