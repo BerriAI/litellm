@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm._logging import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.passthrough.transformation import (
     BasePassthroughConfig,
@@ -667,7 +668,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         aws_region_name: Final = self._get_aws_region_name(
             optional_params=optional_params,
             model=model,
-            model_id=model_id,
+            model_id=model_id if isinstance(model_id, str) and contains_bedrock_arn(model_id) else None,
         )
 
         aws_bedrock_runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")

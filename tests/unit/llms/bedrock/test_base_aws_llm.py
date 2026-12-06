@@ -4288,6 +4288,7 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
         ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
         ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
         ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
     ],
 )
 def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
@@ -4381,23 +4382,48 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_an_embedding_signs_for_its_aws_host_over_aws_region_name(respx_mock: respx.Router) -> None:
+def test_a_chat_call_is_priced_for_its_aws_host_region(respx_mock: respx.Router) -> None:
+    respx_mock.post(re.compile(r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
+        aws_region_name="eu-central-1",
+        aws_access_key_id="AKIAHOSTKEY",
+        aws_secret_access_key="host-secret",
+        client=HTTPHandler(),
+    )
+    host_price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        host_price["input_cost_per_token"] + host_price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_an_embedding_signs_and_is_priced_for_its_aws_host_over_aws_region_name(respx_mock: respx.Router) -> None:
     route: Final = respx_mock.post(
-        re.compile(r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/invoke")
-    ).mock(return_value=httpx.Response(200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 1}))
+        re.compile(r"https://bedrock-runtime\.us-gov-east-1\.amazonaws\.com/model/[^/]+/invoke")
+    ).mock(return_value=httpx.Response(200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 3}))
 
     response: Final = litellm.embedding(
         model="bedrock/amazon.titan-embed-text-v2:0",
         input=["hi"],
-        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
-        aws_region_name="us-west-2",
+        api_base="https://bedrock-runtime.us-gov-east-1.amazonaws.com",
+        aws_region_name="us-gov-west-1",
         aws_access_key_id="AKIAHOSTKEY",
         aws_secret_access_key="host-secret",
         client=HTTPHandler(),
     )
 
     assert response.data[0]["embedding"] == [0.1, 0.2]
-    assert "/us-east-1/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert "/us-gov-east-1/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        3 * litellm.model_cost["bedrock/us-gov-east-1/amazon.titan-embed-text-v2:0"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize(
