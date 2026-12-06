@@ -1258,7 +1258,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 **核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。
 
-## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|

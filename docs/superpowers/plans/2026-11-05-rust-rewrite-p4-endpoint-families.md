@@ -1147,7 +1147,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
 
-## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
 
 | 设计条目 | 计划任务 / 实现 | 状态 |
 |---|---|---|
