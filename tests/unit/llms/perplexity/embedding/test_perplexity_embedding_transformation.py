@@ -5,6 +5,7 @@ Unit tests for Perplexity embedding transformation logic.
 import base64
 import datetime
 import struct
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -437,3 +438,20 @@ def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_to
     )
 
     assert billed == pytest.approx(reported_cost)
+
+
+@pytest.mark.parametrize(
+    ("encoding_format", "expected"),
+    [("float", {}), ("base64_int8", {"encoding_format": "base64_int8"}), ("base64_binary", {"encoding_format": "base64_binary"})],
+)
+def test_perplexity_embedding_leaves_out_the_float_encoding_format_perplexity_does_not_support(
+    encoding_format: str, expected: dict[str, object]
+) -> None:
+    mapped: Final = PerplexityEmbeddingConfig().map_openai_params(
+        non_default_params={"encoding_format": encoding_format},
+        optional_params={},
+        model="pplx-embed-v1-0.6b",
+        drop_params=False,
+    )
+
+    assert mapped == expected
