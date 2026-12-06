@@ -324,7 +324,11 @@ def test_direct_make_lint_takes_a_slot_before_any_setup(tmp_path: Path) -> None:
     )
     (tmp_path / "Makefile").write_text((ROOT / "Makefile").read_text())
     command = [
-        "make", "-o", "lint-checks", "lint", "MAKE=make -o lint-checks",
+        "make",
+        "-o",
+        "lint-checks",
+        "lint",
+        "MAKE=make -o lint-checks",
         f"GATE_SLOT_LOCK={shlex.join([sys.executable, str(HELPER)])}",
         f"UV={shlex.join([sys.executable, str(probe), 'setup'])}",
         f"UV_RUN={shlex.join([sys.executable, str(probe), 'setup'])}",
@@ -333,7 +337,10 @@ def test_direct_make_lint_takes_a_slot_before_any_setup(tmp_path: Path) -> None:
     with (lock_dir / "slot-0.lock").open("wb") as held, stderr_file.open("wb") as stderr:
         fcntl.flock(held, fcntl.LOCK_EX)
         process = subprocess.Popen(
-            command, cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=stderr,
+            command,
+            cwd=tmp_path,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
             env={**_env(lock_dir, "1"), "EVENTS_FILE": str(events_file)},
         )
         try:
@@ -347,3 +354,76 @@ def test_direct_make_lint_takes_a_slot_before_any_setup(tmp_path: Path) -> None:
     events = tuple(json.loads(line) for line in events_file.read_text().splitlines())
     assert {event["phase"] for event in events} == {"setup", "base"}
     assert all(event["locked"] for event in events)
+
+
+APPEND_NAME = "import sys\nwith open(sys.argv[1], 'a') as order:\n    order.write(sys.argv[2] + '\\n')\n"
+
+
+def test_newcomer_cannot_take_a_freed_slot_from_an_earlier_waiter(tmp_path: Path) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    order_file = tmp_path / "order.log"
+    waiter_stderr = tmp_path / "waiter.stderr"
+    env = _env(lock_dir, "1")
+    with (lock_dir / "slot-0.lock").open("wb") as running_gate, waiter_stderr.open("wb") as stderr:
+        fcntl.flock(running_gate, fcntl.LOCK_EX)
+        waiter = subprocess.Popen(_wrapped([APPEND_NAME, str(order_file), "waiter"]), env=env, stderr=stderr)
+        newcomer: subprocess.Popen[bytes] | None = None
+        try:
+            assert _wait_until(lambda: "queueing" in waiter_stderr.read_text(), 10)
+            os.kill(waiter.pid, signal.SIGSTOP)
+            fcntl.flock(running_gate, fcntl.LOCK_UN)
+            newcomer = subprocess.Popen(
+                _wrapped([APPEND_NAME, str(order_file), "newcomer"]), env=env, stderr=subprocess.DEVNULL
+            )
+            with suppress(subprocess.TimeoutExpired):
+                newcomer.wait(timeout=1.5)
+            os.kill(waiter.pid, signal.SIGCONT)
+            assert waiter.wait(timeout=30) == 0
+            assert newcomer.wait(timeout=30) == 0
+        finally:
+            with suppress(ProcessLookupError):
+                os.kill(waiter.pid, signal.SIGCONT)
+            fcntl.flock(running_gate, fcntl.LOCK_UN)
+            _reap(waiter)
+            if newcomer is not None:
+                _reap(newcomer)
+    assert order_file.read_text().splitlines() == ["waiter", "newcomer"]
+
+
+def test_leading_double_dash_separates_the_command(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(HELPER), "--", sys.executable, "-I", "-c", "print('ran')"],
+        env=_env(tmp_path / "locks", "2"),
+        capture_output=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0
+    assert b"ran" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_code", "expected_output"),
+    [
+        (["--help"], 0, b"usage: gate_slot_lock.py [--] <command>"),
+        (["-h"], 0, b"usage: gate_slot_lock.py [--] <command>"),
+        (["no-such-gate-command"], 127, b"no-such-gate-command is not an executable"),
+        (["--", "--help"], 127, b"--help is not an executable"),
+    ],
+)
+def test_help_and_unrunnable_commands_answer_without_waiting_for_a_busy_slot(
+    tmp_path: Path, arguments: list[str], expected_code: int, expected_output: bytes
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    with (lock_dir / "slot-0.lock").open("wb") as running_gate:
+        fcntl.flock(running_gate, fcntl.LOCK_EX)
+        proc = subprocess.run(
+            [sys.executable, "-I", str(HELPER), *arguments],
+            env=_env(lock_dir, "1"),
+            capture_output=True,
+            timeout=10,
+        )
+    assert proc.returncode == expected_code
+    assert expected_output in proc.stdout + proc.stderr
+    assert b"queueing" not in proc.stderr
