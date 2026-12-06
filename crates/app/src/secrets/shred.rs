@@ -1,7 +1,9 @@
 //! Deferred crypto-shred of team data keys (design §6.1, §8.16): after a team is deleted its
 //! data key is destroyed, which makes everything sealed under it unreadable, once no billing
 //! operation of the team is open and every managed resource of it is `deleted` or `orphaned`.
-//! The repository checks the preconditions and destroys the key in one transaction.
+//! The repository checks the preconditions and destroys the key in one transaction. After a
+//! deleted organization's teams are all shredded, the same job crypto-shreds every credential the
+//! organization owns (its ciphertext and wrapped data key are erased).
 
 use std::time::Duration;
 
@@ -13,8 +15,9 @@ use crate::jobs::{Job, RunFailure, Schedule};
 const SHRED_JOB: JobName = JobName("dek_crypto_shred");
 const SHRED_PERIOD: Duration = Duration::from_secs(3600);
 
-/// Shreds the data key of every deleted team whose obligations are settled (leader-elected,
-/// admin only). Teams still blocked are retried on the next run.
+/// Shreds the data key of every deleted team whose obligations are settled, then the credentials
+/// of every deleted organization whose teams are all shredded (leader-elected, admin only). Teams
+/// and organizations still blocked are retried on the next run.
 #[derive(Debug, Clone)]
 pub struct DekCryptoShred<R> {
     pub repo: R,
@@ -43,6 +46,30 @@ impl<R: DekShredRepo> DekCryptoShred<R> {
             after = Some(last);
         }
     }
+
+    /// Runs after [`Self::sweep`], so an organization whose last team was shredded in this run
+    /// is shredded in the same run.
+    async fn sweep_orgs(&self, lease: &LeaderLease) -> Result<(), RunFailure> {
+        let mut after = None;
+        loop {
+            let orgs = self.repo.pending_orgs(lease, after, self.batch).await?;
+            let Some(last) = orgs.last().copied() else {
+                return Ok(());
+            };
+            for org in orgs {
+                match self.repo.shred_org_credentials(lease, org).await? {
+                    ShredOutcome::Shredded => {
+                        tracing::info!(event = "org_credentials_shredded", org = %org);
+                    }
+                    ShredOutcome::AlreadyDone => {}
+                    ShredOutcome::Blocked(block) => {
+                        tracing::debug!(event = "org_credentials_shred_blocked", org = %org, ?block);
+                    }
+                }
+            }
+            after = Some(last);
+        }
+    }
 }
 
 impl<R: DekShredRepo> Job for DekCryptoShred<R> {
@@ -61,6 +88,9 @@ impl<R: DekShredRepo> Job for DekCryptoShred<R> {
     async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
         self.sweep(lease)
             .await
-            .map_err(|failure| failure.into_job_error("dek_crypto_shred_failed"))
+            .map_err(|failure| failure.into_job_error("dek_crypto_shred_failed"))?;
+        self.sweep_orgs(lease)
+            .await
+            .map_err(|failure| failure.into_job_error("org_credential_shred_failed"))
     }
 }

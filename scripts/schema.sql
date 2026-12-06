@@ -203,7 +203,11 @@ CREATE TABLE credentials (
   CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
   -- [用户裁定 2026-12-05：ruling 47] 部署级 oauth_device（平台保存 refresh token 并定时刷新）已移除，oauth_device 只作个人连接的模板
   CHECK (credential_kind <> 'oauth_device' OR per_user_oauth),
-  CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
+  CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL),
+  -- [实现期回写 2026-12-06：组织私有凭证 crypto-shred]（§6.1、§8.16）：组织删除后由 dek_crypto_shred 任务清空密文与包裹的 DEK 并置 shredded_at，
+  -- 行保留（已软删除的 deployment 等仍以外键引用）；shred 后的行不参与 KEK rewrap 与在用 KEK 统计
+  shredded_at timestamptz,
+  CHECK (shredded_at IS NULL OR (owner_org IS NOT NULL AND octet_length(ciphertext) = 0 AND octet_length(wrapped_dek) = 0))
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
 CREATE INDEX credentials_kek ON credentials (kek_id);
@@ -686,13 +690,19 @@ CREATE TABLE team_deks (
 );
 CREATE INDEX team_deks_kek ON team_deks (kek_id);
 -- 延迟效果（§6.1、§8.16）：与级联删除同一事务写入，由 leader 任务在前置条件满足后执行并置 completed_at
+-- [实现期回写 2026-12-06：组织私有凭证 crypto-shred]：kind = org_credential_shred 按组织登记（org_id），在组织删除的同一事务写入
 CREATE TABLE deferred_effects (
-  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred')),
-  team_id uuid NOT NULL REFERENCES teams (id),
+  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred','org_credential_shred')),
+  team_id uuid REFERENCES teams (id),
+  org_id uuid REFERENCES organizations (id),
   created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
-  PRIMARY KEY (kind, team_id)
+  CHECK ((kind = 'dek_crypto_shred' AND team_id IS NOT NULL AND org_id IS NULL)
+         OR (kind = 'org_credential_shred' AND org_id IS NOT NULL AND team_id IS NULL))
 );
-CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL;
+CREATE UNIQUE INDEX deferred_effects_team ON deferred_effects (kind, team_id) WHERE team_id IS NOT NULL;
+CREATE UNIQUE INDEX deferred_effects_org ON deferred_effects (kind, org_id) WHERE org_id IS NOT NULL;
+CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL AND team_id IS NOT NULL;
+CREATE INDEX deferred_effects_org_pending ON deferred_effects (kind, org_id) WHERE completed_at IS NULL AND org_id IS NOT NULL;
 CREATE TABLE kek_state (
   id smallint PRIMARY KEY CHECK (id = 1), active_kek_id text NOT NULL, target_kek_id text,
   phase text NOT NULL DEFAULT 'idle' CHECK (phase IN ('idle','waiting_for_instances','rewrapping')),

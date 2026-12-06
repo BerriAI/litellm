@@ -659,14 +659,20 @@ pub trait WrappedDekRepo: Send + Sync {
     ) -> impl Future<Output = Result<bool, DekRepoError>> + Send;
 }
 
-/// Why a team's data key was not destroyed in one pass.
+/// Why a team's data key, or an organization's private credentials, were not destroyed in one
+/// pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShredBlock {
-    /// The team row is locked by a concurrent writer (a cascade, an admission, a resource
-    /// write); the next pass retries.
+    /// The team (or organization) row is locked by a concurrent writer (a cascade, an admission,
+    /// a resource write); the next pass retries.
     Busy,
     /// The team is not deleted, so its data key is still in use.
     TeamLive,
+    /// The organization is not deleted, so its credentials are still in use.
+    OrgLive,
+    /// Teams of the organization whose own data key shred is still pending: their open billing
+    /// operations or managed resources may still need the credentials.
+    TeamShredsPending(u64),
     /// `reserved`, `dispatched`, `async_pending` or `uncertain` billing operations of the team.
     OpenOperations(u64),
     /// Managed resources of the team that are neither `deleted` nor `orphaned`.
@@ -683,7 +689,8 @@ pub enum ShredOutcome {
     Blocked(ShredBlock),
 }
 
-/// The deferred crypto-shred of the data keys of deleted teams (design §6.1, §8.16).
+/// The deferred crypto-shred of the data keys of deleted teams and of the private credentials of
+/// deleted organizations (design §6.1, §8.16).
 pub trait DekShredRepo: Send + Sync {
     /// Up to `limit` teams with a pending shred effect whose id is above `after`, in id order.
     /// Fenced.
@@ -703,6 +710,28 @@ pub trait DekShredRepo: Send + Sync {
         &self,
         lease: &LeaderLease,
         team: TeamId,
+    ) -> impl Future<Output = Result<ShredOutcome, DekRepoError>> + Send;
+
+    /// Up to `limit` organizations with a pending credential shred effect whose id is above
+    /// `after`, in id order. Fenced.
+    fn pending_orgs(
+        &self,
+        lease: &LeaderLease,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<OrgId>, DekRepoError>> + Send;
+
+    /// Crypto-shreds every credential the organization owns (ciphertext and wrapped data key
+    /// erased, `shredded_at` set, version bumped) and completes its effect in one transaction,
+    /// with an audit row and the organization's configuration revision bumped, when the
+    /// organization is deleted and the data key shred of every team of it has completed. The
+    /// latter proves those teams hold no open billing operation and no managed resource that a
+    /// recovery or a compensation could still need the credentials for. Checked under the
+    /// organization row's `FOR UPDATE` lock. Irreversible. Fenced.
+    fn shred_org_credentials(
+        &self,
+        lease: &LeaderLease,
+        org: OrgId,
     ) -> impl Future<Output = Result<ShredOutcome, DekRepoError>> + Send;
 }
 

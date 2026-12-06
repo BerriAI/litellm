@@ -1525,8 +1525,9 @@ async fn retire_team(
 /// organization row): its private model groups (locked first) and every deployment it owns or
 /// that sits in them are soft-deleted, every grant to it, its teams or projects or of its groups
 /// and its memberships are deleted, its data key is deleted (crypto-shred of the per-user MCP
-/// credentials sealed under it), and the organization is soft-deleted. Credentials, ledger
-/// and audit rows stay. Its sandbox profiles go with their tools, grants and price entries.
+/// credentials sealed under it), the deferred shred of its own credentials is recorded (done by
+/// the `dek_crypto_shred` job once its teams are shredded), and the organization is soft-deleted.
+/// Ledger and audit rows stay. Its sandbox profiles go with their tools, grants and price entries.
 async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
     sqlx::query_scalar!(
         "SELECT id FROM model_groups WHERE owner_org = $1 AND deleted_at IS NULL
@@ -1586,6 +1587,14 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
         .execute(&mut *conn)
         .await
         .map_err(persistence)?;
+    sqlx::query!(
+        "INSERT INTO deferred_effects (kind, org_id) VALUES ('org_credential_shred', $1)
+         ON CONFLICT DO NOTHING",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
     sqlx::query!(
         "UPDATE organizations SET deleted_at = now(), updated_at = now() WHERE id = $1",
         org

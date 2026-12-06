@@ -48,3 +48,4 @@ Costs:
 - 已裁定并实现（2026-11-10）：`FileCopier` 的注入与实现、Anthropic 请求推导上界、向量库搜索计费、重复挂载错误映射，见决定 9 至 12 与设计 §8.18.10 后续回写。
 - 已裁定（2026-11-09）：官方 SDK 的 WebSocket 把密钥放在子协议 `openai-insecure-api-key.<key>` 里，所有 WebSocket 路由除头部外也接受该形态（头部优先，精确前缀，空或不一致即 401，握手不回显密钥）。
 - 已裁定并实现（2026-11-10）：DEK crypto-shred 由 `deferred_effects` 表加 leader 任务 `dek_crypto_shred` 承担。级联删除在同一事务登记效果，任务在单事务内检查前置条件（team 已删除、无未决 operation、托管资源全为 `deleted` 或 `orphaned`）并销毁 `team_deks` 行，已删除 team 不再生成新数据密钥。剩余边界：组织私有凭证的销毁未实现，其他实例的数据密钥缓存在 300 秒内仍可解密，备份不受影响，见设计 §6.1。
+- 已实现（2026-12-06，实现期回写，审计 G4）：组织私有凭证的 crypto-shred 由同一任务处理 `deferred_effects` 的 `org_credential_shred` 效果，在该组织全部 team 的 DEK shred 完成后清空其 `credentials` 行的密文与包裹密钥，见设计 §6.1 回写。

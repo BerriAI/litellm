@@ -191,7 +191,8 @@ impl KekStore for PgKekStore {
         }
         // A statement after the lock: it sees every credential write committed before it.
         let remaining = sqlx::query_scalar!(
-            "SELECT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> $1) \
+            "SELECT EXISTS (SELECT 1 FROM credentials \
+             WHERE kek_id <> $1 AND shredded_at IS NULL) \
              OR EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> $1) \
              OR EXISTS (SELECT 1 FROM org_deks WHERE kek_id <> $1) AS \"remaining!\"",
             state.active.0
@@ -244,7 +245,8 @@ impl WrappedDekRepo for PgWrappedDekRepo {
         fence(&mut tx, lease).await.map_err(DekRepoError::Fenced)?;
         let rows = sqlx::query!(
             "SELECT $3::text AS \"kind!\", id AS \"id!\", kek_id AS \"kek_id!\", \
-             wrapped_dek AS \"wrapped_dek!\" FROM credentials WHERE kek_id <> $1 \
+             wrapped_dek AS \"wrapped_dek!\" FROM credentials \
+             WHERE kek_id <> $1 AND shredded_at IS NULL \
              UNION ALL SELECT $4::text, team_id, kek_id, wrapped_dek FROM team_deks \
              WHERE kek_id <> $1 \
              UNION ALL SELECT $5::text, org_id, kek_id, wrapped_dek FROM org_deks \
@@ -338,7 +340,8 @@ pub(crate) async fn kek_ids_in_use(
     conn: &mut PgConnection,
 ) -> Result<BTreeSet<KekId>, sqlx::Error> {
     let ids = sqlx::query_scalar!(
-        "SELECT kek_id AS \"kek_id!\" FROM credentials UNION SELECT kek_id FROM team_deks \
+        "SELECT kek_id AS \"kek_id!\" FROM credentials WHERE shredded_at IS NULL \
+         UNION SELECT kek_id FROM team_deks \
          UNION SELECT kek_id FROM org_deks"
     )
     .fetch_all(conn)
