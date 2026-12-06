@@ -39,8 +39,8 @@ use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError,
+    ModelCallReply, ModelCallRequest, ModelCaller, ResolvedGuardrail, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
@@ -90,6 +90,10 @@ impl GuardrailDriver for ProbeDriver {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

@@ -35,8 +35,8 @@ use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail, UnitBasis,
-    UnitRule,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, Metering, ModeSet,
+    ResolvedGuardrail, UnitBasis, UnitRule, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::NoopServiceMetrics;
@@ -88,20 +88,25 @@ impl GuardrailDriver for Probe {
         }
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        self.priced.then(|| Metering {
-            provider: "bedrock".to_owned(),
-            model: PRICED_ROW.to_owned(),
-            units: vec![UnitRule {
-                unit: GuardrailUnitName::new(UNIT),
-                basis: UnitBasis::Chars {
-                    per_unit: NonZeroU64::new(1000).unwrap(),
-                },
-            }],
-            in_spend: true,
-            free_on_failure: false,
-            unit_prices: Default::default(),
-        })
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        self.priced
+            .then(|| Metering {
+                provider: "bedrock".to_owned(),
+                model: PRICED_ROW.to_owned(),
+                units: vec![UnitRule {
+                    unit: GuardrailUnitName::new(UNIT),
+                    basis: UnitBasis::Chars {
+                        per_unit: NonZeroU64::new(1000).unwrap(),
+                    },
+                }],
+                in_spend: true,
+                free_on_failure: false,
+                unit_prices: Default::default(),
+            })
+            .map_or(
+                DriverMetering::Unmetered(Unmetered::InProcess),
+                DriverMetering::Metered,
+            )
     }
 
     fn check<'a>(

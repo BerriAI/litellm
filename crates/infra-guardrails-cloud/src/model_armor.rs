@@ -14,7 +14,8 @@
 //! `api_base` is required: the host depends on the location and the gateway pins its egress to
 //! the configured origin. Unverified: the character sets of the ids, the default chunk size and
 //! the error body shape. Billing is per token on the vendor side and the answer reports no
-//! usage, so the driver declares no metering.
+//! usage, so the driver meters tokens bounded by the characters sent and a check settles at that
+//! bound (ruling 120).
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
@@ -25,19 +26,24 @@ use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::google::{authorization, check_account, check_credential, segment};
+use crate::google::{authorization, chars_metering, check_account, check_credential, segment};
 use litellm_infra_guardrails_core::native::{
     blocked, checked_base, json_answer, max_calls, pieces, rewritten, send_json, within_bound,
 };
 
 const CATEGORY: &str = "model_armor";
+const CATALOG_MODEL: &str = "model_armor";
+/// Model Armor bills tokens and its answer reports none; a token is at least one character, so the
+/// characters sent bound the tokens and a check settles at that bound.
+const CHARS_PER_TOKEN_BOUND: u64 = 1;
+const TOKEN_UNIT: &str = "tokens";
 const DEFAULT_CHUNK_CHARS: usize = 100_000;
 const CHUNK_RANGE: std::ops::RangeInclusive<usize> = 100..=250_000;
 const SUCCESS: &str = "SUCCESS";
@@ -191,6 +197,16 @@ impl GuardrailDriver for ModelArmorDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// A per-unit priced cloud API (ruling 120): tokens, priced by the catalog entry
+    /// `google`/`model_armor` or the instance's `price_override`.
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(chars_metering(
+            CATALOG_MODEL,
+            TOKEN_UNIT,
+            CHARS_PER_TOKEN_BOUND,
+        ))
     }
 
     fn check<'a>(

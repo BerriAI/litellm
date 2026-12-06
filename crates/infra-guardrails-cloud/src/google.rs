@@ -3,11 +3,14 @@
 //! become path segments. The instance's own secrets are the only credentials ever used, never
 //! application default credentials or the metadata server.
 
+use std::num::NonZeroU64;
+
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_guardrails_core::config::invalid;
-use litellm_ports::guardrail::ResolvedGuardrail;
+use litellm_ports::guardrail::{Metering, ResolvedGuardrail, UnitBasis, UnitRule};
 use litellm_ports::integration::ConfigError;
 
 use litellm_infra_guardrails_core::native::{bearer_header, exactly_one, secret};
@@ -16,6 +19,33 @@ const BEARER_TOKEN: &str = "bearer_token";
 const SERVICE_ACCOUNT_JSON: &str = "service_account_json";
 /// Both APIs list this scope next to a narrower one in their references.
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const CATALOG_PROVIDER: &str = "google";
+
+/// The metering of a Google API billed per `unit` of at most `per_unit` characters (ruling 120),
+/// priced by the catalog entry `google`/`model` or the instance's `price_override`.
+pub(crate) fn chars_metering(model: &str, unit: &str, per_unit: u64) -> Metering {
+    Metering {
+        provider: CATALOG_PROVIDER.to_owned(),
+        model: model.to_owned(),
+        units: vec![UnitRule {
+            unit: GuardrailUnitName::new(unit),
+            basis: UnitBasis::Chars {
+                per_unit: NonZeroU64::new(per_unit).unwrap_or(NonZeroU64::MIN),
+            },
+        }],
+        in_spend: true,
+        free_on_failure: false,
+        unit_prices: Default::default(),
+    }
+}
+
+/// The units of `per_unit` characters a call of `chars` characters is billed, at least one.
+pub(crate) fn units_of(chars: usize, per_unit: u64) -> u64 {
+    u64::try_from(chars)
+        .unwrap_or(u64::MAX)
+        .div_ceil(per_unit.max(1))
+        .max(1)
+}
 
 /// Exactly one of `bearer_token` and `service_account_json` must be set.
 pub(crate) fn check_credential(cfg: &ResolvedGuardrail) -> Result<(), ConfigError> {

@@ -38,7 +38,8 @@ use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::egress::GuardrailRegistry;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::{ConfigError, IntegrationRecord};
 use litellm_ports::telemetry::NoopServiceMetrics;
@@ -121,6 +122,10 @@ impl GuardrailDriver for Probe {
             block: true,
             ..Capabilities::default()
         }
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(

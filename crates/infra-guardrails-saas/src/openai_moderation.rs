@@ -29,7 +29,8 @@ use litellm_infra_guardrails_core::native::{
 };
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -179,6 +180,11 @@ impl GuardrailDriver for OpenAiModerationDriver {
         blocks()
     }
 
+    /// The vendor endpoint is free to use (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::FreeVendorApi)
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -221,6 +227,11 @@ impl GuardrailDriver for OpenAiModerationsEnterpriseDriver {
 
     fn capabilities(&self) -> Capabilities {
         blocks()
+    }
+
+    /// The vendor endpoint is free to use (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::FreeVendorApi)
     }
 
     fn check<'a>(

@@ -11,8 +11,8 @@ use jiff::Timestamp;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
-    unit_upper_bound,
+    BilledUnits, BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    require_prices, unit_upper_bound,
 };
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
@@ -121,6 +121,21 @@ pub(super) fn priced_bound(
             price_version: price,
         });
     }
+    let ctx = PricingContext {
+        at,
+        explicit_cache: false,
+        price_version: price,
+    };
+    // Price presence first (ruling 118): every unit the driver bills has a rate before any
+    // quantity is bounded, so an unpriced unit is never masked by a quantity reason.
+    let (prices, adjustments) = priced_as(metering).rates(snapshot, at).ok_or(UNPRICED)?;
+    let billed = metering
+        .units
+        .iter()
+        .fold(BilledUnits::of(&Usage::default()), |billed, rule| {
+            billed.service(service_unit(&rule.unit))
+        });
+    require_prices(&prices, &adjustments, &billed, &ctx)?;
     let usage = Usage {
         service: metering
             .units
@@ -129,17 +144,7 @@ pub(super) fn priced_bound(
             .collect::<Result<_, Unboundable>>()?,
         ..Usage::default()
     };
-    let (prices, adjustments) = priced_as(metering).rates(snapshot, at).ok_or(UNPRICED)?;
-    price_upper_bound(
-        &prices,
-        &adjustments,
-        &usage,
-        &PricingContext {
-            at,
-            explicit_cache: false,
-            price_version: price,
-        },
-    )
+    price_upper_bound(&prices, &adjustments, &usage, &ctx)
 }
 
 /// The catalog entry, and the instance's own unit prices over it, a check is priced by.

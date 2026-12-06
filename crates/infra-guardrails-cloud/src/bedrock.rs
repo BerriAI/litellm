@@ -34,8 +34,8 @@ use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::{MAX_RESPONSE_BYTES, classify_status, endpoint};
 use litellm_ports::egress::EgressError;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail, UnitBasis,
-    UnitRule,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, Metering, ModeSet,
+    ResolvedGuardrail, UnitBasis, UnitRule,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_util::secret::SecretValue;
@@ -409,9 +409,9 @@ impl GuardrailDriver for BedrockDriver {
         }
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        let per_unit = NonZeroU64::new(CHARS_PER_UNIT)?;
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        let per_unit = NonZeroU64::new(CHARS_PER_UNIT).unwrap_or(NonZeroU64::MIN);
+        DriverMetering::Metered(Metering {
             provider: CATALOG_PROVIDER.to_owned(),
             model: CATALOG_MODEL.to_owned(),
             units: USAGE_UNITS

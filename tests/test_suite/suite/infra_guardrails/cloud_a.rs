@@ -470,7 +470,7 @@ async fn a_chunk_bound_outside_the_allowed_range_is_refused() {
 #[tokio::test]
 async fn the_units_the_driver_meters_are_all_priced_by_the_catalog_entry_it_names() {
     let cfg = guardrail(json!({}), &static_keys());
-    let metering = BedrockDriver::new().metering(&cfg).unwrap();
+    let metering = BedrockDriver::new().metering(&cfg).metered().unwrap();
     let catalog: Value = serde_json::from_str(
         &std::fs::read_to_string(
             litellm_test_suite::workspace_root()

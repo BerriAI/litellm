@@ -12,7 +12,8 @@ use litellm_domain::guardrails::verdict::{
     GuardrailEdits, TextEdit, Verdict,
 };
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -164,6 +165,11 @@ impl GuardrailDriver for BlockCodeExecutionDriver {
 
     fn default_max_input_chars(&self) -> Option<usize> {
         Some(LOCAL_MAX_INPUT_CHARS)
+    }
+
+    /// Runs inside the gateway; no vendor is called (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
