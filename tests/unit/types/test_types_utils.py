@@ -1297,3 +1297,65 @@ for model, fields in cases:
         [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_streaming_and_text_completion_models_build_eagerly_on_import() -> None:
+    probe: Final = r"""
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from litellm.types.utils import (
+    Logprobs,
+    ModelResponse,
+    ModelResponseBase,
+    ModelResponseStream,
+    StreamingChoices,
+    TextChoices,
+    TextCompletionResponse,
+    Usage,
+)
+
+for cls in (
+    StreamingChoices,
+    ModelResponseBase,
+    ModelResponseStream,
+    ModelResponse,
+    Logprobs,
+    TextChoices,
+    TextCompletionResponse,
+):
+    assert cls.__pydantic_complete__ is True, f"{cls.__name__} is not complete"
+    ser_name = type(cls.__pydantic_serializer__).__name__
+    assert ser_name == "SchemaSerializer", f"{cls.__name__} serializer is {ser_name}"
+
+stream_chunk = ModelResponseStream()
+setattr(stream_chunk, "usage", Usage(prompt_tokens=3, completion_tokens=5, total_tokens=8))
+dumped_stream = stream_chunk.model_dump()
+assert dumped_stream["usage"]["total_tokens"] == 8
+assert '"total_tokens":8' in stream_chunk.model_dump_json()
+
+text_resp = TextCompletionResponse(
+    choices=[
+        TextChoices(
+            text="hello",
+            finish_reason="stop",
+            logprobs=Logprobs(
+                text_offset=[0],
+                token_logprobs=[-0.1],
+                tokens=["hello"],
+                top_logprobs=[{"hello": -0.1}],
+            ),
+        )
+    ],
+    usage=Usage(prompt_tokens=2, completion_tokens=1, total_tokens=3),
+)
+dumped_text = text_resp.model_dump()
+assert dumped_text["choices"][0]["text"] == "hello"
+assert dumped_text["usage"]["total_tokens"] == 3
+assert '"text":"hello"' in text_resp.model_dump_json()
+"""
+    root: Final = str(Path(__file__).resolve().parents[3])
+    result: Final = subprocess.run(
+        [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
