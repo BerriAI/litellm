@@ -57,7 +57,7 @@ mod tests {
         Affiliation, Error, Holder, KeyDenial, KeyHash, MasterKey, Named, Team, TeamCopy, Token,
         authn::{
             jwt::JwtSettings,
-            key::{KeyRecord, Keyed},
+            key::{KeyRecord, Keyed, UI_TEAM_ID},
         },
         testing::{Labels, ScriptedHost},
     };
@@ -129,6 +129,7 @@ mod tests {
             end_user_id: None,
             now: NOW,
             runs_inference_checks: route == "/chat/completions",
+            auth_enforced_pass_through: false,
         };
         authenticate(host, &request, settings, KeySource::Presented(Some(&token))).await
     }
@@ -143,6 +144,7 @@ mod tests {
             end_user_id: None,
             now: NOW,
             runs_inference_checks: true,
+            auth_enforced_pass_through: false,
         };
         let resolved = Keyed {
             record,
@@ -200,6 +202,7 @@ mod tests {
             end_user_id: None,
             now: NOW,
             runs_inference_checks: true,
+            auth_enforced_pass_through: false,
         };
         let outcome = authenticate(&host, &request, &settings, KeySource::Presented(None)).await;
         assert_eq!(
@@ -326,6 +329,7 @@ mod tests {
             end_user_id: requested,
             now: NOW,
             runs_inference_checks: true,
+            auth_enforced_pass_through: false,
         };
         let credential = match credential_end_user {
             None => KeySource::Presented(Some(&token)),
@@ -374,6 +378,142 @@ mod tests {
             Ok(KeyIdentity::CachedAdmin {
                 key: "cached".to_owned(),
                 end_user: "end-user".to_owned()
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::off(false, true, false, None, false)]
+    #[case::inference(true, true, false, None, true)]
+    #[case::passthrough(true, false, true, None, true)]
+    #[case::management(true, false, false, None, false)]
+    #[case::bound(true, true, false, Some("project-a"), false)]
+    #[tokio::test]
+    async fn spending_with_virtual_keys_requires_a_resolved_project_when_enabled(
+        settings: KeySettings,
+        #[case] enabled: bool,
+        #[case] inference: bool,
+        #[case] passthrough: bool,
+        #[case] project_id: Option<&str>,
+        #[case] denied: bool,
+    ) {
+        let settings = KeySettings {
+            require_project_for_virtual_keys: enabled,
+            ..settings
+        };
+        let host = ScriptedHost {
+            cached: Some(KeyRecord {
+                project_id: project_id.map(str::to_owned),
+                ..virtual_key()
+            }),
+            ..ScriptedHost::default()
+        };
+        let request = KeyRequest {
+            route: "/example",
+            end_user_id: None,
+            now: NOW,
+            runs_inference_checks: inference,
+            auth_enforced_pass_through: passthrough,
+        };
+        let token = Token::new(["sk-", "virtual"].concat());
+        let outcome = authenticate(
+            &host,
+            &request,
+            &settings,
+            KeySource::Presented(Some(&token)),
+        )
+        .await;
+        if denied {
+            assert_eq!(
+                outcome.map_err(|refused| *refused.error),
+                Err(KeyDenial::ProjectRequired.into())
+            );
+        } else {
+            assert!(matches!(outcome, Ok(KeyIdentity::VirtualKey(_))));
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn proxy_admin_role_does_not_exempt_a_resolved_virtual_key(settings: KeySettings) {
+        let settings = KeySettings {
+            require_project_for_virtual_keys: true,
+            ..settings
+        };
+        let key = KeyRecord {
+            is_proxy_admin: true,
+            ..virtual_key()
+        };
+        assert_eq!(
+            run_resolved(&ScriptedHost::default(), key, &settings)
+                .await
+                .map_err(|refused| *refused.error),
+            Err(KeyDenial::ProjectRequired.into())
+        );
+    }
+
+    #[rstest]
+    #[case::spend("/chat/completions", Some(403))]
+    #[case::management("/key/list", None)]
+    #[tokio::test]
+    async fn stored_dashboard_login_key_can_manage_but_cannot_spend(
+        settings: KeySettings,
+        #[case] route: &str,
+        #[case] denial_status: Option<u16>,
+    ) {
+        let settings = KeySettings {
+            require_project_for_virtual_keys: true,
+            ..settings
+        };
+        let host = ScriptedHost {
+            cached: Some(KeyRecord {
+                is_proxy_admin: true,
+                team_id: Some(UI_TEAM_ID.to_owned()),
+                ..virtual_key()
+            }),
+            ..ScriptedHost::default()
+        };
+        let token = ["sk-", "dashboard-login"].concat();
+        let outcome = run(&host, &token, route, &settings).await;
+        match denial_status {
+            Some(status) => {
+                let denial = outcome.unwrap_err();
+                assert_eq!(denial, KeyDenial::ProjectRequired.into());
+                assert!(matches!(
+                    denial.public(),
+                    Some(crate::PublicDenial::Http { status: actual, .. }) if actual == status
+                ));
+            }
+            None => assert_eq!(
+                outcome,
+                Ok(KeyIdentity::CachedAdmin {
+                    key: "cached".to_owned(),
+                    end_user: "end-user".to_owned(),
+                })
+            ),
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_verified_dashboard_admin_session_is_exempt(settings: KeySettings) {
+        let settings = KeySettings {
+            require_project_for_virtual_keys: true,
+            ..settings
+        };
+        let host = ScriptedHost {
+            ui: Some(KeyRecord {
+                is_proxy_admin: true,
+                team_id: Some(UI_TEAM_ID.to_owned()),
+                ..virtual_key()
+            }),
+            ..ScriptedHost::default()
+        };
+        assert_eq!(
+            run(&host, "ui-session-blob", "/chat/completions", &settings).await,
+            Ok(KeyIdentity::CachedAdmin {
+                key: "ui".to_owned(),
+                end_user: "end-user".to_owned(),
             })
         );
     }

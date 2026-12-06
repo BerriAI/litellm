@@ -3144,6 +3144,7 @@
     },
     "project": {
       "label": "Project",
+      "required": "Select a project for this key",
       "tooltip": "Assign this key to a project. Selecting a project will lock the team to the project's team."
     },
     "teamRequiredNotice": "Please select a team to continue configuring your Virtual Key. If you do not see any teams, please contact your Proxy Admin to either provide you with access to models or to add you to a team.",

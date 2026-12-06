@@ -290,6 +290,26 @@ it("should delete only the Default setting and retain explicit false and zero", 
   ]);
 });
 
+it("shows a YAML-owned virtual-key project requirement as checked and read-only", async () => {
+  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+    {
+      field_name: "require_project_for_virtual_keys",
+      field_type: "Boolean",
+      field_value: true,
+      field_description: "Require a project on virtual keys",
+      stored_in_db: false,
+      editable: false,
+    },
+  ]);
+  renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+  await userEvent.click(screen.getByRole("tab", { name: "General" }));
+
+  const row = within(await screen.findByRole("row", { name: /require_project_for_virtual_keys/ }));
+  expect(row.getByRole("switch")).toBeChecked();
+  expect(row.getByRole("switch")).toHaveAttribute("aria-disabled", "true");
+  expect(row.getByRole("button", { name: "Update" })).toBeDisabled();
+});
+
 it("keeps a new baggage mapping unsaved until every field the backend requires is filled in", async () => {
   vi.mocked(getGeneralSettingsCall).mockResolvedValue([
     {

@@ -93,6 +93,7 @@ impl Settings {
                 has_db: facts.has_db,
                 db_configured: facts.db_configured,
                 allow_user_auth: general.allow_user_auth,
+                require_project_for_virtual_keys: general.require_project_for_virtual_keys,
                 ui_login: facts.ui_login,
                 jwt_auth: general.enable_jwt_auth,
                 proxy_budget: facts.proxy_budget,

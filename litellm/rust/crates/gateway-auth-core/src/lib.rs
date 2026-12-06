@@ -113,9 +113,18 @@ pub async fn authenticate_jwt<H: AuthHost>(
         };
     match outcome {
         JwtOutcome::Jwt(identity) => Ok(Outcome::Authenticated(Identity::Jwt(Box::new(identity)))),
-        JwtOutcome::AutoRegistered(registered) => Ok(Outcome::Authenticated(
-            Identity::AutoRegisteredJwt(Box::new(registered)),
-        )),
+        JwtOutcome::AutoRegistered(registered) => {
+            if admission::project_is_required(
+                &settings.key,
+                &request.key(),
+                registered.project.is_some(),
+            ) {
+                return denied(KeyDenial::ProjectRequired.into(), Some(registered.key));
+            }
+            Ok(Outcome::Authenticated(Identity::AutoRegisteredJwt(
+                Box::new(registered),
+            )))
+        }
         JwtOutcome::MappedKey(key, jwt) => {
             let credential = KeySource::Resolved {
                 key: Box::new(key),
