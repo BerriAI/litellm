@@ -3410,6 +3410,60 @@ class TestCustomGuardrailPostCallSuccessDeploymentHook:
         assert "guardrail_to_apply" not in request_data
         assert len(_guardrail_entries(request_data)) == 1
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("proxy_metadata", "router_metadata"),
+        (
+            pytest.param(
+                {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
+                {"model_group": "gemini-cf-only"},
+                id="proxy-stamps-route-in-metadata",
+            ),
+            pytest.param(
+                {"user_api_key_request_route": "/v1/embeddings"},
+                {
+                    "model_group": "gemini-cf-only",
+                    "user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent",
+                },
+                id="sdk-caller-sets-route-in-both-dicts",
+            ),
+            pytest.param(
+                {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
+                {"model_group": "gemini-cf-only", "user_api_key_request_route": None},
+                id="router-metadata-route-is-none",
+            ),
+        ),
+    )
+    async def test_per_model_filter_blocks_generate_content_scanned_by_the_stamped_route(
+        self, proxy_metadata: dict[str, object], router_metadata: dict[str, object]
+    ) -> None:
+        from fastapi import HTTPException
+
+        from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+            ContentFilterGuardrail,
+        )
+        from litellm.types.google_genai.main import GenerateContentResponse
+        from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="per-model-filter",
+            event_hook=GuardrailEventHooks.post_call,
+            blocked_words=[BlockedWord(keyword="pineapple", action=ContentFilterAction.BLOCK)],
+        )
+        request_data: Final = {
+            "guardrails": ["per-model-filter"],
+            "metadata": proxy_metadata,
+            "litellm_metadata": router_metadata,
+        }
+        response: Final = GenerateContentResponse.model_validate(
+            {"candidates": [{"content": {"role": "model", "parts": [{"text": "pineapple"}]}}]}
+        )
+
+        with pytest.raises(HTTPException, check=lambda e: e.status_code == 400 and "pineapple" in str(e.detail)):
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.agenerate_content
+            )
+
 
 class _NativeLifecycleLoggingGuardrail(CustomGuardrail):
     """Native lifecycle guardrail that also implements apply_guardrail, like the azure guards."""
