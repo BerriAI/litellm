@@ -1,7 +1,177 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use azure_core::Bytes;
+use azure_core::http::headers::Headers;
+use azure_core::http::{
+    AsyncRawResponse, Body, HttpClient, Method, Request, StatusCode, Transport,
+};
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::azure::AzureAuth;
 use litellm_test_suite::live;
 use litellm_util::secret::SecretValue;
+
+const TENANT: &str = "contoso.onmicrosoft.com";
+const CLIENT_ID: &str = "11111111-2222-3333-4444-555555555555";
+const SECRET: &str = "entra-client-secret-0123456789";
+const SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+const ISSUED: &str = "entra-access-token-abcdef";
+
+/// One token request as the fake Entra endpoint received it.
+#[derive(Debug, Clone)]
+struct EntraCall {
+    method: Method,
+    url: String,
+    form: BTreeMap<String, String>,
+}
+
+/// The Entra token endpoint at the vendor boundary: the SDK hands it the request it built for
+/// `login.microsoftonline.com`, and it answers with `status` and `body` without any network.
+#[derive(Debug)]
+struct FakeEntra {
+    status: u16,
+    body: &'static str,
+    calls: Mutex<Vec<EntraCall>>,
+}
+
+impl FakeEntra {
+    fn answering(status: u16, body: &'static str) -> Arc<FakeEntra> {
+        Arc::new(FakeEntra {
+            status,
+            body,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<EntraCall> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn auth(self: &Arc<FakeEntra>) -> AzureAuth {
+        let client: Arc<dyn HttpClient> = Arc::clone(self) as Arc<dyn HttpClient>;
+        AzureAuth::client_secret_over(
+            TENANT,
+            CLIENT_ID,
+            &SecretValue::new(SECRET),
+            Transport::new(client),
+        )
+        .unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpClient for FakeEntra {
+    async fn execute_request(&self, request: &Request) -> azure_core::Result<AsyncRawResponse> {
+        let body = match request.body() {
+            Body::Bytes(bytes) => bytes.clone(),
+            Body::SeekableStream(_) => Bytes::new(),
+        };
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(EntraCall {
+                method: request.method(),
+                url: request.url().as_str().to_owned(),
+                form: url::form_urlencoded::parse(&body).into_owned().collect(),
+            });
+        let mut headers = Headers::default();
+        headers.insert("content-type", "application/json");
+        Ok(AsyncRawResponse::from_bytes(
+            StatusCode::from(self.status),
+            headers,
+            Bytes::from_static(self.body.as_bytes()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_client_secret_principal_gets_its_token_from_the_tenant_endpoint_once_and_reuses_it() {
+    let entra = FakeEntra::answering(
+        200,
+        r#"{"token_type":"Bearer","expires_in":3600,"ext_expires_in":3600,"access_token":"entra-access-token-abcdef"}"#,
+    );
+    let auth = entra.auth();
+    let token = auth.token(SCOPE).await.unwrap();
+    assert_eq!(token.expose(), ISSUED);
+    let again = auth.token(SCOPE).await.unwrap();
+    assert_eq!(again.expose(), ISSUED);
+
+    let calls = entra.calls();
+    assert_eq!(calls.len(), 1, "the second token comes from the cache");
+    let call = &calls[0];
+    assert_eq!(call.method, Method::Post);
+    assert_eq!(
+        call.url,
+        format!("https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token")
+    );
+    let expected: BTreeMap<String, String> = [
+        ("client_id", CLIENT_ID),
+        ("client_secret", SECRET),
+        ("grant_type", "client_credentials"),
+        ("scope", SCOPE),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    assert_eq!(call.form, expected);
+}
+
+#[tokio::test]
+async fn a_refused_client_secret_is_a_token_error_without_the_secret_or_any_url() {
+    let entra = FakeEntra::answering(
+        401,
+        r#"{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret provided. Trace: https://login.microsoftonline.com/error?code=7000215","error_codes":[7000215]}"#,
+    );
+    let err = entra.auth().token(SCOPE).await.unwrap_err();
+    assert!(matches!(err, CloudAuthError::Token(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(
+        !text.contains("http://") && !text.contains("https://"),
+        "{text}"
+    );
+    assert_eq!(entra.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_token_answer_is_a_token_error_and_no_token() {
+    let entra = FakeEntra::answering(200, "<html>sign in</html>");
+    let err = entra.auth().token(SCOPE).await.unwrap_err();
+    assert!(matches!(err, CloudAuthError::Token(_)), "{err:?}");
+    assert!(!err.to_string().contains(SECRET), "{err}");
+}
+
+#[tokio::test]
+async fn an_answer_without_an_access_token_is_a_token_error() {
+    let entra = FakeEntra::answering(200, r#"{"token_type":"Bearer","expires_in":3600}"#);
+    let err = entra.auth().token(SCOPE).await.unwrap_err();
+    assert!(matches!(err, CloudAuthError::Token(_)), "{err:?}");
+}
+
+#[test]
+fn a_principal_over_a_transport_still_validates_its_inputs_before_any_request() {
+    let entra = FakeEntra::answering(200, "{}");
+    for (tenant, client, secret) in [
+        ("bad/tenant", CLIENT_ID, SECRET),
+        (TENANT, "", SECRET),
+        (TENANT, CLIENT_ID, ""),
+    ] {
+        let client_box: Arc<dyn HttpClient> = Arc::clone(&entra) as Arc<dyn HttpClient>;
+        let err = AzureAuth::client_secret_over(
+            tenant,
+            client,
+            &SecretValue::new(secret),
+            Transport::new(client_box),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, CloudAuthError::Credentials(_)), "{err:?}");
+    }
+    assert!(entra.calls().is_empty());
+}
 
 #[test]
 fn client_secret_validates_its_inputs() {

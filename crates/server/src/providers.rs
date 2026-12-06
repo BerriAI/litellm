@@ -36,8 +36,7 @@ use litellm_infra_providers_anthropic::{
     AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID, SkillsDeps,
 };
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
-use litellm_infra_providers_azure_ai::agents::PROVIDER_ID as AZURE_AI_AGENTS_ID;
-use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
+use litellm_infra_providers_azure_ai::ad_scope;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -50,7 +49,7 @@ use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::ragflow;
 use litellm_infra_providers_native::rest::RestDeps;
-use litellm_infra_providers_openai::{AZURE_ID, BuildError, OPENAI_ID, OpenAiDeps, azure};
+use litellm_infra_providers_openai::{BuildError, OPENAI_ID, OpenAiDeps, azure};
 use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
@@ -507,9 +506,9 @@ impl TokenSource for AzureAdSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if ![AZURE_ID, AZURE_AI_ID, AZURE_AI_AGENTS_ID].contains(&d.provider.as_str()) {
+            let Some(scope) = ad_scope(&d.provider) else {
                 return Err(refused(row));
-            }
+            };
             let CredentialPayload::AzureClientSecret(principal) =
                 self.store.open(row).await.map_err(failed)?
             else {
@@ -528,7 +527,7 @@ impl TokenSource for AzureAdSource {
                 .identities
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
-            azure::ad_credentials(&auth, ad_scope(&d.provider))
+            azure::ad_credentials(&auth, scope)
                 .await
                 .map_err(token_failed)
         })

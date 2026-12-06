@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use azure_core::credentials::{Secret, TokenCredential};
+use azure_core::http::{ClientOptions, Transport};
 use azure_identity::{
-    ClientSecretCredential, ManagedIdentityCredential, WorkloadIdentityCredential,
+    ClientSecretCredential, ClientSecretCredentialOptions, ManagedIdentityCredential,
+    WorkloadIdentityCredential,
 };
 use litellm_util::secret::SecretValue;
 
@@ -33,11 +35,37 @@ impl AzureAuth {
         client_id: &str,
         secret: &SecretValue,
     ) -> Result<Self, CloudAuthError> {
+        Self::client_secret_with(tenant, client_id, secret, ClientOptions::default())
+    }
+
+    /// [`AzureAuth::client_secret`] whose token requests are handed to `transport` instead of the
+    /// SDK's own HTTP stack; the request and its Entra endpoint are the ones the SDK builds. No
+    /// configuration reaches this constructor: it is the seam a fake Entra token endpoint stands
+    /// behind in tests.
+    pub fn client_secret_over(
+        tenant: &str,
+        client_id: &str,
+        secret: &SecretValue,
+        transport: Transport,
+    ) -> Result<Self, CloudAuthError> {
+        let client_options = ClientOptions {
+            transport: Some(transport),
+            ..ClientOptions::default()
+        };
+        Self::client_secret_with(tenant, client_id, secret, client_options)
+    }
+
+    fn client_secret_with(
+        tenant: &str,
+        client_id: &str,
+        secret: &SecretValue,
+        client_options: ClientOptions,
+    ) -> Result<Self, CloudAuthError> {
         let credential = ClientSecretCredential::new(
             tenant,
             client_id.to_owned(),
             Secret::new(secret.expose().to_owned()),
-            None,
+            Some(ClientSecretCredentialOptions { client_options }),
         )
         .map_err(|e| credentials_error(&e))?;
         Ok(Self::from_sources(vec![("client_secret", credential)]))

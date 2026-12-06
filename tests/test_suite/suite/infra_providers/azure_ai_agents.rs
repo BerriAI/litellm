@@ -369,9 +369,31 @@ async fn an_organizations_deployment_never_borrows_the_hosts_identity() {
 #[test]
 fn the_agent_service_token_has_its_own_scope_and_the_other_azure_providers_keep_theirs() {
     assert_eq!(AD_SCOPE, "https://ai.azure.com/.default");
-    assert_eq!(ad_scope(PROVIDER_ID), AD_SCOPE);
-    for provider in ["azure", "azure_ai"] {
-        assert_eq!(ad_scope(provider), COGNITIVE_SERVICES_SCOPE, "{provider}");
+    assert_eq!(ad_scope(PROVIDER_ID), Some(AD_SCOPE));
+    for provider in [
+        litellm_infra_providers_openai::AZURE_ID,
+        litellm_infra_providers_azure_ai::PROVIDER_ID,
+    ] {
+        assert_eq!(
+            ad_scope(provider),
+            Some(COGNITIVE_SERVICES_SCOPE),
+            "{provider}"
+        );
+    }
+}
+
+#[test]
+fn a_provider_that_is_not_azure_is_never_served_an_azure_ad_token() {
+    for provider in [
+        litellm_infra_providers_openai::OPENAI_ID,
+        "anthropic",
+        "bedrock",
+        "azure_text",
+        "azure_ai/agents",
+        "AZURE",
+        "",
+    ] {
+        assert_eq!(ad_scope(provider), None, "{provider}");
     }
 }
 
