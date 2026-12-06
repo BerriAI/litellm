@@ -19,6 +19,7 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 
 import json
 import os
+from collections import ChainMap
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -1511,23 +1512,23 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         parts: Final = as_object_list(content)
         if parts is None:
             return None
-        text_indexes: Final = frozenset(index for index, part in enumerate(parts) if cls._is_text_part(part))
-        if not text_indexes:
+        text_parts: Final = tuple(part for part in parts if is_str_keyed_dict(part) and cls._is_text_part(part))
+        if not text_parts or any(cls._is_inspected_non_text_part(part) for part in parts):
             return None
-        first: Final = min(text_indexes)
+        merged: Final = {**ChainMap(*reversed(text_parts)), "text": sanitized_text}
         return [
-            cls._with_text(part, sanitized_text) if index == first else part
-            for index, part in enumerate(parts)
-            if index == first or index not in text_indexes
+            merged if part is text_parts[0] else part
+            for part in parts
+            if part is text_parts[0] or not cls._is_text_part(part)
         ]
 
     @classmethod
     def _is_text_part(cls, part: object) -> bool:
         return is_str_keyed_dict(part) and part.get("type") in cls._TEXT_PART_TYPES
 
-    @staticmethod
-    def _with_text(part: object, text: str) -> object:
-        return {**part, "text": text} if is_str_keyed_dict(part) else part
+    @classmethod
+    def _is_inspected_non_text_part(cls, part: object) -> bool:
+        return not cls._is_text_part(part) and bool(cls._normalize_message_content([part]))
 
     @classmethod
     def _tool_definitions_scanned_last(cls, request_data: Mapping[str, object]) -> bool:

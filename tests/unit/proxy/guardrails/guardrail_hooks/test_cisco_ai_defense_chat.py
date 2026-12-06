@@ -2207,6 +2207,30 @@ class TestCiscoAIDefenseToolDefinitionBypass:
                 },
                 id="responses-split-text",
             ),
+            pytest.param(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "My SSN is"},
+                                {"type": "text", "text": "123-45-6789", "cache_control": {"type": "ephemeral"}},
+                            ],
+                        }
+                    ]
+                },
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "My SSN is [MASKED]", "cache_control": {"type": "ephemeral"}}
+                            ],
+                        }
+                    ]
+                },
+                id="anthropic-cache-control",
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -2251,10 +2275,29 @@ class TestCiscoAIDefenseToolDefinitionBypass:
                 },
                 id="responses-tool-output-last",
             ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is Bob's SSN?"},
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "tool_use", "id": "toolu_1", "name": "crm_lookup", "input": {}}],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Bob, SSN 123-45-6789"},
+                                {"type": "text", "text": "Summarize that"},
+                            ],
+                        },
+                    ]
+                },
+                id="anthropic-tool-result-in-users-message",
+            ),
         ],
     )
     @pytest.mark.asyncio
-    async def test_mask_with_tools_that_misses_the_users_message_falls_back_to_block(
+    async def test_mask_with_tools_that_cannot_be_written_back_falls_back_to_block(
         self, conversation: dict[str, object]
     ) -> None:
         g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
