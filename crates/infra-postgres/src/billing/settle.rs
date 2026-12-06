@@ -44,7 +44,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::admit::{Account, Load, covers, insert_accounts};
+use super::admit::{Account, Load, insert_accounts};
 use super::{BillingConfig, Statements, bump_lease, effects, parse_state, persistence};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
@@ -2309,7 +2309,10 @@ async fn accrue_in(
     let loads: Vec<Load<'_>> = a
         .budgets
         .iter()
-        .filter(|scope| a.spec.charge.counts_toward_budget() && covers(scope, &a.spec))
+        .filter(|scope| {
+            a.spec.charge.counts_toward_budget()
+                && scope.scope.covers(a.spec.resource, a.spec.parent_resource)
+        })
         .map(|scope| Load {
             scope,
             ops: vec![(id, amount)],
