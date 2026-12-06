@@ -10237,7 +10237,7 @@
         "trigger": "Quick connect",
         "title": "Quick connect Moyai",
         "urlLabel": "Moyai URL",
-        "hint": "You’ll confirm on your Moyai workspace as an admin, then come straight back",
+        "hint": "Confirm in Moyai as an admin. Connecting lets people sign in with LiteLLM and use the models, MCP tools, skills, and agents their Gateway permissions allow.",
         "connecting": "Connecting",
         "connect": "Connect"
       },

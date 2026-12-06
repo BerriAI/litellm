@@ -28,13 +28,24 @@ def render_native_client_consent_page(
     flow_handle: str,
     complete_url: str,
     hosted_grant: HostedGrant | None = None,
+    choose_team_only: bool = False,
 ) -> str:
-    """The consent page a native client's sign-in lands on: who is signed in, which
-    loopback client asked, which team the credential is attributed to, and an explicit
-    Approve or Deny that POSTs back to ``complete_url``. Every value is client- or
-    user-influenced and HTML-escaped; the flow handle travels only in the form body."""
-    title: Final = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
-    client: Final = "A command-line client" if hosted_grant is None else "Moyai"
+    if choose_team_only:
+        title = "Choose a team for Moyai"
+        description = f"<p>You’re signed in as <strong>{escape(user_id)}</strong>. Choose the team to use in Moyai.</p>"
+        actions = '<button type="submit" class="approve">Continue</button>'
+    else:
+        title = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
+        client: Final = "A command-line client" if hosted_grant is None else "Moyai"
+        description = (
+            f"<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as "
+            f"<strong>{escape(user_id)}</strong>.</p>"
+            f"<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>"
+        )
+        actions = (
+            '<button type="submit" name="decision" value="deny" class="deny">Deny</button>'
+            '<button type="submit" name="decision" value="approve" class="approve">Approve</button>'
+        )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -76,15 +87,11 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 <body>
 <div class="container">
 <h1>{title}</h1>
-<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>
-<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>
+{description}
 <form method="post" action="{escape(complete_url)}">
 <input type="hidden" name="flow" value="{escape(flow_handle)}">
-{team_select_field(teams)}
-<div class="actions">
-<button type="submit" name="decision" value="deny" class="deny">Deny</button>
-<button type="submit" name="decision" value="approve" class="approve">Approve</button>
-</div>
+{team_select_field(teams, require_choice=choose_team_only)}
+<div class="actions">{actions}</div>
 </form>
 </div>
 </body>

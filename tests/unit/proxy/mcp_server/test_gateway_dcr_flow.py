@@ -2020,7 +2020,6 @@ def _token_request(key=MOYAI_KEY, **claims):
 
 
 async def _moyai_code(cache, scope=None, origin="https://moyai.example"):
-    """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
     callback = origin + "/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
     consent = await _native_authorize(
@@ -2030,13 +2029,85 @@ async def _moyai_code(cache, scope=None, origin="https://moyai.example"):
         scope=scope,
     )
     assert consent.status_code == 200
-    assert origin in consent.body.decode()
-    assert "Authorize Moyai access" in consent.body.decode()
-    assert ("MCP tools" in consent.body.decode()) == bool(scope)
-    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    body = consent.body.decode()
+    if origin == "https://moyai.example":
+        assert 'name="team_id" required' in body
+        assert "Choose a team for Moyai" in body and ">Continue<" in body
+        assert 'name="decision"' not in body
+        approved = await _complete_consent(consent, cache=cache, team_id="team-b")
+    else:
+        assert "Authorize Moyai access" in body
+        assert ("MCP tools" in body) == bool(scope)
+        approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
     return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "moyai.resources"])
+@pytest.mark.parametrize("teams, expected_team", [((), None), (CONSENT_TEAMS[:1], "team-a")])
+async def test_connected_moyai_finishes_sign_in_when_there_is_no_team_choice(scope, teams, expected_team):
+    origin = "https://apps.example/moyai"
+    callback = origin + "/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    response = await _native_authorize(
+        client_id,
+        lookup=_ConsentTeams(teams),
+        redirect_uri=callback,
+        scope=scope,
+        lookup_hosted_redirect_origin=_connected(origin),
+    )
+    assert response.status_code == 303 and response.headers["location"].startswith(callback + "?")
+    assert parse_qs(urlparse(response.headers["location"]).query)["state"] == ["client-state-123"]
+    assert response.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in response.headers
+    minted = await _redeem(
+        _code_from(response),
+        client_id,
+        request=_token_request(),
+        redirect_uri=callback,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=_Minter(),
+    )
+    assert minted.status_code == 200
+    payload = json.loads(minted.body)
+    assert (payload["user_id"], payload["team_id"], payload.get("scope")) == ("u1", expected_team, scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin, callback",
+    [
+        ("https://apps.example/moyai", "https://apps.example/another-app"),
+        ("http://127.0.0.1:4291", "http://127.0.0.1:4291/auth/litellm/callback"),
+    ],
+)
+async def test_model_login_to_a_legacy_path_or_local_listener_still_requires_approval(origin, callback):
+    client_id = (await _register([callback]))["client_id"]
+    response = await _native_authorize(
+        client_id, lookup=_ConsentTeams(()), redirect_uri=callback, lookup_hosted_redirect_origin=_connected(origin)
+    )
+    assert response.status_code == 200 and ">Approve<" in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_connected_moyai_requires_a_signed_in_active_user_before_returning_a_code():
+    origin = "https://moyai.example"
+    callback = origin + "/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    lookup = _ConsentTeams("no_active_key")
+    arguments = {
+        "redirect_uri": callback,
+        "lookup_hosted_redirect_origin": _connected(origin),
+        "lookup": lookup,
+        "scope": "moyai.resources",
+    }
+    logged_out = await _native_authorize(client_id, session_user_id=None, **arguments)
+    assert urlparse(logged_out.headers["location"]).path == "/sso/key/generate"
+    assert lookup.calls == []
+    inactive = await _native_authorize(client_id, **arguments)
+    assert inactive.status_code == 403 and json.loads(inactive.body)["error"] == "access_denied"
 
 
 @pytest.mark.asyncio
@@ -2066,10 +2137,7 @@ async def test_a_store_that_cannot_record_a_proof_answers_unavailable_and_leaves
 @pytest.mark.parametrize("scope", [None, "moyai.resources"])
 @pytest.mark.parametrize("origin", ["https://moyai.example", "http://127.0.0.1:4291"])
 async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes(scope, origin):
-    """The Moyai deployment an admin connected signs a user in through the same consent flow as
-    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
-    only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
-    team, the limits and the key, and neither grant is answered without a proof from that key."""
+    """The selected team and grant survive refresh and require Moyai's proof of possession."""
     cache, minter = DualCache(), _Minter()
     client_id, code, grant = await _moyai_code(cache, scope, origin)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}

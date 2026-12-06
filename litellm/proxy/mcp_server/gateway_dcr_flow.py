@@ -806,26 +806,35 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
-async def _hosted_grant_for_redirect(
+@dataclass(frozen=True)
+class _NativeClientAuthorization:
+    hosted_grant: HostedGrant | None = None
+    preauthorized: bool = False
+
+
+async def _native_client_authorization(
     redirect_uri: str, scope: str | None, lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
-) -> HostedGrant | Response | None:
+) -> _NativeClientAuthorization | Response:
     parsed: Final = urlparse(redirect_uri)
     loopback: Final = is_loopback_redirect_host(parsed)
     requested: Final = frozenset((scope or "").split())
     resources: Final = HostedGrant.RESOURCES.value in requested
     callback_path: Final = "/auth/litellm/callback"
     if loopback and not resources and not parsed.path.endswith(callback_path):
-        return None
+        return _NativeClientAuthorization()
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
     callback_matches: Final = bool(connected) and redirect_uri == connected + callback_path
     if loopback and not resources and not callback_matches:
-        return None
+        return _NativeClientAuthorization()
     if requested - {HostedGrant.RESOURCES.value}:
         return _oauth_error(400, "invalid_scope", "unsupported scopes for a Moyai grant")
     if callback_matches:
-        return HostedGrant.RESOURCES if resources else HostedGrant.MODELS
+        return _NativeClientAuthorization(
+            hosted_grant=HostedGrant.RESOURCES if resources else HostedGrant.MODELS,
+            preauthorized=parsed.scheme == "https" and not loopback and not parsed.query and not parsed.params,
+        )
     if not resources and connected and _origin_only(redirect_uri) == _origin_only(connected):
-        return HostedGrant.MODELS
+        return _NativeClientAuthorization(hosted_grant=HostedGrant.MODELS)
     return _oauth_error(
         400,
         "invalid_request",
@@ -846,29 +855,22 @@ async def native_client_authorize(
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
     scope: str | None = None,
 ) -> Response:
-    """The authorize verb for a native client that named the proxy API itself as its
-    RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
-    aggregate verb plus a redirect confined to loopback (the credential this grant mints is the
-    user's personal proxy key, which belongs on their own machine) or to the origin
-    ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
-    credential is limited to the hosted model operations. Then the consent page rendered right here (no
-    connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
-    into the per-flow cookie and its handle carried only in the form, never in a URL."""
+    """Authorize access to the proxy API. The admin-connected hosted Moyai callback
+    needs user input only when the signed-in user has several teams to choose from."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    grant: Final = await _hosted_grant_for_redirect(redirect_uri, scope, lookup_hosted_redirect_origin)
-    if isinstance(grant, Response):
-        return grant
+    authorization: Final = await _native_client_authorization(redirect_uri, scope, lookup_hosted_redirect_origin)
+    if isinstance(authorization, Response):
+        return authorization
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
     teams: Final = await lookup_consent_teams(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
-    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -877,15 +879,20 @@ async def native_client_authorize(
         code_challenge=code_challenge or "",
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
-        hosted_grant=grant,
+        hosted_grant=authorization.hosted_grant,
     )
+    if authorization.preauthorized and len(teams) <= 1:
+        team_id: Final = teams[0].team_id if teams else None
+        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
+    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
-        hosted_grant=grant,
+        hosted_grant=authorization.hosted_grant,
+        choose_team_only=authorization.preauthorized,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -1427,7 +1434,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303)
+    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:
