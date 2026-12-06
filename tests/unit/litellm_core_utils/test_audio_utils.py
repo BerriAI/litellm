@@ -438,6 +438,7 @@ class TestResolveSpeechMediaType:
             (None, "bogus", "audio/mpeg"),
             (None, None, "audio/mpeg"),
             ("", None, "audio/mpeg"),
+            ("text/event-stream; charset=utf-8", "wav", "text/event-stream"),
         ],
     )
     def test_resolution(self, upstream_content_type, response_format, expected):
