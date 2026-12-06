@@ -62,7 +62,7 @@ export function landingPath(
   navigation: Navigation | null | undefined,
 ): string {
   const preferred = can('analytics:read') ? 'home' : 'chat';
-  if (pageOpens(navigation, preferred)) return `/`;
+  if (pageOpens(navigation, preferred)) return `/${preferred}`;
   const open = pages.find(
     (page) =>
       page.id !== 'login' &&
@@ -71,5 +71,5 @@ export function landingPath(
       page.requires.every(can) &&
       pageOpens(navigation, page.id),
   );
-  return open?.path ?? `/`;
+  return open?.path ?? `/${preferred}`;
 }
