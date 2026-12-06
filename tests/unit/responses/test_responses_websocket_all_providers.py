@@ -2479,6 +2479,58 @@ def _errors(websocket: _ClientSocket) -> list[tuple[object, object]]:
     return [(frame.get("status"), frame["error"]) for frame in websocket.sent if frame.get("type") == "error"]
 
 
+class _FollowUpClientSocket(_ClientSocket):
+    """A client that continues its completed turn once, sending ``follow_up`` as the next input."""
+
+    def __init__(self, follow_up: list[dict[str, object]]) -> None:
+        super().__init__()
+        self._follow_ups: Final = iter((follow_up,))
+
+    async def receive_text(self) -> str:
+        follow_up: Final = next(self._follow_ups, None)
+        if self.close_code is not None or follow_up is None:
+            raise RuntimeError("WebSocket is not connected")
+        completed: Final = next(frame for frame in reversed(self.sent) if frame.get("type") == "response.completed")
+        return json.dumps(
+            {"type": "response.create", "previous_response_id": completed["response"]["id"], "input": follow_up}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_follow_up_names_the_message_without_a_role_by_its_place_in_the_client_s_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    websocket: Final = _FollowUpClientSocket([{"content": "And tomorrow?"}])
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        first_message=json.dumps({"type": "response.create", "input": "What is the weather in SF?"}),
+    )
+
+    await handler.run()
+
+    assert [
+        (status, error["param"], str(error["message"]).endswith("Missing required parameter: 'input[0].role'."))
+        for status, error in _errors(websocket)
+    ] == [(400, "input[0].role", True)]
+
+
 _ITPM_350_DEPLOYMENT: Final = {
     "litellm_params": {"model": "openai/gpt-5-mini", "itpm": 350},
     "model_info": {"id": "ws-dep"},
@@ -3305,6 +3357,68 @@ class TestWebSocketTurnAdmission:
         assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "minute_tokens, forwarded, refusals",
+        [(999, ["one", "two", "three"], []), (1000, ["one"], [(429, "rate_limit_exceeded")] * 2)],
+        ids=["below-the-key-tpm-limit", "at-the-key-tpm-limit"],
+    )
+    async def test_native_socket_refuses_later_turns_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        minute_tokens: int,
+        forwarded: list[str],
+        refusals: list[tuple[int, str]],
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm.caching.caching import DualCache
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+        from litellm.proxy.utils import InternalUsageCache
+
+        opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+        legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+            internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+        )
+        bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+        minute_usage: Final = {"current_requests": 1, "current_tpm": minute_tokens, "current_rpm": 1}
+        await legacy_limiter.internal_usage_cache.async_set_cache(
+            key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+        )
+        monkeypatch.setattr(litellm, "callbacks", [legacy_limiter])
+        provider: Final = _ProviderResponsesSocket()
+        config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
+        config.supports_native_websocket.return_value = True
+        config.model_in_websocket_url.return_value = True
+        config.get_websocket_url.return_value = "wss://api.openai.com/v1/responses"
+        config.validate_environment.return_value = {}
+        logging_obj: Final = MagicMock()
+        logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+        first, second, third = _turn_frames()
+        websocket: Final = _ClientSocket(second, third)
+
+        with patch("websockets.connect", provider.connect):
+            await BaseLLMHTTPHandler().async_responses_websocket(
+                model="gpt-5.4",
+                websocket=websocket,
+                logging_obj=logging_obj,
+                responses_api_provider_config=config,
+                api_key="sk-test",
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+                first_message=first,
+            )
+
+        assert [frame["input"] for frame in provider.sent] == forwarded
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == refusals
+        assert (
+            await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
+            == minute_usage
+        )
+
+    @pytest.mark.asyncio
     async def test_native_relay_runs_the_guardrail_before_the_deployment_counts_a_turn(self):
         from unittest.mock import AsyncMock
 
@@ -3855,6 +3969,56 @@ class TestNativeWebSocketDeploymentDefaults:
         forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
 
         assert (forwarded["response"] if nested else forwarded)["input"] == [compaction, user_turn]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_gemini_function_call_is_forwarded_without_its_thought_signature(self, nested: bool):
+        handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        call_fields: Final = {"type": "function_call", "name": "get_weather", "arguments": "{}"}
+        request: Final = {
+            "model": "gpt-6.2-sol",
+            "input": [
+                {
+                    **call_fields,
+                    "id": f"fc_{signed_call_id}",
+                    "call_id": signed_call_id,
+                    "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+                },
+                {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+            ],
+        }
+        frame: Final = (
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert (forwarded["response"] if nested else forwarded)["input"] == [
+            {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
+            {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_gemini_function_call_keeps_its_thought_signature_on_a_gemini_deployment(self):
+        handler: Final = _make_streaming(authorized_model="gemini-3.8-flash", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        signed_input: Final = [
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "arguments": "{}",
+                "id": f"fc_{signed_call_id}",
+                "call_id": signed_call_id,
+                "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+            },
+            {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+        ]
+        frame: Final = {"type": "response.create", "model": "gemini-3.8-flash", "input": signed_input}
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert forwarded["input"] == signed_input
 
     @pytest.mark.asyncio
     async def test_saved_reasoning_item_is_forwarded_without_its_null_fields(self):
@@ -6046,6 +6210,46 @@ class TestNativeWebSocketEncryptedContentAffinity:
         assert connection_logging.litellm_call_id == "connection-call"
         assert reservations[first_turn] == (reservation, reservation)
         assert reservations[second_turn] == (None, None)
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["flat-frame", "nested-frame"])
+    def test_each_turn_logs_every_input_item_of_its_frame(self, nested: bool) -> None:
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.types.utils import CallTypes
+
+        class PreCallRecorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.logged_messages: tuple[tuple[object, object], ...] = ()
+
+            def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+                self.logged_messages = (*self.logged_messages, (messages, kwargs["messages"]))
+
+        turn_input: Final = [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Weather in Bogota?"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+        ]
+        recorder: Final = PreCallRecorder()
+        connection_logging: Final = Logging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="connection-call",
+            function_id="connection-call",
+            dynamic_input_callbacks=[recorder],
+        )
+        connection_logging.litellm_params = {"metadata": {}}
+        handler: Final = _make_streaming(logging_obj=connection_logging, request_data={})
+
+        params: Final = {"input": turn_input}
+        frame: Final = {"type": "response.create", "response": params} if nested else {"type": "response.create", **params}
+
+        handler._record_client_frame(json.dumps(frame))
+
+        assert recorder.logged_messages == ((turn_input, turn_input),)
 
     @pytest.mark.asyncio
     async def test_bidirectional_forward_returns_the_provider_failure(self):

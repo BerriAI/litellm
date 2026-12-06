@@ -4069,20 +4069,82 @@ async def test_apply_guardrail_returns_a_response_tool_call_without_arguments_as
     assert result["tool_calls"] == [tool_call]
 
 
-@pytest.mark.asyncio
-async def test_apply_guardrail_rewrites_only_the_tool_calls_of_a_response():
-    tool_call: Final = {
-        "id": "call_1",
-        "type": "function",
-        "function": {"name": "call", "arguments": json.dumps({"to": _PHONE})},
+def _chat_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [
+            {"role": "user", "content": "call my number"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "call", "arguments": json.dumps(arguments)}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+            {"role": "user", "content": "thanks"},
+        ]
     }
 
-    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
-        result: Final = await guardrail.apply_guardrail(
-            inputs={"texts": [], "tool_calls": [tool_call]}, request_data={}, input_type="request"
-        )
 
-    assert result["tool_calls"] == [tool_call]
+def _messages_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [
+            {"role": "user", "content": "call my number"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
+        ]
+    }
+
+
+async def _chat_history_tool_arguments(guardrail: OPTIONAL_PresidioPIIMasking, arguments: dict[str, object]) -> object:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    data: Final = _chat_request_with_a_history_tool_call(arguments)
+    await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+    return json.loads(data["messages"][1]["tool_calls"][0]["function"]["arguments"])
+
+
+async def _messages_history_tool_arguments(
+    guardrail: OPTIONAL_PresidioPIIMasking, arguments: dict[str, object]
+) -> object:
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: Final = _messages_request_with_a_history_tool_call(arguments)
+    await AnthropicMessagesHandler().process_input_messages(data, guardrail)
+    return data["messages"][1]["content"][0]["input"]
+
+
+_HISTORY_TOOL_ARGUMENTS: Final = {"chat": _chat_history_tool_arguments, "messages": _messages_history_tool_arguments}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+@pytest.mark.parametrize(("mode", "scope"), [("pre_call", None), ("pre_call", "input"), ("post_call", "both")])
+async def test_a_tool_call_in_the_request_history_is_masked_wherever_the_request_is_scanned(
+    endpoint: str, mode: str, scope: Literal["input", "output", "both"] | None
+):
+    async with _initialized_output_guardrail(mode, scope, _PHONE_NUMBERS_MASKED) as guardrail:
+        masked: Final = await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE, "retries": 2})
+
+    assert masked == {"number": "<PHONE_NUMBER>", "retries": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+async def test_pii_in_a_tool_call_in_the_request_history_is_blocked(endpoint: str):
+    async with _initialized_output_guardrail("pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}) as guardrail:
+        with pytest.raises(BlockedPiiEntityError):
+            await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entities", [None, {}], ids=["unset", "empty"])
+@pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
+async def test_a_tool_call_in_the_request_history_is_sent_as_is_where_the_config_lists_no_entities(
+    endpoint: str, entities: dict[str, str] | None
+):
+    async with _initialized_output_guardrail("pre_call", None, entities) as guardrail:
+        assert await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE}) == {"number": _PHONE}
 
 
 def _anthropic_sse_chunks_led_by_a_non_object_data_line(*, line_in_its_own_chunk: bool) -> tuple[bytes, ...]:
@@ -7235,3 +7297,57 @@ async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_b
 
     with pytest.raises(UndeliverableStreamRewrite):
         await anext(released)
+
+
+def _speech_style_request() -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-3.8-flash-tts",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Call {_PHONE} about the order",
+                        "speech_metadata": {"style": f"Read {_PHONE} slowly", "speaker": f"Agent {_PHONE}"},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+_SPEECH_STYLE_MASKED_MESSAGES: Final = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "Call <PHONE_NUMBER> about the order",
+                "speech_metadata": {"style": "Read <PHONE_NUMBER> slowly", "speaker": f"Agent {_PHONE}"},
+            }
+        ],
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_masks_pii_in_speech_metadata_style_but_keeps_the_speaker(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key, cache=mock_cache, data=_speech_style_request(), call_type="completion"
+        )
+
+    assert result["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_speaker() -> None:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        logged, _ = await guardrail.async_logging_hook(
+            kwargs=_speech_style_request(), result=None, call_type="completion"
+        )
+
+    assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES

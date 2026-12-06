@@ -6,7 +6,19 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass
 from functools import reduce
 from types import MappingProxyType
-from typing import Any, Final, NoReturn, Optional, Protocol, TypeVar, Union, cast, get_type_hints, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    NoReturn,
+    Optional,
+    Protocol,
+    TypeVar,
+    Union,
+    cast,
+    get_type_hints,
+    overload,
+)
 
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict as ExtraItemsTypedDict
@@ -56,6 +68,9 @@ from litellm.types.utils import (
     Usage,
     text_tokens_without_nested_reasoning,
 )
+
+if TYPE_CHECKING:
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
     TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
@@ -828,6 +843,8 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
+        if isinstance(item, BaseModel):
+            return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
         if not isinstance(item, dict):
             return None
         reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
@@ -1337,9 +1354,21 @@ class ResponsesAPIRequestUtils:
         return text
 
     @staticmethod
+    def mcp_raw_headers(
+        secret_fields: Mapping[str, Any] | None, mcp_auth: "UserAPIKeyAuth | None"
+    ) -> dict[str, str] | None:  # mutable-ok: callers merge per-tool headers into the returned headers
+        from litellm.proxy.mcp_server.mcp_server_manager import without_admission_authorization
+
+        raw_headers: Final[Mapping[str, str] | None] = (
+            secret_fields.get("raw_headers") if secret_fields and isinstance(secret_fields, Mapping) else None
+        )
+        return dict(without_admission_authorization(raw_headers, mcp_auth)) if raw_headers else None
+
+    @staticmethod
     def extract_mcp_headers_from_request(
-        secret_fields: dict[str, Any] | None,
+        secret_fields: Mapping[str, object] | None,
         tools: Iterable[object] | None,
+        mcp_auth: "UserAPIKeyAuth | None" = None,
     ) -> tuple[
         str | None,
         dict[str, dict[str, str]] | None,
@@ -1357,9 +1386,9 @@ class ResponsesAPIRequestUtils:
         )
 
         # Extract headers from secret_fields which contains the original request headers
-        raw_headers_from_request: dict[str, str] | None = None
-        if secret_fields and isinstance(secret_fields, dict):
-            raw_headers_from_request = secret_fields.get("raw_headers")
+        raw_headers_from_request: dict[str, str] | None = ResponsesAPIRequestUtils.mcp_raw_headers(
+            secret_fields, mcp_auth
+        )
 
         # Extract MCP-specific headers using MCPRequestHandler methods
         mcp_auth_header: str | None = None
@@ -1688,7 +1717,11 @@ def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models:
 
 
 def _default_reasoning_field_values(
-    model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
+    model: str,
+    base_model: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    *,
+    judges_unresolved_models: bool,
 ) -> ReasoningFieldValues | None:
     declared: Final = None if responses_config is None else responses_config.reasoning_field_values()
     if declared is not None:
@@ -1697,7 +1730,9 @@ def _default_reasoning_field_values(
     catalog_model: Final = _openai_catalog_model(model, base_model, names_wrap_models)
     if catalog_model is not None:
         return _openai_reasoning_field_values(catalog_model)
-    return None if responses_config is None else responses_config.unresolved_model_reasoning_field_values(model)
+    if responses_config is None or not judges_unresolved_models:
+        return None
+    return responses_config.unresolved_model_reasoning_field_values(model)
 
 
 def _reasoning_field_values(
@@ -1706,8 +1741,12 @@ def _reasoning_field_values(
     custom_llm_provider: str,
     responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
+    *,
+    judges_unresolved_models: bool,
 ) -> ReasoningFieldValues | None:
-    defaults: Final = _default_reasoning_field_values(model, base_model, responses_config)
+    defaults: Final = _default_reasoning_field_values(
+        model, base_model, responses_config, judges_unresolved_models=judges_unresolved_models
+    )
     return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
 
 
@@ -1778,7 +1817,12 @@ def bridge_reasoning(
         custom_llm_provider, model, api_base
     )
     values_by_field: Final = _reasoning_field_values(
-        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+        model,
+        base_model,
+        custom_llm_provider,
+        responses_config,
+        deployment_model_info,
+        judges_unresolved_models=not collapses_to_effort,
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
     refused: Final = tuple(

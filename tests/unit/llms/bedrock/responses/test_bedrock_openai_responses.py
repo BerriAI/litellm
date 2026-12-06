@@ -10,7 +10,11 @@ from importlib.resources import files
 from typing import Final
 from unittest.mock import patch
 
+import httpx
 import pytest
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 
 import litellm
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
@@ -18,6 +22,7 @@ from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
     _without_disabled_reasoning_effort,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -623,3 +628,119 @@ class TestRemoteImageInlining:
         )
         assert [i.get("type") or i.get("role") for i in body["input"]] == ["message", "user"]
         assert body["input"][1]["content"] == [{"type": "input_image", "image_url": self._INLINED}]
+
+
+_STORED_RESPONSE_ID: Final = "resp_stored"
+_STORED_RESPONSE_URL: Final = (
+    f"https://bedrock-runtime.eu-west-3.amazonaws.com/openai/v1/responses/{_STORED_RESPONSE_ID}"
+)
+_STORED_RESPONSE_CREDENTIALS: Final = Credentials("stored-response-access-id", "stored-response-signing-value")
+_STORED_RESPONSE_OPERATIONS: Final = (
+    ("get_responses", "GET", _STORED_RESPONSE_URL, b""),
+    ("delete_responses", "DELETE", _STORED_RESPONSE_URL, b""),
+    ("cancel_responses", "POST", f"{_STORED_RESPONSE_URL}/cancel", b"{}"),
+)
+
+
+def _stored_response_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"id": _STORED_RESPONSE_ID, "object": "response", "created_at": 1, "deleted": True, "output": []},
+        request=request,
+    )
+
+
+def _sigv4_signature_of(request: httpx.Request) -> str:
+    authorization: Final = request.headers["authorization"]
+    signed_header_names: Final = authorization.split("SignedHeaders=")[1].split(",")[0].split(";")
+    replayed: Final = AWSRequest(
+        method=request.method,
+        url=str(request.url),
+        data=request.content,
+        headers={name: request.headers[name] for name in signed_header_names},
+    )
+    replayed.context["timestamp"] = request.headers["x-amz-date"]
+    signer: Final = SigV4Auth(_STORED_RESPONSE_CREDENTIALS, "bedrock", "eu-west-3")
+    return signer.signature(signer.string_to_sign(replayed, signer.canonical_request(replayed)), replayed)
+
+
+class TestStoredResponseLifecycle:
+    @pytest.fixture(autouse=True)
+    def no_ambient_bedrock_auth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+        monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
+    @staticmethod
+    async def _dispatched_request(
+        operation: str, is_async: bool, api_key: str | None, **operation_kwargs: object
+    ) -> httpx.Request:
+        seen: Final[list[httpx.Request]] = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return _stored_response_reply(request)
+
+        transport: Final = httpx.MockTransport(reply)
+        call_kwargs: Final = {
+            "response_id": _STORED_RESPONSE_ID,
+            "custom_llm_provider": "bedrock",
+            "aws_region_name": "eu-west-3",
+            "aws_access_key_id": _STORED_RESPONSE_CREDENTIALS.access_key,
+            "aws_secret_access_key": _STORED_RESPONSE_CREDENTIALS.secret_key,
+            "api_key": api_key,
+            **operation_kwargs,
+        }
+        if is_async:
+            await getattr(litellm, f"a{operation}")(
+                client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)), **call_kwargs
+            )
+        else:
+            getattr(litellm, operation)(client=HTTPHandler(client=httpx.Client(transport=transport)), **call_kwargs)
+        (request,) = seen
+        return request
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_sigv4_request_reaches_bedrock_runtime_with_a_valid_signature(
+        self, operation: str, method: str, url: str, body: bytes, is_async: bool
+    ):
+        request: Final = await self._dispatched_request(operation, is_async, api_key=None)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_bearer_request_reaches_bedrock_runtime_unsigned(
+        self, operation: str, method: str, url: str, body: bytes, is_async: bool
+    ):
+        api_key: Final = "bedrock-api-key-for-stored-responses"
+
+        request: Final = await self._dispatched_request(operation, is_async, api_key=api_key)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"] == " ".join(("Bearer", api_key))
+        assert "x-amz-date" not in request.headers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_sigv4_signature_covers_the_retrieval_query_string(self, is_async: bool):
+        request: Final = await self._dispatched_request(
+            "get_responses", is_async, api_key=None, extra_query={"include": "reasoning.encrypted_content"}
+        )
+
+        assert str(request.url) == f"{_STORED_RESPONSE_URL}?include=reasoning.encrypted_content"
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["us.openai.gpt-5.4", "bedrock/us.openai.gpt-5.4"])
+    @pytest.mark.parametrize(("operation", "method", "url", "body"), _STORED_RESPONSE_OPERATIONS)
+    async def test_request_for_a_routed_deployment_model_reaches_bedrock_runtime(
+        self, operation: str, method: str, url: str, body: bytes, model: str
+    ):
+        request: Final = await self._dispatched_request(operation, is_async=False, api_key=None, model=model)
+
+        assert (request.method, str(request.url), request.content) == (method, url, body)
+        assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")

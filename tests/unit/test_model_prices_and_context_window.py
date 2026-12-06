@@ -12,7 +12,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
-from litellm.cost_calculator import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
@@ -34,6 +34,90 @@ def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
 
 
+@pytest.mark.parametrize(
+    ("model", "provider", "mode"),
+    (
+        ("groq/meta-models/muse-spark-open", "groq", "chat"),
+        ("groq/minimaxai/minimax-m2.7", "groq", "chat"),
+        ("perplexity/google/gemini-4-neon", "perplexity", "responses"),
+        ("fireworks_ai/accounts/fireworks/models/inkling-2-mini", "fireworks_ai", "chat"),
+        ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
+        ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
+        ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("mistral/zai-glm-5-4", "mistral", "chat"),
+        ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
+    ),
+)
+def test_provider_model_info_resolves_in_its_published_mode(
+    local_model_cost_map: None, model: str, provider: str, mode: str
+) -> None:
+    info: Final = litellm.get_model_info(model)
+    assert (info["litellm_provider"], info["mode"]) == (provider, mode)
+
+
+@pytest.mark.parametrize(
+    ("model", "mode", "endpoints"),
+    (
+        ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
+        ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
+        ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
+    ),
+)
+def test_registry_models_resolve_on_their_published_endpoints(
+    local_model_cost_map: None, model: str, mode: str, endpoints: tuple[str, ...]
+) -> None:
+    info: Final = litellm.get_model_info(model)
+    assert (info["mode"], info["supported_endpoints"]) == (mode, list(endpoints))
+
+
+def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "gemini/gemini-4-live-translate"
+    row: Final = prices[model]
+    usage: Final = Usage(
+        prompt_tokens=10,
+        completion_tokens=15,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=10, text_tokens=0),
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=12, text_tokens=3),
+    )
+
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
+        (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
+    )
+
+
+@pytest.mark.parametrize(
+    "model",
+    ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"),
+)
+def test_foundry_openai_models_resolve_to_their_own_registry_rows(
+    local_model_cost_map: None, prices: CostMap, model: str
+) -> None:
+    key: Final = f"azure_ai/{model}"
+    info: Final = litellm.get_model_info(key)
+    row: Final = prices[key]
+    assert (info["litellm_provider"], info["mode"], info["supported_endpoints"]) == (
+        "azure_ai",
+        row["mode"],
+        row["supported_endpoints"],
+    )
+    assert info["input_cost_per_token"] == row["input_cost_per_token"]
+
+
+def test_mai_code_flash_uses_the_cached_input_rate(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "azure_ai/MAI-Code-2-Flash"
+    row: Final = prices[model]
+    costs: Final = litellm.cost_per_token(
+        model=model,
+        usage_object=Usage(
+            prompt_tokens=1,
+            completion_tokens=1,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=1),
+        ),
+    )
+    assert costs == (row["cache_read_input_token_cost"], row["output_cost_per_token"])
+
+
 @pytest.mark.parametrize("model", ("azure/gpt-audio-1.5-2026-02-23", "azure/gpt-audio-mini-2025-10-06"))
 def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str, local_model_cost_map: None) -> None:
     catalog: Final = TypeAdapter(dict[str, JsonValue]).validate_json(PRICES_PATH.read_bytes())
@@ -49,6 +133,14 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     info: Final = litellm.get_model_info(model)
     assert (info["supports_audio_input"], info["supports_audio_output"]) == expected
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
+
+
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
+    entry: Final = prices[model]
+    input_modalities: Final = entry["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    assert entry.get("supports_vision", False) == ("image" in input_modalities)
 
 
 class _CopilotEndpointRow(BaseModel):
@@ -67,6 +159,7 @@ class _CopilotThinkingCapabilities(BaseModel):
     supports_adaptive_thinking: bool | None = None
     supports_legacy_thinking: bool | None = None
     thinking_always_on: bool | None = None
+    supports_between_tools_thinking: bool | None = None
 
 
 def _copilot_endpoint_rows(path: Path) -> Mapping[str, _CopilotEndpointRow]:
@@ -94,6 +187,7 @@ _THINKING_KEYS: Final[tuple[str, ...]] = (
     "supports_adaptive_thinking",
     "supports_legacy_thinking",
     "thinking_always_on",
+    "supports_between_tools_thinking",
 )
 
 
@@ -182,9 +276,7 @@ def test_regional_catalog_rows_price_the_requested_service_tier(
         service_tier=service_tier,
         prompt_tokens=1,
         completion_tokens=1,
-    ) == pytest.approx(
-        (row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"])
-    )
+    ) == pytest.approx((row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"]))
 
 
 @pytest.mark.parametrize("tokens", (0, 1))
@@ -275,11 +367,32 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
     assert tuple(key for key, row in rows.items() if row.max_output_tokens > row.max_input_tokens) == ()
 
 
+class _TokenCountFraming(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    token_count_framing: int | None = None
+    token_count_tool_framing: int | None = None
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    framing: Final = MappingProxyType(
+        {key: _TokenCountFraming.model_validate(value) for key, value in prices.items() if key.startswith("xai/")}
+    )
+    aliases: Final = tuple(key for key in framing if key.endswith("-latest") and key.removesuffix("-latest") in framing)
+    assert aliases, f"No xAI -latest aliases found in {path}"
+    assert {alias: framing[alias] for alias in aliases} == {
+        alias: framing[alias.removesuffix("-latest")] for alias in aliases
+    }
+
+
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
-    rows: Final[Mapping[str, _CopilotEndpointRow]] = _copilot_endpoint_rows(PRICES_PATH)
+    loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
+    assert loaded
     assert {
-        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in rows
-    } == {key: (row.mode, row.max_input_tokens) for key, row in rows.items()}
+        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in loaded
+    } == {key: (litellm.model_cost[key]["mode"], litellm.model_cost[key]["max_input_tokens"]) for key in loaded}
 
 
 def test_github_copilot_rows_keep_the_reasoning_flag_their_family_fallback_supplies() -> None:
@@ -498,6 +611,19 @@ def test_azure_gpt_6_1_sol_data_zone_rows_price_requests_at_the_regional_premium
     assert total_cost(f"azure/{region}/gpt-6.1-sol") == pytest.approx(global_cost * premium)
 
 
+@pytest.mark.parametrize("region", ("us", "eu"))
+@pytest.mark.parametrize("model", ("grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"))
+def test_azure_grok_4_1_fast_data_zone_rows_bill_more_than_global(
+    region: str, model: str, local_model_cost_map: None
+) -> None:
+    tokens: Final = {"prompt_tokens": 1000, "completion_tokens": 1000}
+    global_input, global_output = litellm.cost_per_token(model=f"azure_ai/{model}", **tokens)
+    regional_input, regional_output = litellm.cost_per_token(model=f"azure_ai/{region}/{model}", **tokens)
+
+    assert 0 < global_input < regional_input
+    assert 0 < global_output < regional_output
+
+
 AZURE_GPT_6_1_SOL_ROWS: Final = (
     "azure/gpt-6.1-sol",
     "azure/gpt-6.1-sol-2026-09-29",
@@ -550,6 +676,7 @@ class _ShutdownRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     deprecation_date: str | None = None
+    successor_model: str | None = None
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -561,6 +688,28 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
         for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
     assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
+
+
+@pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))
+def test_perplexity_decider_latest_shares_current_version_metadata(local_model_cost_map: None, model: str) -> None:
+    alias: Final = litellm.model_cost[f"perplexity/{model}-latest"]
+    version: Final = litellm.model_cost[f"perplexity/{model}-v1.3"]
+    assert alias is version
+
+
+# Perplexity documents the shared tool interface for all Agent API models (2026-11-30).
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
 
 
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
@@ -733,6 +882,98 @@ def test_every_bedrock_openai_gpt_row_advertises_xhigh(prices: dict):
         and "xhigh" not in (resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) or ())
     ]
     assert missing == []
+
+
+GOOGLE_GEMINI_PROVIDERS: Final = frozenset({"gemini", "vertex_ai", "vertex_ai-language-models"})
+GEMINI_MODELS_GOOGLE_DOCUMENTS_NO_LEVELS_FOR: Final = frozenset(
+    {
+        "deep-research-max-preview-04-2026",
+        "deep-research-preview-04-2026",
+        "deep-research-pro-preview-12-2025",
+        "gemini-2.5-computer-use-preview-10-2025",
+        "gemini-3-pro-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-exp-1206",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-omni-1.1-flash",
+        "gemini-omni-1.1-flash-preview",
+        "gemini-omni-1.2-flash",
+        "gemini-omni-flash-preview",
+        "gemini-pro-latest",
+        "gemini-robotics-er-1.5-preview",
+        "gemini-robotics-er-2-streaming-preview",
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+    }
+)
+GEMINI_BUDGET_LADDER: Final = ("none", "minimal", "low", "medium", "high")
+GEMINI_BUDGET_LADDER_THAT_CANNOT_TURN_THINKING_OFF: Final = ("minimal", "low", "medium", "high")
+GEMINI_LEVEL_LADDER_WITH_MINIMAL: Final = ("none", "minimal", "low", "medium", "high")
+GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL: Final = ("none", "low", "medium", "high")
+GEMINI_LADDERS: Final = MappingProxyType(
+    {
+        "gemini-2.5-flash": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-preview-09-2025": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-lite": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-flash-lite-preview-09-2025": GEMINI_BUDGET_LADDER,
+        "gemini-2.5-pro": GEMINI_BUDGET_LADDER_THAT_CANNOT_TURN_THINKING_OFF,
+        "gemini-3-flash-preview": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.1-flash-lite": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.5-flash": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.5-flash-lite": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.6-flash": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-robotics-er-2-preview": GEMINI_LEVEL_LADDER_WITH_MINIMAL,
+        "gemini-3.1-pro-preview": GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL,
+        "gemini-3.1-pro-preview-customtools": GEMINI_LEVEL_LADDER_WITHOUT_MINIMAL,
+    }
+)
+
+
+def _google_gemini_chat_reasoning_rows(prices: CostMap) -> Mapping[str, Mapping[str, object]]:
+    return {
+        name: {**entry, "key": name}
+        for name, entry in prices.items()
+        if "gemini" in name
+        and isinstance(entry, dict)
+        and entry.get("litellm_provider") in GOOGLE_GEMINI_PROVIDERS
+        and entry.get("mode") == "chat"
+        and entry.get("supports_reasoning") is True
+    }
+
+
+def test_every_google_gemini_chat_reasoning_row_advertises_its_effort_levels(prices: CostMap) -> None:
+    """A reasoning row with no effort flag resolves to unknown, so /model_group/info reports null
+    for its group. The excluded models are the ones Google's thinking pages give no levels or
+    budget range for (ai.google.dev/gemini-api/docs/thinking and
+    docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking, read 2026-11-30)."""
+    unknown: Final = sorted(
+        name
+        for name, entry in _google_gemini_chat_reasoning_rows(prices).items()
+        if name.split("/")[-1] not in GEMINI_MODELS_GOOGLE_DOCUMENTS_NO_LEVELS_FOR
+        and resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) is None
+    )
+    assert unknown == []
+
+
+@pytest.mark.parametrize(("model", "ladder"), tuple(GEMINI_LADDERS.items()), ids=tuple(GEMINI_LADDERS))
+def test_google_gemini_rows_advertise_the_ladder_google_documents(
+    prices: CostMap, model: str, ladder: tuple[str, ...]
+) -> None:
+    """Google's thinking pages, read 2026-11-30. Gemini 2.5 takes a thinking budget, and the budget
+    litellm sends for every level from minimal to high sits inside each model's range. Only 2.5 Pro
+    cannot turn thinking off, so it alone leaves out none. Gemini 3 takes a thinking level: the
+    Flash, Flash-Lite and Robotics-ER 2 models take minimal, 3.1 Pro does not, and none goes out as
+    the lowest level the model takes."""
+    rows: Final = {
+        name: entry
+        for name, entry in _google_gemini_chat_reasoning_rows(prices).items()
+        if name.split("/")[-1] == model
+    }
+    assert rows
+    assert {
+        name: resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) for name, entry in rows.items()
+    } == dict.fromkeys(rows, ladder)
 
 
 def is_active_priced_mistral_chat_row(name: str, entry: Mapping[str, object]) -> bool:
@@ -1084,10 +1325,46 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "us/gpt-6.1-terra"),
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
+        ("whisper", "whisper-1"),
+        ("us-gov/gpt-4o", "us-gov/gpt-4o-2024-11-20"),
+        ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
     assert prices[f"azure/{alias}"]["deprecation_date"] == prices[f"azure/{snapshot}"]["deprecation_date"]
+
+
+# Aliases from https://api.mistral.ai/v1/models, read 2026-12-03
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize(
+    ("alias", "version"),
+    (
+        ("glm-5-2", "zai-glm-5-2"),
+        ("mistral-medium-latest", "mistral-medium-3-5"),
+        ("mistral-medium", "mistral-medium-3-5"),
+        ("mistral-medium-3.5", "mistral-medium-3-5"),
+        ("mistral-medium-3", "mistral-medium-3-5"),
+        ("mistral-medium-2604", "mistral-medium-3-5"),
+        ("mistral-vibe-cli-latest", "mistral-medium-3-5"),
+        ("mistral-vibe-cli-with-tools", "mistral-medium-3-5"),
+        ("mistral-small-latest", "mistral-small-2603"),
+        ("mistral-vibe-cli-fast", "mistral-small-2603"),
+        ("codestral-latest", "codestral-2508"),
+        ("mistral-code-latest", "codestral-2508"),
+        ("mistral-code-fim-latest", "codestral-2508"),
+        ("voxtral-mini-latest", "voxtral-mini-2602"),
+        ("voxtral-mini-realtime-latest", "voxtral-mini-transcribe-realtime-2602"),
+        ("voxtral-mini-realtime-2602", "voxtral-mini-transcribe-realtime-2602"),
+    ),
+)
+def test_mistral_aliases_retire_and_bill_like_the_versions_they_serve(path: Path, alias: str, version: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    alias_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{alias}"])
+    version_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{version}"])
+    assert _ShutdownRow.model_validate(alias_row) == _ShutdownRow.model_validate(version_row)
+    assert {key: value for key, value in alias_row.items() if "cost" in key} == {
+        key: value for key, value in version_row.items() if "cost" in key
+    }
 
 
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
@@ -1433,3 +1710,12 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
+    rows: Final = {
+        key: row for key, row in prices.items() if row.get("litellm_provider") == "vertex_ai-deepseek_models"
+    }
+    assert rows
+
+    assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []

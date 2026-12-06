@@ -21,7 +21,7 @@ pub(super) fn project(
     py: Python<'_>,
     arguments: &Bound<'_, PyDict>,
 ) -> PyResult<ChatCompletionsCall> {
-    let call = host.project(py, arguments, "messages")?;
+    let call = host.project_call(py, arguments, "messages")?;
     Ok(ChatCompletionsCall {
         model: call.options.model,
         messages: call.input,
@@ -51,7 +51,7 @@ impl PythonBinding for ChatCompletionsPythonHost {
             .get("stream")
             .is_some_and(|value| value == &serde_json::Value::Bool(true))
         {
-            return Err(InvokeError::Native(Error::Declined(Decline::new(
+            return Err(InvokeError::Rust(Error::Declined(Decline::new(
                 "native Python chat_completions streaming",
             ))));
         }

@@ -28,11 +28,6 @@ id = "GHSA-45c3-73f7-pv4m"
 ignoreUntil = 2027-02-01
 reason = "dnspython 2.9.0 (published 2026-10-09) is the only fix and requires Python >= 3.11, so the Python 3.10 resolution stays on 2.8.0 while 3.11+ locks 2.9.2; the advisory is CPU use in dns.name.from_wire_parser and litellm only reaches dnspython through pydantic EmailStr, which never does DNS lookups; remove this entry once 3.10 is dropped or a 3.10-compatible fix ships"
 
-[[IgnoredVulns]]
-id = "GHSA-mmhr-3c5m-f64f"
-ignoreUntil = 2027-02-01
-reason = "soupsieve 4.0 is the first fix and requires Python >= 3.11.5, so Python 3.10 and 3.11.0-3.11.4 resolve 2.10 while newer Python versions resolve 4.1. litellm declares beautifulsoup4 in its ci dependency group and uses BeautifulSoup in tests/code_coverage_tests/bedrock_pricing.py to parse AWS pricing HTML with html.parser and find table rows and cells, not CSS selectors; no runtime litellm code imports soupsieve or beautifulsoup4. Remove once 3.10 is dropped and the minimum Python version is at least 3.11.5"
-
 [[PackageOverrides]]
 name = "pillow"
 version = "12.3.0"
@@ -52,16 +47,136 @@ ignoreUntil = 2027-02-01
 reason = "tornado 6.6.1 is the only fix and requires Python >= 3.11, so the Python 3.10 resolution stays on 6.5.10 while 3.11+ locks 6.6.1; litellm starts no tornado server or client, since semantic-router and aurelio-sdk only declare it and tenacity and sentry-sdk import it only to wrap tornado code when it is present, so tornado's RedirectHandler is never reached; remove this entry once 3.10 is dropped"
 
 [[IgnoredVulns]]
-id = "GHSA-6655-6qjp-jx7x"
-ignoreUntil = 2027-02-01
-reason = "soupsieve 3.0.2 is the first fix and requires Python >= 3.11.5, so Python 3.10 and 3.11.0-3.11.4 resolve 2.10 while newer Python versions resolve 4.1. The advisory is exponential regex backtracking when compiling an untrusted CSS selector. litellm declares beautifulsoup4 in its ci dependency group and uses BeautifulSoup only in tests/code_coverage_tests/bedrock_pricing.py, which calls find and find_all and never compiles a CSS selector; no runtime litellm code imports soupsieve or beautifulsoup4. Remove once 3.10 is dropped and the minimum Python version is at least 3.11.5"
+id = "GHSA-22wc-j8c9-7gxg"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
 
 [[IgnoredVulns]]
-id = "GHSA-7g44-g9rc-x53w"
-ignoreUntil = 2027-02-01
-reason = "soupsieve 3.0.2 is the first fix and requires Python >= 3.11.5, so Python 3.10 and 3.11.0-3.11.4 resolve 2.10 while newer Python versions resolve 4.1. The advisory is unbounded recursion when parsing an untrusted CSS selector with deeply nested pseudo-classes. litellm declares beautifulsoup4 in its ci dependency group and uses BeautifulSoup only in tests/code_coverage_tests/bedrock_pricing.py, which calls find and find_all and never parses a CSS selector; no runtime litellm code imports soupsieve or beautifulsoup4. Remove once 3.10 is dropped and the minimum Python version is at least 3.11.5"
+id = "GHSA-386w-3w6q-9c53"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.2.12 (2026-11-18), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and LiteLLM creates CLI lock directories owner-only. A Hugging Face cache on a shared sticky directory remains exposed to overlapping downloads from other local accounts. Remove when a Python 3.10 fix is available or 3.10 support ends"
 
 [[IgnoredVulns]]
-id = "GHSA-fc5q-39xc-vjpf"
-ignoreUntil = 2026-11-24
-reason = "picomatch ReDoS on single-branch repeated extglobs, affecting every release through 4.0.7 with no fixed version published yet. Only dev dependency chains of the dashboard and the VS Code extension pull picomatch, so it runs in build tooling on globs we write and never in the proxy. Short ignore to unblock CI, bump picomatch once a fix ships"
+id = "GHSA-57mc-wxv7-332q"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and LiteLLM uses synchronous locks in the private CLI directory. Other local users who can read a shared Hugging Face cache lock on Windows can still delay cache access. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-5qxg-3g64-7g62"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-6hxh-7x44-pwfg"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no stale-marker recovery in SoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-6w8w-m5rc-xhvp"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-7mx6-8qvh-pvc4"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-8f2v-28m2-26xx"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-8gxc-gmm5-cjc4"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and the LiteLLM CLI and Hugging Face cache use synchronous locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-c7vg-7rqj-fjhq"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no async read-write locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-cx2x-xp53-fq3w"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no async read-write locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-f37p-fqrx-f498"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-f65c-c2qh-wf3m"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-fff3-xpx8-wvvv"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-fmp2-7mgr-gp5h"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no stale-marker recovery in SoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-gqj6-5294-r46r"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-h4mc-mqxc-5vrm"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no stale-marker recovery in SoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-hjx8-83j4-9x3q"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-j77v-qg7h-37qr"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-jcqr-c9r9-vgjh"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-jw9g-h6rh-jp8v"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-q5j8-xrw5-8mhf"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-qg3h-xpfc-449f"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-qhq2-c99f-cqjv"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no StrictSoftFileLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-v72p-9mx4-gh3c"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-vggp-mrgc-7g8j"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SQLite-backed ReadWriteLock; LiteLLM and the Hugging Face cache use ordinary file locks. Remove when a Python 3.10 fix is available or 3.10 support ends"
+
+[[IgnoredVulns]]
+id = "GHSA-x3f4-g3q6-f985"
+ignoreUntil = 2027-01-05
+reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
