@@ -52207,6 +52207,20 @@
           "title": "ChatCompletionRedactedThinkingBlock",
           "type": "object"
         },
+        "ChatCompletionSpeechMetadata": {
+          "properties": {
+            "speaker": {
+              "title": "Speaker",
+              "type": "string"
+            },
+            "style": {
+              "title": "Style",
+              "type": "string"
+            }
+          },
+          "title": "ChatCompletionSpeechMetadata",
+          "type": "object"
+        },
         "ChatCompletionSystemMessage": {
           "properties": {
             "cache_control": {
@@ -52245,6 +52259,9 @@
           "properties": {
             "cache_control": {
               "$ref": "#/components/schemas/ChatCompletionCachedContent"
+            },
+            "speech_metadata": {
+              "$ref": "#/components/schemas/ChatCompletionSpeechMetadata"
             },
             "text": {
               "title": "Text",

@@ -32489,6 +32489,13 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionSpeechMetadata */
+        ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
+            /** Style */
+            style?: string;
+        };
         /** ChatCompletionSystemMessage */
         ChatCompletionSystemMessage: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
@@ -32505,6 +32512,7 @@ export interface components {
         /** ChatCompletionTextObject */
         ChatCompletionTextObject: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
+            speech_metadata?: components["schemas"]["ChatCompletionSpeechMetadata"];
             /** Text */
             text: string;
             /**
@@ -53556,6 +53564,8 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
             /** Messages */
             messages?: {
                 [key: string]: unknown;
