@@ -9149,6 +9149,47 @@ async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_r
     )
 
 
+class _PromptManagerReturningCopiedParams(_PromptManager):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLogging,
+        prompt_spec: PromptSpec | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        rendered_model, rendered_messages, params = _render_prompt(prompt_id, model, messages, non_default_params)
+        return rendered_model, rendered_messages, {key: copy.copy(value) for key, value in params.items()}
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_hook_that_returns_copied_params_still_falls_back() -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        response: Final = await litellm.acompletion(
+            model="openai/primary",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[_PromptManagerReturningCopiedParams()],
+            fallbacks=["openai/backup"],
+            client=client,
+        )
+
+    assert response.choices[0].message.content == "Blue"
+    assert _sent_bodies(requests) == (
+        {"model": "primary", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
+        {"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
 async def test_a_prompt_manager_runs_once_for_a_call_with_fallbacks(is_async: bool) -> None:
