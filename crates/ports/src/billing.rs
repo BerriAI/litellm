@@ -456,11 +456,15 @@ pub struct EventMeta {
 }
 
 /// Why a settlement settles at the operation's admitted reservation instead of its priced cost.
-/// A cost with an unpriced meter settles there too without one (user ruling 2026-12-05).
+/// A cost with an unpriced meter settles there too without one (user ruling 2026-12-05). An
+/// operation reserved at zero never settles at its reservation: admission turns such an item into
+/// an uncertain outcome (user ruling 2026-12-06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservationReason {
     /// The upstream answered usage that could not all be read (an answered batch row whose usage
-    /// is unreadable, ruling 25): the readable part alone would settle below the bound.
+    /// is unreadable, ruling 25), or usage whose quantities overflow the price arithmetic (a
+    /// realtime window or a vector store search, `app::billing::settle_item_at_reservation`): the
+    /// readable part alone would settle below the bound.
     UnreadableUsage,
 }
 

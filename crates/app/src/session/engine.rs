@@ -49,7 +49,7 @@ use super::{
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, NotArmed, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
-use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
+use crate::billing::{Pricing, settle_item_at_reservation, settle_item_for_end, settle_item_partial};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
@@ -684,8 +684,13 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                 Some(item)
             }
             Err(error) => {
-                tracing::error!(event = "session_window_unpriceable", %error);
-                None
+                tracing::warn!(event = "session_window_settled_at_reservation", %error);
+                Some(settle_item_at_reservation(
+                    admitted.id,
+                    detail(Usage::estimated()),
+                    &pricing,
+                    Some(evidence),
+                ))
             }
         }
     }
@@ -869,6 +874,13 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             | ClientFrameKind::AudioCommit
             | ClientFrameKind::ResponseCreate
             | ClientFrameKind::Other => {}
+        }
+        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
+            tracing::warn!(event = "session_client_frame_refused");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
+            }
+            return None;
         }
         let forwarded = S::rewrite_client(frame, kind, &self.live.overrides);
         if self.send_upstream(forwarded).await {

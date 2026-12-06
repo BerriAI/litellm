@@ -9,9 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::{DEFAULT_SOURCES, RequestIdentities, pick_end_user};
-use litellm_domain::admission::models::{
-    ModelGroupKind, Resolution, ResolvedModel, UnknownModelPolicy,
-};
+use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedModel};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{
@@ -108,6 +106,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) body: Value,
     pub(super) frozen: FrozenRequest,
     pub(super) max_output: u64,
+    /// The output cap the client asked for (`max_tokens` or its protocol's equivalent); `None` when
+    /// the gateway chose `max_output` itself. A client cap is never lowered: a fallback group
+    /// whose capacity is below it is skipped (user ruling 2026-12-06, ruling 97).
+    pub(super) requested_output: Option<u64>,
     pub(super) input: InputTokens,
     pub(super) price: PriceVersion,
     /// The snapshot the price version and the catalog rows of this call come from.
@@ -247,6 +249,24 @@ fn control_label(error: &ControlError) -> &'static str {
 fn invalid(reason: &str) -> AppError {
     AppError::InvalidRequest {
         reason: reason.to_owned(),
+    }
+}
+
+/// User ruling 2026-12-06 (ruling 77): an output cap the client asks for (`max_tokens` or its
+/// protocol's equivalent) above the most the group's models can produce is refused with 400
+/// naming the limit, never lowered to it. A group whose capacity is unknown takes the value as
+/// asked.
+fn check_requested_output(
+    requested: Option<u64>,
+    capacity: Option<u64>,
+) -> Result<(), AppError> {
+    match (requested, capacity) {
+        (Some(asked), Some(limit)) if asked > limit => Err(AppError::InvalidRequest {
+            reason: format!(
+                "the requested output cap of {asked} tokens is above the model's limit of {limit} tokens"
+            ),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -699,7 +719,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if row.kind == ModelGroupKind::SmartRouter && !serves(E::PROTOCOL) {
             return Err(AppError::ModelUnavailable { group: row.id });
         }
-        check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
+        check_wildcard(&snapshot, &principal, &row, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
         let controls = with_agentic_cli_default(controls, &settings, origin.5);
@@ -776,6 +796,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // the candidate groups the caller may use, never over an empty set (§8.24.1).
         let smart = self.smart_state(&snapshot, &principal, &row, E::max_tokens(&req))?;
         let rows = bound_rows(&snapshot, &principal, row.id, smart.as_ref());
+        let requested_output = E::GENERATES.then(|| E::max_tokens(&req)).flatten();
         let max_output = if E::GENERATES {
             let cap = self.output_cap_over(
                 &snapshot,
@@ -861,6 +882,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             body: value,
             frozen,
             max_output,
+            requested_output,
             price,
             snapshot: Arc::clone(&snapshot),
             fallbacks,
@@ -1038,8 +1060,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// The largest bound over the group's deployments (the router picks one later). A
-    /// deployment that cannot be bounded makes the group unboundable: a hard-budget scope refuses
-    /// the call, any other proceeds with a zero bound (§8.4.2.3).
+    /// deployment that cannot be bounded makes the group unboundable (§8.4.2.3): a deployment
+    /// without a price refuses the call under every scope, so the router can never pick it on a
+    /// zero reservation (user ruling 2026-12-06), and any other refusal is refused by a hard-budget
+    /// scope while the call proceeds on a zero bound under the others. The refusal that holds under
+    /// every scope wins over one that does not, whatever the order of the deployments.
     pub(super) fn bound_over(
         &self,
         snapshot: &Snapshot,
@@ -1048,26 +1073,30 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         rows: &[DeploymentRow],
         captured: Option<&str>,
     ) -> Bound {
-        let bounds: Result<Vec<UpperBound>, Unboundable> = rows
-            .iter()
-            .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
-            .collect();
+        let mut bounds = Vec::with_capacity(rows.len());
+        let mut refusal: Option<Unboundable> = None;
+        for row in rows {
+            match self.bound_of(snapshot, frozen, price, row, captured) {
+                Ok(bound) => bounds.push(bound),
+                Err(reason) => refusal = Some(Unboundable::stricter(refusal, reason)),
+            }
+        }
         let unbounded = |reason: Unboundable| Bound {
             bound: zero_bound(price),
             unboundable: Some(reason),
         };
-        match bounds {
-            Err(reason) => unbounded(reason),
-            Ok(bounds) => match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
-                Some(bound) => Bound {
-                    bound,
-                    unboundable: None,
-                },
-                None => unbounded(Unboundable {
-                    unit: "requests",
-                    reason: "no_deployment",
-                }),
+        if let Some(reason) = refusal {
+            return unbounded(reason);
+        }
+        match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
+            Some(bound) => Bound {
+                bound,
+                unboundable: None,
             },
+            None => unbounded(Unboundable {
+                unit: "requests",
+                reason: "no_deployment",
+            }),
         }
     }
 
@@ -1172,25 +1201,18 @@ pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppErro
     })
 }
 
-/// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
+/// A wildcard group serves a model only when the catalog prices it on one of the group's
+/// deployments (§8.4.2.2); an unpriced model is not found (user ruling 2026-12-06 removed
+/// `allow_unpriced`).
 pub(crate) fn check_wildcard(
     snapshot: &Snapshot,
     p: &Principal,
     row: &ModelGroupRow,
-    settings: &GroupSettings,
     resolved: &ResolvedModel,
 ) -> Result<(), AppError> {
     let Some(captured) = resolved.captured.as_deref() else {
         return Ok(());
     };
-    let policy = settings
-        .wildcard
-        .as_ref()
-        .map(|w| w.unknown_model_policy)
-        .unwrap_or_default();
-    if policy == UnknownModelPolicy::AllowUnpriced {
-        return Ok(());
-    }
     let priced = group_deployments(snapshot, p, row.id)
         .iter()
         .any(|deployment| {
@@ -1221,6 +1243,35 @@ pub(super) fn context_capacity(
         })
         .try_fold(0u64, |max, capacity| capacity.map(|c| max.max(c)))
         .filter(|max| *max > 0)
+}
+
+/// The largest output the models of `group` can produce for `principal` (its deployments the
+/// caller may be routed to), when the catalog knows all of them: the one capacity a client's
+/// output cap is held to on fallbacks and smart-router tiers (user rulings 2026-12-06, 97 and 100).
+pub(crate) fn group_output_capacity(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    group: ModelGroupId,
+    captured: Option<&str>,
+) -> Option<u64> {
+    context_capacity(snapshot, &group_deployments(snapshot, principal, group), captured)
+}
+
+/// Whether `target`'s models can produce the output cap the client asked for; a call without one,
+/// or a group whose capacity is unknown, is covered.
+pub(super) fn covers_requested_output<E: CallEndpoint>(
+    f: &Frozen<E>,
+    target: &ResolvedModel,
+) -> bool {
+    f.requested_output.is_none_or(|asked| {
+        group_output_capacity(
+            &f.snapshot,
+            &f.principal,
+            target.group,
+            target.captured.as_deref(),
+        )
+        .is_none_or(|capacity| capacity >= asked)
+    })
 }
 
 /// Removes the parameters the client asked to drop (`litellm.drop`, a `GroupOpt` control) from
@@ -1546,11 +1597,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if row.kind != ModelGroupKind::SmartRouter {
             return Ok(None);
         }
-        let candidates = self
+        let mut candidates = self
             .svc
             .smart
             .candidates(snapshot, principal, row)
             .map_err(|failure| smart_refusal(failure, row.id))?;
+        // User rulings 2026-12-06 (97, 100): with a client output cap, only the candidates whose
+        // models can produce it are eligible (the strategy itself picks among them through
+        // `SmartCtx::resolve`); none eligible is a 400 naming the largest limit.
+        if let Some(asked) = max_tokens {
+            let capacity_of =
+                |group: ModelGroupId| group_output_capacity(snapshot, principal, group, None);
+            let largest = candidates.iter().filter_map(|c| capacity_of(*c)).max();
+            candidates.retain(|candidate| capacity_of(*candidate).is_none_or(|cap| cap >= asked));
+            if candidates.is_empty() {
+                check_requested_output(Some(asked), largest)?;
+            }
+        }
         Ok(Some(SmartState {
             router: row.clone(),
             candidates,
@@ -1705,12 +1768,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<u64, AppError> {
         let admission = &self.svc.admission;
         let Some(state) = smart else {
-            return Ok(admission.max_output(
-                principal,
-                group,
-                max_tokens,
-                context_capacity(snapshot, rows, captured),
-            )?);
+            let capacity = context_capacity(snapshot, rows, captured);
+            check_requested_output(max_tokens, capacity)?;
+            return Ok(admission.max_output(principal, group, max_tokens, capacity)?);
         };
         let mut largest: Option<u64> = None;
         let mut refusal = None;
@@ -1794,6 +1854,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
+        // An invariant (user rulings 2026-12-06, 97 and 100): the strategy and the router's
+        // fallback only pick tiers that can produce the client's output cap, so this never refuses;
+        // if it did, the call is refused with 400 naming the limit rather than served lower.
+        if !covers_requested_output(&f, &requested) {
+            tracing::error!(
+                event = "smart_tier_below_client_output_cap",
+                group = %requested.group
+            );
+            check_requested_output(
+                f.requested_output,
+                group_output_capacity(
+                    &f.snapshot,
+                    &f.principal,
+                    requested.group,
+                    requested.captured.as_deref(),
+                ),
+            )?;
+        }
         if E::PROTOCOL == Protocol::Messages && svc.smart.learns(outcome.decision.router_type) {
             state.caller_parameters = f.body.as_object().and_then(|body| {
                 litellm_domain::smart_routing::baseline::capture_parameters(body, true)
@@ -1829,11 +1907,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let cap = svc.admission.max_output(
                 &f.principal,
                 requested.group,
-                outcome
-                    .params
-                    .max_tokens
-                    .map(u64::from)
-                    .or(state.max_tokens),
+                // A tier's own cap may raise the client's, never lower it (ruling 97).
+                match (outcome.params.max_tokens.map(u64::from), state.max_tokens) {
+                    (Some(tier), Some(client)) => Some(tier.max(client)),
+                    (tier, client) => tier.or(client),
+                },
                 context_capacity(&f.snapshot, &rows, requested.captured.as_deref()),
             )?;
             if cap > f.max_output {
@@ -1894,7 +1972,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .cloned()
             .ok_or_else(refused)?;
         let settings = row.settings.clone().ok_or_else(refused)?;
-        check_wildcard(snapshot, principal, &row, &settings, &target).map_err(|_| refused())?;
+        check_wildcard(snapshot, principal, &row, &target).map_err(|_| refused())?;
         // The routing hints were judged against the router group that reads them (step 0); the
         // target group never opted in to them and does not read them.
         let mut judged = controls.clone();
@@ -1926,6 +2004,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .find(|target| {
                 group_row(&f.snapshot, &f.principal, target.group)
                     .is_some_and(|row| row.kind != ModelGroupKind::SmartRouter)
+                    && covers_requested_output(f, target)
             })?;
         Some(crate::router::smart::hook::SmartOutcome {
             target,

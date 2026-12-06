@@ -9,16 +9,13 @@ use std::time::Duration;
 
 use crate::cost::apply::PricingContext;
 use crate::cost::bound::{
-    BOUND_REQUIRED, PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound,
+    BOUND_REQUIRED, PRICE_MISSING, PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound,
 };
 use crate::cost::meter::{InputUnit, Meter};
 use crate::cost::price::{Adjustments, Band, Channel, Prices, RateTier};
 use crate::cost::version::PriceVersion;
 use crate::money::Quantity;
 use crate::usage::{ServiceUnit, Usage};
-
-/// The reason [`price_upper_bound`] gives for a non-zero meter without a price.
-const PRICE_MISSING: &str = "price_missing";
 
 const MISSING_CONTEXT: Unboundable = Unboundable {
     unit: "input_text_tokens",
@@ -31,6 +28,12 @@ const OUTPUT_UNCAPPED: Unboundable = Unboundable {
 const OVERFLOW: Unboundable = Unboundable {
     unit: "input_audio_tokens",
     reason: "overflow",
+};
+/// A gateway-metered window ([`gateway_metered`]): both units it bills are priced, but the gateway
+/// has no cap on its text messages, so the window has no bound; refused under a hard budget only.
+const MESSAGES_UNCAPPED: Unboundable = Unboundable {
+    unit: "input_text_messages",
+    reason: "messages_not_capped",
 };
 
 /// What the bound of a window is computed from.
@@ -92,8 +95,11 @@ pub fn gateway_metered(prices: &Prices) -> bool {
 /// bounded by [`conversation_bound`]. A meter the window bills without a price refuses the bound
 /// with [`PRICE_REQUIRED`], a context or output cap the gateway does not know with
 /// [`BOUND_REQUIRED`]; admission refuses both under every scope (user ruling 2026-12-04). A
-/// gateway-metered table ([`gateway_metered`]: seconds and messages, both priced) keeps its
-/// refusals, refused under a hard budget only: its messages have no cap the gateway can bound.
+/// gateway-metered table ([`gateway_metered`]: seconds and messages, both priced) bills no token
+/// meter, so the token meters its conversation bound finds unpriced are not a missing price of a
+/// billed unit: that refusal is [`MESSAGES_UNCAPPED`], and it and any other refusal of the table
+/// are refused under a hard budget only (its messages have no cap the gateway can bound; user
+/// ruling 2026-12-06 refuses a missing price under every scope).
 pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unboundable> {
     let pricing = PricingContext {
         at: ctx.at,
@@ -110,9 +116,19 @@ pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unbo
             .map_err(price_required);
     }
     if gateway_metered(ctx.prices) {
-        return conversation_bound(ctx, &pricing);
+        return conversation_bound(ctx, &pricing).map_err(uncapped_messages);
     }
     conversation_bound(ctx, &pricing).map_err(required)
+}
+
+/// The unpriced token meters of a gateway-metered window are [`MESSAGES_UNCAPPED`]; any other
+/// refusal stays.
+fn uncapped_messages(refusal: Unboundable) -> Unboundable {
+    if refusal.reason == PRICE_MISSING {
+        MESSAGES_UNCAPPED
+    } else {
+        refusal
+    }
 }
 
 /// A missing price is a [`PRICE_REQUIRED`] refusal of the same unit; any other refusal stays.

@@ -1166,14 +1166,15 @@ pub trait McpCatalogRepo: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolUsageError {
-    #[error("only the zero-cost usage of an unpriced mcp tool call takes this path")]
-    NotAnUnpricedToolEvent,
+    #[error("only the zero-cost usage of a free mcp tool call takes this path")]
+    NotAFreeToolEvent,
     #[error("database error: {0}")]
     Db(String),
 }
 
-/// The usage event of an unpriced tool call (§8.10.16): it has no billing operation, so it never
-/// enters the admission transaction and goes to the event outbox on its own.
+/// The usage event of a free tool call (§8.10.16: its price an explicit 0.0, user ruling
+/// 2026-12-06) with no hard budget: it has no billing operation, so it never enters the admission
+/// transaction and goes to the event outbox on its own.
 pub trait ToolUsageEmitter: Send + Sync {
     /// Writes `event` once: the same `event_id` is not written twice. Only a zero-cost event of
     /// an `McpTool` resource is accepted, because a priced call settles through the ledger.

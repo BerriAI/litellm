@@ -21,7 +21,6 @@ use litellm_app::guardrails::binder::NoModelCalls;
 use litellm_app::inference::{CallResponse, ChatEndpoint, ClientStream, ResponseBody};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::apply::{PricingContext, apply};
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
@@ -41,6 +40,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::attached::{call, events, key_account, ops};
@@ -95,7 +95,7 @@ impl Case {
             row: PRICED_ROW,
             stream_policy: None,
             params: None,
-            output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
+            output_chars_per_token: OUTPUT_CHARS_PER_TOKEN,
         }
     }
 }

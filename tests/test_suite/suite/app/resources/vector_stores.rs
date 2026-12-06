@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 
 use super::files::UploadFiles;
 use super::{World, leaky, provider_id, world};
+use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{STUB_RESPONSES, offset_from_now, price_content};
 use crate::support::{bounded, capture_logs};
 
@@ -382,7 +383,18 @@ async fn vs_world_with_plugins(
     with_copier: bool,
     plugins: Vec<litellm_app::plugins::PluginBinding>,
 ) -> Vs {
-    let w = super::world_with_plugins(case, deployments, ResourcesConfig::default(), plugins).await;
+    vs_world_on(case, deployments, with_copier, plugins, Setup::default()).await
+}
+
+/// [`vs_world_with_plugins`] for a tenant set up by `setup` (its budgets and limits).
+async fn vs_world_on(
+    case: &str,
+    deployments: usize,
+    with_copier: bool,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+    setup: Setup,
+) -> Vs {
+    let w = super::world_on(case, deployments, ResourcesConfig::default(), plugins, setup).await;
     let stub = Arc::new(StubStores::default());
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let upstream = Arc::new(VectorStoreUpstream::new(
@@ -2164,6 +2176,74 @@ async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement()
         v.close().await;
     })
     .await;
+}
+
+/// User ruling 2026-12-06: a search of a store whose deployment has no price for its queries is
+/// refused at admission under every scope (no budget, a soft budget only, a hard budget). Nothing
+/// is searched and nothing is reserved, so it is never settled at 0.
+#[tokio::test]
+async fn an_unpriced_vector_store_search_is_refused_under_no_soft_or_hard_budget() {
+    use crate::app::admission::e2e::policy;
+    use crate::infra_postgres::billing::{money, monthly};
+    use litellm_app::admission::AdmissionFailure;
+    use litellm_domain::cost::bound::PRICE_MISSING;
+    use litellm_domain::limits::{Budget, BudgetPeriod};
+    let soft = Budget {
+        hard_limit: None,
+        soft_limit: Some(money("10.00")),
+        period: BudgetPeriod::Month,
+    };
+    for (name, team_policy) in [
+        ("vs_search_unpriced_none", None),
+        ("vs_search_unpriced_soft", Some(policy(Some(soft), None))),
+        (
+            "vs_search_unpriced_hard",
+            Some(policy(Some(monthly("10.00")), None)),
+        ),
+    ] {
+        bounded(async move {
+            let setup = Setup {
+                team_policy,
+                ..Setup::default()
+            };
+            let v = vs_world_on(name, 1, true, Vec::new(), setup).await;
+            let owner = v.w.owner().await;
+            let file = v.file(&owner, "a").await;
+            let store = v.store(&owner, &[&file]).await;
+            let resources =
+                litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+                    Arc::clone(&v.w.rig.svc),
+                    VectorStores::new(
+                        Arc::clone(&v.w.rig.svc.resources),
+                        Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                        Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                        Arc::clone(&v.upstream),
+                        None,
+                    ),
+                );
+            let operations = v.w.rig.stack.operations().await;
+            let refused = resources
+                .search(&owner, &store.id, search_req(json!("q")))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AppError::Admission(AdmissionFailure::Unboundable(refusal)))
+                        if refusal.reason == PRICE_MISSING
+                ),
+                "{name}: {:?}",
+                refused.as_ref().err()
+            );
+            assert!(locked(&v.stub.searches).is_empty(), "{name}: nothing is searched");
+            assert_eq!(
+                v.w.rig.stack.operations().await,
+                operations,
+                "{name}: nothing is reserved"
+            );
+            v.close().await;
+        })
+        .await;
+    }
 }
 
 /// What the management API deletes leaves its audit row here.

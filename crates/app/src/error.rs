@@ -55,6 +55,11 @@ pub enum AppError {
     /// The last failure of the attempts that were made.
     #[error(transparent)]
     Upstream(#[from] UpstreamError),
+    /// The last failure of the attempts that were made, when every fallback left was skipped
+    /// because its output capacity is below the output cap the client asked for (user ruling
+    /// 2026-12-06, ruling 97): answered as `Upstream`, and the response says how many were skipped.
+    #[error("{error} ({skipped} fallback groups skipped: their output capacity is below the requested cap)")]
+    UpstreamFallbacksSkipped { error: UpstreamError, skipped: u32 },
     #[error(transparent)]
     Plugin(#[from] PluginRejection),
     #[error(transparent)]
@@ -175,12 +180,14 @@ impl AppError {
                         | RouterError::InvalidPriority
                 ) || matches!(error, RouterError::Unavailable(u) if u.status == 429)
             }
-            AppError::Upstream(error) => matches!(
-                error.class,
-                litellm_domain::router::UpstreamErrorClass::BadRequest
-                    | litellm_domain::router::UpstreamErrorClass::ContextWindow
-                    | litellm_domain::router::UpstreamErrorClass::ContentPolicy
-            ),
+            AppError::Upstream(error) | AppError::UpstreamFallbacksSkipped { error, .. } => {
+                matches!(
+                    error.class,
+                    litellm_domain::router::UpstreamErrorClass::BadRequest
+                        | litellm_domain::router::UpstreamErrorClass::ContextWindow
+                        | litellm_domain::router::UpstreamErrorClass::ContentPolicy
+                )
+            }
             AppError::ModelUnavailable { .. }
             | AppError::PluginAborted
             | AppError::SettlementUnavailable
@@ -242,7 +249,9 @@ impl AppError {
             }
             AppError::Admission(AdmissionFailure::BacklogBlocked(_)) => BACKLOG_MESSAGE.to_owned(),
             AppError::ModelUnavailable { .. } => "the model is temporarily unavailable".to_owned(),
-            AppError::Upstream(e) => upstream_message(e.class).to_owned(),
+            AppError::Upstream(e) | AppError::UpstreamFallbacksSkipped { error: e, .. } => {
+                upstream_message(e.class).to_owned()
+            }
             AppError::Plugin(PluginRejection::Rejected { message, .. }) => plugin_message(message),
             AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => {
                 "a plugin changed fields that require a new authorization".to_owned()

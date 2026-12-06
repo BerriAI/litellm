@@ -218,7 +218,7 @@
 | E-T21-2（限流降级开关） | P2 的 `fail_open` 为网关级配置（`[ratelimit] fail_open`，默认 false，23b 接线），对全部限流作用域生效；作用域级配置需扩展 `LimitPolicy`，推迟到出现需求的阶段（设计 §8.2/D34 更正）；并发许可恒 fail_closed；`ratelimit_degraded` WARN 每服务每分钟至多一次，`ops` outbox 每实例每小时一行 | Task 21、Task 23b |
 | E-T21-3（ports 增量） | `AdmitError::TeamDeleted`（S1 内 `team_live FOR KEY SHARE` 重查，admit 仍 5/1，映射 `Blocked(team)`）；`BillingRepo::alert(AdmissionAlert)` 为单条非事务 INSERT 写 `event_outbox`，`dedup_key = <kind>:<subject>:<PG UTC 小时>`；`AdmissionAlert { UncertainBacklog{org, deployment}, RateLimitDegraded{instance} }`；`uncertain_backlog` 由 BacklogGuard 刷新写入（不在请求路径），实例内存按小时去重只写新主体 | Task 21 |
 | E-T21-4（key 级属性，**[设计方决定]**） | `Principal` 携带 key 的 `allowed_tags`、`default_tags`、`end_user_sources`、`priority_class` 与 `membership`（覆盖该 key 的最具体成员关系，D32；ServiceAccount 为 None），由 `PrincipalRepo` 同一查询读出（单一来源）；`admit` 在 Redis 之前调用 `check_request_tags`（未授权/他团队/未注册 tag → `TagNotAllowed`；key 与 team 的 default_tags 总是附加，沿用 Task 5 domain 语义，防止绕过 tag 预算）；EndUser 来源与优先级 class 取 key 级；请求头降级由 P3 填 `CallPlan.requested_class` | Task 21、P3 |
-| E-T21-5（输出上界收紧） | `output_cap` 结果不超过已知 context capacity，预占与上界用收紧值；发往上游的 `max_tokens` 用收紧值还是原值由 P3 parity 用例决定 | Task 21、P3 |
+| E-T21-5（输出上界收紧） | **[用户裁定 2026-12-06：ruling 77] 客户端值超过容量改为 400 拒绝，不收紧（只有 group 默认值仍收紧）。** `output_cap` 结果不超过已知 context capacity，预占与上界用收紧值；发往上游的 `max_tokens` 用收紧值还是原值由 P3 parity 用例决定 | Task 21、P3 |
 | E-T21-6（续约起点与降级结算） | 并发许可自 Redis 准入成功起由 Ticket 每 TTL/3 续约（覆盖 dispatch 前步骤）；PG 租约自 dispatch 起由 LeaseKeeper 续约，dispatch 前由 `lease_ttl`（默认 600 s，须远大于 dispatch 前最大时延，23b 校验）覆盖，超时 → 恢复取消 → `LeaseLost`（失败关闭）；Redis 准入后即挂 drop 守卫，admit future 被取消时补偿计数并释放许可；`LocalLimiter` 无 settle，降级期间 tpm 保持预占值（保守，以窗口为界） | Task 21、Task 23b |
 | E-T23-2（23b 接线，**[设计方决定]**） | `[ratelimit] fail_open` 不在 23b 接线：其唯一读者 `AdmissionService` 在 P2 无调用方，接线会产生无用配置；随 P3 请求路径接线（修订 E-T21-2 的"23b 接线"）。`ptu_count`/`tpm > 0` 由 schema `CHECK (> 0)` 保证，P2 配置文件不承载这两个字段；P10 的部署管理写入须校验。`lease_ttl` 远大于 dispatch 前窗口只做文档说明（P2 无可配置的上界可比较）。归档 `older_than` = 2 × `lease_ttl` + `reconciliation_sla`（无独立配置键）；归档用 `SKIP LOCKED`，不设 `lock_timeout`，仅分区维护的 `lock_timeout` 可配置（默认 500 ms）；`billing.accrual_lookback_days` 单值同时供账本窗口与 PTU 任务；启动时 `postgres` 步骤内同步 `ensure` 分区，失败退出码 4（`partition_ensure_failed`）；恢复循环与 BacklogGuard 只在 data-plane/all 角色启动（均由后台任务集持有，关停时宽限内 join、超时 abort），四个任务在所有角色注册、由调度器按 `admin_only` 选主；`billing.partition_lock_timeout` 为 1 ms–2147483647 ms 整毫秒，`retention.spend_events` 为 1–1200 个月；PG 健康探测测试以 `TestDb::close_to_new_connections`（只对本测试库设 `CONNECTION LIMIT 0` 并终止本角色在该库的连接）制造探测失败，选择此法的理由（sqlx 取连接时会替换失效空闲连接）为阅读默认配置的推断、未实测 | Task 23b、P3、P10 |
 | E-T25-1（P2 收尾验证结论，**[设计方决定]**） | 工程门禁全部通过（fmt、clippy、sqlx 检查、构建 0 warning、全量 1604 passed / 0 failed、zero-python、deps；skipped 仅 live 组）。覆盖率：domain 全部 100%（`bound.rs` 汇总计 1 行而逐行视图无未执行行，按工具差异记录）；`app/admission`、`app/billing` 剩余 9 行接受为例外：6 行为含方法调用的 `tracing` 字段表达式（已执行、日志断言覆盖，llvm-cov 不计）、2 行为真实仓库下不可达的任务 panic 处理（保留，删除会改变 panic 时行为）、`gate.rs:78`（限流拒绝后回滚失败需 Redis 调用中途断连，无确定性注入手段）；app 其余文件 ≥ 90%，总行覆盖 88.01%。P2 **核心退出未成立**：正式 G3 测量未做（E-G3-1）；live 验收保持"实现中"（缺 `LITELLM_TEST_PG_FAILOVER_ADMIN_URL`、`LITELLM_TEST_PG_FAILOVER_CMD`、`LITELLM_TEST_REDIS_CLUSTER_URLS`、`LITELLM_TEST_REDIS_FAILOVER_CMD`）。`bench::hot_account_driver_smoke` 在 1 分钟负载 ≥ 35 时会丢请求（errors 0），负载 ≤ 29 时 4 次全通过——门禁运行须在低负载下进行。插桩的 server 子进程把 `.profraw` 写入 `tests/test_suite/`，覆盖率流程需在结束时清理（P3 工具改进：设置 `LLVM_PROFILE_FILE` 到 target 目录） | Task 25、P3 |
@@ -1590,3 +1590,15 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 `Price` 缺价：未定价计量单位在任何作用域准入拒绝 | unpriced-admission lane G1：`domain::cost::bound::PRICE_MISSING` 并入 `Unboundable::refused_under_every_scope`；`app::admission::AdmissionService::pending` 的判定不变（唯一决策点）；测试 `domain::bound::a_missing_price_is_refused_under_every_scope_and_other_reasons_only_under_a_hard_budget`、`app::admission::e2e::a_missing_price_is_refused_under_no_soft_or_hard_budget` | 已实现，待编译验证 |
+| §8.7.1 裁定 39/42 回写：按预留结算不再由缺价零预留到达；无法定价的用量走 `settle_at_reservation` | unpriced-admission lane G9：`app::billing::settle_item_at_reservation`，`session::engine` 与 `resources::vector_store_api` 的无法定价分支改走它 | 已实现，待编译验证 |
+| §8.10.8 第 5 步、E-P7T19-3：工具价格显式 0.0，`ToolCallPlan.price: Money` | unpriced-admission lane G1（MCP 部分）：`domain::mcp::price::price_for` 返回 `Money`，准入按"价格非 0 或硬预算"预占 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §6.4、§8.7.1 裁定 39/42 回写、§8.10.8、§8.10.16 的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。

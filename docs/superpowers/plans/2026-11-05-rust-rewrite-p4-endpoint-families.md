@@ -1061,3 +1061,23 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 **核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 30。
 
 **正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 30 Step 1 都有用例。**反向**：Task 30 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ③：realtime client secret 的输出上限超过模型上限 400，不收紧 | `session::helpers::check_session_caps`（准入前）、`constrain` 只填缺省或 null；测试 `api_http::realtime_routes::short_lived_key_requests_are_refused_unless_unambiguous_and_bounded` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ①：realtime `session.update` 输出上限超过 deployment 上限时拒帧、发 error 事件、会话保持、不计费 | `session::SessionEndpoint::refuse_client`、`session::realtime::RealtimeEndpoint::{refuse_client, rewrite_client}`、`session::engine` 客户端帧处理；测试 `app::session::realtime::a_session_update_above_the_output_cap_is_refused_and_the_session_stays_open`、`app::session::realtime::every_entry_point_arms_before_connect_and_keeps_the_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。

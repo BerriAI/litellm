@@ -447,7 +447,7 @@ async fn mock_responses_have_each_endpoints_shape() {
             text,
             "fireworks_ai",
             base_of(recorder().await.addr()),
-            "any-model",
+            "accounts/fireworks/models/llama-v3p1-8b-instruct",
         )
         .await;
         rig.publish().await;

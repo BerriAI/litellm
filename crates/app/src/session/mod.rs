@@ -178,6 +178,17 @@ pub trait SessionEndpoint: Send + Sync + 'static {
     /// manual start of responses put back.
     fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes;
 
+    /// The error event that refuses a client frame the gateway does not forward (user ruling
+    /// 2026-12-06, ruling 100): the session stays open with its previous settings and nothing is
+    /// billed for the frame. `None` forwards it.
+    fn refuse_client(
+        _frame: &[u8],
+        _kind: ClientFrameKind,
+        _o: &SessionOverrides,
+    ) -> Option<Bytes> {
+        None
+    }
+
     fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind>;
 
     /// The frame that starts a response upstream.

@@ -307,6 +307,7 @@ fn the_gemini_tts_bound_is_the_input_bytes_and_the_longest_audio_and_unpriced_is
     ));
     let error = media_bound(&target, body(), &unpriced).unwrap_err();
     assert_eq!(error.reason, "price_missing");
+    assert!(error.refused_under_every_scope(), "refused with or without a hard budget");
 }
 
 #[test]

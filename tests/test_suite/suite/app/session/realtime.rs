@@ -527,7 +527,10 @@ async fn part_index_is_monotonic_per_session() {
 }
 
 /// Every entry point that reaches the session engine arms window 0 before it connects the
-/// upstream, and the gateway's cap on output stands whatever the client's `session.update` says.
+/// upstream, and the gateway's cap on output stands whatever the client's `session.update` says:
+/// a cap within it goes as asked, a missing one is the cap, and one above it (or not a number of
+/// tokens) is refused with an error event and never forwarded (user ruling 2026-12-06, ruling 100),
+/// so the session keeps the cap its opening frame set.
 #[tokio::test]
 async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
     bounded(async {
@@ -561,6 +564,11 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
             run.client
                 .send(json!({"type": "session.update", "session": {"max_response_output_tokens": ask}}))
                 .await;
+            let refused = ask.is_string() || ask.as_u64().is_some_and(|a| a > u64::from(CAP));
+            if refused {
+                let error = run.client.next().await;
+                assert_eq!(error["error"]["code"], "max_output_tokens_above_limit", "{ask}");
+            }
             run.client.send(user_text("x")).await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while w.stub().frames().iter().all(|f| f["type"] != "conversation.item.create") {
@@ -576,7 +584,7 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
                 .rfind(|f| f["type"] == "session.update")
                 .unwrap();
             let sent = update["session"]["max_response_output_tokens"].as_u64().unwrap();
-            let wanted = ask.as_u64().map_or(u64::from(CAP), |a| a.min(u64::from(CAP)));
+            let wanted = ask.as_u64().filter(|_| !refused).unwrap_or(u64::from(CAP));
             assert_eq!(sent, wanted, "the client asked for {ask}");
             run.client.disconnect();
             run.finished().await.unwrap();
@@ -611,6 +619,64 @@ async fn invalid_client_frames_are_not_forwarded() {
     .await;
 }
 
+/// User ruling 2026-12-06 (ruling 100): a `session.update` asking for more output tokens than the
+/// deployment allows (or a value that is not a token count) is refused with an
+/// `invalid_request_error` event naming the limit; it never reaches the upstream, the session stays
+/// open, and a later update within the limit goes as asked.
+#[tokio::test]
+async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_open() {
+    bounded(async {
+        let w = open("rt_update_cap").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        for asked in [json!(CAP + 1), json!("inf")] {
+            run.client
+                .send(json!({"type": "session.update",
+                             "session": {"max_response_output_tokens": asked}}))
+                .await;
+            let error = run.client.next().await;
+            assert_eq!(error["type"], "error", "{asked}");
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{asked}");
+            assert_eq!(
+                error["error"]["code"], "max_output_tokens_above_limit",
+                "{asked}"
+            );
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&CAP.to_string()), "{message}");
+        }
+        assert_eq!(
+            w.stub().frames().len(),
+            before,
+            "nothing reached the upstream"
+        );
+        run.client
+            .send(json!({"type": "session.update",
+                         "session": {"max_response_output_tokens": CAP - 12}}))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let forwarded = loop {
+            let frames = w.stub().frames();
+            if frames.len() > before {
+                break frames[before].clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the update was not forwarded");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(
+            forwarded["session"]["max_response_output_tokens"],
+            CAP - 12,
+            "a cap within the limit goes as asked"
+        );
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "a refused frame opens no window and bills nothing");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn unbounded_window_is_refused_under_a_hard_budget() {
     bounded(async {
@@ -632,6 +698,48 @@ async fn unbounded_window_is_refused_under_a_hard_budget() {
             0,
             "nothing was connected"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+/// User rulings 2026-12-05 (39, 42) and 2026-12-06: a window whose answered usage cannot be priced
+/// (its input token counts overflow) settles at its reservation through the one reservation path,
+/// never at 0 and never left to lease recovery.
+#[tokio::test]
+async fn a_window_whose_usage_cannot_be_priced_settles_at_its_reservation() {
+    bounded(async {
+        let w = open("rt_unpriceable").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(json!({
+            "total_tokens": u64::MAX, "input_tokens": u64::MAX, "output_tokens": 1,
+            "input_token_details": {"text_tokens": u64::MAX, "audio_tokens": 1},
+            "output_token_details": {"text_tokens": 1, "audio_tokens": 0},
+        })));
+        let rows = w
+            .until(run.request, "window 0 settled", |r| {
+                r.first().is_some_and(|row| row.state == "settled")
+            })
+            .await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert!(reserved > Decimal::ZERO, "the window reserved its bound");
+        assert_eq!(
+            rows[0].amount,
+            Some(reserved),
+            "settled at the reservation, never at 0"
+        );
+        assert_eq!(
+            rows[0]
+                .evidence
+                .as_ref()
+                .map(|evidence| evidence["settled_by"].clone()),
+            Some(json!("unreadable_usage_reserved"))
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
         w.close().await;
     })
     .await;

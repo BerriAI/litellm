@@ -34,7 +34,7 @@ use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
-    Lease, OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
+    Lease, OperationSpec, PeriodAnchor, ReservationReason, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -141,6 +141,31 @@ pub fn settle_item_for_end(
         free_quota: None,
         settle_at_reservation: None,
     })
+}
+
+/// The settlement item of a dispatched operation whose answered usage cannot be priced (its
+/// quantities overflow the price arithmetic, the only error left once admission refuses every
+/// unpriced unit, user ruling 2026-12-06): it settles at the admitted reservation through the one
+/// reservation path, never at 0 and never left to lease recovery (user rulings 2026-12-05, 39 and
+/// 42). The usage it carries is the empty estimate; `evidence` records what was answered.
+pub fn settle_item_at_reservation(
+    op: OperationId,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+    evidence: Option<serde_json::Value>,
+) -> SettleItem {
+    SettleItem {
+        op,
+        event: BillingEvent::Settle {
+            basis: SettlementBasis::ContractEstimated,
+        },
+        usage_detail: detail,
+        cost: zero_cost(pricing),
+        evidence,
+        meta: EventMeta::default(),
+        free_quota: None,
+        settle_at_reservation: Some(ReservationReason::UnreadableUsage),
+    }
 }
 
 /// The settlement item of an asynchronous job that reached `terminal` with usage known on `basis`

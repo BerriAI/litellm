@@ -27,7 +27,7 @@ use litellm_domain::billing::{
     Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::CostBreakdown;
-use litellm_domain::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound};
+use litellm_domain::cost::bound::{PRICE_MISSING, PRICE_REQUIRED, Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
@@ -37,6 +37,7 @@ use litellm_domain::ids::{
 use litellm_domain::limits::{
     Budget, BudgetPeriod, Enforce, LimitPolicy, LimitScope, RATE_LIMIT_MAX, RateLimits, ScopeKind,
 };
+use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::responses::ResponseProtocol;
@@ -664,7 +665,7 @@ impl Stack {
     }
 
     /// A call of the stack's tool: priced at `price` with one price-contract operation bounded by
-    /// it, or unpriced with none.
+    /// it, or free (an explicit 0.0, §8.10.16) with none.
     pub(in crate::app) fn tool_plan(&self, price: Option<&str>) -> ToolCallPlan {
         ToolCallPlan {
             server: self.server,
@@ -676,7 +677,7 @@ impl Stack {
                 anthropic_user_id: None,
                 safety_identifier: None,
             },
-            price: price.map(money),
+            price: price.map_or(Money::ZERO, money),
             ops: price.map(|price| self.tool_op(price)).into_iter().collect(),
         }
     }
@@ -2163,6 +2164,99 @@ async fn a_missing_required_price_is_refused_without_a_hard_budget() {
         let admitted = s.service.admit(&p, AdmissionShape::CALL, plan).await;
         assert!(admitted.is_ok(), "no scope has a hard budget");
         drop(admitted);
+        s.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06: a call billed by a unit with no price (`price_missing`) is refused at
+/// admission under every scope: with no budget, with a soft budget only and with a hard budget.
+/// Nothing is reserved, so it can never be settled at 0.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_missing_price_is_refused_under_no_soft_or_hard_budget() {
+    let soft = Budget {
+        hard_limit: None,
+        soft_limit: Some(money("10.00")),
+        period: BudgetPeriod::Month,
+    };
+    for (name, team_policy) in [
+        ("adm_price_missing_none", None),
+        ("adm_price_missing_soft", Some(policy(Some(soft), None))),
+        ("adm_price_missing_hard", Some(team_limits())),
+    ] {
+        bounded(async move {
+            let s = Stack::open(
+                name,
+                Setup {
+                    team_policy,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let p = s.principal().await;
+            let missing = Unboundable {
+                unit: "input_text_tokens",
+                reason: PRICE_MISSING,
+            };
+            let mut plan = s.plan(None);
+            plan.unboundable = Some(missing);
+            let failure = s
+                .service
+                .admit(&p, AdmissionShape::CALL, plan)
+                .await
+                .unwrap_err();
+            assert_eq!(failure, AdmissionFailure::Unboundable(missing), "{name}");
+            assert_eq!(failure.code(), "cost_unbounded", "{name}");
+            assert_eq!(s.operations().await, 0, "{name}");
+            s.close().await;
+        })
+        .await;
+    }
+}
+
+/// User ruling 2026-12-06: a call admitted on a zero reservation for a reason other than a missing
+/// price (no hard budget) that then reports a meter with no price, or usage that could not all be
+/// read, is never settled at that zero reservation: it becomes uncertain and waits for a manual
+/// resolution. A fully priced report on a zero reservation still settles at its cost (here 0).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_zero_reservation_never_settles_an_unpriced_meter_at_zero() {
+    bounded(async {
+        let s = Stack::open("adm_zero_reserved_unpriced", Setup::default()).await;
+        let p = s.principal().await;
+        for (case, unpriced, unreadable, expected) in [
+            ("unpriced meter", true, false, "uncertain"),
+            ("unreadable usage", false, true, "uncertain"),
+            ("fully priced", false, false, "settled"),
+        ] {
+            let mut plan = s.plan(None);
+            plan.unboundable = Some(Unboundable {
+                unit: "output_text",
+                reason: "output_cap_not_enforced",
+            });
+            plan.ops[0].bound.amount = Money::ZERO;
+            let key = plan.ops[0].key;
+            let mut ticket = s
+                .service
+                .admit(&p, AdmissionShape::CALL, plan)
+                .await
+                .unwrap();
+            s.service.dispatch(&mut ticket, &[key]).await.unwrap();
+            let op = ticket.operation(&key).unwrap();
+            let mut item = s.item(op, "0");
+            if unpriced {
+                item.cost
+                    .price_missing
+                    .insert(litellm_domain::cost::meter::Meter::TEXT_INPUT);
+            }
+            if unreadable {
+                item.settle_at_reservation =
+                    Some(litellm_ports::billing::ReservationReason::UnreadableUsage);
+            }
+            s.service.settle(ticket, vec![item], 0).await.unwrap();
+            assert_eq!(s.state(op).await, expected, "{case}");
+        }
         s.close().await;
     })
     .await;

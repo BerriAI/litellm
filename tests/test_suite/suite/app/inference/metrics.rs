@@ -11,7 +11,7 @@ use rust_decimal::prelude::ToPrimitive;
 
 use std::time::Duration;
 
-use litellm_domain::admission::models::{ModelGroupKind, UnknownModelPolicy, WildcardPolicy};
+use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::policy::AffinityPolicy;
 use litellm_infra_telemetry::mapping::PrometheusConfig;
@@ -538,16 +538,12 @@ async fn zero_cost_counter_excludes_cache_hits() {
             .await;
         rig.deployment(priced, STUB, closed_base(), PRICED_MODEL)
             .await;
+        // The stub bounds the call itself, so the model the catalog does not price is admitted and
+        // its settlement carries no priced line.
         let unpriced = rig
-            .wildcard(
-                "any/*",
-                WildcardPolicy {
-                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
-                    ..WildcardPolicy::default()
-                },
-            )
+            .group("unpriced", ModelGroupKind::Exact, quick(|_| {}))
             .await;
-        rig.deployment(unpriced, STUB, closed_base(), "{capture}")
+        rig.deployment(unpriced, STUB, closed_base(), "model-nobody-prices")
             .await;
         rig.publish().await;
         rig.call(chat("priced"), &[]).await.unwrap();
@@ -555,14 +551,14 @@ async fn zero_cost_counter_excludes_cache_hits() {
             !has_series(&rig.metrics.render(), "litellm_zero_cost_requests_total"),
             "a priced call is not zero cost"
         );
-        rig.call(capped("any/model-nobody-prices"), &[])
+        rig.call(capped("unpriced"), &[])
             .await
             .unwrap();
         let series = r#"litellm_zero_cost_requests_total{provider="stubchat"}"#;
         assert_eq!(value_of(&rig.metrics.render(), series), 1.0);
         rig.cache_reuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        rig.call(capped("any/model-nobody-prices"), &[])
+        rig.call(capped("unpriced"), &[])
             .await
             .unwrap();
         let text = rig.metrics.render();
@@ -812,16 +808,12 @@ async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
             .await;
         rig.deployment(priced, STUB, closed_base(), PRICED_MODEL)
             .await;
+        // The stub bounds the call itself, so the model the catalog does not price is admitted and
+        // its settlement carries no priced line.
         let unpriced = rig
-            .wildcard(
-                "any/*",
-                WildcardPolicy {
-                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
-                    ..WildcardPolicy::default()
-                },
-            )
+            .group("unpriced", ModelGroupKind::Exact, quick(|_| {}))
             .await;
-        rig.deployment(unpriced, STUB, closed_base(), "{capture}")
+        rig.deployment(unpriced, STUB, closed_base(), "model-nobody-prices")
             .await;
         rig.publish().await;
         let latency = "litellm_deployment_latency_per_output_token_seconds_count";
@@ -846,7 +838,7 @@ async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
             .lock()
             .unwrap()
             .push_back(default_script(&usage));
-        let mut request = capped("any/model-nobody-prices");
+        let mut request = capped("unpriced");
         request["stream"] = json!(true);
         all_frames(body_of(rig.call(request, &[]).await.unwrap())).await;
         let text = wait_for_sum(&rig, latency, 2.0).await;

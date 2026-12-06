@@ -10,7 +10,6 @@ use futures_util::future::BoxFuture;
 use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::InlineImage;
@@ -23,6 +22,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use super::binder::{body, publish_all, reached_upstream, serving, wire};
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
@@ -205,7 +205,7 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     models.connect(&rig.svc);
     wire(&rig, registry, models);
     rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
+        OUTPUT_CHARS_PER_TOKEN,
     )));
     // The call runs under the request log context the HTTP edge would have made, so the model
     // caller's own calls are admitted inside it, as they are in production.

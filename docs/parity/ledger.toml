@@ -1435,7 +1435,7 @@ rows = [
   "A3.3.1:D-T5",
 ]
 tests = [
-  "app::inference::pipeline::chat_max_tokens_above_capacity_is_tightened",
+  "app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named",
 ]
 kind = "local"
 fresh = "hours72"

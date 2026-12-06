@@ -932,7 +932,9 @@ fn health_gate(placed: Placed, input: &PlaceInput<'_>) -> Placed {
 /// none; `On` is the smaller of the caller's value and the ceiling (the ceiling when the
 /// caller sent none; user ruling 2026-12-04), so it never raises a caller's cap; `Clamp` lowers a
 /// caller's larger value and fills one the caller left out, and leaves a smaller one as it is. `None`
-/// leaves the request as it is. The cap is still bounded by admission's `max_output`.
+/// leaves the request as it is. The cap is still bounded by admission's `max_output`. The call
+/// pipeline never lets it lower a client's cap: only tiers whose models can produce the client's
+/// cap are eligible, and the cap sent is the larger of the two (user ruling 2026-12-06, ruling 97).
 pub fn tier_output_cap(
     policy: MaxTokensFromTier,
     caller: Option<u64>,

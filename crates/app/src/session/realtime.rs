@@ -224,14 +224,15 @@ impl SessionEndpoint for RealtimeEndpoint {
             return frame;
         };
         if let Some(session) = value.get_mut("session").and_then(Value::as_object_mut) {
-            if let Some(cap) = o.max_response_output_tokens {
-                let asked = session
+            // A cap above the deployment's never gets here (`refuse_client`, user ruling
+            // 2026-12-06, ruling 100): one the client asked for goes as asked, a missing or null one
+            // is the cap.
+            if let Some(cap) = o.max_response_output_tokens
+                && session
                     .get("max_response_output_tokens")
-                    .and_then(Value::as_u64);
-                session.insert(
-                    "max_response_output_tokens".to_owned(),
-                    json!(asked.map_or(cap, |asked| asked.min(cap))),
-                );
+                    .is_none_or(Value::is_null)
+            {
+                session.insert("max_response_output_tokens".to_owned(), json!(cap));
             }
             if o.can_disable_auto_reply
                 && let Some(detection) = session
@@ -266,6 +267,30 @@ impl SessionEndpoint for RealtimeEndpoint {
         json_frame(&json!({"type": "response.create"}))
     }
 
+    fn refuse_client(frame: &[u8], kind: ClientFrameKind, o: &SessionOverrides) -> Option<Bytes> {
+        if kind != ClientFrameKind::SessionUpdate {
+            return None;
+        }
+        let cap = o.max_response_output_tokens?;
+        let (value, _) = event_type(frame)?;
+        let session = value.get("session").and_then(Value::as_object)?;
+        let above = OUTPUT_CAP_FIELDS.into_iter().find(|name| {
+            session
+                .get(*name)
+                .is_some_and(|asked| !asked.is_null() && asked.as_u64().is_none_or(|n| n > cap))
+        })?;
+        Some(json_frame(&json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": OUTPUT_CAP_REFUSED,
+                "message": format!(
+                    "session.{above} must be a number of tokens at most the model's limit of {cap}; the session keeps its previous settings"
+                ),
+            },
+        })))
+    }
+
     fn error_frame(code: &str, message: &str) -> Bytes {
         json_frame(&json!({
             "type": "error",
@@ -273,6 +298,13 @@ impl SessionEndpoint for RealtimeEndpoint {
         }))
     }
 }
+
+/// The session fields a client caps a response's output tokens with.
+const OUTPUT_CAP_FIELDS: [&str; 2] = ["max_response_output_tokens", "max_output_tokens"];
+
+/// The code of the error event that refuses a `session.update` asking for more output tokens than
+/// the deployment allows (user ruling 2026-12-06, ruling 100).
+const OUTPUT_CAP_REFUSED: &str = "max_output_tokens_above_limit";
 
 fn is_user_text(value: &Value) -> bool {
     let Some(item) = value.get("item") else {

@@ -47,7 +47,6 @@ use litellm_app::uploads::{BodyLimits, UploadRoute};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::catalog::beta_headers::MAX_BETA_CATALOG_BYTES;
 use litellm_domain::controls::rules::Capability;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
 use litellm_domain::integrations::IntegrationKind;
@@ -3073,7 +3072,7 @@ impl Default for GuardrailsSection {
     fn default() -> Self {
         GuardrailsSection {
             enabled: true,
-            output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
+            output_chars_per_token: DEFAULT_OUTPUT_CHARS_PER_TOKEN,
             results_retention_days: 90,
             default_timeout: Duration::from_secs(10),
             retrieval_originals_ttl: litellm_app::platform::compression::DEFAULT_ORIGINALS_TTL,
@@ -3320,6 +3319,11 @@ fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
     bounded(d, MAX_RETENTION_DAYS, "results_retention_days")
 }
 
+/// `[guardrails] output_chars_per_token` when unset (user ruling 2026-12-06, ruling 73): the most
+/// characters one output token of a response is assumed to carry when a guardrail check of the
+/// response is bounded from the output token cap. A value outside 1 to
+/// [`MAX_OUTPUT_CHARS_PER_TOKEN`] is refused at startup, never clamped.
+const DEFAULT_OUTPUT_CHARS_PER_TOKEN: u64 = 64;
 const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
 
 /// `[cache]` (plan Task 26, Tasks 36 and 37): the in-process L1, the bound on a lookup, and the

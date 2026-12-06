@@ -14,7 +14,9 @@ use crate::money::{Money, MoneyError, Quantity};
 use crate::usage::normalize::UsageError;
 use crate::usage::{ImageQuality, ImageSize, ServiceUnit, Usage};
 
-/// Why a cost cannot be bounded; a hard-budget scope rejects the call at admission.
+/// Why a cost cannot be bounded: admission refuses the call under every scope when
+/// [`Unboundable::refused_under_every_scope`] holds, and otherwise under any hard budget of its
+/// scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("cannot bound {unit}: {reason}")]
 pub struct Unboundable {
@@ -32,10 +34,33 @@ pub const PRICE_REQUIRED: &str = "price_required";
 /// admission under every scope, as [`PRICE_REQUIRED`] is.
 pub const BOUND_REQUIRED: &str = "bound_required";
 
+/// The reason of a unit the call is billed by that has no price (a non-zero meter `apply` lists in
+/// `price_missing`). Refused at admission under every scope, with or without a hard budget, so a
+/// call is never admitted on a zero reservation and settled at 0 (user ruling 2026-12-06, ruling
+/// 71). A free service states its unit price as an explicit 0.0, which prices the unit.
+pub const PRICE_MISSING: &str = "price_missing";
+
 impl Unboundable {
-    /// Whether admission refuses the call whatever the budgets of its scopes are.
+    /// Whether admission refuses the call whatever the budgets of its scopes are: a missing price
+    /// ([`PRICE_MISSING`], [`PRICE_REQUIRED`]) or a bound the gateway cannot compute although every
+    /// meter it bills is priced ([`BOUND_REQUIRED`]). Any other reason is refused under a hard
+    /// budget only.
     pub fn refused_under_every_scope(&self) -> bool {
-        self.reason == PRICE_REQUIRED || self.reason == BOUND_REQUIRED
+        self.reason == PRICE_MISSING
+            || self.reason == PRICE_REQUIRED
+            || self.reason == BOUND_REQUIRED
+    }
+
+    /// The refusal that decides a call with several: one refused under every scope wins over one
+    /// refused under a hard budget only, else the first stands. A call that combines a missing
+    /// price with any other refusal is therefore never admitted on a zero bound.
+    pub fn stricter(held: Option<Unboundable>, next: Unboundable) -> Unboundable {
+        match held {
+            Some(held) if held.refused_under_every_scope() || !next.refused_under_every_scope() => {
+                held
+            }
+            _ => next,
+        }
     }
 }
 
@@ -44,10 +69,6 @@ const OVERFLOW: &str = "overflow";
 const BYTES_PER_SECOND_DIVISOR: Decimal = Decimal::ONE_THOUSAND;
 const RERANK_DOCUMENTS_PER_UNIT: u64 = 100;
 const REQUESTS_PER_CALL: u64 = 1;
-
-/// The most characters one output token of a response is assumed to carry when a guardrail check
-/// of the response is bounded from the output token cap.
-pub const GUARDRAIL_OUTPUT_CHARS_PER_TOKEN: u64 = 64;
 
 /// The image tier a request selects; `Auto` bills the highest tier of the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +331,9 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
 /// `max_tokens`, else the model group's `default_max_output_tokens`, else the served model's
 /// context (output) capacity; with none of them the output is unboundable, so a hard-budget
 /// scope rejects the call. A known context capacity also caps the chosen value: the model never
-/// produces more, so neither the reservation nor the cap sent upstream exceeds it.
+/// produces more, so neither the reservation nor the cap sent upstream exceeds it. The request
+/// pipeline refuses a client cap above the requested group's capacity with 400 naming the limit
+/// before it gets here (user ruling 2026-12-06, ruling 77).
 pub fn output_cap(
     max_tokens: Option<u64>,
     group_default: Option<u64>,
@@ -549,7 +572,7 @@ fn assign_group(
             dearest = Some((bound.amount, *set));
         }
     }
-    let (_, set) = dearest.ok_or_else(|| group.fail("price_missing"))?;
+    let (_, set) = dearest.ok_or_else(|| group.fail(PRICE_MISSING))?;
     set(usage, quantity);
     Ok(())
 }
@@ -663,7 +686,7 @@ pub fn priced_upper_bound(
     if let Some(meter) = breakdown.price_missing.iter().next() {
         return Err(Unboundable {
             unit: meter_label(meter),
-            reason: "price_missing",
+            reason: PRICE_MISSING,
         });
     }
     let bound = UpperBound {

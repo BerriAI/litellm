@@ -1637,6 +1637,20 @@ async fn cost_bound_refuses_what_it_cannot_price() {
             "{extra}: {error}"
         );
     }
+    // User ruling 2026-12-06: the unpriced speed tier is a missing price, refused under every
+    // scope, and it decides a request that also declares a server tool; the tool features alone
+    // are unbounded counts, refused under a hard budget only.
+    for extra in [
+        json!({"speed": "fast"}),
+        json!({"speed": "fast", "tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+    ] {
+        let error = bound_of(&target, &frozen_messages(extra.clone(), Some(100))).unwrap_err();
+        assert_eq!((error.unit, error.reason), ("speed", "price_missing"), "{extra}");
+        assert!(error.refused_under_every_scope(), "{extra}");
+    }
+    let tool = json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]});
+    let error = bound_of(&target, &frozen_messages(tool, Some(100))).unwrap_err();
+    assert!(!error.refused_under_every_scope(), "{error}");
     let custom = json!({"tools": [{"name": "t", "input_schema": {"type": "object"}}]});
     bound_of(&target, &frozen_messages(custom, Some(100))).unwrap();
     bound_of(

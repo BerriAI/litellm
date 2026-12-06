@@ -364,6 +364,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
                 .max_response_output_tokens
                 .map(|cap| u64::from(cap.get())),
         };
+        check_session_caps(inbound.helper, &body, limits.output_cap)?;
         let key = OperationKey {
             request_id: inbound.request_id,
             attempt_index: 0,
@@ -566,6 +567,43 @@ fn set_models(value: &mut Value, model: &str) {
     }
 }
 
+/// The session fields a realtime client secret caps a response's output tokens with.
+const SESSION_CAP_FIELDS: [&str; 2] = ["max_output_tokens", "max_response_output_tokens"];
+
+/// User ruling 2026-12-06 (ruling 97): a client secret whose session asks for an output cap above
+/// the deployment's (`max_response_output_tokens`, the most a response may produce) is refused
+/// with 400 naming the limit before anything is admitted, never lowered. A missing or null cap is
+/// filled with the deployment's when the body goes upstream (`constrain`).
+fn check_session_caps(
+    helper: RealtimeHelper,
+    body: &[u8],
+    cap: Option<u64>,
+) -> Result<(), AppError> {
+    let Some(cap) = cap.filter(|_| helper == RealtimeHelper::ClientSecret) else {
+        return Ok(());
+    };
+    let Ok(document) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let Some(session) = document.get("session").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for name in SESSION_CAP_FIELDS {
+        match session.get(name) {
+            None | Some(Value::Null) => {}
+            Some(asked) if asked.as_u64().is_some_and(|asked| asked <= cap) => {}
+            Some(_) => {
+                return Err(AppError::InvalidRequest {
+                    reason: format!(
+                        "session.{name} must be a number of tokens at most the model's limit of {cap}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn clamp_number(slot: &mut Value, limit: u64) {
     if slot.as_u64().is_none_or(|held| held > limit) {
         *slot = Value::from(limit);
@@ -613,14 +651,15 @@ fn constrain(
         if let Some(cap) = limits.output_cap
             && let Some(session) = root.get_mut("session").and_then(Value::as_object_mut)
         {
-            let names = ["max_output_tokens", "max_response_output_tokens"];
-            if !names.iter().any(|name| session.contains_key(*name)) {
-                session.insert("max_output_tokens".to_owned(), Value::Null);
-            }
-            for name in names {
-                if let Some(slot) = session.get_mut(name) {
-                    clamp_number(slot, cap);
+            // A cap the client asked for was checked before admission (`check_session_caps`, user
+            // ruling 2026-12-06, ruling 97) and goes as asked; one it left out is the model's.
+            for name in SESSION_CAP_FIELDS {
+                if session.get(name).is_some_and(Value::is_null) {
+                    session.insert(name.to_owned(), Value::from(cap));
                 }
+            }
+            if !SESSION_CAP_FIELDS.iter().any(|name| session.contains_key(*name)) {
+                session.insert("max_output_tokens".to_owned(), Value::from(cap));
             }
         }
     }

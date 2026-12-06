@@ -579,8 +579,10 @@ fn speech_and_transcription_are_bounded_by_characters_and_seconds_and_unpriced_i
     )
     .unwrap_err();
     assert_eq!(missing.reason, "price_missing", "a character with no price");
+    assert!(missing.refused_under_every_scope(), "tts: refused with or without a hard budget");
     let missing = media_bound(&stt, staged_audio("7"), &token_priced).unwrap_err();
     assert_eq!(missing.reason, "price_missing", "a second with no price");
+    assert!(missing.refused_under_every_scope(), "stt: refused with or without a hard budget");
 
     let crossed =
         media_bound(&stt, MediaBody::Speech(speech_request(json!({}))), &real).unwrap_err();

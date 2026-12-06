@@ -181,7 +181,7 @@
 | D4 | **E-FR-1 S2：`AdmissionService` 是调用路径账本编排的唯一入口**；删除 `app::billing::Billing`；其 `settle_end`/`settle_partial` 的定价逻辑改为纯函数 `billing::settle_item_for_end(op, end, detail, &Pricing) -> Result<SettleItem, BillingError>`、`billing::settle_item_partial(op, e, admitted_prompt, detail, &Pricing) -> Result<SettleItem, BillingError>`，由管道组装后交 `AdmissionService::settle`；人工结案移入 `billing::ManualResolution<R>::{resolve_as, resolve_not_executed_as}`（不是调用编排） | 两个入口会各自演化出不同的补偿/租约语义；`AdmissionService` 已承担许可、租约与补偿 | 2 |
 | D5 | **E-FR-1 N2**：infra-postgres 所有 id 生成（operation、event、reservation、outbox、catalog、end user、partition 报告）改经构造时注入的 `Arc<dyn IdGen>`；删除 infra 中全部 `Ulid::new()` | §11 只有 `Clock`/`IdGen` 可替换；回放需要确定性 id | 2 |
 | D6 | **E-T24-1：引入 `EndpointFamily::Provisioned`**（持久化名 `provisioned`），PTU 固定成本计提改用它 | PTU 不是 chat 调用，按族统计计入 chat 会虚增 chat 用量；加法变更、无存量数据（删除重建） | 2 |
-| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
+| D7 | **[用户裁定 2026-12-06：ruling 77] 已取代：客户端输出上限超过容量时 400 拒绝并写明上限，不收紧；用例 `chat_max_tokens_above_capacity_is_refused_with_the_limit_named`。** 原文：| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
 | D8 | **E-T21-2/E-T23-2：`[ratelimit] fail_open`（默认 false）随请求路径接线**；`LocalLimiter` 的存活实例数由 server 中一个每 15 s 的循环读 `InstanceRegistry::live_instances(ttl)` 写入 `watch::Sender<u32>`（与心跳同周期，读失败保持上次值并 WARN） | 唯一读者在 P3 才有调用方 | 26 |
 | D9 | **E-T21-4：`x-litellm-priority` 与 `litellm.priority`**（A.3.13.1，`Narrow`）解析为 class 标签填入 `CallPlan.requested_class`；只能降级由 domain `effective_class` 保证；头体冲突 400 | 单一来源 | 8、21 |
 | D10 | **AdmissionFailure / AppError → HTTP**（E-T21-1）：错误码只取 `AdmissionFailure::code()`；`unavailable()` → 503 `server_error`/`api_error`；`InvalidPlan` → 500 并记 ERROR `invalid_plan`；429 写 `Retry-After`（整数秒，向上取整）与 `retry-after-ms`，`reset_at` 写 `x-ratelimit-reset-*`，`limit_is_zero` 不写两者；限流头取最紧作用域（P2 `RateLimitHeaders`）；完整映射表见 Task 24 | §4.3、§6.5、A.3.3.1 | 24 |
@@ -1221,3 +1221,49 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+本计划 D 表与 Task 7、21、25 中关于 `unknown_model_policy: allow_unpriced` 与 `wildcard_unpriced_hard_budget_rejected` 的文字是历史记录，按 ruling 71 不再成立，不回改原文。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.4.2.2 `allow_unpriced` 整体移除 | unpriced-admission lane G1：domain `UnknownModelPolicy` 删除，`WildcardPolicy` 经 `WildcardPolicyDocument` 加载，写 `allow_unpriced` 报 `WildcardPolicyError::AllowUnpricedRemoved`（指明自定义价或显式 0.0）；`inference::models::{servable, expand_wildcard}`、`inference::pipeline::check_wildcard` 删除放行分支；测试 `domain::models::a_wildcard_policy_naming_allow_unpriced_is_refused_with_the_replacement_named`、`app::models::wildcard_expansion`、`app::jobs_p3::discovery_writes_discovered_models` | 已实现，待编译验证 |
+| §8.4.2.3 目录外模型：任何作用域拒绝；组内任一 deployment 缺价整组拒绝 | unpriced-admission lane G1：`inference::pipeline::bound_over` 让"任何作用域都拒绝"的原因优先；测试 `app::inference::pipeline::an_unpriced_model_is_refused_under_no_soft_or_hard_budget`、`app::inference::pipeline::unpriced_calls_are_refused_with_or_without_a_tag_hard_budget`（取代断言零预留放行的旧用例） | 已实现，待编译验证 |
+| §11 测试表"未定价模型在三种作用域"行（原"通配 group 目录外模型 `allow_unpriced`"行） | 同上两个 pipeline 用例 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §8.4.2.2、§8.4.2.3、§11 测试表行的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 77，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 输出上界收紧（E-T21-5）回写：客户端输出上限超过容量 400 拒绝 | D7 取代：`app::inference::pipeline::check_requested_output`（`output_cap_over` 非 router 路径，准入前）；测试 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named`、`app::inference::success::both_output_caps_above_capacity_are_refused` | 已实现，待编译验证 |
+| 附录 A.3.3.1 D-T5 行 | 同上 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 77 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段、A.3.3.1 D-T5 行的 ruling 77 回写。**正向**：两个设计条目各有一行。**反向**：本节只追加该拒绝的实现，可追溯。**不匹配清单**：fallback 组重新收紧与 smart router 档位上限未改（DESIGN-GAP，已在设计回写中标出）。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ①：fallback 不降低客户端上限，容量不足者跳过，全部跳过时带头与字段 | `inference::attempt::{next_target, skipped_for_capacity, fits_requested_output, output_cap_for}`、`Frozen.requested_output`、`AppError::UpstreamFallbacksSkipped`（api-http 头 `x-litellm-fallbacks-skipped-for-capacity`、字段 `fallbacks_skipped_for_capacity`）；测试 `app::inference::pipeline::a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never_lowered`、`api_http::error::an_upstream_error_after_skipped_fallbacks_says_how_many_were_skipped` | 已实现，待编译验证 |
+| §8.2 E-T21-5 回写 ruling 97 ②：smart router 只有容量覆盖客户端上限的档位有资格，无则 400 | `inference::pipeline::{smart_state, route_smart}`；测试 `app::inference::smart_complexity::a_caller_cap_above_every_tier_capacity_is_refused_with_the_limit_named` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ②：smart router 在策略运行前按容量过滤档位 | `router::smart::hook::SmartCtx::resolve`、`inference::pipeline::{smart_state, router_fallback, route_smart}`、`inference::group_output_capacity`、`covers_requested_output`；测试 `app::inference::smart_complexity::a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_it_unchanged` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ②。**正向**：有一行（① 见 P4 计划）。**反向**：只追加该实现，可追溯。**不匹配清单**：无。

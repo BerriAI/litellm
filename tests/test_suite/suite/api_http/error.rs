@@ -1291,3 +1291,26 @@ fn p4_error_mappings_match_6_5_table() {
         assert_eq!(body["error"]["code"], code, "{error:?}");
     }
 }
+
+/// User ruling 2026-12-06 (ruling 97): when every fallback left was skipped because its output
+/// capacity is below the client's cap, the caller gets the original upstream error (same status
+/// and code) plus how many were skipped, in a header and in the error body.
+#[test]
+fn an_upstream_error_after_skipped_fallbacks_says_how_many_were_skipped() {
+    let plain = AppError::Upstream(upstream(UpstreamErrorClass::Server));
+    let skipped = AppError::UpstreamFallbacksSkipped {
+        error: upstream(UpstreamErrorClass::Server),
+        skipped: 2,
+    };
+    assert_eq!(status_and_code(&skipped), status_and_code(&plain));
+    let (status, headers, body) = render(&skipped, ErrorProtocol::OpenAi);
+    assert_eq!(status, render(&plain, ErrorProtocol::OpenAi).0);
+    assert_eq!(
+        header(&headers, "x-litellm-fallbacks-skipped-for-capacity"),
+        Some("2")
+    );
+    let body = json(&body);
+    assert_eq!(body["error"]["fallbacks_skipped_for_capacity"], 2, "{body}");
+    let (_, plain_headers, _) = render(&plain, ErrorProtocol::OpenAi);
+    assert!(!plain_headers.contains_key("x-litellm-fallbacks-skipped-for-capacity"));
+}

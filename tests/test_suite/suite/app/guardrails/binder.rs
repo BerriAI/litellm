@@ -29,7 +29,6 @@ use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::policy::{DraftCache, PolicyResolver, SnapshotPolicySource};
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::RequestFacts;
@@ -63,6 +62,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{
@@ -777,7 +777,7 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
         models.connect(&rig.svc);
         wire(&rig, registry, models);
         rig.attached
-            .delegate(Arc::new(GuardrailAttached::new(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
+            .delegate(Arc::new(GuardrailAttached::new(OUTPUT_CHARS_PER_TOKEN)));
 
         let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
         assert!(reached_upstream(&outcome), "{outcome:?}");

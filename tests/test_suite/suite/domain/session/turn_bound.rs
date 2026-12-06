@@ -157,11 +157,12 @@ fn turn_bound_refuses_an_unpriced_transcription_window_under_every_scope() {
 }
 
 #[test]
-fn turn_bound_of_a_gateway_metered_table_keeps_a_missing_price_hard_budget_only() {
+fn turn_bound_of_a_gateway_metered_table_is_refused_for_its_uncapped_messages_under_a_hard_budget_only() {
     let voice = prices(&[(SECONDS_IN, 1), (Meter::Input(InputUnit::TextMessage), 1)]);
     assert!(gateway_metered(&voice));
     let refused = run(&voice, &window(100, 10)).unwrap_err();
-    assert_eq!(refused.reason, "price_missing");
+    assert_eq!(refused.reason, "messages_not_capped");
+    assert_eq!(refused.unit, "input_text_messages");
     assert!(!refused.refused_under_every_scope());
     let tokens = prices(&[(TEXT_IN, 1), (Meter::Input(InputUnit::TextMessage), 1)]);
     assert!(!gateway_metered(&tokens));

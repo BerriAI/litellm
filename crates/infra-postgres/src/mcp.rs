@@ -1025,8 +1025,8 @@ impl McpPermissionRepo for McpRepo {
     }
 }
 
-/// The usage events of unpriced tool calls, written on the request path through the admission
-/// pool.
+/// The usage events of free tool calls (their price an explicit 0.0, §8.10.16), written on the
+/// request path through the admission pool.
 #[derive(Debug, Clone)]
 pub struct McpUsageOutbox {
     pool: PgPool,
@@ -1043,7 +1043,7 @@ impl McpUsageOutbox {
 impl ToolUsageEmitter for McpUsageOutbox {
     async fn emit(&self, event: &UsageEvent) -> Result<(), ToolUsageError> {
         if event.cost != Money::ZERO || !matches!(event.resource, ResourceRef::McpTool(_)) {
-            return Err(ToolUsageError::NotAnUnpricedToolEvent);
+            return Err(ToolUsageError::NotAFreeToolEvent);
         }
         let metadata =
             serde_json::to_value(event).map_err(|e| ToolUsageError::Db(e.to_string()))?;

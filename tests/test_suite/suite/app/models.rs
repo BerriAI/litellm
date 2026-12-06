@@ -10,9 +10,7 @@ use litellm_app::auth::{Credentials, Principal, RequestContext};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::models::{Model, Models};
-use litellm_domain::admission::models::{
-    Discover, ModelGroupKind, UnknownModelPolicy, WildcardPolicy,
-};
+use litellm_domain::admission::models::{Discover, ModelGroupKind, WildcardPolicy};
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::price::{Price, When};
 use litellm_domain::ids::{DeploymentId, InstanceId};
@@ -169,11 +167,10 @@ async fn record(rig: &Rig, deployment: DeploymentId, found: &[&str]) {
         .unwrap();
 }
 
-fn wildcard(discover: Discover, policy: UnknownModelPolicy, allow: &[&str]) -> WildcardPolicy {
+fn wildcard(discover: Discover, allow: &[&str]) -> WildcardPolicy {
     WildcardPolicy {
         allow: allow.iter().map(|entry| (*entry).to_owned()).collect(),
         deny: Vec::new(),
-        unknown_model_policy: policy,
         discover,
     }
 }
@@ -183,30 +180,9 @@ async fn wildcard_expansion() {
     bounded(async {
         let mut rig = Rig::open("models_wildcard", Setup::default()).await;
         let groups = [
-            (
-                "openai/*",
-                wildcard(Discover::Both, UnknownModelPolicy::CatalogOnly, &[]),
-            ),
-            (
-                "oa-open/*",
-                wildcard(
-                    Discover::ProviderApi,
-                    UnknownModelPolicy::AllowUnpriced,
-                    &[],
-                ),
-            ),
-            (
-                "oa-api/*",
-                wildcard(Discover::ProviderApi, UnknownModelPolicy::CatalogOnly, &[]),
-            ),
-            (
-                "oa-allow/*",
-                wildcard(
-                    Discover::Catalog,
-                    UnknownModelPolicy::CatalogOnly,
-                    &[LISTED],
-                ),
-            ),
+            ("openai/*", wildcard(Discover::Both, &[])),
+            ("oa-api/*", wildcard(Discover::ProviderApi, &[])),
+            ("oa-allow/*", wildcard(Discover::Catalog, &[LISTED])),
         ];
         for (pattern, policy) in groups {
             let group = rig.wildcard(pattern, policy).await;
@@ -234,14 +210,13 @@ async fn wildcard_expansion() {
         assert!(both.contains(&format!("openai/{LISTED}")));
         assert!(
             !both.contains(&format!("openai/{UNLISTED}")),
-            "catalog_only drops a discovered model the catalog does not know"
+            "a discovered model the catalog does not price is never listed"
         );
         assert_eq!(
-            under("oa-open/"),
-            names(&[&format!("oa-open/{LISTED}"), &format!("oa-open/{UNLISTED}")]),
-            "provider_api lists what discovery stored, and allow_unpriced keeps the unpriced one"
+            under("oa-api/"),
+            names(&[&format!("oa-api/{LISTED}")]),
+            "provider_api lists what discovery stored, and drops the model the catalog does not price"
         );
-        assert_eq!(under("oa-api/"), names(&[&format!("oa-api/{LISTED}")]));
         assert_eq!(
             under("oa-allow/"),
             names(&[&format!("oa-allow/{LISTED}")]),
@@ -258,13 +233,14 @@ async fn wildcard_expansion() {
                 service.get(&p, &format!("openai/{UNLISTED}"), false).await,
                 Err(AppError::ModelNotFound)
             ),
-            "a model catalog_only would not serve does not exist"
+            "a model the catalog does not price does not exist"
         );
         assert!(
-            service
-                .get(&p, &format!("oa-open/{UNLISTED}"), false)
-                .await
-                .is_ok()
+            matches!(
+                service.get(&p, &format!("oa-api/{UNLISTED}"), false).await,
+                Err(AppError::ModelNotFound)
+            ),
+            "a discovered model the catalog does not price does not exist either"
         );
         rig.close().await;
     })
@@ -356,7 +332,7 @@ async fn listed_wildcard_models_are_requestable() {
         let group = rig
             .wildcard(
                 "mx/*",
-                wildcard(Discover::Catalog, UnknownModelPolicy::CatalogOnly, &[]),
+                wildcard(Discover::Catalog, &[]),
             )
             .await;
         rig.deployment(group, "mistral", closed_base(), "{capture}")

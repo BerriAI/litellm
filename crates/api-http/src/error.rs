@@ -28,6 +28,9 @@ use serde_json::{Map, Value, json};
 
 /// What a 429 or 503 without a known recovery time asks the client to wait.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How many fallback groups were skipped because their output capacity is below the client's cap
+/// (user ruling 2026-12-06, ruling 97); sent with the last upstream error when every one left was.
+const FALLBACKS_SKIPPED_HEADER: &str = "x-litellm-fallbacks-skipped-for-capacity";
 /// 499, the status for a client that closed the connection before the answer.
 const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Ok(status) => status,
@@ -162,7 +165,11 @@ enum Kind {
 
 impl Kind {
     fn of(error: &AppError, status: StatusCode) -> Kind {
-        if matches!(error, AppError::Upstream(u) if u.class == UpstreamErrorClass::Overloaded) {
+        if matches!(
+            error,
+            AppError::Upstream(u) | AppError::UpstreamFallbacksSkipped { error: u, .. }
+                if u.class == UpstreamErrorClass::Overloaded
+        ) {
             return Kind::Overloaded;
         }
         Kind::of_status(status)
@@ -253,7 +260,9 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         }
         AppError::ModelUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, "model_unavailable"),
         AppError::Routing(e) => routing(e),
-        AppError::Upstream(e) => upstream(e.class),
+        AppError::Upstream(e) | AppError::UpstreamFallbacksSkipped { error: e, .. } => {
+            upstream(e.class)
+        }
         AppError::Plugin(e) => plugin(e),
         AppError::Platform(e) => (
             StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -472,6 +481,10 @@ fn extras(error: &AppError) -> Map<String, Value> {
         AppError::Auth(AuthError::LicenseRequired { feature }) => {
             Map::from_iter([("feature_id".to_owned(), json!(feature.id()))])
         }
+        AppError::UpstreamFallbacksSkipped { skipped, .. } => Map::from_iter([(
+            "fallbacks_skipped_for_capacity".to_owned(),
+            json!(skipped),
+        )]),
         _ => Map::new(),
     }
 }
@@ -639,7 +652,9 @@ pub(crate) fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duratio
         AppError::Routing(RouterError::QueueFull { retry_after_s }) => {
             Some(Duration::from_secs(*retry_after_s))
         }
-        AppError::Upstream(u) => u.retry_after,
+        AppError::Upstream(u) | AppError::UpstreamFallbacksSkipped { error: u, .. } => {
+            u.retry_after
+        }
         AppError::GuardrailUnavailable { retry_after, .. } => *retry_after,
         AppError::Platform(e) => e.retry_after(),
         AppError::EdgeRateLimited { retry_after: None } => return None,
@@ -711,6 +726,12 @@ pub fn render(error: &AppError, protocol: ErrorProtocol) -> (StatusCode, HeaderM
         {
             headers.insert(HeaderName::from_static("reset_at"), at);
         }
+    }
+    if let AppError::UpstreamFallbacksSkipped { skipped, .. } = error {
+        headers.insert(
+            HeaderName::from_static(FALLBACKS_SKIPPED_HEADER),
+            HeaderValue::from(*skipped),
+        );
     }
     if let Some(wait) = retry_wait(error, status) {
         retry_headers(&mut headers, wait);
