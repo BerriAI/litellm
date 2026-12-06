@@ -1295,6 +1295,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "required": ["model"],
             },
             "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
+            "token_count_tool_template": {"type": "string", "enum": ["grok-4.1", "grok-4.3"]},
             "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},

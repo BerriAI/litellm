@@ -138,9 +138,13 @@ from litellm.router_rust.invoke.shaping import (
 )
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
+    FirstOutputMissed,
     StreamAttempt,
+    answered_before,
     continuation_flag,
     continuation_routing,
+    first_output_deadline,
+    first_output_expiry,
     open_attempt_stream,
     open_attempt_stream_sync,
     provider_error,
@@ -5545,6 +5549,23 @@ class _Driver:
             model if isinstance(model, str) else call.group,
         )
 
+    async def _routing_refusal(self, step: Mapping[str, object]) -> Exception | None:
+        # A search tool is no deployment: nothing to check; Python's `_arerank` and
+        # `amoderation` run no routing pre-call checks either.
+        if self._plan.kind in _NO_ROUTING_PRE_CALL_CHECKS:
+            return None
+        try:
+            await routing_pre_call_checks(
+                self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+                as_str_mapping(step.get("deployment")) or {},
+            )
+        except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
+            # Only `_acompletion` hands the check its logging object.
+            if self._plan.kind == "chat":
+                _log_refused_pick(self._request, refused)
+            return refused
+        return None
+
     async def _refused(
         self,
         step: Mapping[str, object],
@@ -5823,23 +5844,14 @@ class _Driver:
             # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                # A search tool is no deployment: nothing to check; Python's `_arerank` and
-                # `amoderation` run no routing pre-call checks either.
-                if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
-                    try:
-                        await routing_pre_call_checks(
-                            self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # see above
-                            as_str_mapping(step.get("deployment")) or {},
-                        )
-                    except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
-                        # Only `_acompletion` hands the check its logging object.
-                        if self._plan.kind == "chat":
-                            _log_refused_pick(self._request, refused)
-                        await self._give_turn_back(admission)
-                        return await self._refused(step, deployment, call, refused)
+                refused_pick: Final = await self._routing_refusal(step)
+                if refused_pick is not None:
+                    await self._give_turn_back(admission)
+                    return await self._refused(step, deployment, call, refused_pick)
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
+                first_output: Final = first_output_deadline(self._op, self._request, call.kwargs)
                 pending: Final[object] = (
                     self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
                         _with_target_order(call.kwargs, step.get("target_order")),
@@ -5851,7 +5863,10 @@ class _Driver:
                 )
                 # The generic helper awaits whatever the handler returns, as the Python router does.
                 awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
-                answered: Final[object] = await pending if awaited else pending  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # see above
+                answered: Final[object] = await answered_before(pending, first_output) if awaited else pending  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # see above
+                if isinstance(answered, FirstOutputMissed):
+                    reading_stream = self._stream_attempt(step, call.kwargs, slot)  # rebind-ok: logs the expiry
+                    raise first_output_expiry(reading_stream, answered)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
@@ -5859,7 +5874,7 @@ class _Driver:
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream
-                response: Final = await open_attempt_stream(stream, answered)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
