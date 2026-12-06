@@ -312,8 +312,8 @@ async fn uploaded_files_are_visible_only_to_their_organization() {
         let (_, listed) = site.get(PLATFORM, "/admin/v1/content-filter-lists").await;
         assert_eq!(
             listed["data"].as_array().unwrap().len(),
-            0,
-            "the platform list holds global files only, like the guardrail list"
+            1,
+            "the platform list holds every organization's files too (ruling 81)"
         );
         let (status, _) = site
             .get(PLATFORM, &format!("/admin/v1/content-filter-lists/{id}"))

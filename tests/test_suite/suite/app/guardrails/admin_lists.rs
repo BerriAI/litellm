@@ -2,7 +2,8 @@
 //! §8.22.6, §8.11): the query is narrowed by the single visible-scope rule
 //! (`litellm_domain::admin::visible_scope`), so an organization's caller lists exactly the rows
 //! it reads by id, a caller that reads no guardrail gets one empty page without a cursor, and a
-//! platform reader's list holds the gateway's own instances (plan P8 E-T44-7).
+//! platform reader lists every instance and file it reads by id, organizations' rows included
+//! (user ruling 81, 2026-12-06).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use litellm_app::guardrails::admin::{
     AdminServices, GuardrailAdmin, GuardrailAdminError, GuardrailWriteGate,
 };
 use litellm_app::guardrails::binder::RefusingModels;
-use litellm_app::guardrails::content_lists::ContentFilterLists;
+use litellm_app::guardrails::content_lists::{ContentFilterLists, NewContentFilterList};
 use litellm_app::guardrails::resolver::ManifestDrivers;
 use litellm_app::guardrails::runner::{GuardrailRunner, RequestModels};
 use litellm_app::integrations::Actor;
@@ -64,7 +65,8 @@ impl OpsAlertWriter for NoAlerts {
     }
 }
 
-/// Two gateway-wide instances, two of organization A and one of organization B.
+/// Two gateway-wide instances, three of organization A (one of them in `pending_review`) and one
+/// of organization B.
 struct Rows {
     global: BTreeSet<GuardrailId>,
     org_a: BTreeSet<GuardrailId>,
@@ -134,7 +136,14 @@ impl Site {
         let t = tenants(&pool).await;
         let rows = Rows {
             global: instances(&pool, &["global-one", "global-two"], None).await,
-            org_a: instances(&pool, &["alpha-one", "alpha-two"], Some(t.org_a)).await,
+            org_a: {
+                let mut ids = instances(&pool, &["alpha-one", "alpha-two"], Some(t.org_a)).await;
+                let mut pending =
+                    InstanceSpec::new("alpha-pending", "block_code_execution", Some(t.org_a));
+                pending.status = "pending_review".to_owned();
+                ids.insert(GuardrailFixture::instance(&pool, &pending).await.unwrap());
+                ids
+            },
             org_b: instances(&pool, &["beta-one"], Some(t.org_b)).await,
         };
         Site {
@@ -284,31 +293,72 @@ async fn each_organization_caller_lists_exactly_the_guardrails_it_reads_by_id() 
 }
 
 #[tokio::test]
-async fn a_platform_reader_lists_the_gateway_instances_and_reads_any_by_id() {
+async fn a_platform_reader_lists_every_guardrail_and_file_it_reads_by_id_org_rows_included() {
     bounded(async {
         let site = Site::open("guardrail_lists_platform").await;
+        let t = &site.t;
+        let lists = ContentFilterLists::new(
+            PgContentFilterLists::new(&site.pools),
+            Arc::new(BuiltinCatalog),
+            Arc::new(UlidGen),
+        );
+        let words = r#"{"blocked_words":[{"keyword":"forbidden","action":"BLOCK"}]}"#;
+        let platform_admin = one(Role::PlatformAdmin, RoleScope::Platform);
+        let mut files = BTreeSet::new();
+        for (owner, name) in [(None, "global-words"), (Some(t.org_a), "alpha-words")] {
+            let row = lists
+                .create(
+                    &platform_admin,
+                    NewContentFilterList {
+                        owner,
+                        kind: "blocked_words".to_owned(),
+                        name: name.to_owned(),
+                        content: words.to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+            files.insert(row.id);
+        }
+        let platform_and_org = session(vec![
+            RoleGrant {
+                role: Role::PlatformViewer,
+                scope: RoleScope::Platform,
+            },
+            RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(t.org_b),
+            },
+        ]);
         for (who, actor) in [
-            (
-                "platform admin",
-                one(Role::PlatformAdmin, RoleScope::Platform),
-            ),
+            ("platform admin", platform_admin.clone()),
             (
                 "platform viewer",
                 one(Role::PlatformViewer, RoleScope::Platform),
             ),
+            ("platform viewer who is an org admin", platform_and_org),
         ] {
-            for limit in [1, 50] {
+            for limit in [1, 2, 50] {
                 assert_eq!(
                     site.listed(&actor, limit).await,
-                    site.rows.global,
-                    "{who} lists the gateway's own instances (E-T44-7)"
+                    site.rows.every_id(),
+                    "{who} lists every instance, pending org rows included, at page size {limit}"
                 );
             }
             assert_eq!(
                 site.readable(&actor).await,
                 site.rows.every_id(),
-                "{who} reads every instance by id"
+                "{who} reads by id exactly the rows it lists"
             );
+            let page = lists.list(&actor, None, Some(50)).await.unwrap();
+            let listed: BTreeSet<_> = page.items.iter().map(|row| row.id).collect();
+            assert_eq!(listed, files, "{who} lists every content filter file");
+            for id in &files {
+                assert!(
+                    lists.get(&actor, *id).await.is_ok(),
+                    "{who} reads {id} by id"
+                );
+            }
         }
         site.close().await;
     })
