@@ -915,3 +915,30 @@ def test_a_provider_403_that_sends_the_blocked_code_string_keeps_the_numeric_cod
         "code": "403",
         "provider_specific_fields": {"code": "model_blocked"},
     }
+
+
+def test_a_blocked_model_keeps_the_model_blocked_code_through_the_catch_all_handler() -> None:
+    answered: Final = proxy_exception_for(litellm.ModelBlockedError(model="gpt-4o"), default_status_code=500)
+
+    assert answered.code == "403"
+    assert answered.to_dict() == {
+        "message": "litellm.PermissionDeniedError: Model is blocked",
+        "type": "permission_error",
+        "param": None,
+        "code": "model_blocked",
+    }
+
+
+def test_a_provider_403_keeps_the_numeric_code_through_the_catch_all_handler() -> None:
+    provider_denial: Final = litellm.PermissionDeniedError(
+        message="denied",
+        llm_provider="openai",
+        model="gpt-4o",
+        response=httpx.Response(
+            status_code=403, request=httpx.Request(method="POST", url="https://example.invalid/v1/chat/completions")
+        ),
+    )
+
+    answered: Final = proxy_exception_for(provider_denial, default_status_code=500)
+
+    assert answered.to_dict()["code"] == "403"

@@ -289,6 +289,8 @@ def _route_failure_error_type(exc: Exception, raised_status: int, answered_statu
 
 
 def openai_shaped_proxy_exception(exc: Exception, message: str, status_code: int) -> ProxyException:
+    if isinstance(exc, ModelBlockedError):
+        return route_failure_proxy_exception(exc, message, status_code)
     answered_status: Final = answered_status_code(message, status_code)
     return _proxy_exception(exc, message, answered_status, _catch_all_error_type(exc, answered_status))
 
