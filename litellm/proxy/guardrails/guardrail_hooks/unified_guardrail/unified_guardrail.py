@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_creat
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX, UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
 from litellm.types.guardrails import GuardrailEventHooks
@@ -420,7 +420,9 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         call_type: CallTypesLiteral | None = None
         if user_api_key_dict.request_route is not None:
-            call_types: Final = get_call_types_for_route(user_api_key_dict.request_route)
+            call_types: Final = get_call_types_for_route(
+                user_api_key_dict.request_route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)
+            )
             if call_types is not None and len(call_types) > 0:
                 call_type = call_types[0]
         if call_type is None:

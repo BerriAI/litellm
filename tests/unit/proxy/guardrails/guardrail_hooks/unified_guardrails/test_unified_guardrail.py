@@ -3422,3 +3422,31 @@ async def test_moderation_hook_lets_responses_compact_through_without_a_translat
 
     assert result is data
     assert guardrail.apply_calls == []
+
+
+@pytest.mark.parametrize("request_route", ["/v1/messages", "/claude_code_gateway/v1/messages"])
+@pytest.mark.asyncio
+async def test_post_call_guardrail_blocks_a_messages_answer_on_the_claude_code_gateway_like_on_v1_messages(
+    monkeypatch: pytest.MonkeyPatch, request_route: str
+) -> None:
+    _patch_translation_mappings(monkeypatch, discover_guardrail_translation_mappings())
+    guardrail: Final = _MarkerHttpErrorScanGuardrail()
+    answer: Final = {
+        "id": "msg_gateway",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "text", "text": "BLOCKME"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+
+    with pytest.raises(unified_module.HTTPException) as blocked:
+        await UnifiedLLMGuardrails().async_post_call_success_hook(
+            data={"guardrail_to_apply": guardrail, "model": "claude-sonnet-5-5"},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route=request_route),
+            response=answer,
+        )
+
+    assert blocked.value.status_code == 400
+    assert [scan["texts"] for scan in guardrail.scans] == [["BLOCKME"]]
