@@ -129,9 +129,7 @@ def test_catalog_schedule_tiers_keep_registered_flat_prices(
             _MODEL: _scheduled_row(
                 {
                     "effective_at": "2026-12-01T00:00:00Z",
-                    "tiered_pricing": [
-                        {"range": [0, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 6.0}
-                    ],
+                    "tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 6.0}],
                 },
             ),
         }
@@ -214,6 +212,50 @@ def test_a_null_in_the_schedule_removes_only_the_price_it_names() -> None:
 
     assert (info["input_cost_per_token"], info.get("cache_read_input_token_cost")) == (_PROMO, None)
     assert "cache_read_input_token_cost" not in litellm.model_cost[_MODEL]
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        pytest.param({"input_cost_per_token": 7.0}, (7.0, 6.0), id="registered-input"),
+        pytest.param({"output_cost_per_token": 8.0}, (4.0, 8.0), id="registered-output"),
+        pytest.param(
+            {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
+            (11.0, 6.0),
+            id="registered-priority",
+        ),
+    ],
+)
+def test_catalog_schedule_removes_expired_priority_rates(
+    registration: Mapping[str, float], expected: tuple[float, float]
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_row(1.0),
+                "input_cost_per_token_priority": 9.0,
+                "output_cost_per_token_priority": 10.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "input_cost_per_token": 4.0,
+                        "output_cost_per_token": 6.0,
+                        "input_cost_per_token_priority": None,
+                        "output_cost_per_token_priority": None,
+                    },
+                ],
+            },
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(seconds=1), tick=False):
+        litellm.register_model({_MODEL: dict(registration)})
+        before: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    with time_machine.travel(_SWITCH, tick=False):
+        after: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+
+    assert before == (registration.get("input_cost_per_token_priority", 9.0), 10.0)
+    assert after == expected
 
 
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:
