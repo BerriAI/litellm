@@ -803,6 +803,160 @@ async fn alert_history_joins_state_and_deliveries_without_bodies() {
     .await;
 }
 
+/// Two organizations, each with one channel and two deliveries to it.
+async fn two_org_history(
+    w: &World,
+    admin: &AlertAdmin,
+) -> (OrgId, OrgId, ChannelId, ChannelId) {
+    let a = w.org();
+    let b = second_org(w).await;
+    let on_a = admin.create_channel(&org_admin(a), slack(Some(a))).await.unwrap();
+    let on_b = admin.create_channel(&org_admin(b), slack(Some(b))).await.unwrap();
+    let deliveries = [
+        (on_a.id, "a1"),
+        (on_a.id, "a2"),
+        (on_b.id, "b1"),
+        (on_b.id, "b2"),
+    ];
+    for (channel, key) in deliveries {
+        sqlx::query!(
+            "INSERT INTO alert_deliveries (id, alert_type, dedup_key, channel_id, template, result)
+             VALUES (gen_random_uuid(), 'budget_alerts', $1, $2, 'budget', 'delivered')",
+            key,
+            litellm_infra_postgres::ids::to_uuid(channel.ulid())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    (a, b, on_a.id, on_b.id)
+}
+
+#[tokio::test]
+async fn a_platform_viewer_reads_the_whole_alert_history() {
+    bounded(async {
+        let w = World::open("alert_admin_history_viewer").await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        two_org_history(&w, &admin).await;
+        let viewer = actor(Role::PlatformViewer, RoleScope::Platform);
+        assert_eq!(admin.history(&viewer, None).await.unwrap().len(), 4);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_of_two_orgs_reads_the_history_of_both() {
+    bounded(async {
+        let w = World::open("alert_admin_history_two_orgs").await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let (a, b, _, _) = two_org_history(&w, &admin).await;
+        let both = Actor {
+            subject: Subject {
+                caller: Caller::Session {
+                    user: UserId::new(Ulid::new()),
+                },
+                grants: vec![
+                    RoleGrant {
+                        role: Role::OrgAdmin,
+                        scope: RoleScope::Org(b),
+                    },
+                    RoleGrant {
+                        role: Role::OrgAdmin,
+                        scope: RoleScope::Org(a),
+                    },
+                ],
+            },
+            audit_id: "two-orgs".to_owned(),
+        };
+        assert_eq!(admin.history(&both, None).await.unwrap().len(), 4);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alert_history_never_shows_another_orgs_delivery() {
+    bounded(async {
+        let w = World::open("alert_admin_history_refusal").await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let (a, _, on_a, _) = two_org_history(&w, &admin).await;
+        let mine = admin.history(&org_admin(a), None).await.unwrap();
+        assert_eq!(mine.len(), 2);
+        assert!(mine.iter().all(|row| row.channel == on_a));
+        let team = litellm_domain::ids::TeamId::new(Ulid::new());
+        let member = actor(Role::Member, RoleScope::Team(team));
+        assert_eq!(
+            admin.history(&member, None).await.unwrap_err(),
+            AlertAdminError::Forbidden
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_never_lists_another_orgs_channel_route_silence_or_detector_setting() {
+    bounded(async {
+        let w = World::open("alert_admin_lists_scoped").await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let (a, b, on_a, on_b) = two_org_history(&w, &admin).await;
+        for (org, channel) in [(a, on_a), (b, on_b)] {
+            admin
+                .create_route(
+                    &org_admin(org),
+                    route(RouteScope::Org(org), AlertPattern::Any, channel),
+                )
+                .await
+                .unwrap();
+            admin
+                .create_silence(
+                    &org_admin(org),
+                    NewSilence {
+                        pattern: AlertPattern::Any,
+                        scope: RouteScope::Org(org),
+                        filter: None,
+                        starts_at: Timestamp::now(),
+                        ends_at: Timestamp::now() + SignedDuration::from_hours(1),
+                        reason: None,
+                    },
+                )
+                .await
+                .unwrap();
+            admin
+                .set_detector_setting(
+                    &org_admin(org),
+                    "budget_alerts",
+                    Some(org),
+                    json!({ "thresholds_pct": [50, 90] }),
+                )
+                .await
+                .unwrap();
+        }
+        let reader = org_admin(a);
+        let channels = admin.channels(&reader).await.unwrap();
+        assert_eq!(channels.iter().map(|c| c.id).collect::<Vec<_>>(), [on_a]);
+        assert_eq!(
+            admin.channel(&reader, on_b).await.unwrap_err(),
+            AlertAdminError::NotFound,
+            "org B's channel is 404 on get"
+        );
+        let routes = admin.routes(&reader).await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert!(routes.iter().all(|r| r.route.scope == RouteScope::Org(a)));
+        let silences = admin.silences(&reader).await.unwrap();
+        assert_eq!(silences.len(), 1);
+        assert!(silences.iter().all(|s| s.silence.scope == RouteScope::Org(a)));
+        let settings = admin.detector_settings(&reader).await.unwrap();
+        assert!(settings.iter().all(|s| s.org == Some(a)), "{settings:?}");
+        assert!(!settings.is_empty());
+        let platform_routes = admin.routes(&platform()).await.unwrap();
+        assert_eq!(platform_routes.len(), 2);
+        w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
     bounded(async {
