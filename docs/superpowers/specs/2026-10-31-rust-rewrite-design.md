@@ -8411,7 +8411,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/openai/v1/realtime/client_secrets` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::every_helper_route_needs_auth_and_a_webrtc_allowed_group`） |
 | POST | `/openai/v1/realtime/transcription_sessions` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::every_helper_route_needs_auth_and_a_webrtc_allowed_group`） |
 | POST | `/openai/v1/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::create_is_served_under_every_prefix_and_authenticates_first`） |
-| POST | `/openai/v1/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 实现中（用例 `api_http::responses_routes::compact_without_a_declaring_deployment_is_400` 覆盖部分行为） |
+| POST | `/openai/v1/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::compact_is_served_under_every_prefix_by_the_declaring_deployment_as_one_billed_call`、`api_http::responses_routes::compact_without_a_declaring_deployment_is_400`；未运行，待 slot） |
 | POST | `/openai/v1/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::input_tokens_is_served_under_every_prefix`） |
 | DELETE | `/openai/v1/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | GET | `/openai/v1/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
@@ -8423,7 +8423,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `[/v1]/realtime/transcription_sessions` | `P/realtime_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::helper_bodies_are_judged_as_the_one_document_the_upstream_reads`） |
 | POST | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::create_is_served_under_every_prefix_and_authenticates_first`） |
 | WEBSOCKET | `[/v1]/responses` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`） |
-| POST | `[/v1]/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 实现中（用例 `api_http::responses_routes::compact_without_a_declaring_deployment_is_400` 覆盖部分行为） |
+| POST | `[/v1]/responses/compact` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::compact_is_served_under_every_prefix_by_the_declaring_deployment_as_one_billed_call`、`api_http::responses_routes::compact_without_a_declaring_deployment_is_400`；未运行，待 slot） |
 | POST | `[/v1]/responses/input_tokens` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::input_tokens_is_served_under_every_prefix`） |
 | DELETE | `[/v1]/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |
 | GET | `[/v1]/responses/{response_id}` | `P/response_api_endpoints/endpoints.py` |  | 已验收（用例 `api_http::responses_routes::reads_are_served_under_every_prefix`） |

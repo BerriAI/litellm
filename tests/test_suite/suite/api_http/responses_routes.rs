@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode, header};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::ResponseId;
+use litellm_domain::router::policy::DeploymentParams;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -24,13 +25,18 @@ const MODEL: &str = "resp-model";
 const PRICED_MODEL: &str = "gpt-4o";
 
 async fn site(case: &str) -> Site {
+    site_with(case, &DeploymentParams::default()).await
+}
+
+/// A site whose one deployment of [`MODEL`] carries `params`.
+async fn site_with(case: &str, params: &DeploymentParams) -> Site {
     let mut site = Site::open(case, Setup::default(), 100).await;
     let group = site
         .rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
         .await;
     site.rig
-        .deployment(group, STUB_RESPONSES, closed_base(), PRICED_MODEL)
+        .deployment_with(group, STUB_RESPONSES, closed_base(), PRICED_MODEL, params)
         .await;
     site.rig.publish().await;
     site
@@ -264,6 +270,82 @@ async fn compact_without_a_declaring_deployment_is_400() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{prefix}");
             assert_eq!(json_of(&body)["error"]["type"], "invalid_request_error");
         }
+        site.close().await;
+    })
+    .await;
+}
+
+/// Waits until at least `n` billing operations of the site are settled.
+async fn settled(site: &Site, n: i64) {
+    for _ in 0..500 {
+        if site.rig.stack.in_state("settled").await >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{n} operations were not settled in time");
+}
+
+/// Design §8.18.4.4 and §8.18.3 A: a deployment that declares `CompactProvider` serves
+/// `POST /responses/compact` under the three prefixes, after authentication, as one billed call
+/// per request that stores nothing; the history of `previous_response_id` is read under the
+/// Responses visibility rule, so a colleague who did not create it gets the one 404.
+#[tokio::test]
+async fn compact_is_served_under_every_prefix_by_the_declaring_deployment_as_one_billed_call() {
+    bounded(async {
+        let params = DeploymentParams {
+            compact: true,
+            ..DeploymentParams::default()
+        };
+        let site = site_with("http_resp_compact_served", &params).await;
+        let first = created(&site, json!({"model": MODEL, "input": "hi"})).await;
+        settled(&site, 1).await;
+        let before = site.rig.stack.operations().await;
+        let body = json!({"model": MODEL, "input": "and then?", "previous_response_id": first});
+        for prefix in ["/v1", "", "/openai/v1"] {
+            let path = format!("{prefix}/responses/compact");
+            let anonymous = request("POST", &path, None, Body::from(body.to_string()));
+            assert_eq!(
+                send(&site.app, anonymous).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+            let (status, headers, answer) = send(&site.app, post(&path, site.key(), &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            assert!(headers.contains_key("x-request-id"), "{path}");
+            let compacted = json_of(&answer);
+            assert_eq!(compacted["object"], "response.compaction", "{path}");
+            assert_eq!(
+                compacted["output"][0]["content"][0]["text"], "compacted",
+                "{path}"
+            );
+        }
+        settled(&site, 4).await;
+        assert_eq!(
+            site.rig.stack.operations().await,
+            before + 3,
+            "every compaction is one billed operation"
+        );
+
+        let colleague = member_key(&site.rig, "colleague@example.test").await;
+        let (status, _, _) = send(
+            &site.app,
+            post("/v1/responses/compact", colleague.expose(), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another member does not compact the creator's history"
+        );
+        let (status, _, read) = get(&site, &format!("/v1/responses/{first}"), site.key()).await;
+        assert_eq!(status, StatusCode::OK, "the compacted parent is unchanged");
+        assert_eq!(json_of(&read)["id"], first.as_str());
         site.close().await;
     })
     .await;
