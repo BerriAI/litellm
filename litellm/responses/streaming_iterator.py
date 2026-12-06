@@ -386,8 +386,8 @@ def carry_failed_response_bill(error: BaseException, bill: tuple[Usage, float]) 
 
 def failed_response_bill(error: BaseException) -> tuple[Usage, float] | None:
     match getattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, None):
-        case (Usage() as usage, float() as cost):
-            return usage, cost
+        case (Usage() as usage, int() | float() as cost):
+            return usage, float(cost)
         case _:
             return None
 
