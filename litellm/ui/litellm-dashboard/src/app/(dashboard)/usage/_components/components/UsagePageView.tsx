@@ -34,6 +34,7 @@ import { toast } from "@/lib/toast";
 import { hasCapability } from "@/utils/capabilities";
 import { copyToClipboard } from "@/utils/dataUtils";
 import { hasProxyWideSpendView, internalUserRoles, isProxyAdminRole } from "@/utils/roles";
+import { ActivityChartRange } from "@/components/UsagePage/activityChartDates";
 import { ActivityMetrics, processActivityData } from "@/components/activity_metrics";
 import CloudZeroExportModal from "@/components/cloudzero_export_modal";
 import UserDropdown from "@/components/common_components/UserDropdown";
@@ -746,10 +747,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         {t("usage.pageView.modelSearch.noMatch", { query: trimmedModelQuery })}
                       </p>
                     ) : (
-                      <ActivityMetrics
-                        modelMetrics={filteredModelMetrics}
-                        fetchTopApiKeys={dailyActivityRequest ? fetchTopApiKeys : undefined}
-                      />
+                      <ActivityChartRange.Provider value={dateValue}>
+                        <ActivityMetrics
+                          modelMetrics={filteredModelMetrics}
+                          fetchTopApiKeys={dailyActivityRequest ? fetchTopApiKeys : undefined}
+                        />
+                      </ActivityChartRange.Provider>
                     )}
                   </TabsContent>
                   <TabsContent value="prompt-caching">
@@ -791,14 +794,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
-                    <KeyActivityPanel
-                      summary={summaryMetrics}
-                      summaryLoading={loading}
-                      fetchKeyPage={fetchKeyPage}
-                      fetchKeyDetail={fetchKeyDetail}
-                      teams={teams}
-                      searchKeys={searchKeys}
-                    />
+                    <ActivityChartRange.Provider value={dateValue}>
+                      <KeyActivityPanel
+                        summary={summaryMetrics}
+                        summaryLoading={loading}
+                        fetchKeyPage={fetchKeyPage}
+                        fetchKeyDetail={fetchKeyDetail}
+                        teams={teams}
+                        searchKeys={searchKeys}
+                      />
+                    </ActivityChartRange.Provider>
                   </TabsContent>
                   <TabsContent value="users" keepMounted>
                     <UserActivityPanel fetchUserPage={fetchUserPage} />

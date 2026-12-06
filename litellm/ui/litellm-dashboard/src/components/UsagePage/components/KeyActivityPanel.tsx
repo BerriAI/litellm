@@ -8,6 +8,7 @@ import {
   type SeriesDay,
 } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { Panel, Sparkline, Stat } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
+import { useActivityChartDays } from "../activityChartDates";
 import { ModelCollapsible, ModelSection } from "@/components/activity_metrics";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
@@ -97,8 +98,8 @@ const KeyDetailContent: React.FC<KeyDetailContentProps> = ({ apiKey, detail, hid
   );
 };
 
-const summarySeries = (summary: ModelActivityData): SeriesDay[] =>
-  [...summary.daily_data]
+const summarySeries = (days: ModelActivityData["daily_data"]): SeriesDay[] =>
+  [...days]
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((day) => ({
       date: day.date,
@@ -123,7 +124,8 @@ interface KeySummaryStripProps {
 
 const KeySummaryStrip: React.FC<KeySummaryStripProps> = ({ summary, loading, hidePromptCachingMetrics }) => {
   const { t } = useTranslation();
-  const daily = useMemo(() => summarySeries(summary), [summary]);
+  const days = useActivityChartDays(summary.daily_data);
+  const daily = useMemo(() => summarySeries(days), [days]);
   const trend = (dataKey: "spend" | "requests" | "tokens") =>
     loading || daily.length < 2 ? undefined : (
       <Sparkline data={daily} dataKey={dataKey} color={BRAND} className="h-12" />

@@ -4,6 +4,7 @@ import { I18nextProvider } from "react-i18next";
 import i18n from "@/i18n/i18n";
 import zh from "@/i18n/locales/zh-CN.json";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { ActivityChartRange } from "./UsagePage/activityChartDates";
 import { ActivityMetrics, formatKeyLabel, processActivityData, ResponseTimeTooltip } from "./activity_metrics";
 import type { ChartTooltipProps } from "@/components/shared/charts";
 import { Team } from "./key_team_helpers/key_list";
@@ -594,6 +595,22 @@ describe("ActivityMetrics charts", () => {
     expect(container.querySelectorAll(".recharts-area")).toHaveLength(12);
     expect(screen.getAllByText("2025-01-01").length).toBeGreaterThanOrEqual(7);
     expect(screen.getAllByText("2025-01-02").length).toBeGreaterThanOrEqual(7);
+  });
+
+  it("shows inactive dates before, between, and after model activity", () => {
+    const model = twoDayModelMetrics["gpt-4"];
+    const rows = [model.daily_data[0], { ...model.daily_data[1], date: "2025-01-03" }];
+    render(
+      <ActivityChartRange.Provider value={{ from: new Date(2024, 11, 31), to: new Date(2025, 0, 4) }}>
+        <ActivityMetrics modelMetrics={{ "gpt-4": { ...model, daily_data: rows } }} />
+      </ActivityChartRange.Provider>,
+    );
+
+    for (const title of ["Spend per day", "Total Requests Over Time"]) {
+      expect(tickTexts(chartTitled(title))).toEqual(
+        expect.arrayContaining(["2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04"]),
+      );
+    }
   });
 
   it("shows the No data placeholder on both global charts when there is no usage data", () => {
