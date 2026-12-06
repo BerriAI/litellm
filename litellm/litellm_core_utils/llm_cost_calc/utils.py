@@ -361,10 +361,12 @@ def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict[str, object
     if not isinstance(tiered_pricing, list) or not tiered_pricing:
         return None
 
-    tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    tier: Final = cast(  # cast-ok: price table keys are strings and values stay unchecked
+        dict[str, object] | None, select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    )
     if tier is None or "input_cost_per_token" not in tier:
         return None
-    return cast(dict[str, object], tier)  # cast-ok: the price table uses string keys
+    return tier
 
 
 def _get_tiered_reasoning_rate(

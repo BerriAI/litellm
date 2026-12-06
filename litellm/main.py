@@ -5963,7 +5963,8 @@ def completion(
                 kwargs=kwargs,
                 model_info=model_info,
             )
-            logging.scheduled_sdk_price_entry = _scheduled_sdk_model_info(model, custom_llm_provider, kwargs)
+            request_fields: Final = cast(Mapping[str, object], kwargs)  # cast-ok: keyword names are strings
+            logging.scheduled_sdk_price_entry = _scheduled_sdk_model_info(model, custom_llm_provider, request_fields)
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict = {}
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:

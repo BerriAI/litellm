@@ -1473,9 +1473,11 @@ def _max_cost_for_cost_info(
     window_reasoning: Final = active_window_reasoning if active_window_reasoning is not None else 0.0
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if isinstance(tiered_pricing, list) and tiered_pricing:
-        selected: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
-        if selected is not None:
-            tier: Final = cast(dict[str, object], selected)  # cast-ok: the price table uses string keys
+        tier: Final = cast(  # cast-ok: price table keys are strings and values stay unchecked
+            dict[str, object] | None,
+            select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens),
+        )
+        if tier is not None:
             tier_output: Final = (
                 _to_float(model_info.get("output_cost_per_token")) or 0.0
                 if "output_cost_per_token" not in tier
