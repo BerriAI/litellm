@@ -11020,3 +11020,71 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g24-local-login-license"
+rows = [
+  "A2-g24:POST /login",
+  "A2-g24:POST /v2/login",
+  "A2-g24:POST /v3/login",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::local_login_signs_in_and_refuses_a_wrong_password_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): POST /auth/v1/local/login under a license with scim and saml_sso, under community and after a lapse, with the same answers"
+
+[[evidence]]
+id = "g24-identity-link-merge-license"
+rows = [
+  "A2-g24:GET /scim/v2/placeholders",
+  "A2-g24:POST /scim/v2/placeholders/{user_id}/merge",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::identity_link_list_and_account_merge_work_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): GET /admin/v1/user-identities and POST /admin/v1/user-identities/merge licensed, community and lapsed, with the same answers"
+
+[[evidence]]
+id = "g24-debug-login-license"
+rows = [
+  "A2-g24:GET /sso/debug/login",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::debug_login_starts_for_platform_admins_only_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /admin/v1/identity-providers/{id}/debug-login licensed, community and lapsed"
+
+[[evidence]]
+id = "g25-onboarding-token-license"
+rows = [
+  "A2-g25:GET /onboarding/get_token",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::onboarding_token_is_issued_once_per_link_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /onboarding/get_token licensed, community and lapsed"
+
+[[evidence]]
+id = "g49-license-status-license"
+rows = [
+  "A2-g49:GET /health/license",
+]
+tests = [
+  "http_identity::admin_legacy_login_license::license_status_is_readable_by_every_administrator_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core (design 8.17.2): GET /admin/v1/license readable by every administrator licensed, community and lapsed"
