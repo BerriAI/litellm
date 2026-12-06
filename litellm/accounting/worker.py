@@ -69,7 +69,11 @@ async def flush_accounting_deliveries(
 
     async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[tuple[Contribution, ...]]:
         result: Final = await repository.apply_pending(
-            apply, batch_size=batch_size, retry_only=retry_only, lock_group=_locked_teams, retry_batch_size=batch_size
+            apply,
+            batch_size=batch_size,
+            retry_only=retry_only,
+            lock_group=_locked_teams,
+            retry_batch_size=batch_size,
         )
         for applied in result.committed:
             await writer.invalidate_accounting_entities(applied, proxy_logging_obj)
