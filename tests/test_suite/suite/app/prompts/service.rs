@@ -1539,3 +1539,51 @@ async fn a_deposed_leader_records_no_sync_result() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn list_and_info_agree_with_visible_scope_for_org_team_and_project_roles() {
+    bounded(async {
+        let env = env("prompt_svc_visible_scope").await;
+        let any = AllowedPrompts::Unrestricted;
+        let private_a = make(&env, &env.admin_a, env.org_a(), "private-a").await;
+        let private_b = make(&env, &env.admin_b, Some(OrgId::new(env.b.org)), "private-b").await;
+        let project = project_in_team(&env, env.a.team, env.a.org).await;
+        let project_admin = actor(
+            env.a.user,
+            RoleGrant {
+                role: Role::ProjectAdmin,
+                scope: RoleScope::Project(project),
+            },
+        );
+        let readers = [
+            ("org_admin", env.admin_a.clone()),
+            (
+                "team_admin",
+                team_actor(env.a.user, Role::TeamAdmin, env.a.team),
+            ),
+            ("project_admin", project_admin),
+        ];
+        for (who, reader) in readers {
+            let listed: Vec<PromptId> = env
+                .svc
+                .list(&reader, &any)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            assert!(!listed.contains(&private_b), "{who}: org B's prompt is never listed");
+            for id in [private_a, private_b] {
+                let read = env.svc.info(&reader, id, &any).await;
+                assert_eq!(read.is_ok(), listed.contains(&id), "{who}: {id}");
+            }
+            assert_eq!(
+                env.svc.info(&reader, private_b, &any).await.unwrap_err(),
+                PromptError::NotFound,
+                "{who}"
+            );
+        }
+        env.close().await;
+    })
+    .await;
+}

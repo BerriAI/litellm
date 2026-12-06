@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, Role, RoleScope, Subject, Target, authorize,
+    Action, AdminResource, Caller, Decision, Role, Subject, Target, authorize,
 };
 use litellm_domain::ids::{
     CredentialId, EventId, OrgId, ProjectId, PromptId, PromptVersionId, TeamId, UserId,
@@ -274,25 +275,40 @@ where
             })
     }
 
-    /// The organizations the actor holds a role in: those of its organization roles, and those of the
-    /// teams it holds roles through, read from the team rows (a team of a deleted organization or no
-    /// longer live reaches none).
+    /// The scopes the actor reads prompts in, from the visible scope of prompts (`visible_scope`,
+    /// the rules `authorize` applies): its organizations, and the teams and projects it reads
+    /// through, each resolved to its organization from the team and project rows (a team of a
+    /// deleted organization or no longer live reaches none). A platform reader needs no scope.
     async fn read_scopes(&self, actor: &Actor) -> Result<Vec<ReadScope>, PromptError> {
-        let mut scopes: Vec<ReadScope> = Vec::new();
-        let mut teams: Vec<TeamId> = Vec::new();
-        let mut projects: Vec<ProjectId> = Vec::new();
-        for grant in &actor.subject.grants {
-            match grant.scope {
-                RoleScope::Org(org) => scopes.push(ReadScope {
-                    org,
-                    team: None,
-                    project: None,
-                }),
-                RoleScope::Team(team) => teams.push(team),
-                RoleScope::Project(project) => projects.push(project),
-                RoleScope::Platform => {}
+        let (orgs, teams, projects) = match visible_scope(&actor.subject, AdminResource::Prompts) {
+            VisibleScope::Platform | VisibleScope::Nothing => {
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
             }
-        }
+            VisibleScope::Orgs(orgs) => (orgs, BTreeSet::new(), BTreeSet::new()),
+            VisibleScope::Teams(teams) | VisibleScope::Own { teams, .. } => {
+                (BTreeSet::new(), teams, BTreeSet::new())
+            }
+            VisibleScope::Projects(projects) => (BTreeSet::new(), BTreeSet::new(), projects),
+            VisibleScope::Scoped {
+                orgs,
+                mut teams,
+                projects,
+                own,
+            } => {
+                teams.extend(own.into_iter().flat_map(|(_, own_teams)| own_teams));
+                (orgs, teams, projects)
+            }
+        };
+        let mut scopes: Vec<ReadScope> = orgs
+            .into_iter()
+            .map(|org| ReadScope {
+                org,
+                team: None,
+                project: None,
+            })
+            .collect();
+        let teams: Vec<TeamId> = teams.into_iter().collect();
+        let projects: Vec<ProjectId> = projects.into_iter().collect();
         if !projects.is_empty() {
             let found = self.repo.project_scopes(&projects).await?;
             scopes.extend(projects.into_iter().filter_map(|project| {
