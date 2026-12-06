@@ -7990,6 +7990,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/guardrails/{guardrail_id}/shadow-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Guardrail Shadow Usage
+         * @description Count requests with a Shadow verdict in the last 24 hours.
+         */
+        get: operations["guardrail_shadow_usage_guardrails__guardrail_id__shadow_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -30361,6 +30381,12 @@ export interface components {
              */
             severity_threshold?: string | null;
             /**
+             * Shadow Mode
+             * @description Evaluate the guardrail at its configured stages without enforcing its verdict.
+             * @default false
+             */
+            shadow_mode: boolean;
+            /**
              * Skip System Message In Guardrail
              * @description When True, unified guardrails skip system-role messages when building evaluation inputs (texts and structured_messages). When False, system messages are included even if litellm_settings sets a global skip. When None, use the global litellm.skip_system_message_in_guardrail setting. For Anthropic /v1/messages, the flag applies only to the trusted top-level system prompt. In-sequence system entries are untrusted client input and remain in texts and structured_messages.
              */
@@ -41612,6 +41638,12 @@ export interface components {
              */
             severity_threshold?: string | null;
             /**
+             * Shadow Mode
+             * @description Evaluate the guardrail at its configured stages without enforcing its verdict.
+             * @default false
+             */
+            shadow_mode: boolean;
+            /**
              * Singulr Api Base
              * @description The Singulr API base URL. Get base URL from Singulr Platform.
              */
@@ -50952,6 +50984,24 @@ export interface components {
             tie_rate_pct: number;
             /** Turn Count */
             turn_count: number;
+        };
+        /** ShadowUsageCounts */
+        ShadowUsageCounts: {
+            /**
+             * Blocked
+             * @default 0
+             */
+            blocked: number;
+            /**
+             * Requests Evaluated
+             * @default 0
+             */
+            requests_evaluated: number;
+            /**
+             * Would Have Blocked
+             * @default 0
+             */
+            would_have_blocked: number;
         };
         /**
          * ShellCall
@@ -69861,6 +69911,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    guardrail_shadow_usage_guardrails__guardrail_id__shadow_usage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                guardrail_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShadowUsageCounts"];
                 };
             };
             /** @description Validation Error */

@@ -12047,6 +12047,15 @@
         "delete": "Delete"
       },
       "configDeleteHint": "Config guardrails are defined in the config file and cannot be deleted from the dashboard.",
+      "shadow": {
+        "modeFor": "Mode for {{name}}",
+        "enforce": "Enforce",
+        "label": "Shadow",
+        "loading": "Loading Shadow usage",
+        "unavailable": "Shadow usage unavailable",
+        "usage": "Would have blocked {{wouldBlock}} of {{evaluated}} requests, {{blocked}} blocked (last 24h)",
+        "updateError": "Could not update the guardrail mode"
+      },
       "unnamed": "Unnamed Guardrail"
     },
     "deleteModal": {

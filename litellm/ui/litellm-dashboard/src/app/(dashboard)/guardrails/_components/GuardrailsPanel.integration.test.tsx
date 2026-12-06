@@ -6,6 +6,7 @@ import {
   getGuardrailProviderSpecificParams,
   getGuardrailsList,
   getGuardrailUISettings,
+  updateGuardrailCall,
 } from "@/components/networking";
 import { fireEvent, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
 
@@ -132,4 +133,28 @@ describe("GuardrailsPanel delete from the guardrail detail Settings card", () =>
     expect(await screen.findByRole("img", { name: "Config guardrail details" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
   });
+});
+
+it("switches a persisted guardrail to Shadow from its table row", async () => {
+  vi.mocked(getGuardrailsList).mockResolvedValue({ guardrails: [DB_GUARDRAIL, CONFIG_GUARDRAIL] });
+  vi.mocked(updateGuardrailCall).mockResolvedValue({});
+  const counts = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(Response.json({ requests_evaluated: 4812, would_have_blocked: 37, blocked: 0 }));
+  try {
+    renderWithProviders(<GuardrailsPanel accessToken="test-token" userRole="Admin" />);
+    const mode = await screen.findByRole("combobox", { name: "Mode for db-word-block" });
+    expect(mode).toHaveValue("enforce");
+
+    fireEvent.change(mode, { target: { value: "shadow" } });
+
+    expect(await screen.findByText("Would have blocked 37 of 4,812 requests, 0 blocked (last 24h)")).toBeVisible();
+    expect(updateGuardrailCall).toHaveBeenCalledWith("test-token", DB_GUARDRAIL.guardrail_id, {
+      litellm_params: { shadow_mode: true },
+    });
+    expect(screen.getByRole("combobox", { name: "Mode for db-word-block" })).toHaveValue("shadow");
+    expect(screen.queryByRole("combobox", { name: "Mode for cfg-word-block" })).not.toBeInTheDocument();
+  } finally {
+    counts.mockRestore();
+  }
 });

@@ -210,6 +210,8 @@ def guardrail_status_to_action(status: object) -> str:
     s: Final = require_attributes(status, _GuardrailStatusText, "lower").lower()
     if s == "not_run":
         return "not_run"
+    if s in ("shadow_would_block", "shadow_failed"):
+        return "flagged"
     if "intervened" in s or "block" in s:
         return "blocked"
     if "flagged" in s or "fail" in s or "error" in s:

@@ -3752,7 +3752,14 @@ class GuardrailMode(TypedDict, total=False):
 
 
 GuardrailStatus = Literal[
-    "success", "guardrail_flagged", "guardrail_intervened", "guardrail_failed_to_respond", "not_run"
+    "success",
+    "guardrail_flagged",
+    "guardrail_intervened",
+    "guardrail_failed_to_respond",
+    "not_run",
+    "shadow_passed",
+    "shadow_would_block",
+    "shadow_failed",
 ]
 
 # Fields on a guardrail record whose values can quote the caller's prompt: the payload sent to the
