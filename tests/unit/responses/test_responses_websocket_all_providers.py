@@ -2271,6 +2271,22 @@ class _ClientSocket:
         self.close_code = code
 
 
+class _ClientLeavingOnTheFirstEvent(_ClientSocket):
+    """A client socket that goes away as the turn's first event reaches it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._left: Final = asyncio.Event()
+
+    async def send_text(self, data: str) -> None:
+        self._left.set()
+        raise RuntimeError("WebSocket is not connected")
+
+    async def receive_text(self) -> str:
+        await self._left.wait()
+        raise RuntimeError("WebSocket is not connected")
+
+
 class _StalledClientSocket(_ClientSocket):
     """A client socket whose sends never finish, like a client that stopped reading."""
 
@@ -2322,6 +2338,7 @@ _WS_DEPLOYMENT: Final = {
 _OTHER_USAGE: Final = 10
 _OUTPUT_TOKENS_PER_TURN: Final = 2
 _UPSTREAM_ERROR: Final = json.dumps({"type": "error", "error": {"type": "server_error", "message": "upstream failed"}})
+_TURN_CREATED: Final = json.dumps({"type": "response.created", "response": {"id": "resp_turn"}})
 
 
 def _turn_completed(
@@ -2406,7 +2423,7 @@ def _rate_limit_check(usage: RouterUsageStore) -> "ModelRateLimitingCheck":
     return ModelRateLimitingCheck(usage=usage)
 
 
-def _connection_logged_through(rate_limits: "ModelRateLimitingCheck", opened_with: Mapping[str, object]) -> "Logging":
+def _connection_logged_through(rate_limits: CustomLogger, opened_with: Mapping[str, object]) -> "Logging":
     import time
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2737,6 +2754,7 @@ async def _relay_on_a_tpm_limited_key(
     served_turn: Callable[[], str] = partial(_turn_completed, *_SERVED_TURN_USAGE),
     team_metadata: dict[str, object] | None = None,
     held_window: tuple[str, str] = ("api_key", _TPM_KEY),
+    closed: bool = False,
 ) -> tuple[int, float]:
     import litellm
     from litellm.caching.dual_cache import DualCache
@@ -2766,6 +2784,8 @@ async def _relay_on_a_tpm_limited_key(
             served_turn,
         )
         _ = await socket_logging.finished()
+        if closed:
+            await socket_logging.give_back_unclaimed()
 
     held: Final = limiter.rate_limits.local((RateLimitScope(*held_window).counter("tokens"),))[0]
     return turns_sent, float(held or 0)
@@ -3059,6 +3079,55 @@ class TestWebSocketTurnAdmission:
         await drain_logging_tasks()
 
         assert unfinished_reports == (["unfinished"] if left_unfinished else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("upstream_events", "tokens_held"),
+        [
+            pytest.param((), 500, id="cut_before_any_event"),
+            pytest.param((_TURN_CREATED,), 500, id="cut_after_response_created"),
+            pytest.param((_turn_completed(150, 50),), 200, id="completed"),
+        ],
+    )
+    async def test_native_turn_logged_at_the_close_keeps_its_tpm_reservation_unless_it_reached_its_terminal_event(
+        self, upstream_events: tuple[str, ...], tokens_held: int
+    ) -> None:
+        import websockets.exceptions  # noqa: F401  # backend_to_client reads this lazy submodule
+
+        from litellm.caching.dual_cache import DualCache
+        from litellm.litellm_core_utils.socket_logging import collect_socket_logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+            PROXY_MaxParallelRequestsHandler_v3,
+            get_or_create_request_stash,
+        )
+        from litellm.proxy.utils import InternalUsageCache
+        from litellm.redis.stores.rate_limits import RateLimitScope
+        from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, drain_logging_tasks
+
+        limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+        get_or_create_request_stash().owner_litellm_call_id = "connection-call"
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        backend_ws.recv = AsyncMock(side_effect=[*upstream_events, Exception("client left")])
+        handler: Final = _make_streaming(
+            websocket=_ClientSocket(),
+            backend_ws=backend_ws,
+            request_data={},
+            logging_obj=_connection_logged_through(limiter, {"user_api_key_hash": _TPM_KEY}),
+            first_message=json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            token_limits=ResponsesWsTokenLimits(
+                (limiter,), UserAPIKeyAuth(api_key=_TPM_KEY, tpm_limit=1000), "gpt-4o"
+            ),
+        )
+
+        with collect_socket_logging() as socket_logging:
+            await handler.client_to_backend()
+            await handler.backend_to_client()
+            await drain_logging_tasks()
+            await socket_logging.give_back_unclaimed()
+
+        assert limiter.rate_limits.local((RateLimitScope("api_key", _TPM_KEY).counter("tokens"),))[0] == tokens_held
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4011,6 +4080,23 @@ class TestWebSocketTurnAdmission:
         )
 
         assert outcome == (1, 0)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_turn_whose_client_leaves_before_its_terminal_event_keeps_its_tpm_reservation_past_the_close(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            _ClientLeavingOnTheFirstEvent(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=lambda: _TURN_CREATED,
+            closed=True,
+        )
+
+        assert outcome == (1, 500)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

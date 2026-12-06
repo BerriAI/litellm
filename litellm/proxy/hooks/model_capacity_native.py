@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.socket_logging import (
+    claim_turn_reservation,
     forget_turn_give_back,
     register_turn_give_back,
     wait_for_earlier_socket_turns_settled,
@@ -927,9 +928,8 @@ class NativeDynamicRateLimiter(RustLogger):
         reservation_id: Final = (
             None if kwargs is None else socket_turn_reservation_id(kwargs, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY)
         )
-        if reservation_id is None or state is None:
+        if reservation_id is None or state is None or not claim_turn_reservation(reservation_id):
             return
-        forget_turn_give_back(reservation_id)
         answer: Final = await self.capacity.refund_turn(
             state, reservation_id, request=post_call_request() if self.rate_limits.has_redis else None
         )

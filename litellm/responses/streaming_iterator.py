@@ -70,7 +70,11 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
-from litellm.litellm_core_utils.socket_logging import give_back_turn_reservations, track_socket_logging
+from litellm.litellm_core_utils.socket_logging import (
+    give_back_turn_reservations,
+    keep_turn_reservations,
+    track_socket_logging,
+)
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -3090,7 +3094,11 @@ class ResponsesWebSocketStreaming:
             self._remember_pii_tokens(guarded.pii_tokens)
         masked: Final = await self._mask_response_create(guarded.frame)
         self._record_client_frame(masked, guarded.guardrail_information, admitted.reservation)
-        await self.backend_ws.send(masked)
+        try:
+            await self.backend_ws.send(masked)
+        except Exception:
+            await give_back_turn_reservations(admitted.reservation.values())
+            raise
 
     def _remember_pii_tokens(self, pii_tokens: Mapping[str, str]) -> None:
         metadata: Final = self.request_data.get("metadata")
@@ -3138,14 +3146,9 @@ class ResponsesWebSocketStreaming:
         if open_turns and self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
         for turn in open_turns:
+            keep_turn_reservations(turn.reservation.values())
             if turn.events:
                 self._log_turn(turn)
-            else:
-                _ = spawn_logging_task(
-                    asyncio.get_running_loop(),
-                    give_back_turn_reservations(turn.reservation.values()),
-                    task_name="Responses WebSocket unanswered turn reservation give-back",
-                )
 
     def _log_turn(self, turn: _ResponsesWsTurn) -> None:
         events: Final = list(turn.events)
@@ -4016,7 +4019,9 @@ class ManagedResponsesWebSocketHandler:
         set_item(call_kwargs["litellm_metadata"], "proxy_server_request", forwarded_request)
         call_kwargs["proxy_server_request"] = forwarded_request
 
-    async def _stream_and_forward(self, model: str, call_kwargs: dict[str, object]) -> object:
+    async def _stream_and_forward(
+        self, model: str, call_kwargs: dict[str, object], reservation: Mapping[str, object]
+    ) -> object:
         """
         Stream ``litellm.aresponses`` and forward every chunk over the WebSocket.
 
@@ -4044,15 +4049,18 @@ class ManagedResponsesWebSocketHandler:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
                     verbose_logger.debug("ManagedResponsesWS: error sending chunk to client: %s", send_exc)
-                    self._report_unfinished_turn(terminal_event)
+                    self._report_unfinished_turn(terminal_event, reservation)
                     return terminal_event  # Client disconnected
         except asyncio.CancelledError:
-            self._report_unfinished_turn(terminal_event)
+            self._report_unfinished_turn(terminal_event, reservation)
             raise
         return terminal_event
 
-    def _report_unfinished_turn(self, terminal_event: object) -> None:
-        if terminal_event is None and self.on_unfinished_turn is not None:
+    def _report_unfinished_turn(self, terminal_event: object, reservation: Mapping[str, object]) -> None:
+        if terminal_event is not None:
+            return
+        keep_turn_reservations(reservation.values())
+        if self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
 
     def _unmask_for_client(self, serialized: str) -> str:
@@ -4187,7 +4195,7 @@ class ManagedResponsesWebSocketHandler:
         }
 
         try:
-            terminal_event: Final = await self._stream_and_forward(model, call_kwargs)
+            terminal_event: Final = await self._stream_and_forward(model, call_kwargs, verdict.reservation)
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: error processing response.create: %s", exc)
             _ = spawn_logging_task(

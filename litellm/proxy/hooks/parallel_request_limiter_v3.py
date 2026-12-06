@@ -70,6 +70,7 @@ from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabl
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import (
+    claim_turn_reservation,
     forget_turn_give_back,
     register_turn_give_back,
     wait_for_earlier_socket_turns_settled,
@@ -2745,9 +2746,8 @@ def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | 
 def _claimed_socket_turn_reservation(kwargs: Mapping[str, object]) -> tuple[ReservationOperation, ...]:
     connection_stash: Final = get_request_stash()
     reservation_id: Final = socket_turn_reservation_id(kwargs, SOCKET_TURN_TPM_RESERVATION_ID_KEY)
-    if connection_stash is None or reservation_id is None:
+    if connection_stash is None or reservation_id is None or not claim_turn_reservation(reservation_id):
         return ()
-    forget_turn_give_back(reservation_id)
     return connection_stash.claim_socket_turn_reservation(reservation_id)
 
 

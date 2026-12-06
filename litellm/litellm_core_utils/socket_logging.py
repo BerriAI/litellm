@@ -21,6 +21,7 @@ class SocketLogging:
         self._wait_seconds: Final = wait_seconds
         self._pending: tuple[asyncio.Future[None], ...] = ()
         self._held: Mapping[str, GiveBack] = MappingProxyType({})
+        self._kept: frozenset[str] = frozenset()
 
     def tracked(self, coroutine: Coroutine[object, object, _T]) -> Coroutine[object, object, _T]:
         settled: Final[asyncio.Future[None]] = asyncio.get_running_loop().create_future()
@@ -37,6 +38,15 @@ class SocketLogging:
             {held_id: give_back for held_id, give_back in self._held.items() if held_id not in forgotten}
         )
         return give_backs
+
+    def keep(self, reservation_ids: Iterable[object]) -> None:
+        kept: Final = frozenset(held_id for held_id in reservation_ids if isinstance(held_id, str))
+        _ = self.forget(kept)
+        self._kept = self._kept | kept
+
+    def claim(self, reservation_id: str) -> bool:
+        _ = self.forget((reservation_id,))
+        return reservation_id not in self._kept
 
     async def finished(self) -> bool:
         unfinished: Final = await self._still_running_after_wait()
@@ -150,6 +160,17 @@ def forget_turn_give_back(reservation_id: str) -> None:
     socket_logging: Final = _socket_logging.get()
     if socket_logging is not None:
         _ = socket_logging.forget((reservation_id,))
+
+
+def claim_turn_reservation(reservation_id: str) -> bool:
+    socket_logging: Final = _socket_logging.get()
+    return socket_logging is None or socket_logging.claim(reservation_id)
+
+
+def keep_turn_reservations(reservation_ids: Iterable[object]) -> None:
+    socket_logging: Final = _socket_logging.get()
+    if socket_logging is not None:
+        socket_logging.keep(reservation_ids)
 
 
 async def give_back_turn_reservations(reservation_ids: Iterable[object]) -> None:
