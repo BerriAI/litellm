@@ -6869,6 +6869,14 @@
           "label": "SSL 主机名检查",
           "helpText": "启用 SSL 主机名验证"
         },
+        "enabled": {
+          "label": "启用缓存",
+          "helpText": "关闭响应缓存，同时保留连接设置。关闭后会清掉当前进程里的缓存。"
+        },
+        "mode": {
+          "label": "缓存模式",
+          "helpText": "始终开启会缓存每个请求。按需开启只缓存明确要求缓存的请求。"
+        },
         "namespace": {
           "label": "命名空间",
           "helpText": "缓存键的命名空间前缀"
@@ -6893,6 +6901,10 @@
       "scopeOptions": {
         "key": "密钥（同一密钥、团队或组织下的终端用户共享）",
         "endUser": "终端用户（按终端用户隔离）"
+      },
+      "modeOptions": {
+        "defaultOn": "始终开启",
+        "defaultOff": "按需开启"
       }
     },
     "coordinationRedis": {

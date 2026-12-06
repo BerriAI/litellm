@@ -6901,6 +6901,14 @@
           "label": "SSL Check Hostname",
           "helpText": "Enable SSL hostname verification"
         },
+        "enabled": {
+          "label": "Cache Enabled",
+          "helpText": "Turn the response cache off without deleting its connection settings. Off clears the live cache."
+        },
+        "mode": {
+          "label": "Cache Mode",
+          "helpText": "Always on caches every request. Opt in caches only requests that ask for it."
+        },
         "namespace": {
           "label": "Namespace",
           "helpText": "Namespace prefix for cache keys"
@@ -6925,6 +6933,10 @@
       "scopeOptions": {
         "key": "Key (shared by all end users of the key/team/org)",
         "endUser": "End user (isolated per end user)"
+      },
+      "modeOptions": {
+        "defaultOn": "Always on",
+        "defaultOff": "Opt in"
       }
     },
     "coordinationRedis": {
