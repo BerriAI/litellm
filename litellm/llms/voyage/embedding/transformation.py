@@ -73,8 +73,9 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
 
         Reference: https://docs.voyageai.com/reference/embeddings-api
         """
-        if "encoding_format" in non_default_params:
-            optional_params["encoding_format"] = non_default_params["encoding_format"]
+        # Voyage accepts only "base64" here; leaving it out already returns floats.
+        if (encoding_format := non_default_params.get("encoding_format", "float")) != "float":
+            optional_params["encoding_format"] = encoding_format
         if "dimensions" in non_default_params:
             optional_params["output_dimension"] = non_default_params["dimensions"]
         return optional_params

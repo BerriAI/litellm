@@ -3,11 +3,13 @@ import datetime
 import importlib
 import json
 import os
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -252,12 +254,12 @@ class TestVoyageContextualEmbeddings:
 
         config = VoyageContextualEmbeddingConfig()
 
-        non_default_params = {"encoding_format": "float", "dimensions": 512}
+        non_default_params = {"encoding_format": "base64", "dimensions": 512}
         optional_params = {}
 
         mapped = config.map_openai_params(non_default_params, optional_params, "voyage-context-3", False)
 
-        assert mapped["encoding_format"] == "float"
+        assert mapped["encoding_format"] == "base64"
         assert mapped["output_dimension"] == 512
 
     def test_contextual_embedding_environment_validation(self):
@@ -579,3 +581,23 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/voyage/v1/contextualizedembeddings"
     )
+
+
+
+@pytest.mark.parametrize(("encoding_format", "sent_format"), [("float", None), ("base64", "base64")])
+def test_contextual_embedding_forwards_only_the_base64_encoding_format_voyage_accepts(
+    respx_mock: respx.MockRouter, encoding_format: str, sent_format: str | None
+) -> None:
+    route: Final = respx_mock.post("https://api.voyageai.com/v1/contextualizedembeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={"object": "list", "data": [EMBEDDING_ROW], "model": "voyage-context-3", "usage": {"total_tokens": 1}},
+        )
+    )
+
+    litellm.embedding(
+        model="voyage/voyage-context-3", input=["hi"], api_key="test-key", encoding_format=encoding_format
+    )
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert sent.get("encoding_format") == sent_format

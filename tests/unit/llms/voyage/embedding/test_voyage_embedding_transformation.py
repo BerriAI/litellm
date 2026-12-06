@@ -1,9 +1,12 @@
 import datetime
+from typing import Final
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
+import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
@@ -106,3 +109,24 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/voyage/v1/embeddings"
     )
+
+
+
+@pytest.mark.parametrize(("encoding_format", "sent_format"), [("float", None), ("base64", "base64")])
+def test_voyage_embedding_forwards_only_the_base64_encoding_format_voyage_accepts(
+    respx_mock: respx.MockRouter, encoding_format: str, sent_format: str | None
+) -> None:
+    route: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={"object": "list", "data": [EMBEDDING_ROW], "model": "voyage-3.5", "usage": {"total_tokens": 1}},
+        )
+    )
+
+    response: Final = litellm.embedding(
+        model="voyage/voyage-3.5", input=["hi"], api_key="test-key", encoding_format=encoding_format
+    )
+
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert sent.get("encoding_format") == sent_format
+    assert isinstance(response, EmbeddingResponse)
