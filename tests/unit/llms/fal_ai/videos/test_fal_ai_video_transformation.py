@@ -6,18 +6,18 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import respx
-from litellm.exceptions import UnsupportedParamsError
 
 import litellm
 import litellm.llms.fal_ai.videos.transformation as fal_video_module
-from litellm.cost_calculator import default_video_cost_calculator
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost
+from litellm.cost.video.calculator import default_video_cost_calculator
+from litellm.cost.image.providers.fal_ai import fal_ai_passthrough_cost
+from litellm.cost.video.pricing import video_generation_cost
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.fal_ai.videos.transformation import (
     FalAIVideoConfig,
     FalAIVideoError,
     _queue_request_base_path,
 )
-from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.utils import decode_video_id_with_provider

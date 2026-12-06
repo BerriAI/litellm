@@ -66,7 +66,7 @@ PPLX_DECIDER_V1_27B_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 318, "output_tokens": 3},
     },
     expected_litellm_response={
-        "model": "pplx-decider-v1-27b",
+        "model": "perplexity/pplx-decider-v1-27b",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.9989100737587077},
             {
@@ -152,7 +152,7 @@ PPLX_DECIDER_V1_27B_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 318, "output_tokens": 3},
     },
     expected_litellm_response={
-        "model": "pplx-decider-v1-27b",
+        "model": "perplexity/pplx-decider-v1-27b",
         "answers": {
             "defect": {"type": "noul", "noul": 0.9989100737587077},
             "severity": {

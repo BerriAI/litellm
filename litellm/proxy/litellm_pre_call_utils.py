@@ -100,6 +100,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -643,6 +644,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     # protection on a real deployment failure or force a false "not caller-controlled"
     # reading that lets its own bad timeout cool down deployments other tenants rely on.
     "client_side_timeout",
+    # Recomputed from the TTFT request field so clients cannot forge a cooldown exemption.
+    "client_side_stream_ttft_timeout",
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
@@ -686,6 +689,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     "_agentic_loop_depth",
     "max_agentic_loops",
+    "agent_actor_chain",
 )
 
 
@@ -908,6 +912,27 @@ def _metadata_string_tags(metadata_objects: Iterable[Mapping[str, object]]) -> t
         _OBJECT_LIST_ADAPTER.validate_python(tag_list) for tag_list in tag_lists if isinstance(tag_list, list)
     )
     return tuple(tag for tag in tags if isinstance(tag, str))
+
+
+def _caller_header_tags(header: str) -> tuple[str, ...]:
+    stripped: Final = (tag.strip() for tag in header.split(","))
+    return tuple(tag for tag in stripped if tag and not is_system_tag(tag))
+
+
+def _strip_system_tags(fields: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
+    raw: Final = fields.get("tags")
+    if not isinstance(raw, list):
+        return
+    tags: Final = _OBJECT_LIST_ADAPTER.validate_python(raw)
+    if any(is_system_tag(tag) for tag in tags):
+        fields["tags"] = [tag for tag in tags if not is_system_tag(tag)]  # rebind-ok: drop caller system tags
+
+
+def strip_caller_system_tags(data: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
+    _strip_system_tags(data)
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            _strip_system_tags(normalized_metadata_slot(data, slot))
 
 
 def _strip_untrusted_request_header_controls(
@@ -2243,6 +2268,11 @@ class LiteLLMProxyRequestSetup:
             or request_data.get("stream_timeout") is not None
         ):
             data["client_side_timeout"] = True
+        # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
+        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+            data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)
         if num_retries is not None:
@@ -2469,7 +2499,7 @@ class LiteLLMProxyRequestSetup:
                 (
                     *_metadata_string_tags(metadata_buckets),
                     *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
-                    *(tag.strip() for tag in header.split(",") if tag.strip()),
+                    *_caller_header_tags(header),
                     *_metadata_string_tags(({"tags": body_tags},)),
                 )
             )
@@ -2487,15 +2517,16 @@ class LiteLLMProxyRequestSetup:
         user_api_key_logged_metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
             user_api_key_dict=user_api_key_dict
         )
-        if any(
-            key in data[_metadata_variable_name]
-            for key in ("user_api_key_app_id", "user_api_key_app_alias", "user_api_key_app_group_id")
-        ):
+        protected_keys: Final = (
+            "user_api_key_app_id",
+            "user_api_key_app_alias",
+            "user_api_key_app_group_id",
+            "agent_actor_chain",
+        )
+        if any(key in data[_metadata_variable_name] for key in protected_keys):
             incoming_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[_metadata_variable_name])
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
-                key: value
-                for key, value in incoming_metadata.items()
-                if key not in ("user_api_key_app_id", "user_api_key_app_alias", "user_api_key_app_group_id")
+                key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
         data[_metadata_variable_name].update(user_api_key_logged_metadata)
         data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
@@ -2514,6 +2545,11 @@ class LiteLLMProxyRequestSetup:
                     "billing_agent_id": user_api_key_dict.agent_id or user_api_key_dict.invoked_agent_id,
                     "agent_execution_mode": managed_context.mode if managed_context else None,
                     "verified_human_user_id": managed_context.user_id if managed_context else None,
+                    **(
+                        {"agent_actor_chain": ",".join(managed_context.actor_chain)}
+                        if managed_context and managed_context.actor_chain
+                        else {}
+                    ),
                 }
             )
         )
@@ -2760,12 +2796,12 @@ class LiteLLMProxyRequestSetup:
         data: dict[str, object],
     ) -> Sequence[object] | None:
         tags = None
+        _strip_system_tags(data)
 
         # Check request headers for tags
         if "x-litellm-tags" in headers:
             if isinstance(headers["x-litellm-tags"], str):
-                _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags if tag.strip()]
+                tags = list(_caller_header_tags(headers["x-litellm-tags"]))
             elif isinstance(headers["x-litellm-tags"], list):
                 tags = headers["x-litellm-tags"]
         body_tags: Final = data.get("tags")
@@ -2830,7 +2866,11 @@ class LiteLLMProxyRequestSetup:
         rules: Final = REQUEST_TAG_MAPPINGS_ADAPTER.validate_python(raw_rules)
         header: Final = ",".join(request.headers.getlist("baggage"))
         try:
-            mapped: Final = resolve_baggage_tag_mappings(header, rules)
+            mapped: Final = tuple(
+                (tag, needs_budget)
+                for tag, needs_budget in resolve_baggage_tag_mappings(header, rules)
+                if not is_system_tag(tag)
+            )
         except ProxyException:
             _detach_auth_metadata_from_client_body(request, request_data)
             raise
@@ -2968,7 +3008,8 @@ class LiteLLMProxyRequestSetup:
         else:
             return
 
-        if not header_tags:
+        client_tags: Final = [tag for tag in header_tags if not is_system_tag(tag)]
+        if not client_tags:
             return
 
         # Match the metadata key that get_tags_from_request_body will read
@@ -2980,7 +3021,7 @@ class LiteLLMProxyRequestSetup:
         existing_tags: Final = metadata.get("tags")
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=header_tags,
+            tags_to_add=client_tags,
         )
 
 
@@ -3140,7 +3181,9 @@ async def add_litellm_data_to_request(
         for _metadata_field, _raw_metadata in _raw_metadata_by_field.items()
     }
     data.update(_normalized_metadata_by_field)
-    _client_sent_metadata_tags: Final = _metadata_string_tags(_normalized_metadata_by_field.values())
+    _client_sent_metadata_tags: Final = tuple(
+        tag for tag in _metadata_string_tags(_normalized_metadata_by_field.values()) if not is_system_tag(tag)
+    )
     # Strip spoofable auth metadata from user-supplied metadata dict
     _user_metadata = data.get("metadata")
     if isinstance(_user_metadata, dict):
@@ -3504,6 +3547,12 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name][  # rebind-ok: adds member budget for spend tracking
         "user_api_key_team_member_model_max_budget"
     ] = user_api_key_dict.team_member_model_max_budget
+    org_budgets: Final = user_api_key_dict.organization_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_organization_model_max_budgets"] = org_budgets  # rebind-ok: out-param
+    project_budgets: Final = user_api_key_dict.project_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_project_model_max_budgets"] = project_budgets  # rebind-ok: out-param
+    tag_model_budgets: Final = user_api_key_dict.tag_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_tag_model_max_budgets"] = tag_model_budgets  # rebind-ok: out-param
     data[_metadata_variable_name].update(carried_budget_metadata(user_api_key_dict))
 
     data[_metadata_variable_name]["user_api_key_metadata"] = strip_callback_config(user_api_key_dict.metadata)
@@ -3583,6 +3632,17 @@ async def add_litellm_data_to_request(
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
         request=request, request_data=data, metadata_key=_metadata_variable_name
     )
+    trusted_metadata: Final = cast(  # cast-ok: the metadata slot was normalized to a dict above
+        "dict[str, object]", data[_metadata_variable_name]
+    )
+    _strip_system_tags(trusted_metadata)
+    tool: Final = ai_tool_id(user_agent)
+    current_tags: Final = trusted_metadata.get("tags")
+    if tool is not None:
+        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
+            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
+            tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
+        )
 
     data.update(
         {

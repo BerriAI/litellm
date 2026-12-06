@@ -4,10 +4,14 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import httpx2
+import jwt
 import pytest
+import respx
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
+from pydantic import TypeAdapter
 
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCredentialProvider
@@ -15,6 +19,171 @@ from litellm.proxy.mcp_server.upstream import prepare_upstream_client
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.mcp_count_tool_upstream import count_tool_upstream, methods_received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
+) -> None:
+    secret: Final = "lens gateway signing material for this test"
+    monkeypatch.setenv("LITELLM_LENS_URL", _HTTP_URL.removesuffix("/mcp"))
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", secret)
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/lens/mcp"
+        claims: Final = TypeAdapter(dict[str, object]).validate_python(
+            jwt.decode(
+                request.headers["authorization"].removeprefix("Bearer "),
+                secret,
+                algorithms=["HS256"],
+                issuer="litellm",
+                audience="litellm-lens",
+            )
+        )
+        assert claims["identity"] == {
+            "user_role": role.value,
+            "user_id": "caller",
+            "team_id": "callers-team",
+            "org_id": None,
+            "token": None,
+            "models": [],
+            "log_team_ids": [],
+        }
+        rpc: Final = TypeAdapter(dict[str, object]).validate_json(request.content)
+        if "id" not in rpc:
+            return httpx2.Response(202)
+        tools: Final = [{"name": "list_traces", "inputSchema": {"type": "object"}}]
+        result: Final = (
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "lens", "version": "1"},
+            }
+            if rpc["method"] == "initialize"
+            else {"tools": tools}
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    with manager.lens_server():
+        server: Final = manager.get_mcp_server_by_name("lens")
+        assert server is not None
+        client: Final = await manager.create_mcp_client(
+            server,
+            mcp_auth_header="client override",
+            extra_headers={"Authorization": "client override"},
+            user_api_key_auth=UserAPIKeyAuth(user_role=role, user_id="caller", team_id="callers-team"),
+        )
+        assert [tool.name for tool in await client.list_tools(raise_on_error=True)] == ["list_traces"]
+    assert manager.get_mcp_server_by_name("lens") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", ("name", "alias", "id"))
+async def test_saved_mcp_server_takes_precedence_over_builtin_lens_after_catalog_load(
+    monkeypatch: pytest.MonkeyPatch, collision: str
+) -> None:
+    from litellm.models.mcp_server import LiteLLM_MCPServerTable
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    manual: Final = LiteLLM_MCPServerTable(
+        server_id=LENS_MCP_ID if collision == "id" else "saved-server",
+        server_name="lens" if collision == "name" else "saved",
+        alias="lens" if collision == "alias" else None,
+        transport=MCPTransport.http,
+        url="https://manual.example.test/mcp",
+    )
+    requests: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(count_tool_upstream({"n": 1}, requests)))
+    with manager.lens_server():
+        await manager.add_server(manual)
+        async with manager.catalog.operation():
+            identifier: Final = manual.server_id if collision == "id" else "lens"
+            saved: Final = manager.get_mcp_server_by_identifier(identifier)
+            assert saved is not None and saved.url == manual.url
+            assert tuple(manager.get_registry()) == (manual.server_id,)
+            client: Final = await manager.create_mcp_client(saved, user_api_key_auth=UserAPIKeyAuth(user_id="owner"))
+            assert [tool.name for tool in await client.list_tools(raise_on_error=True)] == ["count"]
+        manager.remove_server(manual)
+        async with manager.catalog.operation():
+            restored: Final = manager.get_mcp_server_by_name("lens")
+            assert restored is not None and restored.url == "https://lens.example.test/lens/mcp"
+
+
+def test_listed_lens_tool_prefix_stays_valid_after_a_short_prefix_collision_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+    from litellm.proxy.mcp_server.utils import compute_short_server_prefix, get_server_prefix
+
+    monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    manager: Final = MCPServerManager()
+    manual: Final = MCPServer(
+        server_id="manual", name="manual", short_prefix=compute_short_server_prefix(LENS_MCP_ID), transport="http"
+    )
+    manager.config_mcp_servers = {manual.server_id: manual}
+    with manager.lens_server():
+        lens: Final = manager.get_mcp_server_by_name("lens")
+        assert lens is not None
+        prefix: Final = get_server_prefix(lens)
+        assert prefix != manual.short_prefix
+        manager.config_mcp_servers = {}
+        owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
+        assert owner is not None and owner.server_id == LENS_MCP_ID
+
+        added: Final = MCPServer(server_id="later", name="later", transport="http")
+
+        def collide(server_id: str, attempt: int = 0) -> str:
+            return (
+                prefix
+                if server_id == added.server_id and attempt == 0
+                else compute_short_server_prefix(server_id, attempt)
+            )
+
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.compute_short_server_prefix", collide)
+        staged: Final = {added.server_id: added}
+        manager.assign_unique_short_prefix(added, registry=staged)
+        manager.registry = manager.registry | staged
+        previous_owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
+        assert previous_owner is not None and previous_owner.server_id == LENS_MCP_ID
+        assert get_server_prefix(added) != prefix
+
+
+@pytest.mark.asyncio
+async def test_lens_health_reports_reachability_without_a_caller(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.proxy.mcp_server.lens import LENS_MCP_ID
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "separate lens service material for this test")
+    monkeypatch.setenv("LENS_GATEWAY_SECRET", "lens gateway signing material for this test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    route: Final = respx_mock.get("https://lens.example.test/lens/mcp").respond(401)
+    manager: Final = MCPServerManager()
+    with manager.lens_server():
+        health: Final = await manager.health_check_server(LENS_MCP_ID)
+    assert health.status == "reachable"
+    assert "authorization" not in route.calls.last.request.headers
+
+
+def test_lens_is_not_registered_with_an_incomplete_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LENS_URL", _HTTP_URL)
+    monkeypatch.delenv("LENS_GATEWAY_SECRET", raising=False)
+    manager: Final = MCPServerManager()
+    with manager.lens_server():
+        assert manager.get_mcp_server_by_name("lens") is None
+
 
 _HTTP_URL: Final = "https://upstream.example/mcp"
 _SERVER_SHAPES: Final = pytest.mark.parametrize(

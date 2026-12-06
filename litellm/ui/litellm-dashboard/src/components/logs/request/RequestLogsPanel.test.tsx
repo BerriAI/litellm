@@ -239,7 +239,7 @@ describe("RequestLogsPanel", () => {
       await waitFor(() => expect(row("req-a")).not.toBeNull());
       await user.click(screen.getByTestId("pagination-page-size"));
 
-      const options = await screen.findAllByRole("option");
+      const options = within(await screen.findByRole("listbox")).getAllByRole("option");
       expect(options.map((option) => option.textContent)).toEqual(["25", "50", "100"]);
     });
 
@@ -554,6 +554,19 @@ describe("RequestLogsPanel", () => {
   });
 
   describe("time range", () => {
+    it("displays request times in the zone selected in the toolbar", async () => {
+      vi.stubEnv("TZ", "America/Chicago");
+      try {
+        respondWith([logEntry({ startTime: "2026-12-05T10:30:00Z" })]);
+        renderPanel();
+        expect(await screen.findByText("Dec 5, 04:30:00")).toBeInTheDocument();
+        fireEvent.change(screen.getByRole("combobox", { name: "Time zone" }), { target: { value: "UTC" } });
+        expect(screen.getByText("Dec 5, 10:30:00 UTC")).toBeInTheDocument();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("requests a ~15 minute window when Last 15 Minutes is picked", async () => {
       const user = userEvent.setup();
       renderPanel();
