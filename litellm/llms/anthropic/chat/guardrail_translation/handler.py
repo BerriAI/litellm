@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
@@ -54,6 +55,11 @@ from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_resu
 from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
+)
+from litellm.llms.anthropic.messages.utils import (
+    has_valid_role,
+    message_fields,
+    reject_messages_that_are_not_objects,
 )
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -811,6 +817,38 @@ def _mapping_type(value: object) -> object:
     return mapping.get("type") if mapping is not None else None
 
 
+def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = request.get("messages")
+    if not isinstance(messages, list):
+        return {**request}
+    kept: Final = [
+        message
+        for message in cast(Sequence[object], messages)  # cast-ok: untrusted client payload
+        if has_valid_role(message)
+    ]
+    return {**request, "messages": kept}
+
+
+def _without_content(message: object) -> object:
+    mapping: Final = message_fields(message)
+    return message if mapping is None else {**mapping, "content": ""}
+
+
+def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
+    if not isinstance(original, list):
+        return rewritten
+    without_valid_role: Final = tuple(
+        (index, _without_content(message))
+        for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
+        if not has_valid_role(message)
+    )
+    return reduce(
+        lambda messages, entry: (*messages[: entry[0]], entry[1], *messages[entry[0] :]),
+        without_valid_role,
+        tuple(rewritten),
+    )
+
+
 class AnthropicMessagesHandler(BaseTranslation):
     """Process Anthropic messages with guardrails.
 
@@ -1074,7 +1112,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         ) = LiteLLMAnthropicMessagesAdapter(
             keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors
         ).translate_anthropic_to_openai(
-            anthropic_message_request=cast(AnthropicMessagesRequest, scannable_tool_result_request(data)),
+            anthropic_message_request=cast(
+                AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
+            ),
             preserve_midturn_system=True,
         )
         return chat_completion_compatible_request
@@ -1129,6 +1169,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         translation_source: Final = {**{key: value for key, value in data.items() if key != "system"}, "model": model}
         request_fields: Final = _as_str_mapping(data)
+        reject_messages_that_are_not_objects(list_field(request_fields, "messages"), model)
         team_id: Final = get_request_team_id(request_data if request_data is not None else request_fields)
         keeps_cache_control: Final = keep_cache_control or self._serves_cache_control(model, team_id)
         chat_completion_compatible_request: Final = self._translate_to_openai(
@@ -1504,7 +1545,11 @@ class AnthropicMessagesHandler(BaseTranslation):
             original_tool_names,
         )
         original_messages: Final = data.get("messages")
-        data["messages"] = keep_original_fields(converted, original_messages)
+        data["messages"] = list(
+            _with_messages_without_valid_role_restored(
+                keep_original_fields(converted, _with_valid_roles_only(data).get("messages")), original_messages
+            )
+        )
 
     @staticmethod
     def _extract_midturn_system_text(

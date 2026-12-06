@@ -844,6 +844,8 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
+        if isinstance(item, BaseModel):
+            return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
         if not isinstance(item, dict):
             return None
         reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
@@ -1880,7 +1882,11 @@ def bridge_reasoning(
     )
     verdict: Final = _judge_reasoning(
         sent,
-        defaults=_guessed_reasoning_field_values(model, base_model, responses_config),
+        defaults=(
+            _known_reasoning_field_values(model, base_model, responses_config)
+            if collapses_to_effort
+            else _guessed_reasoning_field_values(model, base_model, responses_config)
+        ),
         model=model,
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,

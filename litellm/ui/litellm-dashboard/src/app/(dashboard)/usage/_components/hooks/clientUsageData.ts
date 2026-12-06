@@ -6,9 +6,11 @@ import {
   type DailyActivityAggregatedResponse,
 } from "@/components/UsagePage/dailyActivityApi";
 import i18n from "@/i18n/i18n";
+import { aiToolBudgetIdForUserAgent } from "@/components/shared/aiTools";
 import type { components } from "@/lib/http/schema";
 import { extractPromptCacheTokens } from "@/utils/promptCacheUsage";
 import { isUserAgentTag, usageClientFromUserAgent, UsageClient } from "../components/overview/agentCatalog";
+import { ALL_AI_TOOLS, type BudgetUsageTool } from "../usageUrlState";
 
 type DailyData = components["schemas"]["DailySpendData"];
 type MetricWithMetadata = components["schemas"]["MetricWithMetadata"];
@@ -82,7 +84,8 @@ type ClientLog = z.infer<typeof logSchema>;
 export interface ClientUsageScope {
   userId: string | null;
   teamId?: string | null;
-  client: UsageClient;
+  client: UsageClient | BudgetUsageTool;
+  fromToolBudget?: boolean;
   startTime: Date;
   endTime: Date;
 }
@@ -125,6 +128,15 @@ export function identifyUsageClient(metadataAgent: string | null | undefined, ta
   if (candidates.includes(UsageClient.ClaudeCode)) return UsageClient.ClaudeCode;
   return null;
 }
+
+const matchesClient = (row: ClientLog, { client, fromToolBudget }: ClientUsageScope): boolean => {
+  const agent = row.metadata?.user_agent;
+  if (!fromToolBudget) return identifyUsageClient(agent, row.request_tags) === client;
+  const tag = userAgentTags(row.request_tags).find(isUserAgentTag);
+  const rawAgent = agent?.trim() || tag?.slice(tag.indexOf(":") + 1);
+  const tool = rawAgent ? aiToolBudgetIdForUserAgent(rawAgent) : null;
+  return tool !== null && (client === ALL_AI_TOOLS || client === tool);
+};
 
 const statusOf = (row: ClientLog) => row.status ?? row.metadata?.status;
 const cacheTokens = (row: ClientLog) => {
@@ -227,10 +239,7 @@ export function clientUsageFromLogs(response: unknown, scope: ClientUsageScope):
   }
   const uniqueRows = [...new Map(page.data.map((row) => [row.request_id, row])).values()];
   const rows = uniqueRows.filter(
-    (row) =>
-      row.startTime >= scope.startTime &&
-      row.startTime <= scope.endTime &&
-      identifyUsageClient(row.metadata?.user_agent, row.request_tags) === scope.client,
+    (row) => row.startTime >= scope.startTime && row.startTime <= scope.endTime && matchesClient(row, scope),
   );
   const metrics = metricsFor(rows);
   return {
