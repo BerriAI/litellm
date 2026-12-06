@@ -595,7 +595,14 @@ rows = [
   ["team_admin", "own_team", "ingest_external_logs", "-", "deny"],
   ["member", "own_object", "ingest_external_logs", "-", "deny"],
   ["viewer", "own_team", "ingest_external_logs", "-", "deny"],
-  # system reads, egress-ips included (I76, coordinator ruling 2026-12-06): system:read, platform roles only
+  # egress-ips (I76, ruling 139): readable with System read OR with McpServers write in some
+  # organization (to allowlist upstreams). The McpServers write cells of that second rule:
+  ["org_admin", "own_org", "McpServers", "write", "allow"],
+  ["team_admin", "own_team", "McpServers", "write", "deny"],
+  ["member", "own_object", "McpServers", "write", "deny"],
+  ["viewer", "own_team", "McpServers", "write", "deny"],
+  ["platform_viewer", "platform", "McpServers", "write", "deny"],
+  # system reads (I76): system:read, platform roles only
   ["platform_admin", "platform", "System", "read", "allow"],
   ["platform_viewer", "platform", "System", "read", "allow"],
   ["billing_admin", "platform", "System", "read", "deny"],
