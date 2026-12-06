@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use litellm_domain::alerting::{AlertType, Level};
 use litellm_domain::ids::ChannelId;
 use litellm_domain::integrations::{DeliveryError, backoff};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::resilience::{
     Admit, BreakerSnapshot, BreakerState, INTEGRATION_BREAKER, admit, begin_probe, record,
 };
@@ -23,7 +24,7 @@ use litellm_ports::integration::RepoError;
 use litellm_util::secret::SecretValue;
 use serde_json::json;
 
-use super::email_events::{channel_feature, event_of, is_email};
+use super::email_events::{channel_feature, event_mail_feature, event_of, is_email};
 use crate::license::{RuntimeDecision, RuntimeGate};
 
 pub const DELIVERED: &str = "delivered";
@@ -34,6 +35,8 @@ pub const NO_DRIVER: &str = "no_driver";
 pub const RATE_LIMITED: &str = "rate_limited";
 pub const REROUTED_UNLICENSED: &str = "rerouted_unlicensed";
 pub const EMAIL_EVENT_DISABLED: &str = "email_event_disabled";
+/// An SMTP event mail skipped because the license does not grant `email_events` (ruling 74).
+pub const EMAIL_EVENTS_UNLICENSED: &str = "email_events_unlicensed";
 pub const ALREADY_DELIVERED: &str = "already_delivered";
 
 const RECENT_TTL_S: i64 = 30;
@@ -205,7 +208,27 @@ impl ChannelSender {
         {
             return self.reroute(gated, channel, msg).await;
         }
+        if let Some(feature) = event_mail_feature(row.kind, msg.alert_type)
+            && !self.licensed(feature, channel)
+        {
+            tracing::info!(
+                channel = %channel,
+                alert_type = msg.alert_type.name(),
+                feature = feature.id(),
+                reason = EMAIL_EVENTS_UNLICENSED,
+                "event mail not sent: the license does not grant the feature"
+            );
+            return self.skip(channel, msg, EMAIL_EVENTS_UNLICENSED).await;
+        }
         self.dispatch(&row, msg).await
+    }
+
+    /// Whether `feature` is licensed for `channel` now; without a license gate nothing is (fail
+    /// closed). An unlicensed use is counted and alerted by the gate.
+    fn licensed(&self, feature: FeatureId, channel: ChannelId) -> bool {
+        self.gated.as_ref().is_some_and(|gated| {
+            gated.gate.runtime(feature, &channel.to_string()) == RuntimeDecision::Allowed
+        })
     }
 
     /// Delivers to the platform core channels the alert would have reached anyway, each once.

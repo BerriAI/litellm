@@ -866,7 +866,7 @@ async fn start(
             logout_hook: mcp_credentials.logout_hook(),
         },
         license_writer,
-        p8_core.invitation_delivery(),
+        |gate| p8_core.invitation_delivery(gate),
     )
     .await?;
     mcp_credentials.attach(&identity);
