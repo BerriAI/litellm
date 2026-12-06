@@ -6187,6 +6187,64 @@ class TestHandleLLMApiExceptionProviderOverload:
         assert original_exception.status_code == expected_status
 
 
+class TestHandleLLMApiExceptionModelBlocked:
+    _BLOCKED_BODY: Final = MappingProxyType(
+        {
+            "message": "litellm.PermissionDeniedError: Model is blocked",
+            "type": "permission_error",
+            "param": None,
+            "code": "model_blocked",
+        }
+    )
+
+    async def _invoke(self, exc: Exception, route_type: str) -> ProxyException:
+        processor: Final = ProxyBaseLLMRequestProcessing(data={})
+        processor.route_type = route_type
+        proxy_logging_obj: Final = MagicMock()
+        proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+        with pytest.raises(ProxyException) as raised:
+            await processor.handle_llm_api_exception(
+                e=exc,
+                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+                proxy_logging_obj=proxy_logging_obj,
+            )
+
+        return raised.value
+
+    @pytest.mark.parametrize("route_type", ("acompletion", "aresponses", "anthropic_messages"))
+    async def test_a_blocked_model_answers_403_with_the_model_blocked_code(self, route_type: str) -> None:
+        proxy_exc: Final = await self._invoke(litellm.ModelBlockedError(model="gpt-4o"), route_type)
+
+        assert proxy_exc.code == "403"
+        assert proxy_exc.to_dict() == dict(self._BLOCKED_BODY)
+
+    async def test_a_provider_403_keeps_the_numeric_code(self) -> None:
+        provider_denial: Final = litellm.PermissionDeniedError(
+            message="denied",
+            llm_provider="openai",
+            model="gpt-4o",
+            response=httpx.Response(
+                status_code=403,
+                request=httpx.Request(method="POST", url="https://example.invalid/v1/chat/completions"),
+            ),
+        )
+
+        proxy_exc: Final = await self._invoke(provider_denial, "acompletion")
+
+        assert proxy_exc.code == "403"
+        assert proxy_exc.to_dict()["code"] == "403"
+
+    def test_a_route_error_for_a_blocked_model_answers_the_model_blocked_code(self) -> None:
+        from litellm.proxy.common_request_processing import proxy_exception_from_route_error
+
+        answered: Final = proxy_exception_from_route_error(litellm.ModelBlockedError(model="gpt-4o"))
+
+        assert answered.code == "403"
+        assert answered.to_dict() == dict(self._BLOCKED_BODY)
+
+
 class TestHandleLLMApiExceptionFramingHeaders:
     """HTTP-framing headers on the provider exception must be stripped before the
     proxy builds its own response, or they conflict with the framing the proxy

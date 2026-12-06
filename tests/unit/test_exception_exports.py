@@ -17,6 +17,7 @@ def test_all_http_error_exceptions_exported():
         "BadRequestError",  # 400
         "AuthenticationError",  # 401
         "PermissionDeniedError",  # 403
+        "ModelBlockedError",  # 403, raised when LiteLLM blocks a model
         "NotFoundError",  # 404
         "Timeout",  # 408
         "UnprocessableEntityError",  # 422

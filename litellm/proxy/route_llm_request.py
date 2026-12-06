@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 from uuid import uuid4
 
-import httpx
 from fastapi import HTTPException, status
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
@@ -169,15 +168,7 @@ def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object,
         return
     deployments: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
     if llm_router.health().all_blocked(deployments):
-        raise litellm.PermissionDeniedError(
-            message="Model is blocked",
-            model=model_name,
-            llm_provider="",
-            response=httpx.Response(
-                status_code=403,
-                request=httpx.Request(method="POST", url="https://github.com/BerriAI/litellm"),
-            ),
-        )
+        raise litellm.ModelBlockedError(model=model_name)
 
 
 ROUTE_ENDPOINT_MAPPING: Final = {
