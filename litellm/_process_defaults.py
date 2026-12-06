@@ -1,7 +1,22 @@
 import os
+import sys
 import warnings
+from typing import Final
 
 import dotenv
+
+PYTHON_310_REMOVAL_DATE: Final = "2027-02-01"
+
+
+def python_310_deprecation_message(python_version: tuple[int, int]) -> str | None:
+    if python_version != (3, 10):
+        return None
+    return (
+        "Python 3.10 reached end of life in October 2026. LiteLLM releases published after "
+        f"{PYTHON_310_REMOVAL_DATE} will require Python 3.11 or newer. "
+        "Upgrade Python to keep receiving LiteLLM updates: "
+        "https://docs.litellm.ai/docs/troubleshoot/python_310_deprecation"
+    )
 
 
 def _dev_env_hot_reload_enabled() -> bool:
@@ -22,3 +37,6 @@ def apply_process_defaults() -> None:
     warnings.filterwarnings("ignore", message=".*`ReadOnly` qualifier.*")
     if os.getenv("LITELLM_MODE", "DEV") == "DEV":
         dotenv.load_dotenv(override=_dev_env_hot_reload_enabled())
+    python_310_message: Final = python_310_deprecation_message(sys.version_info[:2])
+    if python_310_message is not None:
+        warnings.warn(python_310_message, FutureWarning, stacklevel=3)
