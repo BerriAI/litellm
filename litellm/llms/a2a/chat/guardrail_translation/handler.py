@@ -72,10 +72,25 @@ class _SupportsPop(Protocol):
     def pop(self, index: int, /) -> object: ...
 
 
+@runtime_checkable
+class _SupportsResultAssign(Protocol):
+    result: object
+
+
 def _item_assignment_target(value: object) -> _SupportsSetItem:
     if isinstance(value, _SupportsSetItem):
         return value
     raise TypeError(f"'{type(value).__name__}' object does not support item assignment")
+
+
+def _write_back_result(
+    response: object,
+    response_dict: _ResultLookup,
+    result: Mapping[str, object],
+) -> None:
+    _item_assignment_target(response_dict)["result"] = result
+    if not isinstance(response, dict) and isinstance(response, _SupportsResultAssign):
+        response.result = result  # rebind-ok: mutates response.result for callers ignoring return value
 
 
 def _response_payload(response: object) -> object:
@@ -130,11 +145,11 @@ def _artifact_key(artifact: object, fallback: str) -> tuple[str, ...]:
     return ("artifact", artifact_id if isinstance(artifact_id, str) else fallback)
 
 
-def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
-    prefix, body = unwrap_a2a_v1_envelope(result)
+def _task_body_text_parts(body: Mapping[str, object], prefix: tuple[str, ...]) -> tuple[_TextPart, ...]:
     status: Final = as_str_mapping(body.get("status"))
     artifact: Final = body.get("artifact")
     artifacts: Final = as_object_list(body.get("artifacts")) or ()
+    history: Final = as_object_list(body.get("history")) or ()
     return (
         *_text_parts(body, (*prefix, "parts"), ("message",)),
         *_text_parts(body.get("message"), (*prefix, "message", "parts"), ("message",)),
@@ -145,6 +160,23 @@ def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
         *chain.from_iterable(
             _text_parts(artifact, (*prefix, "artifacts", str(index), "parts"), _artifact_key(artifact, str(index)))
             for index, artifact in enumerate(artifacts)
+        ),
+        *chain.from_iterable(
+            _text_parts(msg, (*prefix, "history", str(index), "parts"), ("history", str(index)))
+            for index, msg in enumerate(history)
+        ),
+    )
+
+
+def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
+    prefix, body = unwrap_a2a_v1_envelope(result)
+    tasks: Final = as_object_list(body.get("tasks")) or ()
+    return (
+        *_task_body_text_parts(body, prefix),
+        *chain.from_iterable(
+            _task_body_text_parts(task_map, (*prefix, "tasks", str(index)))
+            for index, task in enumerate(tasks)
+            if (task_map := as_str_mapping(task)) is not None
         ),
     )
 
@@ -461,6 +493,7 @@ class A2AGuardrailHandler(BaseTranslation):
 
         verbose_proxy_logger.debug("A2A: Processed output response")
 
+        _write_back_result(response, response_dict, result)
         return response
 
     async def process_output_streaming_response(
