@@ -780,6 +780,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
+        headers.pop("X-DashScope-Async", None)
         return self._task_url(video_id, api_base), _EMPTY_PARAMS
 
     @staticmethod
@@ -810,6 +811,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
         variant: str | None = None,
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
+        headers.pop("X-DashScope-Async", None)
         return self._task_url(video_id, api_base), _EMPTY_PARAMS
 
     def transform_video_content_response(
