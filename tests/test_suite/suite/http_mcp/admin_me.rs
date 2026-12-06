@@ -25,7 +25,7 @@ use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::public_registry::{PublicCatalogSwitch, PublicRegistryService};
 use litellm_app::mcp::settings::SettingsService;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::ids::{GrantId, McpServerId, OrgId, UserId};
+use litellm_domain::ids::{GrantId, McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::auth::{DcrMode, DiscoveryMode, StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::exposure::{
     AllowedClient, ClientAllowlist, ClientAllowlistOverride, ToolSearchOverride, ToolSearchSettings,
@@ -1273,6 +1273,72 @@ async fn settings_org_override_can_only_narrow() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn settings_org_admin_writes_its_own_override_and_is_refused_the_platform_and_other_orgs() {
+    let (app, _) = settings_app();
+    let org = OrgId::new(Ulid::new());
+    let other = OrgId::new(Ulid::new());
+    let admin = format!("org:{org}");
+    let platform_path = |section: &str| format!("/admin/v1/mcp-settings/{section}");
+    let org_path = |org: OrgId, section: &str| {
+        format!("/admin/v1/organizations/{org}/mcp-settings/{section}")
+    };
+    let (status, body) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "tool-search"),
+        &admin,
+        None,
+        Some(json!({"default_on": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        settings_call(&app, "GET", &org_path(org, "tool-search"), &admin, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["value"]["default_on"], false);
+    // The platform document, another organization's override and the platform-only public
+    // catalog switch stay out of reach.
+    for (method, path, payload) in [
+        ("GET", platform_path("tool-search"), None),
+        (
+            "PUT",
+            platform_path("tool-search"),
+            Some(json!({"default_on": false})),
+        ),
+        ("GET", org_path(other, "tool-search"), None),
+        (
+            "PUT",
+            org_path(other, "tool-search"),
+            Some(json!({"default_on": false})),
+        ),
+    ] {
+        let (status, _) = settings_call(&app, method, &path, &admin, None, payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let (status, _) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "public-catalog"),
+        &admin,
+        None,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A team administrator of the organization writes no override.
+    let (status, _) = settings_call(
+        &app,
+        "PUT",
+        &org_path(org, "tool-search"),
+        &format!("team-admin:{}", TeamId::new(Ulid::new())),
+        None,
+        Some(json!({"default_on": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

@@ -701,6 +701,9 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpUserCredentials
         | AdminResource::McpPermissions
         | AdminResource::McpToolPrices
+        // An organization's own MCP settings override (§8.10.23); the platform document takes the
+        // platform Target, so it stays platform-only (ruling 137).
+        | AdminResource::McpSettings
         | AdminResource::Integrations
         | AdminResource::Agents
         | AdminResource::ClaudeCodePlugins
@@ -743,7 +746,6 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::DeploymentIdentity
         | AdminResource::GatedConfigs
         | AdminResource::McpStdioSpecs
-        | AdminResource::McpSettings
         | AdminResource::McpCatalog
         | AdminResource::Tools
         | AdminResource::OauthClients

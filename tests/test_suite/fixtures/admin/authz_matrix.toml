@@ -1043,10 +1043,11 @@ rows = [
   ["billing_admin", "platform", "McpUserCredentials", "read", "deny"],
 
   # platform-only management resources (platform Target in every use case): MCP stdio specs (design
-  # 8.10.7 mcp_stdio:manage), MCP settings (8.10.23; the organization override also takes the
-  # platform Target today), the embedded MCP catalog (8.10.23), the tool registry (8.11.5; an
+  # 8.10.7 mcp_stdio:manage), the embedded MCP catalog (8.10.23), the tool registry (8.11.5; an
   # org_admin reaches a tool of its own server through McpServers), provider specs, cache and job
-  # runs (8.11 platform-wide). platform_admin writes, platform_viewer reads, nobody else
+  # runs (8.11 platform-wide). platform_admin writes, platform_viewer reads, nobody else. MCP
+  # settings (8.10.23, ruling 137): the platform document takes the platform Target, an
+  # organization's override that organization's Target, so its org_admin reads and writes it
   ["platform_admin", "platform", "McpStdioSpecs", "write", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "read", "allow"],
   ["platform_viewer", "platform", "McpStdioSpecs", "write", "deny"],
@@ -1062,7 +1063,11 @@ rows = [
   ["platform_viewer", "platform", "McpSettings", "write", "deny"],
   ["org_admin", "platform", "McpSettings", "read", "deny"],
   ["org_admin", "platform", "McpSettings", "write", "deny"],
-  ["org_admin", "own_org", "McpSettings", "write", "deny"],
+  ["org_admin", "own_org", "McpSettings", "read", "allow"],
+  ["org_admin", "own_org", "McpSettings", "write", "allow"],
+  ["org_admin", "other_org", "McpSettings", "read", "deny"],
+  ["org_admin", "other_org", "McpSettings", "write", "deny"],
+  ["team_admin", "own_team", "McpSettings", "read", "deny"],
   ["team_admin", "own_team", "McpSettings", "write", "deny"],
   ["member", "own_object", "McpSettings", "read", "deny"],
   ["viewer", "own_team", "McpSettings", "read", "deny"],

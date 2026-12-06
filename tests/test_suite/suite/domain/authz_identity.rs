@@ -1016,7 +1016,6 @@ fn mcp_stdio_manage_is_platform_admin_only() {
         );
     }
     for r in [
-        R::McpSettings,
         R::McpCatalog,
         R::Tools,
         R::OauthClients,
@@ -1029,6 +1028,34 @@ fn mcp_stdio_manage_is_platform_admin_only() {
                 "{r:?} {at:?}"
             );
         }
+    }
+}
+
+#[test]
+fn mcp_settings_override_is_read_and_written_by_its_own_org_admin_only() {
+    for at in [At::OwnOrg, At::OwnTeam] {
+        assert_eq!(
+            roles_at(Action::Write(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::OrgAdmin],
+            "{at:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Read(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer, Who::OrgAdmin],
+            "{at:?}"
+        );
+    }
+    for at in [At::Platform, At::OtherOrg] {
+        assert_eq!(
+            roles_at(Action::Write(R::McpSettings), at),
+            vec![Who::PlatformAdmin],
+            "{at:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Read(R::McpSettings), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer],
+            "{at:?}"
+        );
     }
 }
 
