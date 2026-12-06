@@ -685,7 +685,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - [ ] **Step 1: 写失败测试**：上述两个 Rust 用例（缺工具时 skip），Go 侧的 `TestAccKeyLifecycle`（apply、plan 无漂移、修改后 apply、destroy 后库中无该 key）、`TestAccKeyPlaintextOnlyInStateAtCreate`。
 - [ ] **Step 2 至 5**：红灯、实现、过滤测试 `client::terraform`、Commit `test(terraform): run provider acceptance tests from the test suite`，正文写明偏离 testcontainers 字面的原因（OD-7），并在 Task 43 回写设计。
 
-**[实现期回写 2026-12-06，lane test-debt，待用户确认]** testcontainers 变体 `client::terraform::acceptance_against_a_containerized_gateway` 删除：它是无启动逻辑的 `panic!` 桩（无工具时 skip 记 ok，有工具时必然失败），补全需要在 compose 栈上另开 `auth.break_glass` 的测试配置并重复 `ServerProcess` 用例的同一套 Go 验收。本任务的 Rust 用例只剩 `acceptance_against_a_real_gateway`（OD-7 的默认路径）；镜像由 `deploy::compose::real_compose_up_serves_ready` 等验收。P11-G4 欠账随之撤销（登记表与 `docs/parity/live_debts.toml` 由 lane live-debt-gate 删除该 id）。设计 §8.27.3、附录 A.4 Terraform provider 行、`adr_044` OD-7、`docs/parity/ledger.toml` 证据 a4-07 已同步。
+**[实现期回写 2026-12-06，lane test-debt；协调方按推荐裁定 2026-12-06：ruling 103]** testcontainers 变体 `client::terraform::acceptance_against_a_containerized_gateway` 删除：它是无启动逻辑的 `panic!` 桩（无工具时 skip 记 ok，有工具时必然失败），补全需要在 compose 栈上另开 `auth.break_glass` 的测试配置并重复 `ServerProcess` 用例的同一套 Go 验收。本任务的 Rust 用例只剩 `acceptance_against_a_real_gateway`（OD-7 的默认路径）；镜像由 `deploy::compose::real_compose_up_serves_ready` 等验收。P11-G4 欠账随之撤销（登记表与 `docs/parity/live_debts.toml` 由 lane live-debt-gate 删除该 id）。设计 §8.27.3、附录 A.4 Terraform provider 行、`adr_044` OD-7、`docs/parity/ledger.toml` 证据 a4-07 已同步。
 
 ---
 
