@@ -24,9 +24,10 @@ def missing_message_role(input: object, model: str, provider: str | None) -> Mis
     param: Final = _param_without_role(input)
     if param is None:
         return None
+    message: Final = f"Missing required parameter: '{param}'."
     return MissingResponsesMessageRoleError(
-        message=f"Missing required parameter: '{param}'.",
+        message=message,
         model=model,
         llm_provider=provider,
-        body={"type": "invalid_request_error", "param": param},
+        body={"message": message, "type": "invalid_request_error", "param": param, "code": "invalid_value"},
     )

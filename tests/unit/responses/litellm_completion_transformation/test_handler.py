@@ -148,10 +148,11 @@ async def test_responses_chat_bridge_requires_roles_only_for_messages(
     if missing_role is not None:
         with pytest.raises(litellm.BadRequestError) as refused:
             await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
-        assert (refused.value.status_code, refused.value.type, refused.value.param) == (
+        assert (refused.value.status_code, refused.value.type, refused.value.param, refused.value.code) == (
             400,
             "invalid_request_error",
             missing_role,
+            "invalid_value",
         )
         assert upstream.call_count == 0
         return

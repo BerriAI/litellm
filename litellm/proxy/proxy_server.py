@@ -16407,14 +16407,16 @@ def _bridged_input_error(
 def background_responses_input_error(
     responses_request: Mapping[str, object],
 ) -> MissingResponsesMessageRoleError | None:
-    """The 400 every deployment of the model would answer, which a mixed group leaves to the pick."""
+    """The 400 every deployment the request can route to would answer, which a mixed group leaves to the pick."""
     request_model: Final = str(responses_request.get("model") or "")
-    named: Final = None if llm_router is None else llm_router.registry().deployments(request_model, source="named")
+    deployments: Final = (
+        (_TokenCountDeployment(),) if llm_router is None else _routable_deployments(request_model, responses_request)
+    )
     refusals: Final = tuple(
         _missing_role_on_the_bridge(
             _TOKEN_COUNT_DEPLOYMENT.validate_python(deployment), request_model, responses_request
         )
-        for deployment in named or (_TokenCountDeployment(),)
+        for deployment in deployments
     )
     return refusals[0] if refusals and all(refusal is not None for refusal in refusals) else None
 
@@ -16594,7 +16596,7 @@ async def _with_content_errors(
         ) from e
 
 
-def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _routable_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
@@ -16658,7 +16660,7 @@ async def route_count(
         **_router_settings_kwargs(settings),
         **_caller_routing_kwargs(caller, request_routing),
     }
-    routable: Final = _routable_count_deployments(served, select_request)
+    routable: Final = _routable_deployments(served, select_request)
     routed: Final = await _routed_count_deployment(served, select_request, routable)
     deployment: Final = routed if isinstance(routed, Mapping) else None
     return CountRoute(

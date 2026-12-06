@@ -614,18 +614,28 @@ async def test_responses_api_background_polling_rejects_missing_input():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("group_models", "refused_param"),
+    ("requested_model", "group_models", "refused_param"),
     [
-        pytest.param(("anthropic/claude-haiku-5-5",), "input[0].role", id="every-deployment-bridges"),
+        pytest.param("bridged-group", ("anthropic/claude-haiku-5-5",), "input[0].role", id="every-deployment-bridges"),
         pytest.param(
+            "bridged-group",
             ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
             None,
             id="a-native-deployment-may-serve-it",
         ),
+        pytest.param("bridged-alias", ("anthropic/claude-haiku-5-5",), "input[0].role", id="model-group-alias"),
+        pytest.param("bridged-routing", ("anthropic/claude-haiku-5-5",), "input[0].role", id="routing-group"),
+        pytest.param(
+            "bridged-routing",
+            ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
+            None,
+            id="routing-group-with-a-native-deployment",
+        ),
+        pytest.param("claude-haiku-5-5", (), None, id="catch-all-wildcard-to-a-native-provider"),
     ],
 )
 async def test_background_polling_refuses_a_message_without_a_role_before_handing_out_a_polling_id(
-    monkeypatch: pytest.MonkeyPatch, group_models: tuple[str, ...], refused_param: str | None
+    monkeypatch: pytest.MonkeyPatch, requested_model: str, group_models: tuple[str, ...], refused_param: str | None
 ):
     from fastapi import Response as FastAPIResponse
     from starlette.requests import Request
@@ -633,15 +643,22 @@ async def test_background_polling_refuses_a_message_without_a_role_before_handin
     from litellm.exceptions import MissingResponsesMessageRoleError
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
-    body: Final = {"model": "bridged-group", "background": True, "input": [{"content": "What is the weather in SF?"}]}
+    body: Final = {"model": requested_model, "background": True, "input": [{"content": "What is the weather in SF?"}]}
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
         litellm.Router(
             model_list=[
-                {"model_name": "bridged-group", "litellm_params": {"model": model, "api_key": "<API_KEY>"}}
-                for model in group_models
-            ]
+                *(
+                    {"model_name": "bridged-group", "litellm_params": {"model": model, "api_key": "<API_KEY>"}}
+                    for model in group_models
+                ),
+                {"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"}},
+            ],
+            model_group_alias={"bridged-alias": "bridged-group"},
+            routing_groups=[
+                {"group_name": "bridged-routing", "models": ["bridged-group"], "routing_strategy": "simple-shuffle"}
+            ],
         ),
     )
     processor: Final = MagicMock()
