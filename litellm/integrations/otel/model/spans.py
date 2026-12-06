@@ -351,6 +351,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_ManagedVectorStoreIndexTable",
         "LiteLLM_CacheConfig",
         "LiteLLM_UISettings",
+        "LiteLLM_UserIdentity",
         "LiteLLM_ConfigOverrides",
         "LiteLLM_SkillsTable",
         "LiteLLM_PolicyTable",

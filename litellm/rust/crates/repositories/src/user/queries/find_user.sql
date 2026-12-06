@@ -36,5 +36,6 @@ SELECT u.user_id,
 FROM "LiteLLM_UserTable" AS u
 WHERE u.user_id = $1
    OR u.sso_user_id = $2
+   OR u.user_id = (SELECT i.user_id FROM "LiteLLM_UserIdentity" AS i WHERE i.identity = $1)
 ORDER BY (u.user_id = $1) DESC NULLS LAST
 LIMIT 1
