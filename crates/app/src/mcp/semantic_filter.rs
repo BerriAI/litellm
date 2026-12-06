@@ -19,7 +19,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::mcp::semantic::SemanticFilterSettings;
 use litellm_domain::mcp::session::RouteScope;
@@ -53,7 +53,7 @@ use litellm_ports::mcp::McpSettingsRepo;
 
 const UNPRICED: Unboundable = Unboundable {
     unit: "embedding",
-    reason: "price_missing",
+    reason: PRICE_MISSING,
 };
 const NO_DEPLOYMENT: Unboundable = Unboundable {
     unit: "embedding",

@@ -19,7 +19,8 @@ use bytes::Bytes;
 use http::{HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, output_cap, price_upper_bound, token_bound_usage,
+    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
+    token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
@@ -557,7 +558,7 @@ pub(crate) fn bound(
     let model = upstream_model_of(d.row, d.captured_model);
     let entry = prices
         .model_for(price, d.row, provider, &model, req.priced_at)
-        .ok_or(fail("cost", "price_missing"))?;
+        .ok_or(fail("cost", PRICE_MISSING))?;
     let caps = &entry.capabilities;
     let config = request.generation_config.as_ref();
     let thinking = config

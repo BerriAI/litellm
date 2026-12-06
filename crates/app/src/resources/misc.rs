@@ -22,7 +22,7 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::managed::ManagedId;
-use litellm_domain::money::{Money, Quantity};
+use litellm_domain::money::Quantity;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::router::Timeouts;
@@ -54,6 +54,7 @@ use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::CredentialResolver;
 use crate::inference::PipelineServices;
 use crate::inference::count_tokens::counted_in_rate;
+use crate::inference::zero_bound;
 use crate::responses::read::Read;
 
 pub const ASSISTANT: &str = "assistant";
@@ -3186,14 +3187,6 @@ fn session_usage() -> Usage {
         service: BTreeMap::from([(ServiceUnit::CodeInterpreterSessions, Quantity::from_u64(1))]),
         usage_source: UsageSource::Upstream,
         ..Usage::estimated()
-    }
-}
-
-fn zero_bound(version: PriceVersion) -> UpperBound {
-    UpperBound {
-        amount: Money::ZERO,
-        units: BTreeMap::new(),
-        price_version: version,
     }
 }
 

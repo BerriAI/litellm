@@ -9,6 +9,7 @@ pub enum ScanRule {
     DirectSkipFileWrite,
     LiveTestWithoutGate,
     SelectStar,
+    RetypedRefusalReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +20,8 @@ pub struct Violation {
 }
 
 const SCAN_ROOTS: [&str; 2] = ["tests/test_suite", "xtask"];
-/// Roots scanned only for star projections in SQL; `SCAN_ROOTS` get every rule.
+/// Roots scanned only for star projections in SQL and retyped refusal reasons; `SCAN_ROOTS` get
+/// every other rule.
 const SQL_ONLY_ROOTS: [&str; 1] = ["crates"];
 /// Macros whose first string literal is SQL checked at compile time; spelled in two halves so
 /// this file does not match itself. `true` marks the macros whose first argument is a type.
@@ -40,6 +42,31 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "tests/test_suite/suite/harness.rs",
     "xtask/src/parity/cli.rs",
     "xtask/src/release.rs",
+];
+/// The refusal reasons `Unboundable::refused_under_every_scope` compares as strings (ruling 71).
+/// A retyped literal that drifts would admit an unpriced call on a zero bound, so production code
+/// names the domain constants. Spelled in two halves so this file does not match itself.
+const REFUSAL_REASON_NEEDLES: [&str; 3] = [
+    concat!("\"price", "_missing\""),
+    concat!("\"price", "_required\""),
+    concat!("\"bound", "_required\""),
+];
+
+/// Files under `crates` that may spell a refusal reason as a literal: the definitions, and names
+/// that share the text but are not a refusal reason.
+pub const REFUSAL_REASON_ALLOWLIST: [(&str, &str); 3] = [
+    (
+        "crates/domain/src/cost/bound.rs",
+        "defines the refusal reason constants",
+    ),
+    (
+        "crates/app/src/alerting/detectors_spend.rs",
+        "alert kind for settlements that reported unpriced meters",
+    ),
+    (
+        "crates/infra-postgres/src/billing/settle.rs",
+        "evidence key of the meters a settlement reported unpriced",
+    ),
 ];
 
 pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
@@ -245,6 +272,30 @@ fn line_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Refusal reasons spelled as literals in production code outside the allowlist.
+fn refusal_reason_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    if REFUSAL_REASON_ALLOWLIST
+        .iter()
+        .any(|(allowed, _)| *allowed == rel)
+    {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line)
+                && REFUSAL_REASON_NEEDLES
+                    .iter()
+                    .any(|needle| line.contains(needle))
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::RetypedRefusalReason,
+        })
+        .collect()
 }
 
 struct TestFn<'a> {
@@ -468,6 +519,14 @@ fn sql_violations(text: &str, path: &Path) -> Vec<Violation> {
     out.sort_by_key(|violation| violation.line);
     out
 }
+
+fn relative(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut files = Vec::new();
     for scan_root in SCAN_ROOTS {
@@ -486,11 +545,7 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut violations = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file)?;
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = relative(root, &file);
         violations.extend(line_violations(&rel, &text, &file));
         violations.extend(gate_violations(&text, &file));
         violations.extend(sql_violations(&text, &file));
@@ -498,6 +553,11 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     for file in sql_only {
         let text = std::fs::read_to_string(&file)?;
         violations.extend(sql_violations(&text, &file));
+        violations.extend(refusal_reason_violations(
+            &relative(root, &file),
+            &text,
+            &file,
+        ));
     }
     Ok(violations)
 }

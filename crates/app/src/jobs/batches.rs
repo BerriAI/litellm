@@ -643,7 +643,7 @@ impl BatchesService {
     ) -> Result<(UpperBound, BTreeSet<Meter>), Unboundable> {
         let missing = Unboundable {
             unit: "cost",
-            reason: "price_missing",
+            reason: PRICE_MISSING,
         };
         let priced_by = group_deployments(snapshot, principal, row.model_group)
             .into_iter()
