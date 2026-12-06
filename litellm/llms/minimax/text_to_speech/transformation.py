@@ -6,6 +6,7 @@ Reference: https://platform.minimax.io/docs
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -30,6 +31,8 @@ else:
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+# MiniMax answers errors with HTTP 200 and a base_resp code: https://platform.minimax.io/docs/api-reference/speech-t2a-http
+_BASE_RESP_HTTP_STATUS: Final = MappingProxyType({1002: 429, 1004: 401, 1039: 429, 1042: 400, 2013: 400})
 
 
 class MinimaxException(BaseLLMException):
@@ -320,6 +323,17 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
                 raise MinimaxException(
                     status_code=raw_response.status_code,
                     message=f"MiniMax TTS error: {error_detail}",
+                    headers=dict(raw_response.headers),
+                )
+
+            base_resp: Final = _JSON_OBJECT.validate_python(response_json.get("base_resp") or {})
+            base_status_code: Final = base_resp.get("status_code", 0)
+            if base_status_code != 0:
+                raise MinimaxException(
+                    status_code=(
+                        _BASE_RESP_HTTP_STATUS.get(base_status_code, 500) if isinstance(base_status_code, int) else 500
+                    ),
+                    message=f"MiniMax TTS error {base_status_code}: {base_resp.get('status_msg') or 'Unknown error'}",
                     headers=dict(raw_response.headers),
                 )
 

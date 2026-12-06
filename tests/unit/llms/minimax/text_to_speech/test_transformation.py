@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 
 from litellm.llms.minimax.text_to_speech.transformation import MinimaxException, MinimaxTextToSpeechConfig
 from litellm.types.llms.openai import HttpxBinaryResponseContent
@@ -478,3 +479,28 @@ if __name__ == "__main__":
     test_registration.test_get_llm_provider_minimax()
 
     print("All basic tests passed!")
+
+
+@pytest.mark.parametrize(
+    ("status_code", "http_status"),
+    [(1004, 401), (1002, 429), (1039, 429), (1042, 400), (2013, 400), (1000, 500)],
+)
+def test_transform_text_to_speech_response_reports_the_documented_base_resp_error(status_code: int, http_status: int):
+    with pytest.raises(MinimaxException) as exc_info:
+        _transform({"base_resp": {"status_code": status_code, "status_msg": "login fail: bad key"}})
+
+    assert exc_info.value.status_code == http_status
+    assert "login fail: bad key" in exc_info.value.message
+
+
+def test_speech_with_a_rejected_key_reports_minimax_login_failure_as_401(respx_mock: respx.MockRouter):
+    respx_mock.post("https://api.minimax.io/v1/t2a_v2").mock(
+        return_value=httpx.Response(200, json={"base_resp": {"status_code": 1004, "status_msg": "login fail"}})
+    )
+
+    with pytest.raises(MinimaxException, match="login fail") as exc_info:
+        litellm.speech(  # pyright: ignore[reportUnknownMemberType]  # speech() takes untyped **kwargs
+            model="minimax/speech-02-hd", input="hi", voice="alloy", api_key="bad-key"
+        )
+
+    assert exc_info.value.status_code == 401
