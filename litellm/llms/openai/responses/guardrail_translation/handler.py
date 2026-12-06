@@ -1985,7 +1985,10 @@ class OpenAIResponsesHandler(BaseTranslation):
             )
             finished_web_tool_call: Final = _hosted_web_tool_call(finished_item, 0)
             tool_calls: Final = [
-                *cast(list[ChatCompletionToolCallChunk], model_response_stream.choices[0].delta.tool_calls or []),
+                *cast(
+                    list[ChatCompletionToolCallChunk],
+                    (model_response_stream.choices[0].delta.tool_calls if model_response_stream.choices else None) or [],
+                ),
                 *(() if finished_web_tool_call is None else (finished_web_tool_call,)),
             ]
             if tool_calls or finished_summary is not None:
