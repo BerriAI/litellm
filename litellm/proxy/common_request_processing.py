@@ -4496,6 +4496,12 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
+        if response is None:
+            raise litellm.BadGatewayError(
+                message="the router returned neither a response nor an error",
+                llm_provider=None,
+                model=requested_model_from_client,
+            )
         reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
