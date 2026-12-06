@@ -17,6 +17,8 @@ export const productNames = {
   databricks: "Databricks",
   claudeCode: "Claude Code",
   codex: "Codex",
+  codexDesktop: "Codex Desktop",
+  claudeDesktop: "Claude Desktop",
   cursor: "Cursor",
   cloudZero: "CloudZero",
   cyberArkConjur: "CyberArk Conjur",
