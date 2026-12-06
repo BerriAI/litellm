@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    finished_batch_cost,
     get_standard_logging_object_payload,
     set_callbacks,
 )
@@ -2798,6 +2799,33 @@ class TestRetrieveBatchCostPassesModelIdentity:
             _batch_cost(_FAKE_REGIONAL_BATCH_MODEL, 7, 1)
         )
         assert cast(StandardLoggingPayload, second["standard_logging_object"])["model"] == "fake-regional-batch-model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("successful_rows", "failed_rows", "expected_pricings"),
+        [(600, 400, 1), (600, 401, 2)],
+        ids=["at_the_row_limit_is_priced_once", "over_the_row_limit_is_priced_on_every_read"],
+    )
+    async def test_a_finished_batch_is_kept_for_the_next_read_only_up_to_the_row_limit(
+        self, successful_rows: int, failed_rows: int, expected_pricings: int
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+
+        price: Final = AsyncMock(
+            return_value=BatchCostUsageResult(
+                cost=0.5,
+                usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+                models=["fake-regional-batch-model"],
+                successful_requests=successful_rows,
+                failed_requests=failed_rows,
+            )
+        )
+
+        first: Final = await finished_batch_cost("row-limit-batch", price)
+        second: Final = await finished_batch_cost("row-limit-batch", price)
+
+        assert price.await_count == expected_pricings
+        assert first == second
 
     @pytest.mark.asyncio
     async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_no_model(

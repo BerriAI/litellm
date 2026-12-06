@@ -732,20 +732,23 @@ class _FinishedBatchCosts(Protocol):
 
 
 def _new_finished_batch_costs() -> _FinishedBatchCosts:
-    return InMemoryCache(max_size_in_memory=1000, default_ttl=3600)
+    return InMemoryCache(max_size_in_memory=100, default_ttl=3600)
 
 
 finished_batch_costs: Final = _new_finished_batch_costs()
+_MAX_CACHED_FINISHED_BATCH_ROWS: Final = 1000
 
 
 async def finished_batch_cost(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
     """A finished batch's output never changes, so each process prices it once instead of downloading the whole
-    output file again on every read."""
+    output file again on every read. The result keeps every row's usage, so only batches of up to
+    _MAX_CACHED_FINISHED_BATCH_ROWS rows are kept, which holds the cache to about 100 MB per process."""
     cached: Final = finished_batch_costs.get_cache(key)
     if isinstance(cached, BatchCostUsageResult):
         return copy.deepcopy(cached)
     priced: Final = await price()
-    finished_batch_costs.set_cache(key, copy.deepcopy(priced))
+    if priced.successful_requests + priced.failed_requests <= _MAX_CACHED_FINISHED_BATCH_ROWS:
+        finished_batch_costs.set_cache(key, copy.deepcopy(priced))
     return priced
 
 
