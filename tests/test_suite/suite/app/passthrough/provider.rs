@@ -169,7 +169,12 @@ async fn anthropic_headers_cross_and_a_provider_cannot_be_reached_through_anothe
         let cred = credential(&w.rig, None).await;
         let dep = w
             .rig
-            .deployment(group, "anthropic", at(&w.capture, ""), "claude-haiku-4-5-20251001")
+            .deployment(
+                group,
+                "anthropic",
+                at(&w.capture, ""),
+                "claude-haiku-4-5-20251001",
+            )
             .await;
         equip(&w.rig, dep, Some(cred), 1).await;
         republish(&mut w).await;
@@ -300,7 +305,9 @@ async fn a_deployment_without_its_own_credential_is_unavailable_and_never_borrow
             .await;
         equip(&w.rig, global, None, 1).await;
         let own = w.rig.private_group(w.rig.org(), "ptp-own").await;
-        w.rig.deployment(own, "openai", public_base(), "gpt-4o").await;
+        w.rig
+            .deployment(own, "openai", public_base(), "gpt-4o")
+            .await;
         w.rig.bump_org(w.rig.org()).await;
         republish(&mut w).await;
 
@@ -333,7 +340,10 @@ async fn an_organization_deployment_injects_only_its_own_organizations_credentia
         let org = w.rig.org();
         let own_cred = credential(&w.rig, Some(org)).await;
         let own = w.rig.private_group(org, "ptp-own").await;
-        let dep = w.rig.deployment(own, "openai", public_base(), "gpt-4o").await;
+        let dep = w
+            .rig
+            .deployment(own, "openai", public_base(), "gpt-4o")
+            .await;
         equip(&w.rig, dep, Some(own_cred), 1).await;
         w.rig.bump_org(org).await;
         republish(&mut w).await;
@@ -1173,7 +1183,11 @@ async fn a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_ref
         let mut w = world("ptp_builtin_unpriced").await;
         let unpriced = w
             .rig
-            .group("ptp-unpriced", ModelGroupKind::Exact, GroupPolicy::default())
+            .group(
+                "ptp-unpriced",
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+            )
             .await;
         let cred = credential(&w.rig, None).await;
         let dep = w
@@ -1192,22 +1206,27 @@ async fn a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_ref
             .await;
         let dep = w
             .rig
-            .deployment(priced, "anthropic", at(&w.capture, ""), "claude-haiku-4-5-20251001")
+            .deployment(
+                priced,
+                "anthropic",
+                at(&w.capture, ""),
+                "claude-haiku-4-5-20251001",
+            )
             .await;
         equip(&w.rig, dep, Some(cred), 1).await;
         republish(&mut w).await;
 
         for (handler, path, model) in [
-            (Handler::Openai, "/openai/v1/chat/completions", "ptp-unpriced"),
+            (
+                Handler::Openai,
+                "/openai/v1/chat/completions",
+                "ptp-unpriced",
+            ),
             (Handler::Anthropic, "/anthropic/v1/files", "ptp-claude"),
         ] {
             let error = w
                 .service
-                .call_provider(
-                    &w.principal,
-                    handler,
-                    request(Post, path, &body_of(model)),
-                )
+                .call_provider(&w.principal, handler, request(Post, path, &body_of(model)))
                 .await
                 .unwrap_err();
             assert!(price_refused(&error), "{path}: {error:?}");

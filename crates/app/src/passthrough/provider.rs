@@ -431,16 +431,7 @@ impl PassthroughService {
             req,
         )?;
         let cloud = takes_deployment_credential(handler)
-            .then(|| {
-                cloud_route(
-                    handler,
-                    prefix,
-                    &model,
-                    deployment,
-                    base,
-                    req,
-                )
-            })
+            .then(|| cloud_route(handler, prefix, &model, deployment, base, req))
             .transpose()?
             .map(Arc::new);
         let suffix = req.path.strip_prefix(prefix).unwrap_or_default();

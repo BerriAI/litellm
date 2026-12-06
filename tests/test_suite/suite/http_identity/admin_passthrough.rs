@@ -1226,4 +1226,3 @@ async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_fr
     let (status, _) = post(&rig, &admin, uri, "p5", &open).await;
     assert_eq!(status, StatusCode::CREATED);
 }
-
