@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping
-from math import ceil
+from math import ceil, isfinite
 from types import MappingProxyType
 from typing import Final
 
@@ -28,6 +28,7 @@ FAL_NAMED_IMAGE_SIZES: Final[Mapping[str, str]] = MappingProxyType(
 _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
+FAL_BILLABLE_UNITS_HEADER: Final = "x-fal-billable-units"
 
 
 def fal_ai_queue_base() -> str:
@@ -161,6 +162,30 @@ def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mappi
         return resolution_cost
     cost: Final = entry.get("output_cost_per_image")
     return float(cost) if isinstance(cost, (int, float)) else None
+
+
+def fal_ai_queue_app(model: str) -> str:
+    return "/".join(model.split("/")[:2])
+
+
+def fal_ai_passthrough_unit_rate(model: str) -> float | None:
+    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
+    rate: Final = None if entry is None else entry.get("output_cost_per_billable_unit")
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+        return None
+    return float(rate) if isfinite(rate) and rate >= 0 else None
+
+
+def fal_ai_passthrough_result_cost(rate: float, headers: Mapping[str, str]) -> float | None:
+    raw_units: Final = headers.get(FAL_BILLABLE_UNITS_HEADER)
+    if raw_units is None:
+        return None
+    try:
+        units: Final = float(raw_units)
+    except ValueError:
+        return None
+    cost: Final = rate * units
+    return cost if units >= 0 and isfinite(cost) else None
 
 
 def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> float | None:
