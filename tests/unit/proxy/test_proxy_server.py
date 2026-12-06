@@ -3,6 +3,7 @@ import sys
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
@@ -4723,20 +4724,24 @@ def test_background_response_settings_refresh_and_respect_config(
     assert proxy_server.polling_cache_ttl == (900 if config_owned else 3600)
 
 
+def _naive_local(utc_iso: str) -> datetime:
+    return datetime.fromisoformat(utc_iso).astimezone().replace(tzinfo=None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "started_at,window_start",
     (
-        ("2026-10-31T23:59:59+00:00", "2026-10-01T00:00:00+00:00"),
-        ("2026-11-01T00:00:01+00:00", "2026-11-01T00:00:00+00:00"),
-        ("2026-10-31T23:59:59", "2026-10-01T00:00:00+00:00"),
-        ("2026-11-01T00:00:01", "2026-11-01T00:00:00+00:00"),
+        (datetime.fromisoformat("2026-10-31T23:59:59+00:00"), "2026-10-01T00:00:00+00:00"),
+        (datetime.fromisoformat("2026-11-01T00:00:01+00:00"), "2026-11-01T00:00:00+00:00"),
+        (_naive_local("2026-10-31T23:59:59+00:00"), "2026-10-01T00:00:00+00:00"),
+        (_naive_local("2026-11-01T00:00:01+00:00"), "2026-11-01T00:00:00+00:00"),
     ),
+    ids=("aware-october", "aware-november", "naive-local-october", "naive-local-november"),
 )
 async def test_customer_and_app_accounting_use_the_requests_original_budget_window(
-    started_at: str, window_start: str
+    started_at: datetime, window_start: str
 ) -> None:
-    from datetime import datetime
 
     from litellm.proxy import proxy_server
     from litellm.types.proxy.auth.customer_hierarchy import (
@@ -4760,7 +4765,7 @@ async def test_customer_and_app_accounting_use_the_requests_original_budget_wind
                 budget_limits=(AppDurationLimit(budget_duration="1mo", max_budget=10, reset_at=reset_at),),
             ),
         ),
-        started_at=datetime.fromisoformat(started_at),
+        started_at=started_at,
     )
     assert len(counters) == 2
     assert {counter.entity_type for counter in counters} == {
