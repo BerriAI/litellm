@@ -14,7 +14,9 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -23,7 +25,14 @@ from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Option
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, Required, TypedDict, Unpack
+from typing_extensions import (
+    NotRequired,
+    ReadOnly,
+    Required,
+    TypedDict,
+    TypeIs,  # noqa: TID251  # the guards narrow an untyped deployment row to object values, isinstance cannot
+    Unpack,
+)
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -204,6 +213,7 @@ from .auth_utils import (
     get_request_route,
     get_request_route_template,
     mark_authentication_failure,
+    rag_query_rerank_model,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
 )
@@ -1320,6 +1330,104 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+_MATCH_EXACT_MODEL_NAMES: Final = ContextVar("match_exact_model_names", default=False)
+
+
+# interface-ok: public seam shared by the key and common_checks rerank checks
+@contextmanager
+def exact_model_names() -> Generator[None]:
+    """Model access checks run inside this block match the model by its exact name: no router or global alias target."""
+    reset: Final = _MATCH_EXACT_MODEL_NAMES.set(True)
+    try:
+        yield
+    finally:
+        _MATCH_EXACT_MODEL_NAMES.reset(reset)
+
+
+# interface-ok: public seam shared by the key and common_checks rerank checks
+def model_name_only_token(valid_token: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """A copy of the token with no key or team model aliases, so a model is checked by its exact name."""
+    return valid_token.model_copy(update={"aliases": {}, "team_model_aliases": None})
+
+
+async def _check_rerank_model_access(
+    rerank_model: str,
+    valid_token: UserAPIKeyAuth | None,
+    team_object: LiteLLM_TeamTable | None,
+    user_object: LiteLLM_UserTable | None,
+    end_user_object: LiteLLM_EndUserTable | None,
+    project_object: LiteLLM_ProjectTableCachedObj | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    team_membership: LiteLLM_TeamMembership | None,
+    team_membership_loaded: bool,
+) -> None:
+    token: Final = model_name_only_token(valid_token) if valid_token is not None else None
+    dashboard_personal_key: Final = (
+        token is not None and _is_dashboard_session(token) and personal_key_team_model_access_applies(token)
+    )
+    if team_object and not dashboard_personal_key:
+        try:
+            await can_team_access_model(model=rerank_model, team_object=team_object, llm_router=llm_router)
+        except ProxyException as team_denial:
+            if team_denial.type != ProxyErrorTypes.team_model_access_denied:
+                raise
+            if not await key_access_group_grants_model(
+                model=rerank_model, valid_token=token, team_object=team_object, llm_router=llm_router
+            ):
+                raise
+        if token and token.user_id:
+            await check_team_member_model_access(
+                model=rerank_model,
+                team_object=team_object,
+                valid_token=token,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                team_membership=team_membership,
+                team_membership_loaded=team_membership_loaded,
+            )
+    await can_agent_call_model(
+        model=rerank_model,
+        valid_token=token,
+        llm_router=llm_router,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if team_object is None and user_object is not None and not dashboard_personal_key:
+        await can_user_call_model(model=rerank_model, llm_router=llm_router, user_object=user_object)
+    if end_user_object is not None and end_user_object.models:
+        can_customer_access_model(
+            model=rerank_model, end_user_object=end_user_object, llm_router=llm_router, valid_token=token
+        )
+    if token is not None and personal_key_team_model_access_applies(token):
+        await can_personal_key_call_model_via_teams(
+            model=rerank_model,
+            user_object=user_object,
+            valid_token=token,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    if token is not None and token.customer_hierarchy is not None:
+        from litellm.proxy.auth.customer_hierarchy_auth import check_customer_hierarchy_model_access
+
+        check_customer_hierarchy_model_access(token.customer_hierarchy, rerank_model, llm_router)
+    await _run_project_checks(
+        project_object=project_object,
+        _model=rerank_model,
+        llm_router=llm_router,
+        skip_budget_checks=True,
+        valid_token=token,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1679,6 +1787,24 @@ async def common_checks(
             valid_token=valid_token,
             proxy_logging_obj=proxy_logging_obj,
         )
+
+    rerank_model: Final = rag_query_rerank_model(request_body, route)
+    if rerank_model is not None:
+        with exact_model_names():
+            await _check_rerank_model_access(
+                rerank_model=rerank_model,
+                valid_token=valid_token,
+                team_object=team_object,
+                user_object=user_object,
+                end_user_object=end_user_object,
+                project_object=project_object,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                team_membership=loaded_team_membership,
+                team_membership_loaded=team_membership_loaded,
+            )
 
     # 2.3 Which model access groups authorized this request
     matched_model_access_groups: Final = await stamp_matched_model_access_groups(
@@ -5088,11 +5214,47 @@ def _resolve_all_team_model_sentinel_for_auth_check(
 ) -> list[str]:
     if SpecialModelNames.all_team_models.value not in models or team_id is None or llm_router is None:
         return models
-    proxy_models: Final = llm_router.registry().names()
+    registry: Final = llm_router.registry()
+    aliases: Final[Mapping[str, object]] = registry.aliases() if _MATCH_EXACT_MODEL_NAMES.get() else {}
+    proxy_models: Final = [
+        name for name in registry.names() if name not in aliases or name in registry.index("model_name")
+    ]
     non_sentinel_models: Final = [model for model in models if model != SpecialModelNames.all_team_models.value]
     if not proxy_models:
         return non_sentinel_models or models
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
+
+
+def _is_str_keyed(value: object) -> TypeIs[Mapping[str, object]]:  # guard-ok: model_info of an untyped deployment row
+    return isinstance(value, Mapping)
+
+
+def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: access_groups items as object
+    return isinstance(value, (list, tuple))
+
+
+def _deployment_access_groups(deployment: Mapping[str, object]) -> Iterator[str]:
+    model_info: Final = deployment.get("model_info")
+    groups: Final = model_info.get("access_groups") if _is_str_keyed(model_info) else None
+    return (group for group in groups if isinstance(group, str)) if _is_object_sequence(groups) else iter(())
+
+
+# interface-ok: the one reader of router access groups, shared by the key, team and object allowlist checks
+def _model_access_groups(llm_router: RegistryReader, model: str, team_id: str | None) -> Mapping[str, Sequence[str]]:
+    """The router composes aliases, routing groups and team public names into a name's groups, so a name matched
+    exactly takes only the groups of the deployments visible to the caller that carry that name or a wildcard
+    matching it."""
+    registry: Final = llm_router.registry()
+    if not _MATCH_EXACT_MODEL_NAMES.get():
+        return registry.access_groups(model_name=model, team_id=team_id)
+    named: Final = (d for d in registry.deployments(model, source="named") or () if d["model_name"] == model)
+    visible: Final = (
+        deployment
+        for deployment in (*named, *registry.deployments(model, source="wildcard", team_id=team_id))
+        if registry.includes(deployment, team_id=team_id)  # pyright: ignore[reportArgumentType]  # an untyped deployment row
+    )
+    groups: Final = chain.from_iterable(_deployment_access_groups(deployment) for deployment in visible)
+    return {group: [model] for group in groups}
 
 
 def check_model_access_helper(
@@ -5103,12 +5265,9 @@ def check_model_access_helper(
     team_id: str | None = None,
 ) -> bool:
     ## check if model in allowed model names
-    from collections import defaultdict
-
-    access_groups: dict[str, list[str]] = defaultdict(list)
-
-    if llm_router:
-        access_groups = llm_router.registry().access_groups(model_name=model, team_id=team_id)
+    access_groups: Final[Mapping[str, Sequence[str]]] = (
+        _model_access_groups(llm_router, model, team_id) if llm_router else {}
+    )
 
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
@@ -5208,7 +5367,9 @@ def _can_object_call_model(
 
     compaction_parent: Final = native_compaction_parent(model)
     global_or_router_alias_target: Final = (
-        litellm.model_alias_map[model]
+        None
+        if _MATCH_EXACT_MODEL_NAMES.get()
+        else litellm.model_alias_map[model]
         if model in litellm.model_alias_map
         else (
             llm_router.registry().resolve(model, kind="alias")
@@ -5235,7 +5396,7 @@ def _can_object_call_model(
     )
     owning_team_names: Final = (
         ()
-        if key_alias_applied
+        if key_alias_applied or _MATCH_EXACT_MODEL_NAMES.get()
         else _owning_team_names_for_team_deployment(
             model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=team_model_aliases
         )

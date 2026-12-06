@@ -6,7 +6,7 @@ import base64
 import traceback
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
@@ -2812,6 +2812,75 @@ def test_get_model_from_request_ignores_session_model_on_non_realtime_routes():
         )
         is None
     )
+
+
+_RAG_QUERY_ROUTES: Final = ("/rag/query", "/v1/rag/query")
+
+
+def _rag_query_body(rerank: object) -> Mapping[str, object]:
+    return {
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "question-a"}],
+        "retrieval_config": {"vector_store_id": "store-a"},
+        "rerank": rerank,
+    }
+
+
+@pytest.mark.parametrize("route", _RAG_QUERY_ROUTES)
+@pytest.mark.parametrize(
+    "rerank, expected",
+    (
+        ({"enabled": True, "model": "rerank-model-a", "top_n": 3}, "rerank-model-a"),
+        ({"enabled": True, "model": "model-a"}, "model-a"),
+        ({"enabled": False, "model": "rerank-model-a"}, None),
+        ({"model": "rerank-model-a"}, None),
+        ({"enabled": True}, None),
+        ({"enabled": True, "model": None}, None),
+        (None, None),
+        ("rerank-model-a", None),
+        (["rerank-model-a"], None),
+    ),
+    ids=(
+        "enabled_rerank_names_its_model",
+        "same_model_as_the_top_level",
+        "disabled_rerank_names_nothing",
+        "missing_enabled_names_nothing",
+        "missing_model_names_nothing",
+        "null_model_names_nothing",
+        "no_rerank_names_nothing",
+        "string_rerank_names_nothing",
+        "list_rerank_names_nothing",
+    ),
+)
+def test_rag_query_rerank_model_is_the_model_the_pipeline_will_run(
+    route: str, rerank: object, expected: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import rag_query_rerank_model
+
+    assert rag_query_rerank_model(_rag_query_body(rerank), route) == expected
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/rag/ingest", "/v1/rerank"])
+def test_rag_query_rerank_model_is_read_only_on_rag_query(route: str) -> None:
+    from litellm.proxy.auth.auth_utils import rag_query_rerank_model
+
+    assert rag_query_rerank_model(_rag_query_body({"enabled": True, "model": "rerank-model-a"}), route) is None
+
+
+@pytest.mark.parametrize("route", _RAG_QUERY_ROUTES)
+def test_rag_query_check_rerank_model_off_names_no_rerank_model(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    from litellm.proxy.auth.auth_utils import rag_query_rerank_model
+
+    monkeypatch.setattr("litellm.rag_query_check_rerank_model", False)
+
+    assert rag_query_rerank_model(_rag_query_body({"enabled": True, "model": "rerank-model-a"}), route) is None
+
+
+@pytest.mark.parametrize("route", _RAG_QUERY_ROUTES)
+def test_get_model_from_request_keeps_the_top_level_model_when_rerank_is_enabled(route: str) -> None:
+    request_data: Final = _rag_query_body({"enabled": True, "model": "rerank-model-a", "top_n": 3})
+
+    assert get_model_from_request(request_data=request_data, route=route) == "model-a"
 
 
 def test_abbreviate_api_key():

@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import warnings
+from collections.abc import Sequence
 from typing import Dict, Final, List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -59,7 +60,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerScopeAuth,
 )
 from tests._master_key import MASTER_KEY
-from tests.unit.proxy._prisma import prisma_with_empty_config
+from tests.unit.proxy._prisma import populate_access_group_store, prisma_with_empty_config
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -2014,6 +2015,335 @@ async def test_key_model_allowlist_applies_to_the_model_selected_by_the_url(
     with pytest.raises(ProxyException) as exc_info:
         await authorize("premium-model")
     assert exc_info.value.type == ProxyErrorTypes.key_model_access_denied
+
+
+_RAG_QUERY_ROUTES: Final = ("/rag/query", "/v1/rag/query")
+_RAG_QUERY_BODY: Final = {
+    "model": "model-a",
+    "messages": [{"role": "user", "content": "question-a"}],
+    "retrieval_config": {"vector_store_id": "store-a"},
+    "rerank": {"enabled": True, "model": "rerank-model-a", "top_n": 3},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _RAG_QUERY_ROUTES)
+@pytest.mark.parametrize(
+    "key_models, group_models, check_rerank_model, allowed",
+    (
+        (["model-a"], [], True, False),
+        (["model-a", "rerank-model-a"], [], True, True),
+        (["model-a", "rerank-*"], [], True, True),
+        (["all-proxy-models"], [], True, True),
+        ([], [], True, True),
+        (["model-a"], ["rerank-model-a"], True, True),
+        (["model-a"], ["model-b"], True, False),
+        (["model-a"], [], False, True),
+    ),
+    ids=(
+        "rerank_model_not_listed",
+        "rerank_model_listed",
+        "wildcard_lists_it",
+        "all_models",
+        "no_model_list",
+        "rerank_model_reachable_through_an_access_group",
+        "access_group_without_the_rerank_model",
+        "rerank_check_off_restores_previous_answer",
+    ),
+)
+async def test_rag_query_rerank_model_follows_the_keys_model_access(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    key_models: Sequence[str],
+    group_models: Sequence[str],
+    check_rerank_model: bool,
+    allowed: bool,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    monkeypatch.setattr("litellm.rag_query_check_rerank_model", check_rerank_model)
+    await populate_access_group_store(monkeypatch, group_models)
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
+    )
+    check: Final = enforce_key_and_fallback_model_access(
+        valid_token=UserAPIKeyAuth(
+            token="hashed-token-a", models=list(key_models), access_group_ids=["group-a"] if group_models else None
+        ),
+        request_data=dict(_RAG_QUERY_BODY),
+        route=route,
+        request=request,
+        llm_model_list=None,
+        llm_router=None,
+    )
+
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException) as refused:
+        await check
+    assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _RAG_QUERY_ROUTES)
+@pytest.mark.parametrize(
+    "key_models, aliases, allowed",
+    (
+        (["model-a"], {"rerank-model-a": "model-a"}, False),
+        (["model-a"], {"rerank-model-b": "model-a"}, False),
+        (["model-a", "rerank-model-a"], {"rerank-model-a": "model-a"}, True),
+    ),
+    ids=("rerank_model_aliased_to_an_allowed_model", "unrelated_alias", "rerank_model_listed_and_aliased"),
+)
+async def test_rag_query_rerank_model_is_checked_by_its_own_name_not_the_keys_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    key_models: Sequence[str],
+    aliases: Mapping[str, str],
+    allowed: bool,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
+    )
+    check: Final = enforce_key_and_fallback_model_access(
+        valid_token=UserAPIKeyAuth(token="hashed-token-a", models=list(key_models), aliases=dict(aliases)),
+        request_data=dict(_RAG_QUERY_BODY),
+        route=route,
+        request=request,
+        llm_model_list=None,
+        llm_router=None,
+    )
+
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException) as refused:
+        await check
+    assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_models, team_id, rerank_model, allowed",
+    (
+        (["model-a", "chat-group"], "team-a", "rg", False),
+        (["model-a", "g-a"], "team-a", "pub", False),
+        (["model-a", "g-b"], None, "shared", False),
+        (["model-a", "g-b"], "team-a", "shared", False),
+        (["model-a", "g-a"], "team-a", "model_name_team-a_own", True),
+        (["model-a", "g-b"], "team-b", "shared", True),
+        (["model-a", "g-g"], "team-a", "glob", True),
+        (["model-a", "g-g"], None, "glob", True),
+    ),
+    ids=(
+        "routing_group_whose_members_are_in_the_keys_group",
+        "team_public_name_of_a_deployment_in_the_keys_group",
+        "another_teams_deployment_for_a_key_without_a_team",
+        "another_teams_deployment_for_a_key_of_a_different_team",
+        "own_teams_deployment_with_that_exact_name",
+        "own_teams_deployment_shared_name",
+        "global_deployment_with_that_exact_name",
+        "global_deployment_for_a_key_without_a_team",
+    ),
+)
+async def test_rag_query_rerank_model_takes_the_access_groups_of_the_deployments_the_caller_can_see(
+    key_models: Sequence[str], team_id: str | None, rerank_model: str, allowed: bool
+) -> None:
+    from litellm import Router
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    route: Final = "/v1/rag/query"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-a",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"access_groups": ["chat-group"]},
+            },
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "cohere/rerank-english-v3.0"},
+                "model_info": {"id": "deployment-b", "team_id": "team-b", "access_groups": ["g-b"]},
+            },
+            {
+                "model_name": "model_name_team-a_pub",
+                "litellm_params": {"model": "cohere/rerank-english-v3.0"},
+                "model_info": {
+                    "id": "deployment-pub",
+                    "team_id": "team-a",
+                    "team_public_model_name": "pub",
+                    "access_groups": ["g-a"],
+                },
+            },
+            {
+                "model_name": "model_name_team-a_own",
+                "litellm_params": {"model": "cohere/rerank-english-v3.0"},
+                "model_info": {"id": "deployment-own", "team_id": "team-a", "access_groups": ["g-a"]},
+            },
+            {
+                "model_name": "glob",
+                "litellm_params": {"model": "cohere/rerank-english-v3.0"},
+                "model_info": {"id": "deployment-glob", "access_groups": ["g-g"]},
+            },
+        ],
+        routing_groups=[{"group_name": "rg", "models": ["model-a"], "routing_strategy": "simple-shuffle"}],
+    )
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
+    )
+    check: Final = enforce_key_and_fallback_model_access(
+        valid_token=UserAPIKeyAuth(token="hashed-token-a", team_id=team_id, models=list(key_models)),
+        request_data={**_RAG_QUERY_BODY, "rerank": {"enabled": True, "model": rerank_model}},
+        route=route,
+        request=request,
+        llm_model_list=router.model_list,
+        llm_router=router,
+    )
+
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException) as refused:
+        await check
+    assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_models, group_models, router_aliases, rerank_model, check_rerank_model, allowed",
+    (
+        (["model-a"], [], {"rerank-x": "model-a"}, "rerank-x", True, False),
+        (["model-a"], [], {"rerank-x": "model-a"}, "rerank-x", False, True),
+        (["chat-group"], [], {"rerank-x": "model-a"}, "rerank-x", True, False),
+        (["chat-group"], [], {"rerank-x": "model-a"}, "rerank-x", False, True),
+        (["model-b"], ["model-a"], {"rerank-x": "model-a"}, "rerank-x", True, False),
+        (["model-b"], ["model-a"], {"rerank-x": "model-a"}, "rerank-x", False, True),
+        (["model-a", "rerank-group"], [], {}, "rerank-a", True, True),
+        (["model-a", "rerank-group"], [], {"rerank-a": "model-a"}, "rerank-a", True, True),
+        (["model-a", "rerank-*"], [], {}, "rerank-a", True, True),
+        (["model-a", "wild-group"], [], {"rerank-x": "model-a"}, "cohere/rerank-english-v3.0", True, True),
+    ),
+    ids=(
+        "router_alias_to_an_allowed_model",
+        "router_alias_with_the_check_off",
+        "router_alias_to_a_model_in_a_router_access_group",
+        "router_alias_to_a_router_access_group_with_the_check_off",
+        "router_alias_to_a_model_in_a_stored_access_group",
+        "router_alias_to_a_stored_access_group_with_the_check_off",
+        "router_access_group_lists_the_rerank_model",
+        "router_access_group_lists_the_rerank_model_that_is_also_an_alias",
+        "wildcard_lists_the_rerank_model",
+        "wildcard_deployment_in_a_router_access_group",
+    ),
+)
+async def test_rag_query_rerank_model_is_not_granted_through_a_router_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    key_models: Sequence[str],
+    group_models: Sequence[str],
+    router_aliases: Mapping[str, str],
+    rerank_model: str,
+    check_rerank_model: bool,
+    allowed: bool,
+) -> None:
+    from litellm import Router
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    monkeypatch.setattr("litellm.rag_query_check_rerank_model", check_rerank_model)
+    await populate_access_group_store(monkeypatch, group_models)
+    route: Final = "/v1/rag/query"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-a",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"access_groups": ["chat-group"]},
+            },
+            {
+                "model_name": "rerank-a",
+                "litellm_params": {"model": "cohere/rerank-english-v3.0"},
+                "model_info": {"access_groups": ["rerank-group"]},
+            },
+            {
+                "model_name": "cohere/*",
+                "litellm_params": {"model": "cohere/*"},
+                "model_info": {"access_groups": ["wild-group"]},
+            },
+        ],
+        model_group_alias=dict(router_aliases),
+    )
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
+    )
+    check: Final = enforce_key_and_fallback_model_access(
+        valid_token=UserAPIKeyAuth(
+            token="hashed-token-a",
+            team_id="team-a",
+            models=list(key_models),
+            access_group_ids=["group-a"] if group_models else None,
+        ),
+        request_data={**_RAG_QUERY_BODY, "rerank": {"enabled": True, "model": rerank_model}},
+        route=route,
+        request=request,
+        llm_model_list=router.model_list,
+        llm_router=router,
+    )
+
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException) as refused:
+        await check
+    assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+async def test_jwt_team_selection_keeps_using_the_top_level_model_when_rerank_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    teams: Final = {
+        "team-x": LiteLLM_TeamTable(team_id="team-x", models=["model-b"]),
+        "team-y": LiteLLM_TeamTable(team_id="team-y", models=["model-a", "rerank-model-a"]),
+    }
+
+    async def get_team_object(
+        team_id: str,
+        prisma_client: object,
+        user_api_key_cache: object,
+        parent_otel_span: object,
+        proxy_logging_obj: object,
+        check_cache_only: bool | None = None,
+        check_db_only: bool | None = None,
+        for_auth: bool = False,
+        team_id_upsert: bool = False,
+    ) -> LiteLLM_TeamTable | None:
+        return teams.get(team_id)
+
+    _serve_jwks(monkeypatch, LiteLLM_JWTAuth(team_ids_jwt_field="groups"))
+    monkeypatch.setattr("litellm.proxy.auth.host.python.get_team_object", get_team_object)
+    monkeypatch.setattr("litellm.proxy.auth.host.python.read_team", get_team_object)
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", get_team_object)
+    token: Final = _signed_jwt({"sub": "user-a", "groups": ["team-x", "team-y"], "scope": ""})
+    route: Final = "/v1/rag/query"
+    request: Final = StarletteRequest(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
+    )
+
+    auth_request: Final = auth_module._auth_request(
+        token, route, request, _RAG_QUERY_BODY, pass_through_open=False, from_custom_auth=False
+    )
+    result: Final = await proxy_jwt.authorize(
+        core.proxy_settings(), token, route, "POST", model=auth_request.model, provisioning=True
+    )
+
+    assert auth_request.model == "model-a"
+    assert result["team_id"] == "team-y"
 
 
 @pytest.mark.asyncio
