@@ -8,14 +8,10 @@ import type {
   RowAction,
   SettingPanel,
   Submit,
-  UnavailablePanel,
   UploadPanel,
   WidgetName,
   WidgetPanel,
 } from '../kit/types';
-
-/** The function needs a management route the gateway does not have yet. */
-export const unavailable = (...routes: string[]): UnavailablePanel => ({ kind: 'unavailable', routes });
 
 export const integrationForm = (needs?: string): IntegrationFormPanel => ({
   kind: 'integration_form',
