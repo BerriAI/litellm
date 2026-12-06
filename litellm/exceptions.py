@@ -397,6 +397,10 @@ class MalformedRequestFieldError(BadRequestError):
     pass
 
 
+class MissingMessageRoleError(MalformedRequestFieldError):
+    pass
+
+
 class UnresolvablePreviousResponseError(MalformedRequestFieldError):
     pass
 

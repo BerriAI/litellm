@@ -23,6 +23,9 @@ else:
     LiteLLMLoggingObj = Any
     BaseLLMException = Any
 
+SENT_BATCH_REQUEST_PARAM: Final = "sent_batch_request"
+BATCH_OUTPUT_URI_HIDDEN_PARAM: Final = "batch_output_uri"
+
 
 class BaseBatchesConfig(ABC):
     """

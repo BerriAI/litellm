@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -53,6 +53,7 @@ from litellm.cost_calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
     billed_flat_cost,
+    foreign_deployment_model_info,
     get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
@@ -608,6 +609,19 @@ def _timestamp_seconds(moment: object) -> float | None:
     if isinstance(moment, (int, float)):
         return float(moment)
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class BilledRoundsSpend:
+    usage: Usage
+    cost: float
+    cost_breakdown: CostBreakdown | None
+
+
+@dataclass(frozen=True, slots=True)
+class BilledRoundsDispatch:
+    dispatch: Coroutine[object, object, None]
+    spend: BilledRoundsSpend
 
 
 def configured_callbacks(configured: object) -> tuple[str | Callable[..., object] | CustomLogger, ...] | None:
@@ -2529,6 +2543,10 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def usage_billed_on_failure(self) -> Usage | None:
         return self._usage_billed_on_failure
+
+    def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
+        self.record_partial_usage_for_failure(spend.usage, spend.cost)
+        self.cost_breakdown = spend.cost_breakdown
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
@@ -6680,6 +6698,8 @@ class StandardLoggingPayloadSetup:
         api_base: str | None = None,
         router_model_id: str | None = None,
         custom_model_info: ModelInfo | None = None,
+        call_type: str | None = None,
+        requested_model: str | None = None,
     ) -> StandardLoggingModelInformation:
         model_cost_name: Final = select_model_name_for_cost_calc(
             model=base_model if custom_pricing else None,
@@ -6694,12 +6714,16 @@ class StandardLoggingPayloadSetup:
                 base_model=base_model,
                 custom_pricing=custom_pricing,
                 router_model_id=router_model_id,
+                call_type=call_type,
             )
             if router_model_id is not None
             else model_cost_name
         )
-        if model_cost_name is not None and custom_model_info is not None:
-            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=custom_model_info)
+        priced_model_info: Final = custom_model_info or foreign_deployment_model_info(
+            router_model_id, custom_pricing, custom_llm_provider, call_type, requested_model
+        )
+        if model_cost_name is not None and priced_model_info is not None:
+            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=priced_model_info)
         if model_cost_name is None:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
@@ -7390,6 +7414,8 @@ def get_standard_logging_object_payload(
             api_base=litellm_params.get("api_base"),
             router_model_id=logging_obj.get_router_model_id(),
             custom_model_info=logging_obj.a2a_agent_price_entry,
+            call_type=call_type if isinstance(call_type, str) else None,
+            requested_model=logging_obj.model,
         )
 
         error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(

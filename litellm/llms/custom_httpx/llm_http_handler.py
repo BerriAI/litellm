@@ -85,7 +85,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     BaseModelResponseIterator,
     MockResponseIterator,
 )
-from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
+from litellm.llms.base_llm.batches.transformation import SENT_BATCH_REQUEST_PARAM, BaseBatchesConfig
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.base_llm.containers.transformation import BaseContainerConfig
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
@@ -4226,6 +4226,7 @@ class BaseLLMHTTPHandler:
         litellm_params_with_request: Final = {
             **litellm_params,
             "original_batch_request": create_batch_data,
+            SENT_BATCH_REQUEST_PARAM: transformed_request,
         }
 
         return provider_config.transform_create_batch_response(
@@ -4442,6 +4443,7 @@ class BaseLLMHTTPHandler:
         litellm_params_with_request: Final = {
             **litellm_params,
             "original_batch_request": create_batch_data or {},
+            SENT_BATCH_REQUEST_PARAM: transformed_request,
         }
 
         return provider_config.transform_create_batch_response(

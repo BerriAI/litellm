@@ -3754,6 +3754,14 @@ def catalog_row_with_runtime_registrations(key: str) -> Mapping[str, object] | N
     return loaded if registered is None else {**(loaded or {}), **registered}
 
 
+def catalog_has_registration_row(key: str, litellm_provider: str | None) -> bool:
+    """Whether a ``register_model`` write of ``key`` lands on a row the catalog has, router writes aside."""
+    landing: Final = _registration_base(
+        key, {"litellm_provider": litellm_provider}, custom_llm_provider=None, warning_display_name=None
+    ).key
+    return catalog_row_with_runtime_registrations(landing) is not None
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:
@@ -6416,6 +6424,21 @@ def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> 
             return False
 
     return True
+
+
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
+
+
+def declares_foreign_provider(model_info: Mapping[str, object], model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model_info.get("litellm_provider") is not None and (
+        cost_map_entry_foreign_provider(model_info, custom_llm_provider or inferred_provider(model)) is not None
+    )
 
 
 from typing_extensions import ReadOnly, TypedDict
