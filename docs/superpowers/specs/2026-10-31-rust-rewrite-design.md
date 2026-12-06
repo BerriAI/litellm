@@ -8531,11 +8531,11 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | DELETE | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
 | GET | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
 | PUT | `/search_tools/{search_tool_id}` | `P/search_endpoints/search_tool_management.py` |  | 已验收（用例 `http_identity::admin_search_tools::tools_are_created_granted_updated_and_shown_without_a_credential`） |
-| POST | `/vector_store/delete` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
-| POST | `/vector_store/info` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
-| GET | `[/v1]/vector_store/list` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
-| POST | `/vector_store/new` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
-| POST | `/vector_store/update` | `P/vector_store_endpoints/management_endpoints.py` |  | 未开始 |
+| POST | `/vector_store/delete` | `P/vector_store_endpoints/management_endpoints.py` |  | 不适用（旧管理路由已由管理面 `/admin/v1/vector-stores` 取代（§8.11、§8.18.3 C 表），不再提供旧路径）[用户裁定 2026-12-06：ruling 91][用户决定] |
+| POST | `/vector_store/info` | `P/vector_store_endpoints/management_endpoints.py` |  | 不适用（旧管理路由已由管理面 `/admin/v1/vector-stores` 取代（§8.11、§8.18.3 C 表），不再提供旧路径）[用户裁定 2026-12-06：ruling 91][用户决定] |
+| GET | `[/v1]/vector_store/list` | `P/vector_store_endpoints/management_endpoints.py` |  | 不适用（旧管理路由已由管理面 `/admin/v1/vector-stores` 取代（§8.11、§8.18.3 C 表），不再提供旧路径）[用户裁定 2026-12-06：ruling 91][用户决定] |
+| POST | `/vector_store/new` | `P/vector_store_endpoints/management_endpoints.py` |  | 不适用（旧管理路由已由管理面 `/admin/v1/vector-stores` 取代（§8.11、§8.18.3 C 表），不再提供旧路径）[用户裁定 2026-12-06：ruling 91][用户决定] |
+| POST | `/vector_store/update` | `P/vector_store_endpoints/management_endpoints.py` |  | 不适用（旧管理路由已由管理面 `/admin/v1/vector-stores` 取代（§8.11、§8.18.3 C 表），不再提供旧路径）[用户裁定 2026-12-06：ruling 91][用户决定] |
 | GET | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
 | POST | `[/v1]/vector_stores` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
 | POST | `[/v1]/vector_stores/{vector_store_id:path}/search` | `P/vector_store_endpoints/endpoints.py` |  | 已验收（用例 `api_http::resources_routes::every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404`） |
@@ -9012,7 +9012,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/key/bulk_update` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::bulk_update_applies_each_item_alone_and_a_retry_cannot_apply_twice`） |
 | POST | `/key/delete` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow`；新路径 `POST`） |
 | POST | `/key/generate` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once`、`http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization`，用例在未合入分支 feature/routing-subscriptions，合入后生效；新路径 `POST`） |
-| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 未开始 |
+| POST | `/key/health` | `P/management_endpoints/key_management_endpoints.py` |  | 不适用（由 §8.26 的健康检查覆盖（§8.26.6 健康历史与部署告警）；依据 tests/test_suite/fixtures/admin/parity/g26-keys.toml）[用户裁定 2026-12-06：ruling 91][用户决定] |
 | GET | `/key/info` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_keys::opting_a_key_out_of_global_guardrails_needs_an_organization_admin`，用例在未合入分支 feature/p6-p8-residuals，合入后生效；新路径 `GET`） |
 | GET | `/key/list` | `P/management_endpoints/key_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_legacy_management_routes::key_list_alias_search_and_info_show_each_caller_only_its_visible_keys`） |
 | POST | `/key/regenerate` | `P/management_endpoints/key_management_endpoints.py` | ENT | 已验收（用例 `http_identity::admin_legacy_management_routes::key_rotation_and_update_answer_alike_for_community_lapsed_and_licensed_gateways`） |
@@ -9123,7 +9123,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/credentials/user_connections` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
 | DELETE | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::credential_rename_and_delete_follow_ownership_and_versions`） |
 | PATCH | `/credentials/{credential_name:path}` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::credential_rename_and_delete_follow_ownership_and_versions`） |
-| GET | `/credentials/{credential_name:path}/jwks` | `P/credential_endpoints/endpoints.py` |  | 未开始 |
+| GET | `/credentials/{credential_name:path}/jwks` | `P/credential_endpoints/endpoints.py` |  | 不适用（由 P6 身份的 JWKS 覆盖：`/.well-known/jwks.json` 与 `/.well-known/mcp-servers/{server_id}/jwks.json`（§8.10.9 E-JWT-3）；依据 tests/test_suite/fixtures/admin/parity/g28-models.toml）[用户裁定 2026-12-06：ruling 91][用户决定] |
 | DELETE | `/credentials/{credential_name:path}/user_connection` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
 | POST | `/credentials/{credential_name:path}/user_connection/poll` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
 | POST | `/credentials/{credential_name:path}/user_connection/start` | `P/credential_endpoints/endpoints.py` |  | 已验收（用例 `http_identity::admin_ops::provider_connection_routes_list_start_poll_delete_and_never_show_the_token`） |
@@ -10297,7 +10297,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | 项 | 状态 |
 |---|---|
 | 审计日志接口 | 已验收（用例 `http_identity::admin_spend_legacy_routes::audit_list_and_read_work_and_writes_are_recorded_with_a_license`） |
-| enterprise routes | 未开始 |
+| enterprise routes | 不适用（没有可对等的具体路由：该项只是类别名，参考源中没有与之对应的路由清单）[用户裁定 2026-12-06：ruling 91][用户决定] |
 | liteadmin | 不适用（能力已被 console 覆盖；不得参考 enterprise 代码，§2.4，见附录 A.4）**[设计方决定]** |
 | 项目（project）与项目模型配额 | 已验收（用例 `http_identity::admin_legacy_management_routes::organization_and_project_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
 | internal user / key 管理增强 | 已验收（用例 `http_identity::admin_legacy_management_routes::user_routes_answer_alike_for_community_lapsed_and_licensed_gateways`） |
@@ -10305,7 +10305,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | route checks | 已验收（用例 `http_identity::admin_keys::key_route_acl_write_is_gated_narrowing_allowed`） |
 | managed files | 实现中（见 A.3.3） |
 | managed vector stores | 实现中（见 A.3.3） |
-| UI CRUD | 未开始 |
+| UI CRUD | 不适用（没有可对等的具体路由：该项只是类别名，参考源中没有与之对应的路由清单）[用户裁定 2026-12-06：ruling 91][用户决定] |
 | vector store 管理 | 未开始 |
 | 邮件事件设置 | 已验收（用例 `api_http::alerting::email_event_template_needs_the_branding_license_and_switching_does_not`） |
 | enterprise callbacks 与 hooks（见 A.3.1、A.3.2） | 实现中（逐项状态见 A.3.1、A.3.2） |
