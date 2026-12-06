@@ -1081,13 +1081,15 @@ fn cap_config_that_removes_or_raises_it_is_rejected() {
         &edited(&[("output_cap = \"max_tokens\"\n", "")]),
         SpecError::OutputCapUnsupported { protocol: chat },
     );
-    assert!(
-        check(&edited(&[(
+    rejects(
+        &edited(&[(
             "clamps = { temperature = { min = 0.0, max = 1.99 } }",
             "clamps = { max_tokens = { max = 100 } }",
-        )]))
-        .is_ok(),
-        "a clamp that only lowers the cap is allowed"
+        )]),
+        SpecError::ClampOnLimit {
+            protocol: chat,
+            name: "max_tokens".to_owned(),
+        },
     );
     let spec = valid(BASE);
     let narrowed = DeploymentParams {
@@ -1104,11 +1106,33 @@ fn cap_config_that_removes_or_raises_it_is_rejected() {
 }
 
 #[test]
-fn apply_never_drops_or_raises_the_cap() {
-    let spec = valid(&edited(&[(
-        "clamps = { temperature = { min = 0.0, max = 1.99 } }",
-        "clamps = { max_tokens = { max = 100 } }",
-    )]));
+fn a_clamp_on_a_limit_parameter_is_refused_at_spec_load() {
+    for name in ["max_tokens", "max_completion_tokens", "n", "top_logprobs"] {
+        let clamp = format!("clamps = {{ {name} = {{ max = 4 }} }}");
+        rejects(
+            &edited(&[(
+                "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+                clamp.as_str(),
+            )]),
+            SpecError::ClampOnLimit {
+                protocol: SpecProtocol::Chat,
+                name: name.to_owned(),
+            },
+        );
+    }
+    assert!(
+        check(&edited(&[(
+            "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+            "clamps = { top_p = { max = 0.9 } }",
+        )]))
+        .is_ok(),
+        "a sampling parameter may still be fitted to the vendor's range"
+    );
+}
+
+#[test]
+fn apply_never_drops_lowers_or_raises_the_cap() {
+    let spec = valid(BASE);
     let narrowed = DeploymentParams {
         params_remove: BTreeSet::from(["max_tokens".to_owned()]),
         ..DeploymentParams::default()
@@ -1149,7 +1173,7 @@ fn apply_never_drops_or_raises_the_cap() {
         UnsupportedPolicy::Reject,
     )
     .unwrap();
-    assert_eq!(over.max_tokens, Some(100));
+    assert_eq!(over.max_tokens, Some(500), "the cap is never lowered");
     let mut under = chat_request(r#"{"model":"m","messages":[],"max_tokens":20}"#);
     apply_chat(
         &spec,

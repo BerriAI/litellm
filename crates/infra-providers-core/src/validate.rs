@@ -634,6 +634,13 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
             });
             continue;
         }
+        if shape.is_limit(name) {
+            errors.push(SpecError::ClampOnLimit {
+                protocol,
+                name: name.clone(),
+            });
+            continue;
+        }
         let integral = shape.integral(name);
         let bounds_ok = (clamp.min.is_some() || clamp.max.is_some())
             && clamp.min.zip(clamp.max).is_none_or(|(min, max)| min <= max)
