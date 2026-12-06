@@ -4831,25 +4831,126 @@ class TestPriceDataReloadAPI:
                 "litellm.litellm_core_utils.get_model_cost_map.refetch_model_cost_map",
                 new=AsyncMock(return_value=ModelCostMapReloaded(model_count=1)),
             ):
-                # Mock the database connection
-                with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
-                    mock_prisma.db.litellm_config.upsert = AsyncMock(
-                        return_value=_reload_schedule_row({}, reload_revision=1)
-                    )
+                with patch(
+                    "litellm.litellm_core_utils.get_model_cost_map.get_model_cost_map_source_info",
+                    new=MagicMock(
+                        return_value={
+                            "source": "remote",
+                            "url": litellm.model_cost_map_url,
+                            "is_env_forced": False,
+                            "fallback_reason": None,
+                            "loaded_at": None,
+                            "source_revision": "test-source-revision",
+                            "etag": None,
+                        }
+                    ),
+                ):
+                    # Mock the database connection
+                    with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+                        mock_prisma.db.litellm_config.upsert = AsyncMock(
+                            return_value=_reload_schedule_row({}, reload_revision=1)
+                        )
 
-                    response = client_with_auth.post("/reload/model_cost_map")
+                        response = client_with_auth.post("/reload/model_cost_map")
 
-                    assert response.status_code == 200
-                    data = response.json()
-                    assert data["status"] == "success"
-                    assert "message" in data
-                    assert "timestamp" in data
-                    assert "models_count" in data
-                    # The new implementation immediately reloads and returns the count
-                    assert "Price data reloaded successfully! 1 models updated." in data["message"]
-                    assert data["models_count"] == 1
+                        assert response.status_code == 200
+                        data = response.json()
+                        assert data["status"] == "success"
+                        assert "message" in data
+                        assert "timestamp" in data
+                        assert "models_count" in data
+                        assert data["source"] == "remote"
+                        assert data["is_env_forced"] is False
+                        # The new implementation immediately reloads and returns the count
+                        assert "Price data reloaded successfully! 1 models updated." in data["message"]
+                        assert data["models_count"] == 1
         finally:
             # Restore the full model cost map so subsequent tests are not affected
+            publish(original_model_cost)
+
+    def test_reload_model_cost_map_local_forced(self, client_with_auth):
+        """A reload that only re-reads the bundled map must not claim success or publish a revision"""
+        from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded
+
+        original_model_cost = litellm.model_cost.copy()
+        original_revision = proxy_server_module.proxy_config.model_cost_map_applied_revision
+        try:
+            with patch(
+                "litellm.litellm_core_utils.get_model_cost_map.refetch_model_cost_map",
+                new=AsyncMock(return_value=ModelCostMapReloaded(model_count=7320)),
+            ):
+                with patch(
+                    "litellm.litellm_core_utils.get_model_cost_map.get_model_cost_map_source_info",
+                    new=MagicMock(
+                        return_value={
+                            "source": "local",
+                            "url": None,
+                            "is_env_forced": True,
+                            "fallback_reason": "LITELLM_LOCAL_MODEL_COST_MAP=True",
+                            "loaded_at": None,
+                            "source_revision": "test-source-revision",
+                            "etag": None,
+                        }
+                    ),
+                ):
+                    with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+                        mock_prisma.db.litellm_config.upsert = AsyncMock(
+                            return_value=_reload_schedule_row({}, reload_revision=1)
+                        )
+
+                        response = client_with_auth.post("/reload/model_cost_map")
+
+                        assert response.status_code == 409, response.text
+                        data = response.json()
+                        assert data["status"] == "skipped"
+                        assert data["source"] == "local"
+                        assert data["is_env_forced"] is True
+                        assert "LITELLM_LOCAL_MODEL_COST_MAP" in data["message"]
+                        assert data["models_count"] == 7320
+                        mock_prisma.db.litellm_config.upsert.assert_not_called()
+                        assert proxy_server_module.proxy_config.model_cost_map_applied_revision == original_revision
+        finally:
+            publish(original_model_cost)
+
+    def test_reload_model_cost_map_remote_success_includes_source(self, client_with_auth):
+        """A remote reload still succeeds and now reports where the map came from"""
+        from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded
+
+        original_model_cost = litellm.model_cost.copy()
+        try:
+            with patch(
+                "litellm.litellm_core_utils.get_model_cost_map.refetch_model_cost_map",
+                new=AsyncMock(return_value=ModelCostMapReloaded(model_count=7320)),
+            ):
+                with patch(
+                    "litellm.litellm_core_utils.get_model_cost_map.get_model_cost_map_source_info",
+                    new=MagicMock(
+                        return_value={
+                            "source": "remote",
+                            "url": litellm.model_cost_map_url,
+                            "is_env_forced": False,
+                            "fallback_reason": None,
+                            "loaded_at": None,
+                            "source_revision": "test-source-revision",
+                            "etag": None,
+                        }
+                    ),
+                ):
+                    with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+                        mock_prisma.db.litellm_config.upsert = AsyncMock(
+                            return_value=_reload_schedule_row({}, reload_revision=1)
+                        )
+
+                        response = client_with_auth.post("/reload/model_cost_map")
+
+                        assert response.status_code == 200, response.text
+                        data = response.json()
+                        assert data["status"] == "success"
+                        assert data["source"] == "remote"
+                        assert data["is_env_forced"] is False
+                        assert data["models_count"] == 7320
+                        mock_prisma.db.litellm_config.upsert.assert_called_once()
+        finally:
             publish(original_model_cost)
 
     def test_reload_model_cost_map_non_admin_access(self, client_with_auth, monkeypatch):

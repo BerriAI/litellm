@@ -23104,6 +23104,7 @@ async def reload_model_cost_map(
         from litellm.litellm_core_utils.get_model_cost_map import (
             ModelCostMapReloadUnavailable,
             get_model_cost_map_provenance,
+            get_model_cost_map_source_info,
             refetch_model_cost_map,
         )
 
@@ -23116,8 +23117,32 @@ async def reload_model_cost_map(
 
         models_count = reload_result.model_count
         current_time = utc_now()
-        proxy_config.model_cost_map_loaded_at = current_time
+        source_info: Final = get_model_cost_map_source_info()
         provenance: Final = get_model_cost_map_provenance()
+
+        if source_info["is_env_forced"]:
+            skipped_message: Final = (
+                "Model cost map reload re-read the bundled local map; no remote prices were fetched "
+                "because the proxy runs with the bundled cost map only "
+                "(LITELLM_LOCAL_MODEL_COST_MAP=True or offline mode). Unset "
+                "LITELLM_LOCAL_MODEL_COST_MAP and restart the proxy to fetch "
+                f"{litellm.model_cost_map_url}."
+            )
+            verbose_proxy_logger.warning(skipped_message)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "message": skipped_message,
+                    "status": "skipped",
+                    "source": source_info["source"],
+                    "is_env_forced": True,
+                    "models_count": models_count,
+                    "timestamp": current_time.isoformat(),
+                    **provenance,
+                },
+            )
+
+        proxy_config.model_cost_map_loaded_at = current_time
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
@@ -23146,6 +23171,8 @@ async def reload_model_cost_map(
         return {
             "message": f"Price data reloaded successfully! {models_count} models updated.",
             "status": "success",
+            "source": source_info["source"],
+            "is_env_forced": source_info["is_env_forced"],
             "models_count": models_count,
             "timestamp": current_time.isoformat(),
             **provenance,
