@@ -2330,6 +2330,47 @@ async def test_ahealth_check_probes_a_tripo_deployment_with_its_named_credential
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_in_credential", [False, True])
+async def test_ahealth_check_probes_tripo_with_the_secret_an_oidc_reference_points_to(
+    stored_in_credential: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QA_TRIPO_OIDC_KEY", "resolved-tripo-key")
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={"code": 0, "data": {"balance": 10}}, status=200)
+        values: Final = {"api_key": "oidc/env/QA_TRIPO_OIDC_KEY", "api_base": f"{server.base_url}/v3"}
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [CredentialItem(credential_name="tripo-credential", credential_values=values, credential_info={})],
+        )
+        deployment: Final = (
+            {"model": "tripo/task", "litellm_credential_name": "tripo-credential"}
+            if stored_in_credential
+            else {"model": "tripo/task", **values}
+        )
+
+        result: Final = await ahealth_check(deployment)
+
+        assert "error" not in result, result
+        assert server.requests[0].headers["authorization"] == "Bearer resolved-tripo-key"
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_never_sends_an_unresolvable_tripo_oidc_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("QA_TRIPO_OIDC_KEY", raising=False)
+    with recording_service() as server:
+        server.expected_requests = 0
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "oidc/env/QA_TRIPO_OIDC_KEY", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert "error" in result
+        assert server.requests == []
+
+
+@pytest.mark.asyncio
 async def test_ahealth_check_keeps_the_tripo_balance_probe_off_other_providers_3d_models() -> None:
     with recording_service() as server:
         server.expected_requests = 0

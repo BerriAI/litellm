@@ -35,12 +35,18 @@ _MODEL_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 def _tripo_probe_params(model_params: Mapping[str, object]) -> _TripoProbeParams:
     from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.secret_managers.main import UnresolvableSecretReference, resolve_local_oidc_reference
 
     credential_name: Final = model_params.get("litellm_credential_name")
     stored: Final = (
         CredentialAccessor.get_credential_values(credential_name) if isinstance(credential_name, str) else {}
     )
-    return _TripoProbeParams.model_validate({**model_params, **stored})
+    params: Final = _TripoProbeParams.model_validate({**model_params, **stored})
+    match resolve_local_oidc_reference(params.api_key):
+        case UnresolvableSecretReference(kind=kind, reason=reason):
+            raise ValueError(f"Tripo api_key {kind} secret reference could not be resolved: {reason}")
+        case str() as api_key:
+            return params.model_copy(update={"api_key": api_key})
 
 
 # Minimal image for health checks - base64 encoded 512x512 blue circle on a white background PNG
