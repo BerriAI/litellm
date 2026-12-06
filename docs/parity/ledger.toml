@@ -11189,3 +11189,292 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g14-jwks"
+rows = [
+  "A2-g14:GET /.well-known/jwks.json",
+]
+tests = [
+  "http_mcp::oauth::jwks_endpoint_publishes_only_public_keys",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-cli-auth-metadata"
+rows = [
+  "A2-g14:GET /.well-known/litellm-cli-auth",
+]
+tests = [
+  "http_mcp::oauth::metadata_endpoints_use_public_base_url_never_host_header",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-legacy-discovery-paths"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server",
+  "A2-g14:GET /.well-known/oauth-authorization-server/mcp",
+  "A2-g14:GET /.well-known/oauth-authorization-server/mcp/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-authorization-server/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-authorization-server/{mcp_server_name}/mcp",
+  "A2-g14:GET /.well-known/oauth-protected-resource/mcp",
+  "A2-g14:GET /.well-known/oauth-protected-resource/mcp/{mcp_server_name}",
+  "A2-g14:GET /.well-known/oauth-protected-resource/{mcp_server_name}/mcp",
+  "A2-g14:GET /.well-known/openid-configuration",
+]
+tests = [
+  "http_mcp::oauth::legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-byok-metadata"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server/v1/mcp/oauth",
+]
+tests = [
+  "http_mcp::oauth::byok_metadata_and_routes_are_their_own_authorization_server",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-protected-resource-metadata"
+rows = [
+  "A2-g14:GET /.well-known/oauth-protected-resource",
+]
+tests = [
+  "http_mcp::oauth::protected_resource_metadata_per_route_shape",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize"
+rows = [
+  "A2-g14:GET /authorize",
+]
+tests = [
+  "http_mcp::oauth::authorize_routes_send_an_anonymous_browser_to_login_and_a_signed_in_one_to_the_connection_page",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize-complete-and-revoke"
+rows = [
+  "A2-g14:POST /authorize/complete",
+  "A2-g14:POST /revoke",
+]
+tests = [
+  "http_mcp::oauth::connection_page_and_complete_issue_a_single_use_code_that_token_exchanges_and_revoke_ends",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-authorize-flow"
+rows = [
+  "A2-g14:GET /authorize/flow",
+]
+tests = [
+  "http_mcp::oauth::the_connection_page_redirects_only_to_the_configured_console",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-rest-test-connection"
+rows = [
+  "A2-g14:POST /mcp-rest/test/connection",
+]
+tests = [
+  "http_mcp::admin_servers::mcp_rest_test_routes_delegate_to_the_same_use_cases_and_require_manage_capability",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-rest-test-tools-list"
+rows = [
+  "A2-g14:POST /mcp-rest/test/tools/list",
+]
+tests = [
+  "http_mcp::admin_servers::test_connection_goes_through_url_policy_and_returns_only_sanitized_class",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-make-public"
+rows = [
+  "A2-g14:POST /v1/mcp/make_public",
+]
+tests = [
+  "http_mcp::admin_servers::public_listing_needs_the_version_and_stays_with_global_servers",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-mcp-mcp-mount"
+rows = [
+  "A2-g14:MOUNT /mcp/mcp",
+]
+tests = [
+  "http_mcp::downstream::the_mcp_mcp_mount_is_scoped_to_the_server_named_mcp_and_needs_authentication",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-network-client-ip"
+rows = [
+  "A2-g14:GET /v1/mcp/network/client-ip",
+]
+tests = [
+  "http_mcp::admin::client_ip_endpoint_reports_internal_cidr_hit_without_trusting_xff_from_untrusted_peer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-update"
+rows = [
+  "A2-g14:PUT /v1/mcp/server",
+]
+tests = [
+  "http_mcp::servers::server_crud_rbac_global_vs_org_private",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-health"
+rows = [
+  "A2-g14:GET /v1/mcp/server/health",
+]
+tests = [
+  "http_mcp::admin_servers::legacy_server_capabilities_are_served_by_the_new_resources",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-per-server-token"
+rows = [
+  "A2-g14:POST /v1/mcp/server/oauth/{server_id}/token",
+]
+tests = [
+  "http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients",
+  "app::oauth::bridge::bridge_code_is_single_use_and_bound_to_client_redirect_and_verifier",
+  "app::oauth::bridge::refresh_envelope_renews_through_the_upstream_and_maps_refusals_to_invalid_grant",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-submissions-list"
+rows = [
+  "A2-g14:GET /v1/mcp/server/submissions",
+]
+tests = [
+  "http_mcp::servers::the_review_list_shows_pending_submissions_to_the_organization_administrator_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-submission-approve-reject"
+rows = [
+  "A2-g14:PUT /v1/mcp/server/{server_id}/approve",
+  "A2-g14:PUT /v1/mcp/server/{server_id}/reject",
+]
+tests = [
+  "http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-oauth-credential-delete"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/oauth-user-credential",
+]
+tests = [
+  "http_mcp::admin_me::oauth_credential_delete_removes_only_the_callers_token_and_leaves_an_audit_entry",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-oauth-credential-status"
+rows = [
+  "A2-g14:GET /v1/mcp/server/{server_id}/oauth-user-credential/status",
+]
+tests = [
+  "http_mcp::admin_me::oauth_credential_status_reports_only_the_callers_own_authorization_and_never_the_secret",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-server-pin"
+rows = [
+  "A2-g14:DELETE /v1/mcp/server/{server_id}/pin",
+  "A2-g14:POST /v1/mcp/server/{server_id}/pin",
+]
+tests = [
+  "http_mcp::admin_servers::pin_requires_credential_for_per_user_servers_409",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-sessions-delete"
+rows = [
+  "A2-g14:DELETE /v1/mcp/sessions",
+]
+tests = [
+  "http_mcp::admin::sessions::sessions_delete_requires_a_selector_and_resolves_a_unique_prefix",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-sessions-list"
+rows = [
+  "A2-g14:GET /v1/mcp/sessions",
+]
+tests = [
+  "http_mcp::admin::sessions::sessions_list_hides_full_session_id_and_is_org_scoped_for_org_admin",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-legacy-sse-trailing-slash"
+rows = [
+  "A2-g14:GET /mcp/sse/",
+  "A2-g14:POST /mcp/sse/messages/",
+]
+tests = [
+  "http_mcp::legacy::trailing_slash_sse_routes_open_a_stream_and_accept_messages",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-toolset-route"
+rows = [
+  "A2-g14:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /toolset/{toolset_name}/mcp",
+]
+tests = [
+  "http_mcp::downstream::the_toolset_route_refuses_every_method_before_the_service_runs_a_tool",
+]
+kind = "local"
+fresh = "hours72"
