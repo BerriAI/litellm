@@ -22,7 +22,8 @@ is sent once.
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from math import isclose
@@ -30,13 +31,26 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from accounting_gateway import AccountingGateway, accounting_gateway
+from accounting_ledger import (
+    Account,
+    Accounts,
+    Charge,
+    api_totals,
+    await_api_totals,
+    await_applied,
+    delivery_problems,
+    log_problems,
+    read_ledger,
+    totals_problems,
+)
 from e2e_config import provider_edge_base, unique_marker
 from e2e_http import ProbeResult
 from e2e_metadata import Domain, Mode, Provider, Subject, meta
 from lifecycle import ResourceManager
-from models import ChatBody, ChatMessage, KeyGenerateBody, LiteLLMParamsBody, TeamNewBody
+from models import ChatBody, ChatMessage, KeyGenerateBody, LiteLLMParamsBody, ModelInfoBody, ModelNewBody, TeamNewBody
 from prometheus_client.parser import text_string_to_metric_families
-from proxy_client import Converged, await_converged
+from proxy_client import Converged, ModelNotRegistered, ModelRegistered, await_converged
 from spend_e2e_client import SpendClient, unwrap
 from spend_reconciliation import INPUT_RATE, OUTPUT_RATE
 
@@ -46,6 +60,10 @@ BACKEND: Final = "openai/gpt-5.6-luna"
 SPEND_METRIC: Final = "litellm_spend_metric_total"
 KEY_HASH_LABEL: Final = "hashed_api_key"
 TEAM_LABEL: Final = "team"
+GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
+VERTEX_BACKEND: Final = "vertex_ai/gemini-3.8-flash"
+BEDROCK_BACKEND: Final = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+AZURE_BACKEND: Final = "azure/gpt-5.4-nano"
 
 SeriesLabels = tuple[tuple[str, str], ...]
 
@@ -169,3 +187,213 @@ class TestSpendSurfaceConsistency:
             f"response_cost {expected} (usage {usage.prompt_tokens}x{INPUT_RATE} + "
             f"{usage.completion_tokens}x{OUTPUT_RATE}) drifted on {drifted}; every surface: {dict(observed)}"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerRoute:
+    name: str
+    provider: Provider
+    params: LiteLLMParamsBody
+
+
+LEDGER_ROUTES: Final = (
+    LedgerRoute(
+        "gemini",
+        Provider.GEMINI,
+        LiteLLMParamsBody(
+            model=GEMINI_BACKEND,
+            api_key="os.environ/GEMINI_API_KEY",
+            input_cost_per_token=INPUT_RATE,
+            output_cost_per_token=OUTPUT_RATE,
+        ),
+    ),
+    LedgerRoute(
+        "vertex_ai",
+        Provider.VERTEX_AI,
+        LiteLLMParamsBody(
+            model=VERTEX_BACKEND,
+            vertex_project="os.environ/VERTEXAI_PROJECT",
+            vertex_location="global",
+            vertex_credentials="os.environ/VERTEXAI_CREDENTIALS",
+            input_cost_per_token=INPUT_RATE,
+            output_cost_per_token=OUTPUT_RATE,
+        ),
+    ),
+    LedgerRoute(
+        "bedrock",
+        Provider.BEDROCK,
+        LiteLLMParamsBody(
+            model=BEDROCK_BACKEND,
+            aws_access_key_id="os.environ/AWS_ACCESS_KEY_ID",
+            aws_secret_access_key="os.environ/AWS_SECRET_ACCESS_KEY",
+            aws_region_name="os.environ/AWS_REGION",
+            input_cost_per_token=INPUT_RATE,
+            output_cost_per_token=OUTPUT_RATE,
+        ),
+    ),
+    LedgerRoute(
+        "azure",
+        Provider.AZURE,
+        LiteLLMParamsBody(
+            model=AZURE_BACKEND,
+            api_base="os.environ/AZURE_API_BASE",
+            api_key="os.environ/AZURE_API_KEY",
+            api_version="v1",
+            input_cost_per_token=INPUT_RATE,
+            output_cost_per_token=OUTPUT_RATE,
+        ),
+    ),
+)
+LEDGER_ROUTE_PARAMS: Final = tuple(
+    pytest.param(
+        route,
+        id=route.name,
+        marks=meta(
+            Subject(
+                domain=Domain.SPEND_BUDGETS,
+                providers=(route.provider,),
+                models=(route.params.model,),
+                mode=Mode.NONSTREAM,
+            )
+        ),
+    )
+    for route in LEDGER_ROUTES
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerGateway:
+    accounting: AccountingGateway
+    models: Mapping[str, str]
+
+
+def _ledger_gateway(tmp_path_factory: pytest.TempPathFactory, *, logs_enabled: bool) -> Iterator[LedgerGateway]:
+    marker: Final = unique_marker()
+    names: Final = MappingProxyType({route.name: f"e2e-ledger-{route.name}-{marker}" for route in LEDGER_ROUTES})
+    with accounting_gateway(tmp_path_factory.mktemp("ledger-accounting"), logs_enabled=logs_enabled) as gateway:
+        registrations: Final = gateway.client.proxy.register_models(
+            tuple(
+                ModelNewBody(model_name=names[route.name], litellm_params=route.params, model_info=ModelInfoBody())
+                for route in LEDGER_ROUTES
+            ),
+            provider_live=True,
+        )
+        try:
+            unregistered: Final = tuple(entry for entry in registrations if isinstance(entry, ModelNotRegistered))
+            assert not unregistered, f"priced deployments never became servable: {unregistered}"
+            yield LedgerGateway(accounting=gateway, models=names)
+        finally:
+            for model_id in (entry.model_id for entry in registrations if isinstance(entry, ModelRegistered)):
+                gateway.client.proxy.delete_model(model_id)
+
+
+def _team_with_owner_and_control(client: SpendClient, resources: ResourceManager, model: str) -> Accounts:
+    marker: Final = unique_marker()
+    team_id: Final = client.proxy.create_team(TeamNewBody(team_alias=f"e2e-ledger-{marker}"))
+    resources.defer(lambda: client.proxy.delete_team(team_id))
+
+    def member_with_key(role: str) -> Account:
+        user_id: Final = f"e2e-ledger-{role}-{marker}"
+        _ = client.create_user(
+            email=f"{user_id}@example.com", role="internal_user", user_id=user_id, auto_create_key=False
+        )
+        resources.defer(lambda: client.delete_user(user_id))
+        client.add_team_member(team_id, user_id)
+        record: Final = client.generate_key_record(
+            KeyGenerateBody(team_id=team_id, user_id=user_id, models=[model], key_alias=user_id)
+        )
+        resources.defer(lambda: client.proxy.delete_key(record.key))
+        assert record.token, "/key/generate answered without the key's token hash"
+        return Account(key=record.key, token=record.token, user_id=user_id)
+
+    owner: Final = member_with_key("owner")
+    unrelated_team_id: Final = client.proxy.create_team(TeamNewBody(team_alias=f"e2e-ledger-unrelated-{marker}"))
+    resources.defer(lambda: client.proxy.delete_team(unrelated_team_id))
+    client.add_team_member(unrelated_team_id, owner.user_id)
+    return Accounts(
+        team_id=team_id, owner=owner, control=member_with_key("control"), unrelated_team_id=unrelated_team_id
+    )
+
+
+def _priced_request(client: SpendClient, key: str, model: str, index: int) -> Charge:
+    response: Final = unwrap(
+        client.proxy.chat(
+            key,
+            ChatBody(
+                model=model,
+                messages=[ChatMessage(role="user", content=f"Reply with one word. {index} {unique_marker()}")],
+                max_completion_tokens=128,
+            ),
+        )
+    )
+    usage: Final = response.usage
+    assert response.id, "successful response must have an ID"
+    assert usage is not None and usage.prompt_tokens and usage.completion_tokens, f"no billable usage: {usage}"
+    cached: Final = usage.prompt_tokens_details.cached_tokens if usage.prompt_tokens_details else None
+    assert not (usage.cache_read_input_tokens or usage.cache_creation_input_tokens or cached), (
+        f"cache usage is priced at other rates, so these two rates cannot price it: {usage}"
+    )
+    return Charge(
+        request_id=response.id,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        spend=usage.prompt_tokens * INPUT_RATE + usage.completion_tokens * OUTPUT_RATE,
+    )
+
+
+def _assert_two_requests_apply_once(gateway: LedgerGateway, route: LedgerRoute) -> None:
+    client: Final = gateway.accounting.client
+    database: Final = gateway.accounting.database
+    model: Final = gateway.models[route.name]
+    resources: Final = ResourceManager(client=client.proxy)
+    try:
+        accounts: Final = _team_with_owner_and_control(client, resources, model)
+        before: Final = read_ledger(database, accounts, frozenset())
+        api_before: Final = api_totals(client, accounts)
+        charges: Final = tuple(_priced_request(client, accounts.owner.key, model, index) for index in range(2))
+        request_ids: Final = frozenset(charge.request_id for charge in charges)
+        assert len(request_ids) == len(charges), f"{route.name} responses must carry distinct IDs: {charges}"
+
+        applied: Final = await_applied(client, database, accounts, request_ids)
+        undelivered: Final = delivery_problems(applied.deliveries, charges, accounts)
+        assert not undelivered, f"{route.name} accounting deliveries: {undelivered}; charges {charges}"
+        misattributed: Final = log_problems(
+            applied.logs, charges, accounts, logging_enabled=gateway.accounting.logs_enabled
+        )
+        assert not misattributed, f"{route.name} detailed logs at the applied boundary: {misattributed}"
+        ledger_drift: Final = totals_problems(before.totals, applied.totals, charges)
+        assert not ledger_drift, f"{route.name} ledger totals in the applied snapshot: {ledger_drift}"
+
+        visible: Final = await_api_totals(client, accounts, api_before, charges)
+        api_drift: Final = totals_problems(api_before, visible, charges)
+        assert not api_drift, f"{route.name} management API totals: {api_drift}; last read {visible}"
+    finally:
+        resources.teardown()
+
+
+@pytest.mark.owned_gateway
+class TestLedgerAccountingWithDetailedLogs:
+    @pytest.fixture(scope="class")
+    def gateway(self, tmp_path_factory: pytest.TempPathFactory) -> Iterator[LedgerGateway]:
+        yield from _ledger_gateway(tmp_path_factory, logs_enabled=True)
+
+    @pytest.mark.covers("quota_management.spend_tracking.ledger_accounting.applies_once_with_detailed_logs")
+    @pytest.mark.parametrize("route", LEDGER_ROUTE_PARAMS)
+    def test_two_priced_requests_charge_their_owners_once_and_log_each(
+        self, gateway: LedgerGateway, route: LedgerRoute
+    ) -> None:
+        _assert_two_requests_apply_once(gateway, route)
+
+
+@pytest.mark.owned_gateway
+class TestLedgerAccountingWithoutDetailedLogs:
+    @pytest.fixture(scope="class")
+    def gateway(self, tmp_path_factory: pytest.TempPathFactory) -> Iterator[LedgerGateway]:
+        yield from _ledger_gateway(tmp_path_factory, logs_enabled=False)
+
+    @pytest.mark.covers("quota_management.spend_tracking.ledger_accounting.applies_once_without_detailed_logs")
+    @pytest.mark.parametrize("route", LEDGER_ROUTE_PARAMS)
+    def test_two_priced_requests_charge_their_owners_once_without_logs(
+        self, gateway: LedgerGateway, route: LedgerRoute
+    ) -> None:
+        _assert_two_requests_apply_once(gateway, route)
