@@ -2672,7 +2672,7 @@ async def _relay_natively(
             websocket=websocket,
             logging_obj=logging_obj,
             responses_api_provider_config=config,
-            api_key="sk-test",
+            api_key="<API_KEY>",
             user_api_key_dict=user_api_key_dict,
             first_message=first_message,
             request_defaults=request_defaults,
@@ -3372,7 +3372,7 @@ class TestWebSocketTurnAdmission:
             model_list=[
                 {
                     "model_name": "ws-model",
-                    "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "sk-fake"},
+                    "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "<API_KEY>"},
                     "model_info": {"id": "ws-dep"},
                 }
             ]
@@ -3697,9 +3697,7 @@ class TestWebSocketTurnAdmission:
         assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
 
     @pytest.mark.asyncio
-    async def test_native_socket_turn_logs_carry_the_tpm_reservation_its_admission_took(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_native_socket_turn_logs_carry_the_tpm_reservation_its_admission_took(self) -> None:
         import websockets.exceptions  # noqa: F401  # backend_to_client reads this lazy submodule
 
         from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
@@ -3710,17 +3708,21 @@ class TestWebSocketTurnAdmission:
 
         logged_reservations: Final[list[tuple[object, object]]] = []
 
-        async def record_success(self: Logging, result: object, **kwargs: object) -> None:
-            logged_reservations.append(
-                (
-                    self.litellm_params["metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
-                    self.litellm_params["litellm_metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
-                )
-            )
+        class RecordingLogging(Logging):
+            def pre_call(
+                self, input: object, api_key: object, model: object = None, additional_args: object = None
+            ) -> None:
+                return None
 
-        monkeypatch.setattr(Logging, "pre_call", lambda self, input, api_key, **kwargs: None)
-        monkeypatch.setattr(Logging, "dispatch_success_handlers", record_success)
-        connection_logging: Final = Logging(
+            async def dispatch_success_handlers(self, result: object = None, **kwargs: object) -> None:
+                logged_reservations.append(
+                    (
+                        self.litellm_params["metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                        self.litellm_params["litellm_metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                    )
+                )
+
+        connection_logging: Final = RecordingLogging(
             model="gpt-5.4",
             messages=[],
             stream=False,

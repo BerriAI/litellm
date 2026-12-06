@@ -4785,7 +4785,7 @@ class TestResponsesWSFirstFrameModelAuth:
         release_through: Final = ProxyLogging(user_api_key_cache=DualCache())
         release_through.proxy_hook_mapping["parallel_request_limiter"] = limiter
         key: Final = UserAPIKeyAuth(
-            api_key=hash_token("sk-socket-with-an-unlogged-turn"),
+            api_key=hash_token("socket-with-an-unlogged-turn"),
             tpm_limit=100,
             metadata={"default_estimated_output_tokens": 30},
         )

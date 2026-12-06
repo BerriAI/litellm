@@ -2387,7 +2387,7 @@ def _responses_websocket_turn_kwargs(api_key: str, admitted: Mapping[str, object
 @pytest.mark.asyncio
 async def test_concurrent_responses_websocket_turns_cannot_reserve_past_the_key_tpm_limit() -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-concurrent-turns")
+    api_key: Final = hash_token("ws-concurrent-turns")
     admit: Final = _admit_responses_websocket_turns(handler, api_key)
 
     outcomes: Final = await asyncio.gather(
@@ -2408,7 +2408,7 @@ async def test_a_chained_turn_reserves_its_uncached_history_so_a_concurrent_turn
     history_tokens: int, reserved: int
 ) -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token(f"sk-ws-chained-{history_tokens}")
+    api_key: Final = hash_token(f"ws-chained-{history_tokens}")
     uncached_history: Final = ResponsesWsTurnHistory(uncached_tokens=history_tokens, tokens_with_cached=history_tokens)
     _ = await _admit_responses_websocket_turns(handler, api_key, history=uncached_history)(_FIVE_HUNDRED_TOKEN_TURN)
 
@@ -2423,7 +2423,7 @@ async def test_a_turn_whose_uncached_history_passes_the_key_tpm_limit_is_refused
     None
 ):
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-long-history-behind-another-turn")
+    api_key: Final = hash_token("ws-long-history-behind-another-turn")
     _ = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
 
     with pytest.raises(ProxyRateLimitError):
@@ -2444,7 +2444,7 @@ async def test_a_chained_turn_reserves_its_cached_history_only_on_a_team_model_l
     team_tpm_limit: int, team_model_reserved: int
 ) -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token(f"sk-ws-cached-team-{team_tpm_limit}")
+    api_key: Final = hash_token(f"ws-cached-team-{team_tpm_limit}")
     admitted: Final = await _admit_responses_websocket_turns(
         handler,
         api_key,
@@ -2491,7 +2491,7 @@ async def _http_ptu_reservation(body: Mapping[str, object]) -> int:
         internal_usage_cache=InternalUsageCache(cache), ptu_team_ceiling_resolver=_ptu_share_ceiling()
     )
     await handler.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-ptu-http"), team_id="t"),
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("ptu-http"), team_id="t"),
         cache=cache,
         data={"model": "test-model", **body},
         call_type="aresponses",
@@ -2506,7 +2506,7 @@ async def test_concurrent_responses_websocket_turns_reserve_a_team_ptu_share_in_
     http_reserved: Final = await asyncio.create_task(_http_ptu_reservation(_PTU_SHARE_TURN))
     handler: Final = _ptu_share_handler()
     admit: Final = _admit_responses_websocket_turns(
-        handler, hash_token("sk-ptu-ws"), tpm_limit=None, team_id="t", model="test-model"
+        handler, hash_token("ptu-ws"), tpm_limit=None, team_id="t", model="test-model"
     )
 
     outcomes: Final = await asyncio.gather(*(admit(_PTU_SHARE_TURN) for _ in range(3)), return_exceptions=True)
@@ -2519,7 +2519,7 @@ async def test_concurrent_responses_websocket_turns_reserve_a_team_ptu_share_in_
 async def test_a_responses_websocket_turn_too_large_for_the_team_ptu_share_can_never_be_admitted() -> None:
     handler: Final = _ptu_share_handler()
     admit: Final = _admit_responses_websocket_turns(
-        handler, hash_token("sk-ptu-ws-oversize"), tpm_limit=None, team_id="t", model="test-model"
+        handler, hash_token("ptu-ws-oversize"), tpm_limit=None, team_id="t", model="test-model"
     )
 
     with pytest.raises(PTUShareExceededError, match=r"needs 18000 normalized tokens.*so it can never be admitted"):
@@ -2531,7 +2531,7 @@ async def test_a_responses_websocket_turn_too_large_for_the_team_ptu_share_can_n
 @pytest.mark.asyncio
 async def test_a_failed_responses_websocket_turn_gives_each_window_back_what_it_reserved_there() -> None:
     handler: Final = _ptu_share_handler()
-    api_key: Final = hash_token("sk-ptu-ws-failed")
+    api_key: Final = hash_token("ptu-ws-failed")
     admitted: Final = await _admit_responses_websocket_turns(
         handler,
         api_key,
@@ -2558,7 +2558,7 @@ async def test_a_failed_responses_websocket_turn_gives_each_window_back_what_it_
 @pytest.mark.asyncio
 async def test_a_responses_websocket_turns_log_replaces_its_reservation_with_its_usage() -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-settled-turn")
+    api_key: Final = hash_token("ws-settled-turn")
     admitted: Final = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
     reserved: Final = _tokens(handler, "api_key", api_key)
 
@@ -2574,7 +2574,7 @@ async def test_a_responses_websocket_turns_log_replaces_its_reservation_with_its
 @pytest.mark.asyncio
 async def test_a_responses_websocket_turn_sent_before_the_last_turn_logged_is_checked_after_its_refund() -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-back-to-back-turns")
+    api_key: Final = hash_token("ws-back-to-back-turns")
 
     async def log_after_the_next_turn_arrives(admitted: Mapping[str, object]) -> None:
         await asyncio.sleep(0.5)
@@ -2600,7 +2600,7 @@ async def test_a_responses_websocket_turn_on_a_key_without_a_token_limit_does_no
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-unlimited-turns")
+    api_key: Final = hash_token("ws-unlimited-turns")
     earlier_turn_may_log: Final = asyncio.Event()
 
     with collect_socket_logging():
@@ -2623,7 +2623,7 @@ async def test_a_closing_socket_gives_back_each_turn_reservation_no_log_claimed_
     logged_usage: int | None,
 ) -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token(f"sk-ws-closing-socket-{logged_usage}")
+    api_key: Final = hash_token(f"ws-closing-socket-{logged_usage}")
 
     with collect_socket_logging() as socket_logging:
         admitted: Final = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
@@ -2643,7 +2643,7 @@ async def test_a_closing_socket_gives_back_each_turn_reservation_no_log_claimed_
 @pytest.mark.asyncio
 async def test_a_turn_reservation_is_kept_when_the_socket_closes_while_its_logging_still_runs() -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-closing-while-logging")
+    api_key: Final = hash_token("ws-closing-while-logging")
 
     with collect_socket_logging(wait_seconds=0.01) as socket_logging:
         _ = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
@@ -2661,7 +2661,7 @@ async def test_a_responses_websocket_turn_the_deployment_refuses_gives_back_its_
     from unittest.mock import AsyncMock
 
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-refused-turn")
+    api_key: Final = hash_token("ws-refused-turn")
     deployment_admission: Final = AsyncMock(
         side_effect=[{}, litellm.RateLimitError(message="deployment is full", llm_provider="", model="")]
     )
@@ -2685,7 +2685,7 @@ async def test_a_responses_websocket_turn_that_cannot_hold_a_reservation_is_admi
 ) -> None:
     monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", str(reservation_enabled).lower())
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-unreserved-turn")
+    api_key: Final = hash_token("ws-unreserved-turn")
     admit: Final = _admit_responses_websocket_turns(
         handler, api_key, tpm_limit=tpm_limit, connection_open=connection_open
     )
@@ -2698,7 +2698,7 @@ async def test_a_responses_websocket_turn_that_cannot_hold_a_reservation_is_admi
 @pytest.mark.asyncio
 async def test_a_failed_responses_websocket_turn_gives_back_its_reservation() -> None:
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    api_key: Final = hash_token("sk-ws-failed-turn")
+    api_key: Final = hash_token("ws-failed-turn")
     admitted: Final = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
     reserved: Final = _tokens(handler, "api_key", api_key)
 

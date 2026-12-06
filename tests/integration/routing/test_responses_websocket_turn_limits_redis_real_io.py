@@ -39,7 +39,7 @@ def _turn_events(input_tokens: int, output_tokens: int) -> list[dict[str, object
 
 async def test_a_responses_websocket_turns_logged_usage_refuses_another_workers_next_turn_at_once() -> None:
     unique: Final = uuid.uuid4()
-    auth: Final = UserAPIKeyAuth(api_key=hash_token(f"sk-ws-turn-redis-{unique}"), tpm_limit=_TPM_LIMIT)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token(f"ws-turn-redis-{unique}"), tpm_limit=_TPM_LIMIT)
     socket_redis: Final = RedisCache(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
     other_worker_redis: Final = RedisCache(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
     socket_cache: Final = DualCache(redis_cache=socket_redis)

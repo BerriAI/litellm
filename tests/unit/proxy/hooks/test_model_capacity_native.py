@@ -1270,6 +1270,36 @@ async def test_concurrent_socket_turns_hold_their_tokens_on_the_team_share_until
 
 
 @pytest.mark.parametrize(
+    "rate_limit_type, refusals",
+    [("output", 0), ("input", 1), ("total", 1)],
+    ids=["output-limit", "input-limit", "total-limit"],
+)
+async def test_continued_socket_turns_hold_their_history_on_the_team_share_only_when_the_limit_counts_input(
+    monkeypatch: pytest.MonkeyPatch, isolated: Clock, rate_limit_type: str, refusals: int
+):
+    _borrowing(monkeypatch, 0.0)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"token_rate_limit_type": rate_limit_type})
+    router: Final = _router(("sock", 1000, None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    side: Final = NativeSide(router, isolated)
+    monkeypatch.setattr(litellm, "callbacks", [side.logger])
+    team: Final = _key("team", team_id="team-o", team_metadata={"model_tpm_limit": {"sock": 150}})
+    connection: Final = Request(team, "sock", "conn-o", call_type="aresponses_websocket")
+    turn: Final = MappingProxyType({"input": "word " * 10, "max_output_tokens": 20})
+    history: Final = ResponsesWsTurnHistory(uncached_tokens=140, tokens_with_cached=140)
+
+    async def socket() -> list[object]:
+        get_or_create_request_stash().owner_litellm_call_id = connection.call_id
+        admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((side.logger,), team, "sock"), history)
+        assert admit is not None
+        with collect_socket_logging():
+            return await asyncio.gather(admit(turn), admit(turn), return_exceptions=True)
+
+    concurrent: Final = await asyncio.create_task(socket(), context=contextvars.Context())
+
+    assert [type(outcome) for outcome in concurrent].count(ProxyRateLimitError) == refusals
+
+@pytest.mark.parametrize(
     "warmup, refusals", [({"generate": False}, 0), ({}, 1)], ids=["warmup-turns", "generating-turns"]
 )
 async def test_concurrent_warmup_socket_turns_hold_only_their_input_on_the_team_share(

@@ -902,7 +902,7 @@ class NativeDynamicRateLimiter(RustLogger):
                 key_inputs(user_api_key_dict),
                 requested_model,
                 reservation_id,
-                history.uncached_tokens,
+                0 if token_rate_limit_type() == "output" else history.uncached_tokens,
                 CallTypes.aresponses.value,
                 self.delegate.facts(requested_model),
                 request=pre_call_request(),

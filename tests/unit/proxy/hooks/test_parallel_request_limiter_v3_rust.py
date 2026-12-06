@@ -3376,7 +3376,7 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
 async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the_last_is_unsettled_v3() -> None:
     local_cache: Final = DualCache()
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
-    api_key: Final = hash_token("sk-socket-output-estimate")
+    api_key: Final = hash_token("socket-output-estimate")
     key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=20000, metadata={"default_estimated_output_tokens": 8000})
     await handler.async_pre_call_hook(
         user_api_key_dict=key,
@@ -6855,7 +6855,7 @@ async def test_fail_closed_socket_turn_check_refuses_with_503_when_redis_counter
 
 @pytest.mark.asyncio
 async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_counters_are_unreachable():
-    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-fail-closed-socket-turn-reservation"), tpm_limit=1000)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("fail-closed-socket-turn-reservation"), tpm_limit=1000)
     get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
 
     with pytest.raises(ServiceUnavailableError) as exc:
