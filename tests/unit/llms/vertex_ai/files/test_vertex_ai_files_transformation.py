@@ -4350,35 +4350,54 @@ def test_a_json_schema_nested_past_the_recursion_cap_answers_400_for_its_nesting
     assert exc_info.value.status_code == 400
 
 
-def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
-    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+def _object_or_null_union(fields: Mapping[str, object], null_branches: int) -> dict[str, object]:
     return {
         "type": "object",
         "properties": {
-            "value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}
+            "value": {"anyOf": [{"type": "object", "properties": dict(fields)}, *[{"type": "null"}] * null_branches]}
         },
     }
 
 
+def _union_of_long_fields(field_count: int, seed: int) -> dict[str, object]:
+    fields: Final = {
+        f"field_{seed}_{index}": {"type": "string", "description": "x" * 4000} for index in range(field_count)
+    }
+    return _object_or_null_union(fields, null_branches=1)
+
+
+def _union_that_grows_past_the_cached_size_once_aligned(seed: int) -> dict[str, object]:
+    fields: Final = {
+        f"field_{seed}_{index}".ljust(150, "_"): {"type": "string", "description": "x" * 6290} for index in range(10)
+    }
+    return _object_or_null_union(fields, null_branches=5)
+
+
 @pytest.mark.parametrize(
-    ("field_count", "null_branches"),
-    [(8000, 1), (200, 100)],
-    ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
+    "union",
+    [
+        functools.partial(_union_of_long_fields, 17),
+        functools.partial(_union_of_long_fields, 36),
+        _union_that_grows_past_the_cached_size_once_aligned,
+    ],
+    ids=[
+        "schema_just_over_the_cached_size",
+        "schema_over_twice_the_cached_size",
+        "schema_that_grows_past_the_cached_size_once_aligned",
+    ],
 )
 def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
-    config: VertexAIFilesConfig, field_count: int, null_branches: int
+    config: VertexAIFilesConfig, union: Callable[[int], dict[str, object]]
 ) -> None:
     import gc
     import tracemalloc
 
-    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(-1))
     gc.collect()
-    # 4 frames reach from json.dumps's encoder back to the vertex files code that called it, and each
-    # extra frame makes every allocation of these 8000-field schemas slower to trace
-    tracemalloc.start(4)
+    tracemalloc.start(16)
     try:
         for seed in range(8):
-            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(seed))
         gc.collect()
         snapshot: Final = tracemalloc.take_snapshot()
     finally:
@@ -4386,6 +4405,38 @@ def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
 
     vertex_files_code: Final = tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True)
     assert sum(trace.size for trace in snapshot.filter_traces((vertex_files_code,)).traces) < 1024 * 1024
+
+
+def _object_defaulting_to_new_keys(seed: int) -> dict[str, object]:
+    return {"type": "object", "default": {f"key_{seed}_{index}": 0 for index in range(1100)}}
+
+
+def _union_of_new_keys(seed: int) -> dict[str, object]:
+    return _object_or_null_union({f"key_{seed}_{index}": {"type": "integer"} for index in range(300)}, null_branches=1)
+
+
+def test_uploads_with_new_keys_stop_adding_to_what_a_worker_keeps(config: VertexAIFilesConfig) -> None:
+    import gc
+    import tracemalloc
+
+    tracemalloc.start(16)
+    try:
+        for seed in range(8):
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _object_defaulting_to_new_keys(seed))
+        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _union_of_new_keys(8))
+        gc.collect()
+        before: Final = tracemalloc.take_snapshot()
+        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _union_of_new_keys(9))
+        gc.collect()
+        after: Final = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+
+    vertex_files_code: Final = (tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True),)
+    growth: Final = after.filter_traces(vertex_files_code).compare_to(
+        before.filter_traces(vertex_files_code), "filename"
+    )
+    assert sum(stat.count_diff for stat in growth) < 100
 
 
 @pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",), ("logprobs", "top_logprobs")])
