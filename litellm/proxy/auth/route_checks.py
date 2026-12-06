@@ -846,6 +846,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if RouteChecks._route_without_known_provider_prefix(route=route, method=method) != route:
+            return False
         if is_proxy_credential_pass_through_route(route):
             return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)

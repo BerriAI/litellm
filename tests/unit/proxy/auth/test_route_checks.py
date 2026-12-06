@@ -5392,6 +5392,8 @@ _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS: Final = (
     ("GET", "/deepseek/v1/files/file-qa"),
     ("GET", "/manus/v1/files/file-qa/content"),
     ("DELETE", "/hosted_vllm/v1/files/file-qa"),
+    ("GET", "/watsonx/v1/files"),
+    ("POST", "/watsonx/v1/batches"),
 )
 
 
@@ -5458,6 +5460,7 @@ def test_a_pass_through_wildcard_key_keeps_its_provider_batch_and_file_routes(me
         ("DELETE", "/openai/v1/batches/batch-x"),
         ("POST", "/openai/v1/files/file-x"),
         ("PATCH", "/anthropic/v1/files/file-x"),
+        ("PATCH", "/watsonx/v1/files/file-x"),
     ],
 )
 def test_a_route_group_key_gets_no_pass_through_call_the_batch_and_file_handlers_do_not_serve(
