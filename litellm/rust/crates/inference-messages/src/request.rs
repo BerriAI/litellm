@@ -1739,6 +1739,68 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::a_gateway_host_keeps_the_model_path_region(
+        "https://bedrock-gateway.internal.example",
+        &[("model_id", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123")],
+        "us-west-2"
+    )]
+    #[case::an_aws_host_beats_aws_region_name(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        &[("aws_region_name", "us-west-2")],
+        "us-east-1"
+    )]
+    #[tokio::test]
+    async fn the_invoke_signer_region_follows_the_aws_host_else_the_model_path(
+        shaping: MessagesShaping,
+        #[case] base: &str,
+        #[case] params: &[(&str, &str)],
+        #[case] signing_region: &str,
+    ) {
+        let model = "bedrock/invoke/us-west-2/us.anthropic.claude-test";
+        let call = provider_call_with_secrets(
+            MessagesCall {
+                body: body(json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})),
+                api_key: None,
+                api_base: Some(base.into()),
+                custom_llm_provider: None,
+                litellm_params: crate::litellm_params(Map::from_iter(
+                    [
+                        ("model".to_string(), json!(model)),
+                        ("aws_access_key_id".to_string(), json!("AKIDEXAMPLE")),
+                        ("aws_secret_access_key".to_string(), json!("secret")),
+                    ]
+                    .into_iter()
+                    .chain(params.iter().map(|(name, value)| (name.to_string(), json!(value)))),
+                ))
+                .unwrap(),
+                extra_headers: None,
+                provider_specific_header: None,
+                timeout: None,
+                shaping,
+            },
+            &|_: &str| None,
+        )
+        .await
+        .unwrap();
+        assert!(call.wire.url.starts_with(base), "{}", call.wire.url);
+        let signed = serialized_outbound_request(
+            Authenticated {
+                headers: call.wire.headers,
+                signer: call.signer,
+            },
+            &call.wire.url,
+            raw_leaf_body(&call.wire.body).unwrap(),
+            None,
+        )
+        .unwrap();
+        let authorization = signed.headers()["authorization"].to_str().unwrap();
+        assert!(
+            authorization.contains(&format!("/{signing_region}/bedrock/aws4_request")),
+            "{authorization}"
+        );
+    }
+
     async fn mantle_call(model: &str, fields: Value, api_key: Option<&str>) -> ProviderCall {
         provider_call_with_secrets(
             MessagesCall {

@@ -318,7 +318,7 @@ impl MessagesAuth for BedrockInvokeMessagesConfig {
             headers,
             auth: AuthScheme::AwsSigV4 {
                 region: resolve_bedrock_region(
-                    invoke_region(model, litellm_params).as_deref(),
+                    region_from_model(model).as_deref(),
                     params,
                     env_lookup,
                 ),
@@ -855,8 +855,8 @@ mod tests {
                 &|_| None,
             )
             .unwrap();
-        let AuthScheme::AwsSigV4 { region, .. } = validated.auth else {
-            panic!("expected SigV4, got {:?}", validated.auth);
+        let AuthScheme::AwsSigV4 { region, .. } = validated.auth.signed_for_aws_host(&url) else {
+            panic!("expected SigV4");
         };
         assert_eq!(
             (url.as_str(), region.as_str()),
