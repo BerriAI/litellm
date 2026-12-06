@@ -73,6 +73,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
     managed_batch_counterpart_id,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
     update_batch_in_database,
     validate_managed_id_requirement,
@@ -189,6 +190,14 @@ async def _batch_cost_reported_elsewhere(
     if counterpart_id is not None and batch_cost_poller_is_active():
         return True
     return await batch_charged_under_any_id(batch_id, counterpart_id, llm_router, requested_provider, prisma_client)
+
+
+def _model_encoded_batch_for_client(
+    provider_batch: LiteLLMBatch, model_from_id: str, raw_reads_rebuild_its_id: bool
+) -> LiteLLMBatch:
+    client_batch: Final = provider_batch if raw_reads_rebuild_its_id else provider_batch.model_copy()
+    encode_batch_response_ids(client_batch, model=model_from_id)
+    return client_batch
 
 
 async def _batch_read_accounting_flags(
@@ -783,12 +792,14 @@ async def retrieve_batch(
             _litellm_metadata_of(data).setdefault("model_group", model_from_id)
 
             # Retrieve batch using model credentials
-            response = await litellm.aretrieve_batch(
-                custom_llm_provider=credentials["custom_llm_provider"],
-                **data,
+            response = _model_encoded_batch_for_client(
+                await litellm.aretrieve_batch(
+                    custom_llm_provider=credentials["custom_llm_provider"],
+                    **data,
+                ),
+                model_from_id,
+                raw_reads_rebuild_its_id=model_from_id in model_names_served_for_provider(llm_router, None),
             )
-
-            encode_batch_response_ids(response, model=model_from_id)
 
             verbose_proxy_logger.debug(
                 "Retrieved batch using model: %s, original_id: %s", model_from_id, original_batch_id
