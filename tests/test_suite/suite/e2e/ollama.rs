@@ -667,6 +667,118 @@ async fn sigterm_drains_inflight_stream() {
     assert_eq!(gateway.held().await, 0);
 }
 
+/// The `llm_exceptions` alert rows the gateway wrote to its outbox.
+async fn llm_exception_alerts(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar!(
+        "SELECT metadata FROM event_outbox
+          WHERE kind = 'alert' AND metadata->>'alert_type' = 'llm_exceptions'
+          ORDER BY created_seq"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Design A.3.8 `llm_exceptions` and §8.22.2: a call whose upstream fails with a server error
+/// writes one `llm_exceptions` alert per deployment, class and window, naming the request and
+/// never its content, and the gateway's own alert router delivers it to a routed webhook
+/// channel. An upstream client error (400) raises nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn an_upstream_server_error_raises_one_llm_exceptions_alert_that_reaches_its_routed_webhook()
+{
+    let upstream = FakeOllama::start(Behavior::Status(
+        500,
+        json!({ "error": "model runner crashed" }).to_string(),
+        Vec::new(),
+    ))
+    .await
+    .unwrap();
+    let hook = FakeOllama::start(Behavior::Json(json!({}))).await.unwrap();
+    let gateway = Gateway::open(
+        "e2e_ollama_llm_exceptions",
+        &[Group::new("local", &[&upstream.base_url()])],
+        |_| {},
+    )
+    .await;
+    let channel = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO alert_channels (id, kind, config) VALUES ($1, 'webhook', $2)",
+        to_uuid(channel),
+        json!({ "endpoint": format!("{}/alerts", hook.base_url()) })
+    )
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO alert_routes (id, alert_type, scope_type, min_level, channel_id)
+         VALUES ($1, 'llm_exceptions', 'global', 'low', $2)",
+        to_uuid(Ulid::new()),
+        to_uuid(channel)
+    )
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+
+    let first = gateway.chat("local", false, 16).await;
+    assert!(first.status >= 500, "{}: {}", first.status, first.body);
+    let request_id = first.header("x-request-id").unwrap().to_owned();
+    let second = gateway.chat("local", false, 16).await;
+    assert!(second.status >= 500, "{}", second.body);
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    let alerts = loop {
+        let alerts = llm_exception_alerts(&gateway.pool).await;
+        if !alerts.is_empty() || Instant::now() >= deadline {
+            break alerts;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        alerts.len(),
+        1,
+        "two failures of one deployment and class inside one window raise one alert: {alerts:?}"
+    );
+    let alert = &alerts[0];
+    assert_eq!(alert["error_class"], "server");
+    assert_eq!(alert["provider"], "ollama");
+    assert_eq!(alert["request_id"], json!(request_id));
+    assert!(
+        !alert.to_string().contains("model runner crashed"),
+        "the alert names the request, never its content: {alert}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let delivered = loop {
+        let delivered = hook.requests_to("/alerts");
+        if !delivered.is_empty() || Instant::now() >= deadline {
+            break delivered;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(delivered.len(), 1, "{}", gateway.server.output_text());
+    let body = delivered[0].json();
+    assert_eq!(body["event"], "llm_exceptions");
+    assert!(body.to_string().contains(&request_id), "{body}");
+
+    upstream.queue(Behavior::Status(
+        400,
+        json!({ "error": "bad option" }).to_string(),
+        Vec::new(),
+    ));
+    let refused = gateway.chat("local", false, 16).await;
+    assert!(
+        (400..500).contains(&refused.status),
+        "{}",
+        refused.body
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        llm_exception_alerts(&gateway.pool).await.len(),
+        1,
+        "an upstream client error raises no llm_exceptions alert"
+    );
+}
+
 // ---- Through the gateway, against a real Ollama ----
 
 fn live_vars(test: &str) -> Option<BTreeMap<String, String>> {
