@@ -2608,6 +2608,95 @@ def strip_unsignable_thinking_blocks_for_claude(
     return [m for m in map(_without_unsignable_thinking, messages) if m is not None]
 
 
+_CLAUDE_CODE_TOOL_BLOCK_TYPES: Final = frozenset(
+    {"tool_reference", "tool_addition", "tool_removal", "tool_search_tool_result"}
+)
+
+
+def _extract_tool_block_name(block: Mapping[str, object]) -> str | None:
+    for key in ("tool_name", "name"):
+        val = block.get(key)
+        if isinstance(val, str) and val:
+            return val
+    nested_tool = block.get("tool")
+    if isinstance(nested_tool, Mapping):
+        return _extract_tool_block_name(nested_tool)
+    return None
+
+
+def _flatten_tool_search_result_text(block: Mapping[str, object]) -> str:
+    content = block.get("content")
+    if isinstance(content, Mapping):
+        refs = content.get("tool_references")
+        if isinstance(refs, list):
+            names = [
+                name
+                for item in refs
+                if isinstance(item, Mapping) and (name := _extract_tool_block_name(item)) is not None
+            ]
+            if names:
+                return f"[tool_search_tool_result: {', '.join(names)}]"
+        error_code = content.get("error_code") or content.get("error_message")
+        if isinstance(error_code, str) and error_code:
+            return f"[tool_search_tool_result error: {error_code}]"
+    return "[tool_search_tool_result]"
+
+
+def _flatten_claude_code_tool_block(block: object) -> object:
+    if not isinstance(block, dict):
+        return block
+    block_type = block.get("type")
+    if block_type == "tool_result":
+        inner = block.get("content")
+        if isinstance(inner, list):
+            flattened_inner = [_flatten_claude_code_tool_block(item) for item in inner]
+            if any(new is not old for new, old in zip(flattened_inner, inner)):
+                return {**block, "content": flattened_inner}
+        return block
+    if block_type not in _CLAUDE_CODE_TOOL_BLOCK_TYPES:
+        return block
+    if block_type == "tool_search_tool_result":
+        text = _flatten_tool_search_result_text(block)
+    else:
+        name = _extract_tool_block_name(block)
+        text = f"[{block_type}: {name}]" if name else f"[{block_type}]"
+    return {"type": "text", "text": text}
+
+
+def flatten_claude_code_tool_blocks_for_non_native_anthropic(
+    messages: list[dict[str, object]],  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
+    *,
+    flatten: bool = False,
+    api_base: str | None = None,
+) -> list[dict[str, object]]:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
+    """
+    Opt-in per-deployment flattening of Claude Code tool blocks (`tool_reference`,
+    `tool_addition`, `tool_removal`, `tool_search_tool_result`) into text blocks
+    for non-native Anthropic-compatible backends that reject them with 400.
+    Native Anthropic targets always keep the blocks intact.
+    """
+    if not flatten:
+        return messages
+    from litellm.llms.anthropic.messages.api_versions import serves_anthropic_api_versions
+
+    resolved_api_base: Final = AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com"
+    if serves_anthropic_api_versions(resolved_api_base):
+        return messages
+
+    result: list[dict[str, object]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            result.append(message)
+            continue
+        flattened_content = [_flatten_claude_code_tool_block(block) for block in content]
+        if any(new is not old for new, old in zip(flattened_content, content)):
+            result.append({**message, "content": flattened_content})
+        else:
+            result.append(message)
+    return result
+
+
 def _json_message_without_unsignable_thinking(message: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
     content: Final = message.get("content")
     if not isinstance(content, list):

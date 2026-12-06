@@ -56,6 +56,7 @@ from ...common_utils import (
     context_management_betas,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
+    flatten_claude_code_tool_blocks_for_non_native_anthropic,
     is_claude_model_target,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
@@ -924,16 +925,20 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
         base_model: Final = getattr(litellm_params, "base_model", None)
         anthropic_messages_request: Final[AnthropicMessagesRequest] = AnthropicMessagesRequest(
-            messages=strip_unsignable_thinking_blocks_for_claude(
-                strip_encrypted_reasoning_blocks_from_anthropic_messages(
-                    drop_non_string_texts(
-                        _MESSAGES_ADAPTER.validate_python(gated.messages) if gated.messages_stripped else messages,
-                        getattr(litellm_params, "drop_params", None),
-                    )
+            messages=flatten_claude_code_tool_blocks_for_non_native_anthropic(
+                strip_unsignable_thinking_blocks_for_claude(
+                    strip_encrypted_reasoning_blocks_from_anthropic_messages(
+                        drop_non_string_texts(
+                            _MESSAGES_ADAPTER.validate_python(gated.messages) if gated.messages_stripped else messages,
+                            getattr(litellm_params, "drop_params", None),
+                        )
+                    ),
+                    model=model,
+                    base_model=base_model if isinstance(base_model, str) else None,
+                    custom_llm_provider=self._resolved_provider,
+                    api_base=getattr(litellm_params, "api_base", None),
                 ),
-                model=model,
-                base_model=base_model if isinstance(base_model, str) else None,
-                custom_llm_provider=self._resolved_provider,
+                flatten=getattr(litellm_params, "flatten_claude_code_tool_blocks", None) is True,
                 api_base=getattr(litellm_params, "api_base", None),
             ),
             max_tokens=max_tokens,
