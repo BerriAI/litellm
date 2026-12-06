@@ -1,6 +1,6 @@
 export const productNames = {
   liteLLM: "LiteLLM",
-  authentik: "Authentik",
+  authentik: "authentik",
   liteLLMWithLogo: "🚅 LiteLLM",
   liteLLMProxy: "LiteLLM Proxy",
   liteLLMMcpOAuth: "LiteLLM MCP OAuth",

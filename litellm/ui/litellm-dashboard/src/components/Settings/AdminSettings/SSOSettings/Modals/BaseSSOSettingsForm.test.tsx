@@ -61,7 +61,7 @@ describe("BaseSSOSettingsForm", () => {
     });
   });
 
-  it("offers Authentik in the picker and previews its endpoints", async () => {
+  it("offers authentik in the picker and previews its endpoints", async () => {
     const Form = () => {
       const form = useSSOSettingsForm("sso-settings");
       return <BaseSSOSettingsForm form={form} onFormSubmit={vi.fn()} />;
@@ -69,8 +69,8 @@ describe("BaseSSOSettingsForm", () => {
 
     renderWithProviders(<Form />);
     await openProviderDropdown();
-    expect(await screen.findByRole("img", { name: "Authentik logo" })).toBeInTheDocument();
-    await user().click(await screen.findByText("Authentik", { exact: true }));
+    expect(await screen.findByRole("img", { name: "authentik logo" })).toBeInTheDocument();
+    await user().click(await screen.findByText("authentik", { exact: true }));
 
     const origin = await screen.findByLabelText("Identity Provider URL");
     fireEvent.change(origin, { target: { value: "https://identity.example.com/" } });
