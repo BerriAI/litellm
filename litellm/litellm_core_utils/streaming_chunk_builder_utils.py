@@ -13,7 +13,7 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
@@ -650,6 +650,7 @@ class ChunkProcessor:
                     else MappingProxyType({})
                 ),
                 **streamed_prompt_fields(chunks),
+                **streamed_metrics(chunks),
                 "choices": (
                     [ChunkProcessor.build_base_choice(index, choice_chunks) for index, choice_chunks in choice_streams]
                     if len(choice_streams) > 1
@@ -1699,6 +1700,14 @@ def streamed_prompt_fields(chunks: Sequence[object]) -> Mapping[str, object]:
             if (value := _first_streamed_value(chunks, field)) is not None
         }
     )
+
+
+def streamed_metrics(chunks: Sequence[object]) -> Mapping[str, object]:
+    metrics: Final = next(
+        (value for chunk in reversed(chunks) if (value := _field_of(chunk, STREAM_USAGE_METRICS_FIELD)) is not None),
+        None,
+    )
+    return MappingProxyType({} if metrics is None else {STREAM_USAGE_METRICS_FIELD: metrics})
 
 
 def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:

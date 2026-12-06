@@ -135,6 +135,14 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
 
 
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
+    entry: Final = prices[model]
+    input_modalities: Final = entry["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    assert entry.get("supports_vision", False) == ("image" in input_modalities)
+
+
 class _CopilotEndpointRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -268,9 +276,7 @@ def test_regional_catalog_rows_price_the_requested_service_tier(
         service_tier=service_tier,
         prompt_tokens=1,
         completion_tokens=1,
-    ) == pytest.approx(
-        (row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"])
-    )
+    ) == pytest.approx((row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"]))
 
 
 @pytest.mark.parametrize("tokens", (0, 1))
@@ -359,6 +365,26 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
     )
     assert rows, f"No ZeroGPU rows found in {path}"
     assert tuple(key for key, row in rows.items() if row.max_output_tokens > row.max_input_tokens) == ()
+
+
+class _TokenCountFraming(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    token_count_framing: int | None = None
+    token_count_tool_framing: int | None = None
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    framing: Final = MappingProxyType(
+        {key: _TokenCountFraming.model_validate(value) for key, value in prices.items() if key.startswith("xai/")}
+    )
+    aliases: Final = tuple(key for key in framing if key.endswith("-latest") and key.removesuffix("-latest") in framing)
+    assert aliases, f"No xAI -latest aliases found in {path}"
+    assert {alias: framing[alias] for alias in aliases} == {
+        alias: framing[alias.removesuffix("-latest")] for alias in aliases
+    }
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
@@ -1300,6 +1326,8 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
         ("whisper", "whisper-1"),
+        ("us-gov/gpt-4o", "us-gov/gpt-4o-2024-11-20"),
+        ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
