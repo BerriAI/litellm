@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
+    BilledUnits, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    require_prices, unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
@@ -234,15 +235,27 @@ impl CohereAdapter {
         price: &PriceVersion,
         priced_at: jiff::Timestamp,
     ) -> Result<UpperBound, Unboundable> {
-        let MediaBody::Rerank(_) = body else {
-            return Err(fail("media", "protocol_not_served"));
-        };
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let MediaBody::Rerank(_) = body else {
+            return Err(fail("media", "protocol_not_served"));
+        };
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        // Ruling 118: the search-unit price before the documents are counted.
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &BilledUnits::of(&Usage::estimated()).service(ServiceUnit::RerankSearchUnits),
+            &ctx,
+        )?;
         let inputs = bound_inputs(body);
         let mut usage = Usage {
             requests: 1,
@@ -252,11 +265,6 @@ impl CohereAdapter {
             ServiceUnit::RerankSearchUnits,
             unit_upper_bound(BoundUnit::RerankSearchUnits, &inputs)?,
         );
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
         price_upper_bound(
             &entry.lowered.prices,
             &entry.lowered.adjustments,

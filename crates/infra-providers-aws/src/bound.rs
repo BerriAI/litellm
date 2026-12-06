@@ -6,8 +6,9 @@
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, image_service_unit, output_cap,
-    price_upper_bound, token_bound_usage, unit_upper_bound,
+    BilledUnits, BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound,
+    image_service_unit, output_cap, price_upper_bound, require_prices, token_bound_usage,
+    unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::ServiceUnit;
@@ -84,23 +85,37 @@ impl CostBoundProvider for BedrockAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        let model = upstream_model_of(d.row, d.captured_model);
+        let entry_of = || {
+            self.deps
+                .prices
+                .model_for(price, d.row, &self.id(), &model, req.priced_at)
+                .ok_or(fail("cost", PRICE_MISSING))
+        };
         match &req.body {
             FrozenBody::Media(body) => return self.media_bound(d, body, price, req.priced_at),
             FrozenBody::Responses(_) => {
-                let model = upstream_model_of(d.row, d.captured_model);
                 if !responses::serves(&model) {
+                    // Ruling 118: an unpriced model is refused as such before its protocol is.
+                    entry_of()?;
                     return Err(fail("output_text", "protocol_not_served"));
                 }
                 return self.responses.bound(d, req, price);
             }
             _ => {}
         }
-        let model = upstream_model_of(d.row, d.captured_model);
-        let entry = self
-            .deps
-            .prices
-            .model_for(price, d.row, &self.id(), &model, req.priced_at)
-            .ok_or(fail("cost", PRICE_MISSING))?;
+        let entry = entry_of()?;
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        let billed = BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens();
+        require_prices(prices, adjustments, &billed, &ctx)?;
         let caps = &entry.capabilities;
         let claude = is_claude(d);
         let requested = match &req.body {
@@ -139,13 +154,6 @@ impl CostBoundProvider for BedrockAdapter {
             streaming: req.streaming,
             ..BoundInputs::default()
         };
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
-        let prices = &entry.lowered.prices;
-        let adjustments = &entry.lowered.adjustments;
         let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)
     }
@@ -160,7 +168,13 @@ impl BedrockAdapter {
         priced_at: jiff::Timestamp,
     ) -> Result<UpperBound, Unboundable> {
         let model = upstream_model_of(d.row, d.captured_model);
-        // A body the model does not serve is refused as such, priced or not.
+        // Ruling 118: the entry first, so an unpriced model is refused as such; a priced model
+        // that does not serve the body is refused as not served.
+        let entry = self
+            .deps
+            .prices
+            .model_for(price, d.row, &self.id(), &model, priced_at)
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let served = match body {
             MediaBody::Rerank(_) => rerank::serves(&model),
             MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) => images::serves(&model),
@@ -170,18 +184,31 @@ impl BedrockAdapter {
         if !served {
             return Err(fail("media", "protocol_not_served"));
         }
-        let entry = self
-            .deps
-            .prices
-            .model_for(price, d.row, &self.id(), &model, priced_at)
-            .ok_or(fail("cost", PRICE_MISSING))?;
         let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let priced = |unit: ServiceUnit| {
+            require_prices(
+                prices,
+                adjustments,
+                &BilledUnits::of(&Usage::estimated()).service(unit),
+                &ctx,
+            )
+        };
         let usage = match body {
-            MediaBody::Rerank(request) => rerank::usage(rerank::billed_queries(request)?),
+            MediaBody::Rerank(request) => {
+                priced(ServiceUnit::RerankQueries)?;
+                rerank::usage(rerank::billed_queries(request)?)
+            }
             MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) => {
                 let mut inputs = bound_inputs(body);
                 inputs.image_n = inputs.image_n.map(|n| n.max(1));
                 let unit: ServiceUnit = image_service_unit(prices, &inputs)?;
+                priced(unit.clone())?;
                 let mut usage = Usage {
                     requests: 1,
                     ..Usage::estimated()
@@ -194,6 +221,7 @@ impl BedrockAdapter {
             // Billed by the seconds of the audio sent; a catalog row without a per-second price
             // leaves the unit unpriced and the bound refuses it.
             MediaBody::Transcription(_) => {
+                priced(ServiceUnit::AudioInSeconds)?;
                 let mut usage = Usage {
                     requests: 1,
                     ..Usage::estimated()
@@ -206,11 +234,6 @@ impl BedrockAdapter {
             }
             _ => return Err(fail("media", "protocol_not_served")),
         };
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
-        price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
+        price_upper_bound(prices, adjustments, &usage, &ctx)
     }
 }

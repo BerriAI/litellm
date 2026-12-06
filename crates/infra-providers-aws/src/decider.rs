@@ -22,7 +22,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{
+    BilledUnits, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound, require_prices,
+};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::router::UpstreamErrorClass;
@@ -347,9 +349,6 @@ impl CostBoundProvider for DeciderAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
-        let FrozenBody::Media(MediaBody::Decisions(call)) = &req.body else {
-            return Err(fail("decisions", "protocol_not_served"));
-        };
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .aws
@@ -357,6 +356,29 @@ impl CostBoundProvider for DeciderAdapter {
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let FrozenBody::Media(MediaBody::Decisions(call)) = &req.body else {
+            return Err(fail("decisions", "protocol_not_served"));
+        };
+        let ctx = PricingContext {
+            at: self.aws.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        // Ruling 118: every token unit the call bills is priced before the count is read.
+        let billed = BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens();
+        let billed = if call.request.input.images().is_empty() {
+            billed
+        } else {
+            billed.image_in_tokens()
+        };
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &billed,
+            &ctx,
+        )?;
         let mut usage = Usage {
             requests: 1,
             ..Usage::estimated()
@@ -368,11 +390,6 @@ impl CostBoundProvider for DeciderAdapter {
             .unwrap_or(u64::MAX)
             .saturating_mul(IMAGE_TOKENS_BOUND);
         usage.output_text = call.request.output_token_bound();
-        let ctx = PricingContext {
-            at: self.aws.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
         price_upper_bound(
             &entry.lowered.prices,
             &entry.lowered.adjustments,

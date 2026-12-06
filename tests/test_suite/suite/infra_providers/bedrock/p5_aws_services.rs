@@ -610,6 +610,42 @@ fn textract_is_refused_at_admission_while_the_catalog_has_no_price_for_it() {
     );
 }
 
+/// Ruling 118: a model with no price is refused for its price under every scope, also when the
+/// body is one the adapter does not serve (a reason a soft budget would admit).
+#[test]
+fn polly_and_textract_refuse_an_unpriced_model_for_its_price_before_an_unserved_body() {
+    let speech = FrozenRequest {
+        priced_at: jiff::Timestamp::UNIX_EPOCH,
+        body: FrozenBody::Media(MediaBody::Speech(speech_request(json!({"input": "x"})))),
+        raw: Bytes::new(),
+        input_tokens: None,
+        n: 1,
+        has_images: false,
+        image_count: 0,
+        tool_schema_bytes: 0,
+        streaming: false,
+    };
+    let ocr = FrozenRequest {
+        body: FrozenBody::Media(MediaBody::Ocr(OcrCall {
+            request: ocr_request(document("image/png", b"x")),
+            pages: None,
+        })),
+        ..speech.clone()
+    };
+    let polly = PollyAdapter::new(deps()).unwrap();
+    let unpriced = Target::new("http://127.0.0.1:1", "bogus", &REGION);
+    let refused = polly.bound(&unpriced.view(), &ocr, &price()).unwrap_err();
+    assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
+    assert!(refused.refused_under_every_scope());
+    let textract = TextractAdapter::new(deps()).unwrap();
+    let target = Target::new("http://127.0.0.1:1", TEXTRACT_MODEL, &REGION);
+    let refused = textract
+        .bound(&target.view(), &speech, &price())
+        .unwrap_err();
+    assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
+    assert!(refused.refused_under_every_scope());
+}
+
 #[test]
 fn the_adapters_report_their_own_provider_ids() {
     assert_eq!(PollyAdapter::new(deps()).unwrap().id().0, POLLY_ID);

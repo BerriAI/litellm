@@ -19,8 +19,10 @@ use jiff::Timestamp;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, priced_upper_bound, token_bound_usage,
+    BilledUnits, BoundInputs, PRICE_MISSING, Unboundable, UpperBound, priced_upper_bound,
+    require_prices, token_bound_usage,
 };
+use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal};
@@ -126,15 +128,22 @@ fn unprovable(why: &'static str, deployment: DeploymentId) -> UpstreamError {
     gateway_fault(UpstreamErrorClass::Server)
 }
 
-fn token_bound(
+/// The catalog entry of `model` with the pricing context of the phase, once every token unit the
+/// phase bills has a price ([协调方按推荐裁定 2026-12-06：ruling 118]). It is resolved before any
+/// quantity of the phase is read, so a missing price is refused with `price_missing` and never
+/// masked by an unknown row count, context capacity or output cap.
+struct TokenPricing {
+    entry: CatalogEntry,
+    ctx: PricingContext,
+}
+
+fn token_pricing(
     snapshot: &Snapshot,
     deployment: &DeploymentRow,
     model: &str,
-    input: u64,
-    output: u64,
     version: PriceVersion,
     now: Timestamp,
-) -> Result<UpperBound, Unboundable> {
+) -> Result<TokenPricing, Unboundable> {
     let entry = snapshot
         .priced_entry(deployment, model, now)
         .ok_or(Unboundable {
@@ -146,16 +155,30 @@ fn token_bound(
         explicit_cache: false,
         price_version: version,
     };
+    let billed = BilledUnits::of(&Usage::estimated())
+        .input_tokens()
+        .output_tokens();
+    require_prices(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &billed,
+        &ctx,
+    )?;
+    Ok(TokenPricing { entry, ctx })
+}
+
+fn token_bound(pricing: &TokenPricing, input: u64, output: u64) -> Result<UpperBound, Unboundable> {
     let inputs = BoundInputs {
         input_tokens: Some(input),
         output_cap: Some(output),
         n: 1,
         ..BoundInputs::default()
     };
-    let prices = &entry.lowered.prices;
-    let adjustments = &entry.lowered.adjustments;
-    let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
-    priced_upper_bound(prices, adjustments, &usage, &ctx).map(|(bound, _)| bound)
+    let prices = &pricing.entry.lowered.prices;
+    let adjustments = &pricing.entry.lowered.adjustments;
+    let ctx = &pricing.ctx;
+    let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), ctx)?;
+    priced_upper_bound(prices, adjustments, &usage, ctx).map(|(bound, _)| bound)
 }
 
 fn catalog_caps<'a>(
@@ -523,6 +546,13 @@ impl EvalRunsService {
         source: &DataSource,
         (version, priced_at): (PriceVersion, Timestamp),
     ) -> Result<UpperBound, Unboundable> {
+        let pricing = token_pricing(
+            snapshot,
+            deployment,
+            &deployment.upstream_model,
+            version,
+            priced_at,
+        )?;
         let rows = source.rows.ok_or(Unboundable {
             unit: "eval_rows",
             reason: "unknown",
@@ -538,13 +568,9 @@ impl EvalRunsService {
             reason: "overflow",
         })?;
         token_bound(
-            snapshot,
-            deployment,
-            &deployment.upstream_model,
+            &pricing,
             source.bytes.div_ceil(BYTES_PER_TOKEN_FLOOR),
             output,
-            version,
-            priced_at,
         )
     }
 
@@ -917,16 +943,15 @@ pub(crate) fn run_bound(
 ) -> (Result<UpperBound, Unboundable>, u64, u64) {
     let input = catalog_caps(snapshot, deployment, &deployment.upstream_model)
         .and_then(|caps| caps.max_input_tokens);
-    let bound = match (input, max_completion) {
-        (Some(input), Some(output)) => token_bound(
-            snapshot,
-            deployment,
-            &deployment.upstream_model,
-            input,
-            output,
-            version,
-            now,
-        ),
+    let bound = token_pricing(
+        snapshot,
+        deployment,
+        &deployment.upstream_model,
+        version,
+        now,
+    )
+    .and_then(|pricing| match (input, max_completion) {
+        (Some(input), Some(output)) => token_bound(&pricing, input, output),
         (None, _) => Err(Unboundable {
             unit: "input_uncached",
             reason: "context_capacity_missing",
@@ -935,7 +960,7 @@ pub(crate) fn run_bound(
             unit: "output_text",
             reason: "max_completion_tokens_missing",
         }),
-    };
+    });
     (bound, input.unwrap_or(0), max_completion.unwrap_or(0))
 }
 
@@ -1672,6 +1697,11 @@ impl InteractionsService {
             .or_else(|| {
                 catalog_caps(snapshot, deployment, model).and_then(|caps| caps.max_output_tokens)
             });
+        // Ruling 118: the token prices the interaction settles at come first, for an agent too.
+        let pricing = match token_pricing(snapshot, deployment, model, version, priced_at) {
+            Ok(pricing) => pricing,
+            Err(unpriced) => return (Err(unpriced), input, cap.unwrap_or(0)),
+        };
         if req.agent.is_some() {
             let bound = deployment
                 .params
@@ -1688,7 +1718,7 @@ impl InteractionsService {
             return (bound, input, cap.unwrap_or(0));
         }
         let bound = match cap {
-            Some(cap) => token_bound(snapshot, deployment, model, input, cap, version, priced_at),
+            Some(cap) => token_bound(&pricing, input, cap),
             None => Err(Unboundable {
                 unit: "output_text",
                 reason: "max_output_tokens_missing",

@@ -29,7 +29,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
-use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{
+    BilledUnits, PRICE_MISSING, Unboundable, UpperBound, require_prices,
+};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::OpenAiChatUsage;
@@ -557,15 +560,31 @@ impl CostBoundProvider for SagemakerChatAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
-        if !matches!(req.body, FrozenBody::Chat(_)) {
-            return Err(fail("output_text", "protocol_not_served"));
-        }
         let model = upstream_model_of(d.row, d.captured_model);
-        self.aws
+        let entry = self
+            .aws
             .deps
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        // Ruling 118: the token prices come before the protocol and the cap.
+        let ctx = PricingContext {
+            at: self.aws.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let billed = BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens();
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &billed,
+            &ctx,
+        )?;
+        if !matches!(req.body, FrozenBody::Chat(_)) {
+            return Err(fail("output_text", "protocol_not_served"));
+        }
         Err(fail("output_text", "output_cap_not_enforced"))
     }
 }

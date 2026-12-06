@@ -26,8 +26,8 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
-    unit_upper_bound,
+    BilledUnits, BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    require_prices, unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
@@ -490,9 +490,6 @@ impl DocIntelligence {
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
         let fail = |unit, reason| Unboundable { unit, reason };
-        let FrozenBody::Media(MediaBody::Ocr(ocr_call)) = &req.body else {
-            return Err(fail("ocr", "protocol_not_served"));
-        };
         let model = upstream_model_of(d.row, d.captured_model);
         let provider = litellm_ports::provider::ProviderId(crate::PROVIDER_ID.to_owned());
         let entry = self
@@ -500,6 +497,21 @@ impl DocIntelligence {
             .prices
             .model_for(price, d.row, &provider, &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let FrozenBody::Media(MediaBody::Ocr(ocr_call)) = &req.body else {
+            return Err(fail("ocr", "protocol_not_served"));
+        };
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        // Ruling 118: the page price before the page count, which a URL document leaves unknown.
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &BilledUnits::of(&Usage::estimated()).service(ServiceUnit::OcrPages),
+            &ctx,
+        )?;
         let inputs = BoundInputs {
             ocr_pages: ocr_call.pages,
             ..BoundInputs::default()
@@ -512,11 +524,6 @@ impl DocIntelligence {
             ServiceUnit::OcrPages,
             unit_upper_bound(BoundUnit::OcrPages, &inputs)?,
         );
-        let ctx = PricingContext {
-            at: self.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
         price_upper_bound(
             &entry.lowered.prices,
             &entry.lowered.adjustments,

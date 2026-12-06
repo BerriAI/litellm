@@ -19,8 +19,8 @@ use bytes::Bytes;
 use http::{HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
-    token_bound_usage,
+    BilledUnits, BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap,
+    price_upper_bound, require_prices, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
@@ -544,6 +544,22 @@ pub(crate) fn bound(
     request: &CreateRequest,
     price: &PriceVersion,
 ) -> Result<UpperBound, Unboundable> {
+    let model = upstream_model_of(d.row, d.captured_model);
+    let entry = prices
+        .model_for(price, d.row, provider, &model, req.priced_at)
+        .ok_or(fail("cost", PRICE_MISSING))?;
+    let ctx = PricingContext {
+        at: clock.now(),
+        explicit_cache: false,
+        price_version: *price,
+    };
+    let prices = &entry.lowered.prices;
+    let adjustments = &entry.lowered.adjustments;
+    // Ruling 118: the token prices before the agent, tool, reasoning and cap checks.
+    let billed = BilledUnits::of(&Usage::estimated())
+        .input_tokens()
+        .output_tokens();
+    require_prices(prices, adjustments, &billed, &ctx)?;
     if request.agent.is_some() {
         return Err(fail("agent_cost", "unbounded"));
     }
@@ -555,10 +571,6 @@ pub(crate) fn bound(
     {
         return Err(fail("server_tool_calls", "unbounded"));
     }
-    let model = upstream_model_of(d.row, d.captured_model);
-    let entry = prices
-        .model_for(price, d.row, provider, &model, req.priced_at)
-        .ok_or(fail("cost", PRICE_MISSING))?;
     let caps = &entry.capabilities;
     let config = request.generation_config.as_ref();
     let thinking = config
@@ -582,13 +594,6 @@ pub(crate) fn bound(
         streaming: req.streaming,
         ..BoundInputs::default()
     };
-    let ctx = PricingContext {
-        at: clock.now(),
-        explicit_cache: false,
-        price_version: *price,
-    };
-    let prices = &entry.lowered.prices;
-    let adjustments = &entry.lowered.adjustments;
     let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
     price_upper_bound(prices, adjustments, &usage, &ctx)
 }
