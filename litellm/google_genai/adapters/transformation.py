@@ -1148,30 +1148,24 @@ class GoogleGenAIAdapter:
                 continue  # Index is essential for tracking streaming tool calls
 
             tool_call_id: str | None = getattr(tool_call, "id", None)
-            # Initialize accumulator for this index if it's new
-            if tool_call_index not in wrapper.accumulated_tool_calls:
-                wrapper.accumulated_tool_calls[tool_call_index] = {
-                    "id": tool_call_id,
-                    "name": "",
-                    "arguments": "",
-                }
-
             # Accumulate name and arguments
             delta_function: Function | None = getattr(tool_call, "function", None)
             function_name: str | None = getattr(delta_function, "name", None)
             args_chunk: str | None = getattr(delta_function, "arguments", None)
 
-            # Optimization: Skip chunks that have no new data
-            if not function_name and not args_chunk:
-                verbose_logger.debug("Skipping empty tool call chunk for index: %s", tool_call_index)
-                continue
-
-            previous_data: _ToolCallAccumulator = wrapper.accumulated_tool_calls[tool_call_index]
+            previous_data: _ToolCallAccumulator = wrapper.accumulated_tool_calls.get(
+                tool_call_index, _ToolCallAccumulator(name="", arguments="")
+            )
             wrapper.accumulated_tool_calls[tool_call_index] = _ToolCallAccumulator(
                 id=tool_call_id or previous_data.get("id"),
                 name=function_name or previous_data["name"],
                 arguments=previous_data["arguments"] + (args_chunk or ""),
             )
+
+            # Optimization: Skip chunks that have no new data
+            if not function_name and not args_chunk:
+                verbose_logger.debug("Skipping empty tool call chunk for index: %s", tool_call_index)
+                continue
 
             # Attempt to parse and emit a complete tool call
             accumulated_data = wrapper.accumulated_tool_calls[tool_call_index]
