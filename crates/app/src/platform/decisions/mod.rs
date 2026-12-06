@@ -30,7 +30,6 @@ use url::Url;
 pub use endpoints::{DecisionsEndpoint, ExtractionEndpoint, SystemOneEndpoint};
 
 use crate::error::AppError;
-use crate::inference::media::refuse_references;
 use crate::inference::ocr::{IMAGES, looks_like};
 use crate::inference::unique_keys;
 use crate::platform::error::PlatformError;
@@ -119,17 +118,9 @@ pub(crate) fn caller_ir(form: DecisionsForm, body: &Extra) -> Result<IrRequest, 
     }
 }
 
-fn question_extra(question: &IrQuestion) -> &Map<String, Value> {
-    match question {
-        IrQuestion::Predicate { extra, .. }
-        | IrQuestion::Choice { extra, .. }
-        | IrQuestion::Score { extra, .. }
-        | IrQuestion::Box { extra, .. } => extra,
-    }
-}
-
-/// What may not go upstream: an image that is not in the request itself, and a field the
-/// adapter forwards as it came that names a resource.
+/// What may not go upstream: an image that is not in the request itself. A question key the
+/// format does not define was refused by the parse (user ruling 122), so no question carries a
+/// field forwarded as it came.
 fn gate(ir: &IrRequest) -> Result<(), AppError> {
     if ir
         .input
@@ -141,12 +132,7 @@ fn gate(ir: &IrRequest) -> Result<(), AppError> {
             "an image must be sent inline as a data URL or an image/* base64 object",
         ));
     }
-    ir.questions
-        .iter()
-        .try_for_each(|question| {
-            refuse_references(&Value::Object(question_extra(question).clone()), &[])
-        })
-        .map_err(invalid)
+    Ok(())
 }
 
 /// The final judgement of a decisions request: the format, the gate and the unary rule.

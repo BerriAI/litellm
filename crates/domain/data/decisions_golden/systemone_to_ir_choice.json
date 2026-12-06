@@ -21,8 +21,7 @@
         "choices": [
           {"value": "bug", "description": "a defect"},
           {"value": "feature", "description": null}
-        ],
-        "extra": {}
+        ]
       }
     ]
   }

@@ -47,7 +47,6 @@ fn question_view(question: &IrQuestion) -> Value {
             name,
             instructions,
             criteria,
-            extra,
         } => json!({
             "kind": "predicate",
             "name": name,
@@ -55,13 +54,11 @@ fn question_view(question: &IrQuestion) -> Value {
             "criteria": criteria.as_ref().map(|c| {
                 c.0.iter().map(|(flag, rule)| json!([flag, rule])).collect::<Vec<_>>()
             }),
-            "extra": extra,
         }),
         IrQuestion::Choice {
             name,
             instructions,
             choices,
-            extra,
         } => json!({
             "kind": "choice",
             "name": name,
@@ -69,13 +66,11 @@ fn question_view(question: &IrQuestion) -> Value {
             "choices": choices.iter().map(|option| {
                 json!({ "value": option.value.to_json(), "description": option.description })
             }).collect::<Vec<_>>(),
-            "extra": extra,
         }),
         IrQuestion::Score {
             name,
             instructions,
             levels,
-            extra,
         } => json!({
             "kind": "score",
             "name": name,
@@ -83,17 +78,11 @@ fn question_view(question: &IrQuestion) -> Value {
             "levels": levels.iter().map(|level| {
                 json!({ "label": level.label, "description": level.description })
             }).collect::<Vec<_>>(),
-            "extra": extra,
         }),
-        IrQuestion::Box {
-            name,
-            instructions,
-            extra,
-        } => json!({
+        IrQuestion::Box { name, instructions } => json!({
             "kind": "box",
             "name": name,
             "instructions": instructions,
-            "extra": extra,
         }),
     }
 }
@@ -867,12 +856,20 @@ fn level_descriptions_travel_to_a_systemone_provider() {
     );
 }
 
+/// User ruling 122 (ruling 136 removed the request-side question extras): a question key the
+/// format does not define is refused, and the provider body carries only the format's keys.
 #[test]
-fn systemone_question_extras_are_forwarded() {
-    let caller =
-        systemone_caller(json!({"q": {"type": "noul", "instructions": "x", "hint": [1, 2]}}));
+fn systemone_question_unknown_key_is_refused_and_the_body_names_only_format_keys() {
+    let refused = systemone::parse(
+        &json!({"state": "ticket", "questions": {"q": {"type": "noul", "instructions": "x", "hint": [1, 2]}}}),
+    );
+    assert!(refused.is_err());
+    let caller = systemone_caller(json!({"q": {"type": "noul", "instructions": "x"}}));
     let body = systemone::from_ir("m", &systemone::to_ir(&caller));
-    assert_eq!(body["questions"]["q"]["hint"], json!([1, 2]));
+    assert_eq!(
+        body["questions"]["q"],
+        json!({"type": "noul", "instructions": "x"})
+    );
     assert_eq!(body["model"], "m");
 }
 

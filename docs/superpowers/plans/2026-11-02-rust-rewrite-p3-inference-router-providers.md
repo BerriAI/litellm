@@ -1306,6 +1306,9 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.2 ruling 122：搜索键 | `ports/src/search.rs::accepted_search_extra`、`search/caller.rs::serve` | `app::inference::search_call::search_unknown_field_is_refused_at_the_gateway` |
 | §7.2 ruling 122：OpenAI vector store | `infra-providers-openai/src/vector_stores.rs::no_extra` | `infra_providers::openai_resources::vector_store_create_attach_search_with_unknown_field_are_refused` |
 | §8.23.21 ruling 122：UI 插件请求头白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED` | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| §8.23.3 ruling 136：删除 `SystemOneQuestion` / `IrQuestion` 请求侧 `extra` 与 app `question_extra` 检查 | `domain/src/decisions/{ir,systemone,openai}.rs`、`app/src/platform/decisions/mod.rs`、golden `systemone_to_ir_*` | `domain::decisions::systemone_to_ir_golden_per_question_kind`、`domain::decisions::systemone_question_unknown_key_is_refused_and_the_body_names_only_format_keys` |
+| §8.23.7 ruling 136：A2A 1.0 形状 params 拒绝 | `agents/call.rs::screened_params`（已有） | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.21 ruling 136：保持四头固定白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED`（已有） | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
 | ruling 123（realtime / Gemini Live 帧，V13–V15） | 不在计划内：lane realtime-frames | — |
 
 **双向审查结论**：正向——ruling 122 写回的每一条（§7.2 四项、§8.23.3、§8.23.7、§8.23.21）各有一行；反向——每个交付都回指 ruling 122 或 Appendix B 的 V 编号，无超范围项。不匹配清单：无。
