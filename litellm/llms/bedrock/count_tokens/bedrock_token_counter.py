@@ -182,7 +182,11 @@ def _request_data(
 
 def _runtime_count_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     deployment_model: Final = litellm_params.get("model")
-    if not (isinstance(deployment_model, str) and is_bedrock_mantle_route(deployment_model)):
+    if not (
+        isinstance(deployment_model, str)
+        and is_bedrock_mantle_route(deployment_model)
+        and is_mantle_claude_model(deployment_model)
+    ):
         return litellm_params
     mantle_endpoint: Final = "api_base" if litellm_params.get("api_base") else "aws_bedrock_runtime_endpoint"
     return MappingProxyType({name: value for name, value in litellm_params.items() if name != mantle_endpoint})

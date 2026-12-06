@@ -2039,6 +2039,29 @@ async def test_mantle_deployments_runtime_count_model_counts_on_the_runtime_endp
 
 
 @pytest.mark.asyncio
+async def test_non_claude_mantle_deployment_keeps_its_runtime_count_on_its_own_endpoint() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/mantle/openai.gpt-oss-120b",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/openai.gpt-oss-120b",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (PRIVATE_MANTLE_HOST,)
+
+
+@pytest.mark.asyncio
 async def test_explicit_mantle_failure_does_not_probe_runtime() -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(404, UNSUPPORTED))
 
