@@ -160,6 +160,7 @@ from litellm.router_rust.routing_stores import (
     CountSuccessStep,
     LocalStep,
     OutcomesStep,
+    PutCooldownStep,
     RoutingStores,
     service_target_of,
 )
@@ -624,6 +625,15 @@ def retry_after_seconds(error: BaseException) -> float | None:
         return None
     seconds: Final = _get_retry_after_from_exception_header(response_headers=headers)  # pyright: ignore[reportUnknownVariableType]  # an untyped helper's int or None
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
+
+
+def _provider_wide_cooldown(cooldown: Mapping[str, object]) -> bool:
+    status: Final = cooldown.get("status_code")
+    if isinstance(status, str) and status.isdigit():
+        if int(status) in (408, 429, 503):
+            return True
+    detail: Final = str(cooldown.get("exception_received", "")).lower()
+    return "timeout" in detail or "connection" in detail
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
@@ -3873,7 +3883,10 @@ class RustCore(
                 case OutcomesStep() | CountSuccessStep() | CountFailureStep():
                     return self._answer_outcomes(step)
                 case _:
-                    return _plain(await self._stores.answer(step))
+                    result: Final = await self._stores.answer(step)
+                    if isinstance(step, PutCooldownStep):
+                        await self._cool_down_credential_group_siblings(step)
+                    return _plain(result)
 
     def _answer_outcomes(self, step: LocalStep) -> object:
         """This worker's per-minute outcomes, kept where the Python router's cooldown handlers keep them."""
@@ -3926,7 +3939,38 @@ class RustCore(
                 case OutcomesStep() | CountSuccessStep() | CountFailureStep():
                     return self._answer_outcomes(step)
                 case _:
-                    return _plain(self._stores.answer_sync(step))
+                    result: Final = self._stores.answer_sync(step)
+                    if isinstance(step, PutCooldownStep):
+                        self._cool_down_credential_group_siblings_sync(step)
+                    return _plain(result)
+
+    async def _cool_down_credential_group_siblings(self, step: PutCooldownStep) -> None:
+        from litellm.router_utils.cooldown_handlers import _credential_group, _sibling_deployment_ids
+
+        if not _provider_wide_cooldown(step.cooldown):
+            return
+        ctx: Final = self._core_ctx
+        credential_group: Final = _credential_group(ctx.registry().deployment_dict(step.id))
+        if credential_group is None:
+            return
+        for sibling in _sibling_deployment_ids(ctx, step.id, credential_group):
+            await self._stores.answer(
+                PutCooldownStep(op="put_cooldown", id=sibling, cooldown=step.cooldown, ttl=step.ttl)
+            )
+
+    def _cool_down_credential_group_siblings_sync(self, step: PutCooldownStep) -> None:
+        from litellm.router_utils.cooldown_handlers import _credential_group, _sibling_deployment_ids
+
+        if not _provider_wide_cooldown(step.cooldown):
+            return
+        ctx: Final = self._core_ctx
+        credential_group: Final = _credential_group(ctx.registry().deployment_dict(step.id))
+        if credential_group is None:
+            return
+        for sibling in _sibling_deployment_ids(ctx, step.id, credential_group):
+            _ = self._stores.answer_sync(
+                PutCooldownStep(op="put_cooldown", id=sibling, cooldown=step.cooldown, ttl=step.ttl)
+            )
 
     # -- errors the core raises when no attempt failed ------------------------------------------
 

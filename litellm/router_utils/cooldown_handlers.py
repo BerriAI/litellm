@@ -665,6 +665,44 @@ def _should_cooldown_deployment(
     return False
 
 
+def _credential_group(deployment: Mapping[str, object] | None) -> str | None:
+    if deployment is None:
+        return None
+    params: Final = deployment.get("litellm_params")
+    if not isinstance(params, Mapping):
+        return None
+    name: Final = params.get("litellm_credential_name")
+    return name if isinstance(name, str) and name else None
+
+
+def _is_provider_wide_failure(original_exception: Exception, exception_status: int) -> bool:
+    if isinstance(
+        original_exception,
+        (litellm.Timeout, litellm.APIConnectionError, litellm.ServiceUnavailableError, litellm.RateLimitError),
+    ):
+        return True
+    return exception_status in (408, 429, 503)
+
+
+def _deployment_id_in_group(candidate: object, credential_group: str) -> object:
+    if not isinstance(candidate, Mapping) or _credential_group(candidate) != credential_group:
+        return None
+    info: Final = candidate.get("model_info")
+    return info.get("id") if isinstance(info, Mapping) else None
+
+
+def _sibling_deployment_ids(ctx: "RoutingContext", deployment: str, credential_group: str) -> tuple[str, ...]:
+    try:
+        configured: Final = ctx.registry().deployments(source="config")
+        return tuple(
+            model_id
+            for model_id in map(lambda candidate: _deployment_id_in_group(candidate, credential_group), configured)
+            if isinstance(model_id, str) and model_id != deployment
+        )
+    except Exception:  # noqa: BLE001  # a context double may not implement registry().deployments
+        return ()
+
+
 @renamed_router_param("litellm_router_instance")
 def set_cooldown_deployments(
     ctx: "RoutingContext",
@@ -719,6 +757,19 @@ def set_cooldown_deployments(
             exception_status=exception_status_int,
             cooldown_time=time_to_cooldown,
         )
+
+        credential_group: Final = _credential_group(ctx.registry().deployment_dict(deployment))
+        if credential_group is not None and _is_provider_wide_failure(original_exception, exception_status_int):
+            for sibling in _sibling_deployment_ids(ctx, deployment, credential_group):
+                verbose_router_logger.debug(
+                    "Cooling down sibling deployment %s in credential group %s", sibling, credential_group
+                )
+                ctx.health().cooldowns.add_deployment_to_cooldown(
+                    model_id=sibling,
+                    original_exception=original_exception,
+                    exception_status=exception_status_int,
+                    cooldown_time=time_to_cooldown,
+                )
 
         # Trigger cooldown callback handler
         asyncio.create_task(

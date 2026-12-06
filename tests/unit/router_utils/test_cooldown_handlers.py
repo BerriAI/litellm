@@ -206,6 +206,125 @@ async def test_unsupported_endpoint_preserves_cooldown_exclusion_with_bad_reques
     )
 
 
+def _credential_group_router(*credential_names: str) -> Router:
+    deployments: Final = tuple(
+        {
+            "model_name": "shell-model",
+            "litellm_params": {
+                "model": "openai/gpt-6.1-sol",
+                "api_key": "not-needed",
+                "litellm_credential_name": credential_name,
+            },
+            "model_info": {"id": f"entry-{index}"},
+        }
+        for index, credential_name in enumerate(credential_names)
+    )
+    return Router(
+        model_list=list(deployments),
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_wide_timeout_cools_down_credential_group_siblings() -> None:
+    router: Final = _credential_group_router("shared", "shared", "shared", "other")
+    exception: Final = litellm.Timeout(message="upstream timed out", model="gpt-6.1-sol", llm_provider="openai")
+
+    cooled: Final = set_cooldown_deployments(
+        ctx=RoutingContext(router),
+        original_exception=exception,
+        exception_status=408,
+        deployment="entry-0",
+        time_to_cooldown=60,
+    )
+
+    assert cooled is True
+    assert set(get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)) == {
+        "entry-0",
+        "entry-1",
+        "entry-2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_provider_wide_rate_limit_cools_down_credential_group_siblings() -> None:
+    router: Final = _credential_group_router("shared", "shared")
+    exception: Final = litellm.RateLimitError(
+        message="account quota exhausted", model="gpt-6.1-sol", llm_provider="openai"
+    )
+
+    set_cooldown_deployments(
+        ctx=RoutingContext(router),
+        original_exception=exception,
+        exception_status=429,
+        deployment="entry-0",
+        time_to_cooldown=60,
+    )
+
+    assert set(get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)) == {"entry-0", "entry-1"}
+
+
+@pytest.mark.asyncio
+async def test_non_provider_wide_failure_leaves_credential_group_siblings_alone() -> None:
+    router: Final = _credential_group_router("shared", "shared")
+    exception: Final = litellm.AuthenticationError(message="invalid key", model="gpt-6.1-sol", llm_provider="openai")
+
+    set_cooldown_deployments(
+        ctx=RoutingContext(router),
+        original_exception=exception,
+        exception_status=401,
+        deployment="entry-0",
+        time_to_cooldown=60,
+    )
+
+    assert set(get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)) == {"entry-0"}
+
+
+@pytest.mark.asyncio
+async def test_core_cools_down_siblings_of_a_provider_wide_cooldown_step() -> None:
+    from litellm.router_rust.routing_stores import PutCooldownStep
+
+    router: Final = _credential_group_router("shared", "shared", "other")
+    step: Final = PutCooldownStep(
+        op="put_cooldown",
+        id="entry-0",
+        cooldown={
+            "exception_received": "litellm.Timeout: Request timed out",
+            "status_code": "408",
+            "timestamp": time.time(),
+            "cooldown_time": 60.0,
+        },
+        ttl=60.0,
+    )
+
+    await router._core._cool_down_credential_group_siblings(step)  # pyright: ignore[reportPrivateUsage]
+
+    assert set(get_cooldown_deployments(RoutingContext(router), parent_otel_span=None)) == {"entry-1"}
+
+
+@pytest.mark.asyncio
+async def test_core_ignores_non_provider_wide_cooldown_step() -> None:
+    from litellm.router_rust.routing_stores import PutCooldownStep
+
+    router: Final = _credential_group_router("shared", "shared")
+    step: Final = PutCooldownStep(
+        op="put_cooldown",
+        id="entry-0",
+        cooldown={
+            "exception_received": "litellm.BadRequestError: bad request",
+            "status_code": "400",
+            "timestamp": time.time(),
+            "cooldown_time": 60.0,
+        },
+        ttl=60.0,
+    )
+
+    await router._core._cool_down_credential_group_siblings(step)  # pyright: ignore[reportPrivateUsage]
+
+    assert get_cooldown_deployments(RoutingContext(router), parent_otel_span=None) == []
+
+
 class TestGetDeploymentCooldownPolicy:
     def _make_router(self, deployment_id: str, model_info: dict | None = None) -> MagicMock:
         return _ctx_double(deployment_dict=None if model_info is None else {"model_info": model_info})
