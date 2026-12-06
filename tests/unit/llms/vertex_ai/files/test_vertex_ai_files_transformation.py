@@ -4409,6 +4409,10 @@ def _object_defaulting_to_new_keys(seed: int) -> dict[str, object]:
     return {"type": "object", "default": {f"key_{seed}_{index}": 0 for index in range(1100)}}
 
 
+def _union_of_new_keys(seed: int) -> dict[str, object]:
+    return _object_or_null_union({f"key_{seed}_{index}": {"type": "integer"} for index in range(300)}, null_branches=1)
+
+
 def test_uploads_with_new_keys_stop_adding_to_what_a_worker_keeps(config: VertexAIFilesConfig) -> None:
     import gc
     import tracemalloc
@@ -4419,7 +4423,7 @@ def test_uploads_with_new_keys_stop_adding_to_what_a_worker_keeps(config: Vertex
             _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _object_defaulting_to_new_keys(seed))
         gc.collect()
         before: Final = tracemalloc.take_snapshot()
-        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _object_defaulting_to_new_keys(4))
+        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _union_of_new_keys(4))
         gc.collect()
         after: Final = tracemalloc.take_snapshot()
     finally:
