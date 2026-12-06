@@ -3800,6 +3800,42 @@ def test_streamed_hosted_tool_items_open_where_claude_ran_them_and_match_the_com
     ]
 
 
+@pytest.mark.parametrize("held_as", ["resent_input", "responses_output"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_code_run_the_stored_turn_holds_as_items_back_where_claude_ran_it(
+    respx_mock: respx.MockRouter, held_as: str
+) -> None:
+    content: Final = (_short_thinking(1), _short_text(1), _CODE_RUN, _CODE_RUN_RESULT, _short_thinking(2), _short_text(2))
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_story_turn(content)),
+            httpx.Response(200, json=_story_turn(content)),
+            _anthropic_message({"type": "text", "text": "The Mark"}),
+        ]
+    )
+    output: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=[_CODE_EXECUTION_TOOL], api_key="mock_api_key"
+    ).output
+    held_items: Final = (
+        {"proxy_server_request": {"model": _MODEL, "input": _replayed_story(output), "tools": [_CODE_EXECUTION_TOOL]}}
+        if held_as == "resent_input"
+        else {"response": {"object": "response", "output": [item.model_dump(exclude_none=True) for item in output]}}
+    )
+    stored_turn: Final = {**_stored_story_turn(content, stream=False), **held_items}
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-story-turn",
+            input=list(_STORY_FOLLOW_UP),
+            tools=[_CODE_EXECUTION_TOOL],
+            api_key="mock_api_key",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+        )
+
+    assert _sent_assistant_content(route) == list(content)
+
+
 @pytest.mark.parametrize(
     ("content", "provider_calls"),
     [

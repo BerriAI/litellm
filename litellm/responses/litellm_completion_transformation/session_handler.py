@@ -873,6 +873,7 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
+                replay_claude_code_runs=keeps_assistant_block_order,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
                 keeps_assistant_block_order=keeps_assistant_block_order,
@@ -927,6 +928,7 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
+                replay_claude_code_runs=keeps_assistant_block_order,
                 tool_names=tool_names,
                 keeps_assistant_block_order=keeps_assistant_block_order,
             )
