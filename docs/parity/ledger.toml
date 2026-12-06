@@ -11841,3 +11841,183 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+# Closure audit 2026-12-06c T8: the dedicated tests the rows required (lane closure-tests).
+
+[[evidence]]
+id = "closure-g04-interactions-stored"
+rows = [
+  "A2-g04:DELETE /interactions/{interaction_id}",
+  "A2-g04:GET /interactions/{interaction_id}",
+  "A2-g04:POST /interactions/{interaction_id}/cancel",
+]
+tests = [
+  "server::p4_wiring::a_stored_interaction_is_read_cancelled_and_deleted_by_its_owner_only_and_billed_once",
+]
+kind = "local"
+fresh = "hours72"
+note = "the server process reads, cancels and deletes a stored background interaction; another organization gets 404 and reaches no provider"
+
+[[evidence]]
+id = "closure-g05-video-characters"
+rows = [
+  "A2-g05:POST [/v1]/videos/characters",
+  "A2-g05:GET [/v1]/videos/characters/{character_id}",
+]
+tests = [
+  "server::p4_wiring::a_video_character_is_made_from_a_clip_billed_by_its_seconds_and_read_back_by_its_owner_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-g21-enrich-stream"
+rows = [
+  "A2-g21:POST /policy/templates/enrich/stream",
+]
+tests = [
+  "http_identity::admin_policy_templates::enrich_stream_sends_status_competitor_and_done_events_and_done_equals_the_one_shot_reply",
+  "http_identity::admin_policy_templates::enrich_stream_with_a_given_list_announces_it_and_asks_only_for_the_variations",
+  "http_identity::admin_policy_templates::enrich_stream_reports_a_denied_or_failed_model_call_in_the_done_warnings_and_never_as_an_error_event",
+  "http_identity::admin_policy_templates::enrich_stream_sends_keepalive_comments_while_the_model_is_waited_for",
+  "http_identity::admin_policy_templates::enrich_stream_refuses_a_member_an_unknown_template_and_bad_input_with_a_status_before_the_stream_opens",
+]
+kind = "local"
+fresh = "hours72"
+note = "the refusal case fails until enrich_stream validates before the stream opens (crates/api-http/src/admin/policy_templates.rs:185-207)"
+
+[[evidence]]
+id = "closure-g33-legacy-reports"
+rows = [
+  "A2-g33:GET /agent/daily/activity",
+  "A2-g33:GET /agent/daily/activity/aggregated",
+  "A2-g33:GET /global/spend/report",
+  "A2-g33:GET /organization/daily/activity",
+]
+tests = [
+  "http_identity::admin_spend_legacy_routes::agent_daily_activity_lists_each_day_of_the_window_summed_over_the_teams_and_pages_by_day",
+  "http_identity::admin_spend_legacy_routes::agent_daily_activity_refuses_what_the_caller_may_not_read_and_a_query_it_cannot_answer",
+  "http_identity::admin_spend_legacy_routes::agent_daily_activity_aggregated_reads_the_month_rollup_and_never_mixes_in_the_day_rows",
+  "http_identity::admin_spend_legacy_routes::global_spend_report_lists_the_organizations_spend_per_day_and_provider_within_the_window",
+  "http_identity::admin_spend_legacy_routes::organization_daily_activity_lists_one_row_per_day_summed_over_providers_within_the_window",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-g46-plugin-list"
+rows = [
+  "A2-g46:GET /api/plugins",
+]
+tests = [
+  "http_identity::admin_ui_plugins::the_plugin_list_shows_every_signed_in_caller_the_enabled_plugins_without_their_key",
+  "http_identity::admin_ui_plugins::the_plugin_list_refuses_a_caller_who_is_not_signed_in",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a3-7-agent-subject-enrollment"
+rows = [
+  "A3.7:agent subject enrollment",
+]
+tests = [
+  "app::identity::sso::a_tenant_pinned_microsoft_login_enrolls_the_person_as_a_verified_subject_and_other_logins_enroll_nobody",
+  "app::mcp::authz::agent_subject_without_agent_row_is_denied",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a3-10-cleanup-old-spend-logs"
+rows = [
+  "A3.10:3",
+]
+tests = [
+  "app::request_log::jobs::retention_drops_only_partitions_older_than_the_policy_and_never_the_default_partition",
+  "app::request_log::jobs::health_check_partitions_past_their_retention_are_dropped_and_the_current_month_keeps_its_records",
+  "app::jobs::platform_retention::retention_job_deletes_expired_baseline_rows_only",
+  "app::jobs::platform_retention::retention_job_deletes_telemetry_reports_past_their_retention_and_keeps_fresh_ones",
+]
+kind = "local"
+fresh = "hours72"
+note = "the telemetry case fails until telemetry_reports and its retention exist (scripts/schema.sql, crates/app/src/jobs/platform_retention.rs:20-35)"
+
+[[evidence]]
+id = "closure-a3-13-1-comma-model"
+rows = [
+  "A3.13.1:model 逗号分隔（批量多模型）",
+]
+tests = [
+  "domain::models::a_comma_separated_model_resolves_to_no_group_even_under_a_matching_wildcard",
+  "app::inference::request_control_rows::a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves",
+]
+kind = "local"
+fresh = "hours72"
+note = "both fail until a comma in model is refused (the wildcard capture at crates/domain/src/admission/models.rs:298 keeps it)"
+
+# Ruling 127 (closure audit T5): the live cases of the rows that waited on Part B, register section 110 or a recording.
+
+[[evidence]]
+id = "closure-g01-live-inference"
+rows = [
+  "A2-g01:POST [/v1]/chat/completions",
+  "A2-g01:POST [/v1]/completions",
+  "A2-g01:POST /engines/{model:path}/completions",
+  "A2-g01:POST /openai/deployments/{model:path}/completions",
+  "A2-g01:POST [/v1]/embeddings",
+  "A2-g01:POST /engines/{model:path}/embeddings",
+  "A2-g01:POST /openai/deployments/{model:path}/embeddings",
+  "A2-g01:POST /engines/{model:path}/chat/completions",
+  "A2-g01:POST /openai/deployments/{model:path}/chat/completions",
+]
+tests = [
+  "e2e::ollama::chat_through_gateway_settles_authoritative",
+  "e2e::ollama::completions_on_every_path_settle_the_real_providers_counts_live",
+  "e2e::ollama::embeddings_on_every_path_settle_the_real_providers_counts_live",
+  "e2e::ollama::chat_on_the_alias_paths_settles_the_real_providers_counts_live",
+]
+kind = "live"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-g03-live-messages"
+rows = [
+  "A2-g03:POST /v1/messages",
+  "A2-g03:POST /v1/messages/count_tokens",
+]
+tests = [
+  "e2e::ollama::messages_route_answers_in_the_anthropic_shape_and_settles_the_real_providers_counts_live",
+  "e2e::ollama::count_tokens_over_a_real_deployment_is_estimated_and_never_billed_live",
+]
+kind = "live"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-g04-live-gemini-agents"
+rows = [
+  "A2-g04:GET /v1beta/agents",
+  "A2-g04:POST /v1beta/agents",
+  "A2-g04:DELETE /v1beta/agents/{name}",
+  "A2-g04:GET /v1beta/agents/{name}",
+  "A2-g04:GET /v1beta/agents/{name}/versions",
+]
+tests = [
+  "infra_providers::google::gemini_agents::live_agent_is_created_under_the_gateway_id_read_back_and_a_second_delete_is_already_gone",
+  "infra_providers::google::gemini_agents::live_agent_versions_are_named_under_the_agent_and_page_with_a_safe_token",
+]
+kind = "live"
+fresh = "hours72"
+
+[[evidence]]
+id = "closure-a3-6-live-continuation-prefill"
+rows = [
+  "A3.6:continuation_prefill",
+]
+tests = [
+  "e2e::recorded::streaming::mid_stream_continuation_chat_is_seamless",
+  "e2e::recorded::streaming::mid_stream_continuation_messages_is_seamless",
+  "e2e::recorded::streaming::mid_stream_continuation_disabled_ends_with_error",
+]
+kind = "live"
+fresh = "hours72"
