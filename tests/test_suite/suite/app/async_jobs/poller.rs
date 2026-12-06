@@ -554,3 +554,48 @@ async fn a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn every_provider_call_of_a_poll_runs_within_the_request_that_submitted_the_job() {
+    bounded(async {
+        let w = world("jobs_poll_request_scope").await;
+        let owner = w.owner().await;
+        let row = w.create(&owner).await.unwrap();
+        let other = w.create(&owner).await.unwrap();
+        let submits: Vec<_> = locked(&w.stub.scopes).clone();
+        let [("submit", Some(first)), ("submit", Some(second))] = submits.as_slice() else {
+            panic!("both submits run within their requests: {submits:?}");
+        };
+        assert_ne!(first, second);
+        locked(&w.stub.scopes).clear();
+        w.rig
+            .svc
+            .jobs
+            .cancel(JobKind::Batch, row.job.as_str(), &owner)
+            .await
+            .unwrap();
+        w.stub.script([Poll::Terminal(JobTerminal::Cancelled)]);
+        w.due(&row.job).await;
+        w.pass().await;
+        assert_eq!(w.row(&row.job).await.state, AsyncJobState::Finished);
+        assert_eq!(
+            locked(&w.stub.scopes).clone(),
+            vec![
+                ("cancel", Some(*first)),
+                ("poll", Some(*first)),
+                ("finalize", Some(*first)),
+            ]
+        );
+
+        locked(&w.stub.scopes).clear();
+        w.stub.script([Poll::Running]);
+        w.due(&other.job).await;
+        w.pass().await;
+        assert_eq!(
+            locked(&w.stub.scopes).clone(),
+            vec![("poll", Some(*second))]
+        );
+        w.close().await;
+    })
+    .await;
+}

@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use super::vector_stores::{FileCopier, FileCopy};
+use super::vector_stores::{CopyFailed, FileCopier, FileCopy};
 use super::{Activation, BindingTarget, CreateSpec, ManagedResourceService, ResourceEndpoint};
 use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::catalog::lookup;
@@ -376,7 +376,7 @@ async fn relay(mut content: BoxStream<'static, Result<Bytes, UpstreamError>>, si
 }
 
 impl FilesEndpoint {
-    async fn copy_file(&self, job: FileCopy<'_>) -> Result<ProviderResourceRef, UpstreamError> {
+    async fn copy_file(&self, job: FileCopy<'_>) -> Result<ProviderResourceRef, CopyFailed> {
         let FileCopy {
             row,
             source,
@@ -443,13 +443,10 @@ impl FilesEndpoint {
             Some(FanoutEnd::Complete { bytes }) if bytes == facts.bytes => Ok(created.reference),
             _ => {
                 tracing::error!(event = "file_copy_content_mismatch", deployment = %onto.deployment.id);
-                if let Err(error) =
-                    ResourceEndpoint::delete_on(self, onto, &created.reference).await
-                {
-                    tracing::error!(event = "file_copy_orphaned", deployment = %onto.deployment.id,
-                        class = ?error.class);
-                }
-                Err(gateway_fault(UpstreamErrorClass::Server))
+                Err(CopyFailed {
+                    error: gateway_fault(UpstreamErrorClass::Server),
+                    left: Some(created.reference),
+                })
             }
         }
     }
@@ -459,7 +456,7 @@ impl FileCopier for FilesEndpoint {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>> {
         Box::pin(self.copy_file(job))
     }
 

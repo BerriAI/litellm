@@ -1,6 +1,7 @@
 //! Team data keys (`team_deks`): one KEK-wrapped data key per team (design §5.3, §8.13).
 
-use litellm_domain::ids::TeamId;
+use litellm_domain::ids::{OrgId, TeamId};
+use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::secrets::{
     DekRepoError, DekShredRepo, EnvelopeError, KekId, SealedDek, ShredBlock, ShredOutcome,
@@ -13,6 +14,7 @@ use crate::credentials::share_active_kek;
 use crate::ids::{from_uuid, to_uuid};
 use crate::jobs::fence;
 use crate::pools::PgPools;
+use crate::revision::bump;
 
 /// Reads and creates team data keys through the admission pool.
 #[derive(Debug, Clone)]
@@ -109,7 +111,8 @@ impl TeamDekRepo for PgTeamDekRepo {
     }
 }
 
-/// The deferred shred of team data keys, on the jobs pool.
+/// The deferred shred of team data keys and of deleted organizations' credentials, on the jobs
+/// pool.
 #[derive(Debug, Clone)]
 pub struct PgDekShredRepo {
     pool: PgPool,
@@ -141,10 +144,10 @@ impl DekShredRepo for PgDekShredRepo {
         let mut tx = self.pool.begin().await.map_err(shred_db)?;
         fence(&mut tx, lease).await.map_err(DekRepoError::Fenced)?;
         let teams = sqlx::query_scalar!(
-            "SELECT team_id FROM deferred_effects
+            r#"SELECT team_id AS "team_id!" FROM deferred_effects
               WHERE kind = 'dek_crypto_shred' AND completed_at IS NULL
                 AND ($1::uuid IS NULL OR team_id > $1)
-              ORDER BY team_id LIMIT $2",
+              ORDER BY team_id LIMIT $2"#,
             after.map(|team| to_uuid(team.ulid())),
             i64::from(limit)
         )
@@ -214,6 +217,17 @@ impl DekShredRepo for PgDekShredRepo {
                 resources,
             )?)));
         }
+        let lost = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM lost_provider_copies
+                WHERE team_id = $1 AND state = 'pending'"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        if lost > 0 {
+            return Ok(ShredOutcome::Blocked(ShredBlock::LostCopiesPending(count(lost)?)));
+        }
         sqlx::query!("DELETE FROM team_deks WHERE team_id = $1", id)
             .execute(&mut *tx)
             .await
@@ -235,6 +249,126 @@ impl DekShredRepo for PgDekShredRepo {
         .execute(&mut *tx)
         .await
         .map_err(shred_db)?;
+        tx.commit().await.map_err(shred_db)?;
+        Ok(ShredOutcome::Shredded)
+    }
+
+    async fn pending_orgs(
+        &self,
+        lease: &LeaderLease,
+        after: Option<OrgId>,
+        limit: u32,
+    ) -> Result<Vec<OrgId>, DekRepoError> {
+        let mut tx = self.pool.begin().await.map_err(shred_db)?;
+        fence(&mut tx, lease).await.map_err(DekRepoError::Fenced)?;
+        let orgs = sqlx::query_scalar!(
+            r#"SELECT org_id AS "org_id!" FROM deferred_effects
+              WHERE kind = 'org_credential_shred' AND completed_at IS NULL
+                AND ($1::uuid IS NULL OR org_id > $1)
+              ORDER BY org_id LIMIT $2"#,
+            after.map(|org| to_uuid(org.ulid())),
+            i64::from(limit)
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        tx.commit().await.map_err(shred_db)?;
+        Ok(orgs
+            .into_iter()
+            .map(|id| OrgId::new(from_uuid(id)))
+            .collect())
+    }
+
+    async fn shred_org_credentials(
+        &self,
+        lease: &LeaderLease,
+        org: OrgId,
+    ) -> Result<ShredOutcome, DekRepoError> {
+        let id = to_uuid(org.ulid());
+        let mut tx = self.pool.begin().await.map_err(shred_db)?;
+        fence(&mut tx, lease).await.map_err(DekRepoError::Fenced)?;
+        let deleted = sqlx::query_scalar!(
+            r#"SELECT deleted_at IS NOT NULL AS "deleted!" FROM organizations
+                WHERE id = $1 FOR UPDATE SKIP LOCKED"#,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        let Some(deleted) = deleted else {
+            return Ok(ShredOutcome::Blocked(ShredBlock::Busy));
+        };
+        if !deleted {
+            return Ok(ShredOutcome::Blocked(ShredBlock::OrgLive));
+        }
+        let completed = sqlx::query_scalar!(
+            r#"SELECT completed_at IS NOT NULL AS "completed!" FROM deferred_effects
+                WHERE kind = 'org_credential_shred' AND org_id = $1 FOR UPDATE"#,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(shred_db)?
+        .ok_or_else(|| shred_db(format!("organization {org} has no pending shred effect")))?;
+        if completed {
+            return Ok(ShredOutcome::AlreadyDone);
+        }
+        let teams = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM deferred_effects e JOIN teams t ON t.id = e.team_id
+                WHERE e.kind = 'dek_crypto_shred' AND e.completed_at IS NULL AND t.org_id = $1"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        if teams > 0 {
+            return Ok(ShredOutcome::Blocked(ShredBlock::TeamShredsPending(count(teams)?)));
+        }
+        let lost = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM lost_provider_copies
+                WHERE state = 'pending'
+                  AND (owner_org = $1 OR team_id IN (SELECT id FROM teams WHERE org_id = $1))"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        if lost > 0 {
+            return Ok(ShredOutcome::Blocked(ShredBlock::LostCopiesPending(count(lost)?)));
+        }
+        let shredded = sqlx::query!(
+            "UPDATE credentials
+                SET ciphertext = ''::bytea, wrapped_dek = ''::bytea, shredded_at = now(),
+                    version = version + 1, updated_at = now()
+              WHERE owner_org = $1 AND shredded_at IS NULL",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(shred_db)?
+        .rows_affected();
+        sqlx::query!(
+            "UPDATE deferred_effects SET completed_at = now()
+              WHERE kind = 'org_credential_shred' AND org_id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        sqlx::query!(
+            "INSERT INTO audit_log
+               (id, actor_kind, actor_id, action, target_kind, target_id, org_id, details)
+             VALUES (gen_random_uuid(), 'system', 'dek_crypto_shred',
+                     'organization.credential_shred', 'organization', $1, $2,
+                     jsonb_build_object('credentials', $3::bigint))",
+            org.to_string(),
+            id,
+            i64::try_from(shredded).map_err(shred_db)?
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        bump(&mut tx, &ConfigScope::Org(org)).await.map_err(shred_db)?;
         tx.commit().await.map_err(shred_db)?;
         Ok(ShredOutcome::Shredded)
     }

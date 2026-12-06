@@ -1522,11 +1522,14 @@ async fn retire_team(
 }
 
 /// The rest of an organization's deletion once its teams are gone (the caller holds the
-/// organization row): its private model groups (locked first) and every deployment it owns or
-/// that sits in them are soft-deleted, every grant to it, its teams or projects or of its groups
-/// and its memberships are deleted, its data key is deleted (crypto-shred of the per-user MCP
-/// credentials sealed under it), and the organization is soft-deleted. Credentials, ledger
-/// and audit rows stay. Its sandbox profiles go with their tools, grants and price entries.
+/// organization row; refused while provider copies sit on its deployments, see
+/// [`refuse_bound_deployments`]): its private model groups (locked first) and every deployment
+/// it owns or that sits in them are soft-deleted, every grant to it, its teams or projects or of
+/// its groups and its memberships are deleted, its data key is deleted (crypto-shred of the
+/// per-user MCP credentials sealed under it), the deferred shred of its own credentials is
+/// recorded (done by the `dek_crypto_shred` job once its teams are shredded), and the
+/// organization is soft-deleted.
+/// Ledger and audit rows stay. Its sandbox profiles go with their tools, grants and price entries.
 async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
     sqlx::query_scalar!(
         "SELECT id FROM model_groups WHERE owner_org = $1 AND deleted_at IS NULL
@@ -1536,6 +1539,7 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .fetch_all(&mut *conn)
     .await
     .map_err(persistence)?;
+    refuse_bound_deployments(&mut *conn, org).await?;
     sqlx::query!(
         "DELETE FROM grants
           WHERE org_id = $1
@@ -1587,6 +1591,14 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
         .await
         .map_err(persistence)?;
     sqlx::query!(
+        "INSERT INTO deferred_effects (kind, org_id) VALUES ('org_credential_shred', $1)
+         ON CONFLICT DO NOTHING",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
         "UPDATE organizations SET deleted_at = now(), updated_at = now() WHERE id = $1",
         org
     )
@@ -1594,6 +1606,60 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .await
     .map_err(persistence)?;
     Ok(())
+}
+
+/// Refuses an organization's deletion while provider copies of managed resources sit on the
+/// deployments it would soft-delete (user ruling 79): bindings that are `creating`, `active` or
+/// `deleting` on a resource that is not `deleted`, and `pending` lost copies (ruling 80, counted
+/// under the same rule). Once the deployments are gone the compensation could no longer reach
+/// those copies. The deployments are locked `FOR UPDATE` first (after the
+/// model groups, the global lock order): a binding write holds `KEY SHARE` on its deployment, so
+/// one in flight is committed (and counted) before the count, and a later one waits for this
+/// transaction.
+async fn refuse_bound_deployments(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
+    sqlx::query_scalar!(
+        "SELECT id FROM deployments
+          WHERE deleted_at IS NULL
+            AND (owner_org = $1
+                 OR model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
+          ORDER BY id FOR UPDATE",
+        org
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let bound = sqlx::query!(
+        r#"SELECT count(*) AS "count!",
+                  coalesce(array_agg(DISTINCT copies.kind ORDER BY copies.kind), '{}') AS "kinds!"
+             FROM (SELECT r.kind
+                     FROM managed_resource_bindings b
+                     JOIN managed_resources r ON r.id = b.resource_id
+                     JOIN deployments d ON d.id = b.deployment_id
+                    WHERE d.deleted_at IS NULL
+                      AND (d.owner_org = $1
+                           OR d.model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
+                      AND b.state IN ('creating','active','deleting')
+                      AND r.state <> 'deleted'
+                   UNION ALL
+                   SELECT c.kind
+                     FROM lost_provider_copies c
+                     JOIN deployments d ON d.id = c.deployment_id
+                    WHERE d.deleted_at IS NULL
+                      AND (d.owner_org = $1
+                           OR d.model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
+                      AND c.state = 'pending') copies"#,
+        org
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    match u64::try_from(bound.count).map_err(persistence)? {
+        0 => Ok(()),
+        count => Err(TenancyError::ResourceBindings {
+            count,
+            kinds: bound.kinds,
+        }),
+    }
 }
 
 /// The private agents of an organization: their grants and access group memberships are removed,

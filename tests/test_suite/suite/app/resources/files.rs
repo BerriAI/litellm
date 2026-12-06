@@ -102,6 +102,7 @@ pub(super) struct UploadFiles {
     pub(super) stored: Mutex<Vec<Stored>>,
     pub(super) refuse_create: Mutex<BTreeSet<DeploymentId>>,
     pub(super) refuse_content: Mutex<BTreeSet<DeploymentId>>,
+    pub(super) refuse_delete: Mutex<BTreeSet<DeploymentId>>,
     pub(super) deleted: Mutex<Vec<(DeploymentId, String)>>,
     pub(super) contents: Mutex<BTreeMap<String, Vec<u8>>>,
     pub(super) reads: Mutex<Vec<(DeploymentId, String)>>,
@@ -126,6 +127,7 @@ impl UploadFiles {
             stored: Mutex::new(Vec::new()),
             refuse_create: Mutex::new(BTreeSet::new()),
             refuse_content: Mutex::new(BTreeSet::new()),
+            refuse_delete: Mutex::new(BTreeSet::new()),
             deleted: Mutex::new(Vec::new()),
             contents: Mutex::new(BTreeMap::new()),
             reads: Mutex::new(Vec::new()),
@@ -251,6 +253,9 @@ impl FilesProvider for UploadFiles {
     ) -> ProviderFuture<'a, DeleteOutcome> {
         Box::pin(async move {
             locked(&self.deleted).push((d.row.id, file.expose().to_owned()));
+            if locked(&self.refuse_delete).contains(&d.row.id) {
+                return Err(connection_lost());
+            }
             Ok(DeleteOutcome::Deleted)
         })
     }

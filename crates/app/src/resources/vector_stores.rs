@@ -496,14 +496,29 @@ pub struct FileCopy<'a> {
     pub onto: &'a BindingTarget<'a>,
 }
 
+/// Why a copy failed. `left` is a copy the provider did make that must not be kept (its content
+/// did not check out); the caller deletes it like any other unbound copy, so a failed deletion is
+/// recorded as a lost copy (user ruling 80).
+#[derive(Debug, Clone)]
+pub struct CopyFailed {
+    pub error: UpstreamError,
+    pub left: Option<ProviderResourceRef>,
+}
+
+impl From<UpstreamError> for CopyFailed {
+    fn from(error: UpstreamError) -> CopyFailed {
+        CopyFailed { error, left: None }
+    }
+}
+
 /// Puts a copy of a managed file on another deployment: reads it from the source binding and
-/// uploads it to the target, streaming. The result is the provider id of the copy, which exists
-/// on the provider only when the call succeeded.
+/// uploads it to the target, streaming. The result is the provider id of the copy; a copy the
+/// provider made that failed its checks comes back in [`CopyFailed::left`].
 pub trait FileCopier: Send + Sync {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>>;
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>>;
 
     /// Deletes a copy no binding names.
     fn discard<'a>(
@@ -1085,22 +1100,33 @@ impl VectorStores {
             })
             .ok_or(AppError::ResourceNotReady)?;
         let row = self.resources.row(&file.id).await?;
-        let copy = {
+        let (copied, onto_row) = {
             let snapshot = self.resources.snapshot.load();
             let source_target = target_of(&snapshot, row.owner.org, from)?;
             let onto = target_of(&snapshot, row.owner.org, deployment)?;
-            copier
+            let copied = copier
                 .copy(FileCopy {
                     row: &row,
                     source: &source_target,
                     file: &source,
                     onto: &onto,
                 })
-                .await?
+                .await;
+            (copied, onto.deployment.clone())
+        };
+        let copy = match copied {
+            Ok(copy) => copy,
+            Err(failed) => {
+                if let Some(left) = &failed.left {
+                    self.discard_copy(copier.as_ref(), &row, &onto_row, left)
+                        .await;
+                }
+                return Err(AppError::Upstream(failed.error));
+            }
         };
         let adopted = self.resources.adopt_copy(&row, deployment, &copy).await;
         if !matches!(adopted, Ok(true)) {
-            self.discard_copy(copier.as_ref(), row.owner.org, deployment, &copy)
+            self.discard_copy(copier.as_ref(), &row, &onto_row, &copy)
                 .await;
         }
         adopted?;
@@ -1112,24 +1138,32 @@ impl VectorStores {
         }
     }
 
+    /// Deletes a copy of `row` on `onto` that no binding names; when the deletion fails the copy
+    /// is recorded as lost and the compensation retries it (user ruling 80).
     async fn discard_copy(
         &self,
         copier: &dyn FileCopier,
-        org: OrgId,
-        deployment: DeploymentId,
+        row: &ResourceRow,
+        onto: &DeploymentRow,
         copy: &ProviderResourceRef,
     ) {
         let removed = {
             let snapshot = self.resources.snapshot.load();
-            match target_of(&snapshot, org, deployment) {
-                Ok(onto) => copier
-                    .discard(&onto, copy)
+            match target_of(&snapshot, row.owner.org, onto.id) {
+                Ok(target) => copier
+                    .discard(&target, copy)
                     .await
                     .map_err(AppError::Upstream),
                 Err(error) => Err(error),
             }
         };
-        if let Err(error) = removed {
+        let Err(error) = removed else {
+            return;
+        };
+        let deployment = onto.id;
+        tracing::warn!(event = "vector_store_file_copy_discard_failed", %deployment, %error);
+        let text = error.client_message();
+        if let Err(error) = self.resources.record_lost_copy(row, onto, copy, &text).await {
             tracing::error!(event = "vector_store_file_copy_orphaned", %deployment, %error);
         }
     }
