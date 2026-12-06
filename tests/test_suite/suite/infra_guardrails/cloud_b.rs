@@ -3,10 +3,14 @@
 //! invariants: which credential goes out, when a request is blocked, that an answer we cannot
 //! read never allows, and that every character of a long text is checked.
 
+use std::collections::BTreeMap;
+
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::Direction;
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::money::UnitPrice;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_cloud::azure::API_VERSION;
 use litellm_infra_guardrails_cloud::azure_prompt_shield::AzurePromptShieldDriver;
 use litellm_infra_guardrails_cloud::azure_text::AzureTextModerationDriver;
@@ -333,7 +337,7 @@ async fn a_shield_answer_without_a_clear_verdict_never_allows() {
 }
 
 #[tokio::test]
-async fn text_records_are_reported_only_on_the_paid_tier() {
+async fn text_records_are_reported_on_the_free_and_the_paid_tier() {
     let vendor = FakeGuardrailVendor::start().await.unwrap();
     vendor.always(Behavior::Json(shield(false)));
     let two_and_a_bit = "a".repeat(2500);
@@ -349,7 +353,11 @@ async fn text_records_are_reported_only_on_the_paid_tier() {
     let free = keyed(config(&vendor, json!({})));
     let meter = UnitMeter::default();
     shielded(&vendor, &free, &["hello"], &meter).await.unwrap();
-    assert!(meter.take().is_empty());
+    assert_eq!(
+        meter.take().values().copied().collect::<Vec<_>>(),
+        vec![1],
+        "a free check is recorded, at its explicit 0.0"
+    );
 
     let driver = AzurePromptShieldDriver::new();
     assert!(
@@ -383,15 +391,29 @@ async fn a_vendor_failure_never_allows_on_either_driver() {
 }
 
 #[tokio::test]
-async fn a_free_tier_shield_declares_no_billed_unit_and_a_paid_one_declares_the_record() {
+async fn a_free_shield_states_a_zero_record_price_and_a_paid_one_leaves_it_to_the_catalog() {
     let vendor = FakeGuardrailVendor::start().await.unwrap();
     let driver = AzurePromptShieldDriver::new();
+    let record = GuardrailUnitName::new("text_records");
     let free = driver.metering(&keyed(config(&vendor, json!({})))).unwrap();
-    assert!(free.units.is_empty());
+    assert_eq!(
+        free.units.iter().map(|rule| &rule.unit).collect::<Vec<_>>(),
+        vec![&record],
+        "the free tier declares the record it reports"
+    );
+    assert_eq!(
+        free.unit_prices,
+        BTreeMap::from([(record.clone(), UnitPrice::ZERO)]),
+        "the free tier states 0.0, it is not left unpriced"
+    );
     let paid = driver
         .metering(&keyed(config(&vendor, json!({ "cost_tier": "paid" }))))
         .unwrap();
     assert_eq!(paid.units.len(), 1);
+    assert!(
+        paid.unit_prices.is_empty(),
+        "the paid tier states no price of its own, the catalog prices it"
+    );
     assert!(
         !paid.in_spend,
         "a paid check is metered, not charged, until the instance opts in"

@@ -102,6 +102,10 @@ impl From<UnitPrice> for Decimal {
 }
 
 impl UnitPrice {
+    /// The price a free service states for its unit (an explicit 0.0); a missing price is never
+    /// read as this.
+    pub const ZERO: UnitPrice = UnitPrice(Decimal::ZERO);
+
     pub fn new(per_unit: Decimal) -> Result<UnitPrice, MoneyError> {
         if per_unit.is_sign_negative() && !per_unit.is_zero() {
             return Err(MoneyError::Negative);

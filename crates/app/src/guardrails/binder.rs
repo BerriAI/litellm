@@ -699,10 +699,10 @@ impl SnapshotGuardrailBinder {
             .transpose()?;
         let unit_prices = price_override(&row.params)
             .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
-        let metering = self.runner.metering(&instance).map(|metering| Metering {
-            in_spend: effective_in_spend(row, &params, metering.in_spend),
-            unit_prices,
-            ..metering
+        let metering = self.runner.metering(&instance).map(|mut metering| {
+            metering.in_spend = effective_in_spend(row, &params, metering.in_spend);
+            metering.unit_prices.extend(unit_prices);
+            metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
         let retrieve = self.runner.retrieve_tool(&instance);

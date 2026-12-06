@@ -358,10 +358,8 @@ impl GuardrailApplier {
                 metered: None,
             });
         };
-        let metering = Metering {
-            unit_prices,
-            ..metering
-        };
+        let mut metering = metering;
+        metering.unit_prices.extend(unit_prices);
         let snapshot = self.p.snapshot.load();
         let price = price_version(&snapshot)?;
         let chars = u64::try_from(input.text_chars()).unwrap_or(u64::MAX);
