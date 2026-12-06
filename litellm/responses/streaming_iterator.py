@@ -376,8 +376,12 @@ def failed_response_exception(
     )
     mark_failed_response(failure)
     if usage_and_cost is not None:
-        setattr(failure, _FAILED_RESPONSE_BILL_ATTRIBUTE, usage_and_cost)
+        carry_failed_response_bill(failure, usage_and_cost)
     return failure
+
+
+def carry_failed_response_bill(error: BaseException, bill: tuple[Usage, float]) -> None:
+    setattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, bill)
 
 
 def failed_response_bill(error: BaseException) -> tuple[Usage, float] | None:

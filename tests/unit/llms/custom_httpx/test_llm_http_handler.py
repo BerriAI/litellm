@@ -6472,6 +6472,61 @@ async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_both_r
     )
 
 
+class _TwoToolFollowUpsLoop(_ToolFollowUpLoop):
+    def __init__(self) -> None:
+        super().__init__()
+        self.follow_ups_sent = 0
+
+    async def async_run_agentic_loop(
+        self,
+        tools: dict[str, object],
+        model: str,
+        messages: list[dict[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict[str, object],
+    ) -> object:
+        self.follow_ups_sent += 1
+        return await litellm.aresponses(
+            input=f"lookup result {self.follow_ups_sent}",
+            _agentic_loop_depth=self.follow_ups_sent,
+            num_retries=2,
+            **_HOSTED_VLLM_PARAMS,
+            **_ATTEMPT_PRICES,
+        )
+
+
+def _second_follow_up_failed(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["input"] == "lookup result 2":
+        return _failed_attempt(request)
+    return httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))
+
+
+@pytest.mark.asyncio
+async def test_a_third_round_the_provider_failed_bills_every_round_before_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TwoToolFollowUpsLoop()])
+    logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-third-round")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_second_follow_up_failed)
+
+    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
+        await _sent_through_a_router_retrying_twice(logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, litellm.Usage)
+    assert vllm.call_count == 3
+    assert billed_usage.total_tokens == 2 * _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(
+        2 * _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_charged_for(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

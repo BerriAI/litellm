@@ -138,6 +138,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     ResponsesWsFrameCheck,
     SyncResponsesAPIStreamingIterator,
+    carry_failed_response_bill,
     checked_responses_api_response,
     failed_response_bill,
     response_usage_and_cost,
@@ -6039,10 +6040,12 @@ class BaseLLMHTTPHandler:
         )
         billed_rounds: Final = tuple(bill for bill in (first_round, failed_response_bill(error)) if bill is not None)
         if billed_rounds:
-            logging_obj.record_partial_usage_for_failure(
+            every_round: Final = (
                 BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in billed_rounds]),
                 sum(cost for _, cost in billed_rounds),
             )
+            logging_obj.record_partial_usage_for_failure(*every_round)
+            carry_failed_response_bill(error, every_round)
         mark_agentic_followup_failure(error)
         raise error
 
