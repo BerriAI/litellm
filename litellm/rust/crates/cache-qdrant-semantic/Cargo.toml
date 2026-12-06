@@ -9,6 +9,7 @@ repository.workspace = true
 litellm-http.workspace = true
 futures-util.workspace = true
 litellm-cache.workspace = true
+litellm-python-compat.workspace = true
 qdrant-client = { workspace = true, features = ["serde"] }
 reqwest.workspace = true
 serde.workspace = true

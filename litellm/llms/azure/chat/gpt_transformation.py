@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import azure_api_versi
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     hoist_images_from_tool_messages,
     system_messages_first,
 )
@@ -26,7 +27,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.openai.chat.gpt_reasoning_transformation import GPT_REASONING_SERIES_MARKERS
+from litellm.llms.openai.chat.gpt_reasoning_transformation import GPT_REASONING_SERIES_MARKERS, is_chat_latest_name
 from litellm.types.llms.azure import (
     API_VERSION_MONTH_SUPPORTED_RESPONSE_FORMAT,
     API_VERSION_YEAR_SUPPORTED_RESPONSE_FORMAT,
@@ -93,13 +94,13 @@ class AzureOpenAIConfig(BaseConfig):
     def __init__(
         self,
         frequency_penalty: int | None = None,
-        function_call: str | dict | None = None,
-        functions: list | None = None,
-        logit_bias: dict | None = None,
+        function_call: str | Mapping[str, object] | None = None,
+        functions: Sequence[object] | None = None,
+        logit_bias: Mapping[str, object] | None = None,
         max_tokens: int | None = None,
         n: int | None = None,
         presence_penalty: int | None = None,
-        stop: str | list | None = None,
+        stop: str | Sequence[object] | None = None,
         temperature: int | None = None,
         top_p: int | None = None,
     ) -> None:
@@ -170,7 +171,11 @@ class AzureOpenAIConfig(BaseConfig):
         name family needs the rename, including the ``gpt-5-chat*`` models that are excluded from
         the reasoning path by https://github.com/BerriAI/litellm/issues/13781.
         """
-        return any(marker in model for marker in GPT_REASONING_SERIES_MARKERS) or "gpt5_series" in model
+        return (
+            any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
+            or is_chat_latest_name(model)
+            or "gpt5_series" in model
+        )
 
     def _is_response_format_supported_model(self, model: str) -> bool:
         """
@@ -292,10 +297,10 @@ class AzureOpenAIConfig(BaseConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: Mapping[str, object],
-        headers: dict,
-    ) -> dict:
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         ordered_messages: Final = system_messages_first(messages) if litellm.openai_system_messages_first else messages
         wire_messages: Final = (
             self._with_wire_safe_prompt_cache_breakpoints(model, ordered_messages, litellm_params)
@@ -303,7 +308,8 @@ class AzureOpenAIConfig(BaseConfig):
             else ordered_messages
         )
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
-        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(stripped_messages))
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
         request_params: Final = MappingProxyType(
             {
                 key: value
@@ -332,10 +338,10 @@ class AzureOpenAIConfig(BaseConfig):
         raw_response: Response,
         model_response: ModelResponse,
         logging_obj: LoggingClass,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -344,10 +350,10 @@ class AzureOpenAIConfig(BaseConfig):
             "Azure OpenAI handler.py has custom logic for transforming response, as it uses the OpenAI SDK."
         )
 
-    def get_mapped_special_auth_params(self) -> dict:
+    def get_mapped_special_auth_params(self) -> dict[str, str]:
         return {"token": "azure_ad_token"}
 
-    def map_special_auth_params(self, non_default_params: dict, optional_params: dict):
+    def map_special_auth_params(self, non_default_params: Mapping[str, object], optional_params: dict[str, object]):
         for param, value in non_default_params.items():
             if param == "token":
                 optional_params["azure_ad_token"] = value
@@ -381,11 +387,11 @@ class AzureOpenAIConfig(BaseConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:

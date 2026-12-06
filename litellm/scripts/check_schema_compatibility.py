@@ -13,12 +13,31 @@ from pydantic import TypeAdapter
 
 Schema = Mapping[str, Mapping[str, str]]
 MODELS: Final = re.compile(r"^[ \t]*model\s+(\w+)\s*\{(.*?)^[ \t]*\}", re.MULTILINE | re.DOTALL)
-DROPPED_UNUSED_MODELS: Final = frozenset({"LiteLLM_AccountingDelivery", "LiteLLM_AccountingEvent"})
+DROPPED_UNUSED_MODELS: Final = frozenset(
+    {
+        "LiteLLM_AccountingDelivery",
+        "LiteLLM_AccountingEvent",
+        "LiteLLM_TeamAIToolSpend",
+        "LiteLLM_TeamMemberAIToolSpend",
+    }
+)
 RENAMED_UNRELEASED_FIELDS: Final = frozenset(
     {
         ("LiteLLM_CustomerMemberTable", "budget_template_id"),
         ("LiteLLM_CustomerMemberTable", "budget_template"),
         ("LiteLLM_BudgetTable", "customer_member_templates"),
+        ("LiteLLM_CustomerOrganizationTable", "budget_ids"),
+        ("LiteLLM_CustomerOrganizationTable", "budget_names"),
+        ("LiteLLM_CustomerOrganizationTable", "default_budget_id"),
+        ("LiteLLM_CustomerOrganizationTable", "default_budget"),
+        ("LiteLLM_CustomerTeamTable", "members"),
+        ("LiteLLM_CustomerMemberTable", "parent_team_id"),
+        ("LiteLLM_CustomerMemberTable", "parent_team"),
+        ("LiteLLM_CustomerOrganizationTable", "budget_reset_at"),
+        ("LiteLLM_CustomerTeamTable", "budget_reset_at"),
+        ("LiteLLM_CustomerMemberTable", "budget_reset_at"),
+        ("LiteLLM_TeamTable", "ai_tool_spend"),
+        ("LiteLLM_TeamMembership", "ai_tool_spend"),
     }
 )
 

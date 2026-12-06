@@ -25,6 +25,19 @@ pub fn messages_route(secrets: Arc<dyn SecretSource>) -> litellm_inference_messa
     )
 }
 
+/// The route with `auth` in place of the shared auth services, such as a stub Google token.
+pub fn messages_route_with_auth(
+    secrets: Arc<dyn SecretSource>,
+    auth: litellm_auth::AuthServices,
+) -> litellm_inference_messages::MessagesRoute {
+    let resources = resources();
+    litellm_inference_messages::MessagesRoute::new(
+        provider_http(&resources, &http_config()),
+        Arc::new(auth),
+        secrets,
+    )
+}
+
 /// Starts an upstream that answers its n-th request with the n-th response and 404s after.
 pub async fn upstream(responses: impl IntoIterator<Item = ResponseTemplate>) -> MockServer {
     let server = MockServer::start().await;
@@ -222,7 +235,7 @@ impl<P: litellm_host::protocol::Protocol> litellm_host::interceptors::Intercepto
 
 impl<P> RecordingCall<P>
 where
-    P: litellm_host::protocol::Protocol<HostCall = std::convert::Infallible>,
+    P: litellm_host::protocol::Protocol,
     P::Error: From<litellm_host::machine::MachineFault>,
 {
     pub fn request(&self) -> Result<P::Request, P::Error> {
@@ -232,8 +245,8 @@ where
             .take()
             .ok_or_else(|| litellm_host::machine::MachineFault::Abandoned.into())
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, Self> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, Self> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: self,
@@ -242,9 +255,9 @@ where
     }
 }
 
-impl<P> litellm_host_native::in_process::StreamConsumer<P> for RecordingCall<P>
+impl<P> litellm_host_rust::in_process::StreamConsumer<P> for RecordingCall<P>
 where
-    P: litellm_host::protocol::Protocol<HostCall = std::convert::Infallible>,
+    P: litellm_host::protocol::Protocol,
     P::Error: From<litellm_host::machine::MachineFault>,
 {
     async fn open_stream(&self, head: P::StreamHead) -> Result<ControlFlow<()>, P::Error> {
@@ -258,7 +271,7 @@ where
 }
 impl<P> litellm_host::lifecycle::CallObserver for RecordingCall<P>
 where
-    P: litellm_host::protocol::Protocol<HostCall = std::convert::Infallible>,
+    P: litellm_host::protocol::Protocol,
     P::Error: From<litellm_host::machine::MachineFault>,
 {
     fn observe(&self, event: litellm_host::lifecycle::CallEvent) {
@@ -287,7 +300,7 @@ impl TraceCapture {
 }
 
 impl litellm_tracing::Sink for TraceCapture {
-    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
         metadata.target().starts_with("litellm_inference")
     }
 

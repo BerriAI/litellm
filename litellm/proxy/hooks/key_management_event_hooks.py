@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes
 from litellm.proxy._types import (
     GenerateKeyRequest,
@@ -22,6 +23,7 @@ from litellm.proxy._types import (
     UpdateKeyRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     _hash_token_if_needed,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     hash_token_if_needed,
@@ -66,20 +68,23 @@ class KeyManagementEventHooks:
             _updated_values: Final = response.model_dump_json(exclude_none=True)
             asyncio.create_task(
                 create_audit_log_for_update(
-                    request_data=LiteLLM_AuditLogs(
-                        id=str(uuid.uuid4()),
-                        updated_at=datetime.now(timezone.utc),
-                        changed_by=get_audit_log_changed_by(
-                            litellm_changed_by=litellm_changed_by,
-                            user_api_key_dict=user_api_key_dict,
-                            litellm_proxy_admin_name=litellm_proxy_admin_name,
+                    request_data=with_audit_actor(
+                        LiteLLM_AuditLogs(
+                            id=str(uuid.uuid4()),
+                            updated_at=datetime.now(timezone.utc),
+                            changed_by=get_audit_log_changed_by(
+                                litellm_changed_by=litellm_changed_by,
+                                user_api_key_dict=user_api_key_dict,
+                                litellm_proxy_admin_name=litellm_proxy_admin_name,
+                            ),
+                            changed_by_api_key=user_api_key_dict.api_key,
+                            table_name=LitellmTableNames.KEY_TABLE_NAME,
+                            object_id=response.token_id or "",
+                            action="created",
+                            updated_values=_updated_values,
+                            before_value=None,
                         ),
-                        changed_by_api_key=user_api_key_dict.api_key,
-                        table_name=LitellmTableNames.KEY_TABLE_NAME,
-                        object_id=response.token_id or "",
-                        action="created",
-                        updated_values=_updated_values,
-                        before_value=None,
+                        user_api_key_dict,
                     )
                 )
             )
@@ -87,7 +92,7 @@ class KeyManagementEventHooks:
         # Send email notification - non-blocking, independent operation
         if data.send_invite_email is True:
             try:
-                await KeyManagementEventHooks._send_key_created_email(response.model_dump(exclude_none=True))
+                await KeyManagementEventHooks.send_key_created_email(response)
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to send key created email: %s", e)
 
@@ -128,20 +133,23 @@ class KeyManagementEventHooks:
                 **data.model_dump(exclude_none=True),
                 **({"project_id": data.project_id} if "project_id" in data.model_fields_set else {}),
             }
-            audit_log: Final = LiteLLM_AuditLogs(
-                id=str(uuid.uuid4()),
-                updated_at=datetime.now(timezone.utc),
-                changed_by=get_audit_log_changed_by(
-                    litellm_changed_by=litellm_changed_by,
-                    user_api_key_dict=user_api_key_dict,
-                    litellm_proxy_admin_name=litellm_proxy_admin_name,
+            audit_log: Final = with_audit_actor(
+                LiteLLM_AuditLogs(
+                    id=str(uuid.uuid4()),
+                    updated_at=datetime.now(timezone.utc),
+                    changed_by=get_audit_log_changed_by(
+                        litellm_changed_by=litellm_changed_by,
+                        user_api_key_dict=user_api_key_dict,
+                        litellm_proxy_admin_name=litellm_proxy_admin_name,
+                    ),
+                    changed_by_api_key=user_api_key_dict.api_key,
+                    table_name=LitellmTableNames.KEY_TABLE_NAME,
+                    object_id=hash_token_if_needed(data.key),
+                    action="updated",
+                    updated_values=json.dumps(updated_fields, default=str),
+                    before_value=json.dumps(existing_key_row.json(exclude_none=True), default=str),
                 ),
-                changed_by_api_key=user_api_key_dict.api_key,
-                table_name=LitellmTableNames.KEY_TABLE_NAME,
-                object_id=hash_token_if_needed(data.key),
-                action="updated",
-                updated_values=json.dumps(updated_fields, default=str),
-                before_value=json.dumps(existing_key_row.json(exclude_none=True), default=str),
+                user_api_key_dict,
             )
             masked_values: Final = TypeAdapter(dict[str, object]).validate_json(str(audit_log.updated_values))
             request_data: Final = (
@@ -180,20 +188,23 @@ class KeyManagementEventHooks:
         if is_audit_logging_enabled() and existing_key_row.token is not None:
             asyncio.create_task(
                 create_audit_log_for_update(
-                    request_data=LiteLLM_AuditLogs(
-                        id=str(uuid.uuid4()),
-                        updated_at=datetime.now(timezone.utc),
-                        changed_by=get_audit_log_changed_by(
-                            litellm_changed_by=litellm_changed_by,
-                            user_api_key_dict=user_api_key_dict,
-                            litellm_proxy_admin_name=litellm_proxy_admin_name,
+                    request_data=with_audit_actor(
+                        LiteLLM_AuditLogs(
+                            id=str(uuid.uuid4()),
+                            updated_at=datetime.now(timezone.utc),
+                            changed_by=get_audit_log_changed_by(
+                                litellm_changed_by=litellm_changed_by,
+                                user_api_key_dict=user_api_key_dict,
+                                litellm_proxy_admin_name=litellm_proxy_admin_name,
+                            ),
+                            changed_by_api_key=user_api_key_dict.token,
+                            table_name=LitellmTableNames.KEY_TABLE_NAME,
+                            object_id=existing_key_row.token,
+                            action="rotated",
+                            updated_values=response.model_dump_json(exclude_none=True),
+                            before_value=existing_key_row.model_dump_json(exclude_none=True),
                         ),
-                        changed_by_api_key=user_api_key_dict.token,
-                        table_name=LitellmTableNames.KEY_TABLE_NAME,
-                        object_id=existing_key_row.token,
-                        action="rotated",
-                        updated_values=response.model_dump_json(exclude_none=True),
-                        before_value=existing_key_row.model_dump_json(exclude_none=True),
+                        user_api_key_dict,
                     )
                 )
             )
@@ -235,7 +246,7 @@ class KeyManagementEventHooks:
     async def async_key_deleted_hook(
         data: KeyRequest,
         keys_being_deleted: list[LiteLLM_VerificationToken],
-        response: dict,
+        response: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         litellm_changed_by: str | None = None,
     ):
@@ -277,16 +288,19 @@ class KeyManagementEventHooks:
             LiteLLM_VerificationToken.model_validate(key, from_attributes=True) for key in keys_being_deleted
         )
         audit_rows: Final = tuple(
-            LiteLLM_AuditLogs(
-                id=str(uuid.uuid4()),
-                updated_at=datetime.now(timezone.utc),
-                changed_by=changed_by,
-                changed_by_api_key=user_api_key_dict.token,
-                table_name=LitellmTableNames.KEY_TABLE_NAME,
-                object_id=key_row.token,
-                action="deleted",
-                updated_values="{}",
-                before_value=key_row.model_dump_json(exclude_none=True),
+            with_audit_actor(
+                LiteLLM_AuditLogs(
+                    id=str(uuid.uuid4()),
+                    updated_at=datetime.now(timezone.utc),
+                    changed_by=changed_by,
+                    changed_by_api_key=user_api_key_dict.token,
+                    table_name=LitellmTableNames.KEY_TABLE_NAME,
+                    object_id=key_row.token,
+                    action="deleted",
+                    updated_values="{}",
+                    before_value=key_row.model_dump_json(exclude_none=True),
+                ),
+                user_api_key_dict,
             )
             for key_row in key_rows
             if key_row.token is not None
@@ -432,7 +446,7 @@ class KeyManagementEventHooks:
                 )
 
                 if isinstance(litellm.secret_manager_client, BaseSecretManager):
-                    team_settings_cache: Final[dict[str | None, dict | None]] = {}
+                    team_settings_cache: Final[dict[str | None, dict[object, object] | None]] = {}
                     for key in keys_being_deleted:
                         if key.key_alias is not None:
                             team_id = getattr(key, "team_id", None)
@@ -454,7 +468,7 @@ class KeyManagementEventHooks:
     @staticmethod
     async def _get_secret_manager_optional_params(
         team_id: str | None,
-    ) -> dict | None:
+    ) -> dict[object, object] | None:
         if team_id is None:
             return None
 
@@ -464,7 +478,9 @@ class KeyManagementEventHooks:
         except ImportError:
             return None
 
-        user_api_key_cache: Final = getattr(proxy_server_module, "user_api_key_cache", None)
+        user_api_key_cache: Final = (
+            proxy_server_module.user_api_key_cache if hasattr(proxy_server_module, "user_api_key_cache") else None
+        )
 
         if prisma_client is None or user_api_key_cache is None:
             return None
@@ -529,17 +545,22 @@ class KeyManagementEventHooks:
         return False
 
     @staticmethod
-    async def _send_key_created_email(response: dict):
+    async def send_key_created_email(response: GenerateKeyResponse, *, await_delivery: bool = False) -> bool:
+        return await KeyManagementEventHooks._send_key_created_email(
+            response.model_dump(exclude_none=True), await_delivery=await_delivery
+        )
+
+    @staticmethod
+    async def _send_key_created_email(response: dict, *, await_delivery: bool = False) -> bool:
         """
         Send key created email if email sending is enabled.
 
-        This method is non-blocking - it will return silently if email is not
-        configured, and will log warnings instead of raising exceptions on failure.
+        Returns whether an email integration took the email. Raises when that integration fails to send it.
         """
         # Early exit if email is not enabled
         if not KeyManagementEventHooks._is_email_sending_enabled():
             verbose_proxy_logger.debug("Email sending not enabled, skipping key created email")
-            return
+            return False
 
         from litellm.proxy.proxy_server import general_settings, proxy_logging_obj
 
@@ -570,12 +591,24 @@ class KeyManagementEventHooks:
                     team_id=response.get("team_id", "Default Team"),
                     key_alias=response.get("key_alias", None),
                 )
-                for email_logger in initialized_email_loggers:
-                    if isinstance(email_logger, BaseEmailLogger):
+
+                async def _failure(email_logger: CustomLogger) -> Exception | None:
+                    if not isinstance(email_logger, BaseEmailLogger):
+                        return None
+                    try:
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
+                            await_delivery=await_delivery,
                         )
-                return
+                    except Exception as e:  # noqa: BLE001  # one provider failing must not stop the others
+                        return e
+                    return None
+
+                failures: Final = tuple([await _failure(email_logger) for email_logger in initialized_email_loggers])
+                undelivered: Final = tuple(failure for failure in failures if failure is not None)
+                if undelivered and len(undelivered) == len(failures):
+                    raise undelivered[0]
+                return True
         except ImportError:
             pass
 
@@ -597,14 +630,18 @@ class KeyManagementEventHooks:
                 key_alias=response.get("key_alias", None),
             )
             # If user configured email alerting - send an Email letting their end-user know the key was created
-            asyncio.create_task(
-                proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
-                    webhook_event=event,
-                )
+            delivery: Final = proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
+                webhook_event=event,
             )
+            if not await_delivery:
+                asyncio.create_task(delivery)
+            elif not await delivery:
+                raise ValueError("The email alerting integration could not deliver the email, see the proxy logs")
+            return True
+        return False
 
     @staticmethod
-    async def _send_key_rotated_email(response: dict, existing_key_alias: str | None):
+    async def _send_key_rotated_email(response: dict[str, object], existing_key_alias: str | None):
         """
         Send key rotated email if email sending is enabled.
 

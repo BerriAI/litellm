@@ -11,18 +11,6 @@ use tracing_subscriber::{
 
 use crate::{Emitting, Record, Sink};
 
-pub fn sink_layer<S, R>(sink: S) -> impl Layer<R>
-where
-    S: Sink,
-    R: Subscriber + for<'a> LookupSpan<'a>,
-{
-    let sink = Arc::new(sink);
-    let filter_sink = sink.clone();
-    Output(sink).with_filter(dynamic_filter_fn(move |metadata, _| {
-        enabled(filter_sink.as_ref(), metadata)
-    }))
-}
-
 pub(crate) fn dispatch(sink: impl Sink) -> Dispatch {
     let sink = Arc::new(sink);
     let filter_sink = sink.clone();
@@ -30,16 +18,16 @@ pub(crate) fn dispatch(sink: impl Sink) -> Dispatch {
         Registry::default()
             .with(Output(sink))
             .with(dynamic_filter_fn(move |metadata, _| {
-                enabled(filter_sink.as_ref(), metadata)
+                is_sink_enabled(filter_sink.as_ref(), metadata)
             })),
     )
 }
 
-fn enabled(sink: &impl Sink, metadata: &Metadata<'_>) -> bool {
+fn is_sink_enabled(sink: &impl Sink, metadata: &Metadata<'_>) -> bool {
     let Some(_guard) = Emitting::enter() else {
         return false;
     };
-    sink.enabled(metadata)
+    sink.is_enabled(metadata)
 }
 
 struct Output<S>(Arc<S>);
@@ -116,7 +104,7 @@ where
         let Some(span) = context.span(&id) else {
             return;
         };
-        if !self.0.enabled(span.metadata()) {
+        if !self.0.is_enabled(span.metadata()) {
             return;
         }
         let mut record = Record {

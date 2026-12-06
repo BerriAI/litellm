@@ -13,11 +13,6 @@ PROXY_CLASS_NAME_ALIAS_CASES: Final = (
         "PROXY_DynamicRateLimitHandler",
     ),
     (
-        "litellm.proxy.hooks.dynamic_rate_limiter_v3",
-        "_PROXY_DynamicRateLimitHandlerV3",
-        "PROXY_DynamicRateLimitHandlerV3",
-    ),
-    (
         "litellm.proxy.common_utils.config_sync_pubsub",
         "_ConfigSyncPubSub",
         "ConfigSyncPubSub",
@@ -66,11 +61,6 @@ PROXY_CLASS_NAME_ALIAS_CASES: Final = (
         "litellm.proxy.hooks.parallel_request_limiter",
         "_PROXY_MaxParallelRequestsHandler",
         "PROXY_MaxParallelRequestsHandler",
-    ),
-    (
-        "litellm.proxy.hooks.parallel_request_limiter_v3",
-        "_PROXY_MaxParallelRequestsHandler_v3",
-        "PROXY_MaxParallelRequestsHandler_v3",
     ),
     (
         "litellm.proxy.hooks.sensitive_data_routing",
@@ -377,11 +367,6 @@ MODULE_IMPORT_ALIAS_CASES: Final = (
         "copy_user_api_key_auth_for_cache",
     ),
     (
-        "litellm.proxy.auth.resolvers.store",
-        "_fetch_key_object_from_db_with_reconnect",
-        "fetch_key_object_from_db_with_reconnect",
-    ),
-    (
         "litellm.proxy.auth.route_checks",
         "_user_is_org_admin",
         "user_is_org_admin",
@@ -480,16 +465,6 @@ MODULE_IMPORT_ALIAS_CASES: Final = (
         "litellm.proxy.common_request_processing",
         "_check_and_merge_model_level_guardrails",
         "check_and_merge_model_level_guardrails",
-    ),
-    (
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub",
-        "_ConfigSyncPubSub",
-        "ConfigSyncPubSub",
-    ),
-    (
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub",
-        "_pubsub_capable_client",
-        "pubsub_capable_client",
     ),
     (
         "litellm.proxy.common_utils.key_rotation_manager",
@@ -1008,11 +983,6 @@ MODULE_IMPORT_ALIAS_CASES: Final = (
     ),
     (
         "litellm.proxy.proxy_server",
-        "_get_redoc_url",
-        "get_redoc_url",
-    ),
-    (
-        "litellm.proxy.proxy_server",
         "_is_azure_model_router_request",
         "is_azure_model_router_request",
     ),
@@ -1259,8 +1229,8 @@ ALIAS_CASES: Final = (
         "map_reasoning_effort",
         False,
     ),
-    ("litellm.cost_calculator", "", "_infer_call_type", "infer_call_type", False),
-    ("litellm.cost_calculator", "", "_select_model_name_for_cost_calc", "select_model_name_for_cost_calc", False),
+    ("litellm.cost.shared.response_usage", "", "_infer_call_type", "infer_call_type", False),
+    ("litellm.cost.shared.model_resolution", "", "_select_model_name_for_cost_calc", "select_model_name_for_cost_calc", False),
     (
         "litellm.integrations.SlackAlerting.utils",
         "",
@@ -1451,49 +1421,49 @@ ALIAS_CASES: Final = (
     ),
     ("litellm.litellm_core_utils.litellm_logging", "", "_get_masked_values", "get_masked_values", False),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking",
+        "litellm.cost.shared.tool_call_cost_tracking",
         "StandardBuiltInToolCostTracking",
         "_get_file_search_tool_call",
         "get_file_search_tool_call",
         False,
     ),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking",
+        "litellm.cost.shared.tool_call_cost_tracking",
         "StandardBuiltInToolCostTracking",
         "_get_web_search_options",
         "get_web_search_options",
         False,
     ),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.utils",
+        "litellm.cost.image.dispatch",
         "CostCalculatorUtils",
         "_call_type_has_image_response",
         "call_type_has_image_response",
         False,
     ),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.utils",
+        "litellm.cost.shared.utils",
         "",
         "_generic_cost_per_character",
         "generic_cost_per_character",
         False,
     ),
-    ("litellm.litellm_core_utils.llm_cost_calc.utils", "", "_get_cost_per_unit", "get_cost_per_unit", False),
+    ("litellm.cost.shared.utils", "", "_get_cost_per_unit", "get_cost_per_unit", False),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.utils",
+        "litellm.cost.shared.utils",
         "",
         "_get_regional_uplift_multiplier",
         "get_regional_uplift_multiplier",
         False,
     ),
     (
-        "litellm.litellm_core_utils.llm_cost_calc.utils",
+        "litellm.cost.shared.utils",
         "",
         "_get_service_tier_cost_key",
         "get_service_tier_cost_key",
         False,
     ),
-    ("litellm.litellm_core_utils.llm_cost_calc.utils", "", "_is_above_128k", "is_above_128k", False),
+    ("litellm.cost.shared.utils", "", "_is_above_128k", "is_above_128k", False),
     (
         "litellm.litellm_core_utils.llm_request_utils",
         "",
@@ -2240,7 +2210,7 @@ LLMS_ALIAS_CASES: Final = (
     ("litellm.llms.openai.chat.gpt_reasoning_transformation", "", "_get_effort_level", "get_effort_level", False),
     ("litellm.llms.openai.completion.utils", "", "_transform_prompt", "transform_prompt", False),
     (
-        "litellm.llms.openai.cost_calculation",
+        "litellm.cost.video.pricing",
         "",
         "_video_output_cost_per_second",
         "video_output_cost_per_second",
@@ -2682,13 +2652,6 @@ PROXY_ALIAS_CASES: Final = (
         "",
         "_delete_cache_key_object",
         "delete_cache_key_object",
-        False,
-    ),
-    (
-        "litellm.proxy.auth.auth_checks",
-        "",
-        "_fetch_key_object_from_db_with_reconnect",
-        "fetch_key_object_from_db_with_reconnect",
         False,
     ),
     (
@@ -3172,13 +3135,6 @@ PROXY_ALIAS_CASES: Final = (
         "",
         "_PROXY_MaxParallelRequestsHandler_v3",
         "PROXY_MaxParallelRequestsHandler_v3",
-        False,
-    ),
-    (
-        "litellm.proxy.hooks.parallel_request_limiter_v3",
-        "_PROXY_MaxParallelRequestsHandler_v3",
-        "_create_rate_limit_descriptors",
-        "create_rate_limit_descriptors",
         False,
     ),
     (
@@ -4061,13 +4017,6 @@ PROXY_ALIAS_CASES: Final = (
         "",
         "_get_projected_spend_over_limit",
         "get_projected_spend_over_limit",
-        False,
-    ),
-    (
-        "litellm.proxy.utils",
-        "",
-        "_get_redoc_url",
-        "get_redoc_url",
         False,
     ),
     (
