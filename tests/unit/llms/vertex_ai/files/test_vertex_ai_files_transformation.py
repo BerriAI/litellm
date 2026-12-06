@@ -3,25 +3,33 @@ Tests for VertexAIFilesConfig transformation methods (Issues 5-7).
 Includes tests for Vertex AI batch output transformation to OpenAI format.
 """
 
+import ast
+import base64
+import functools
+import io
 import json
 import re
+import sys
 import urllib.parse
-from collections.abc import Mapping, Sequence
+import wave
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+import respx
 from pydantic import TypeAdapter
 from unittest.mock import MagicMock
 
 import litellm
 from litellm.llms.base_llm.files.transformation import BaseFileUploadStream
 from litellm.llms.vertex_ai.files.transformation import (
+    _BIGQUERY_MAX_NESTED_LEVELS,
     VertexAIFilesConfig,
     _get_litellm_batch_custom_id_from_labels,
-    _openai_batch_jsonl_entry_to_vertex_rows,
+    _openai_batch_jsonl_entry_to_vertex_line,
     _sanitize_gcp_label_value,
 )
 from litellm.types.llms.openai import OpenAIFileObject, HttpxBinaryResponseContent
@@ -161,9 +169,7 @@ class TestBatchObjectNaming:
     def test_should_store_fine_tuned_endpoint_under_endpoints_path(self, config):
         """A numeric endpoint id must not be filed under publishers/google/models/gemini/<id>,
         which the batch transformation later mangles into a nonexistent publisher model (LIT-6899)."""
-        object_name = config._get_gcs_object_name_from_batch_jsonl(
-            [{"body": {"model": "gemini/7768560373388541952"}}]
-        )
+        object_name = config._get_gcs_object_name_from_batch_jsonl([{"body": {"model": "gemini/7768560373388541952"}}])
         assert object_name.startswith("litellm-vertex-files/endpoints/7768560373388541952/")
         assert "publishers" not in object_name
 
@@ -564,6 +570,69 @@ class TestVertexBatchOutputTransformation:
         assert "content" in choice["message"]
         assert "Hello! How can I help you today?" in choice["message"]["content"]
 
+    @pytest.mark.parametrize(
+        ("request_body", "keeps_wav"),
+        [
+            (
+                {
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "responseFormat": {"audio": {"mimeType": "AUDIO_WAV"}},
+                    }
+                },
+                True,
+            ),
+            ({"generationConfig": {"responseModalities": ["AUDIO"]}}, False),
+            (
+                {
+                    "generationConfig": None,
+                    "generation_config": {
+                        "response_modalities": ["AUDIO"],
+                        "response_format": {"audio": {"mime_type": "AUDIO_WAV"}},
+                    },
+                },
+                True,
+            ),
+            (None, False),
+        ],
+        ids=["wav-asked", "no-mime-type", "wav-asked-under-snake-case-beside-null", "null-request"],
+    )
+    def test_tts_batch_output_audio_follows_the_mime_type_its_request_named(
+        self, config: VertexAIFilesConfig, request_body: Mapping[str, object] | None, keeps_wav: bool
+    ) -> None:
+        frames: Final = bytes(range(256)) * 8
+        wav: Final = io.BytesIO()
+        with wave.open(wav, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(24000)
+            writer.writeframes(frames)
+        wav_base64: Final = base64.b64encode(wav.getvalue()).decode()
+        vertex_output: Final = {
+            "status": "",
+            "processed_time": "2026-11-17T08:00:00.000000+00:00",
+            "request": request_body,
+            "response": {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"inlineData": {"mimeType": "audio/wav", "data": wav_base64}}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "modelVersion": "gemini-3.8-flash-tts",
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 10, "totalTokenCount": 13},
+            },
+        }
+
+        transformed: Final = config._try_transform_vertex_batch_output_to_openai(json.dumps(vertex_output).encode())
+        result: Final = json.loads(transformed)
+
+        audio_data: Final = result["response"]["body"]["choices"][0]["message"]["audio"]["data"]
+        assert base64.b64decode(audio_data) == (wav.getvalue() if keeps_wav else frames)
+
     def test_transform_error_vertex_batch_output(self, config):
         """Test transformation of an error Vertex AI batch output"""
         vertex_output = {
@@ -587,6 +656,50 @@ class TestVertexBatchOutputTransformation:
         assert "Invalid request" in result["error"]["message"]
         assert result["error"]["code"] == "vertex_ai_error"
         assert result["custom_id"] == "request-error"
+
+    def test_malformed_rows_without_output_become_billed_error_rows_and_other_rows_stay_responses(self, config):
+        usage_metadata: Final = {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}
+
+        def row(custom_id: str, candidate: Mapping[str, object]) -> Mapping[str, object]:
+            return {
+                "status": "",
+                "processed_time": "2026-11-23T18:13:16.826+00:00",
+                "request": {
+                    "contents": [{"role": "user", "parts": [{"text": "weather in Paris?"}]}],
+                    "labels": {"litellm_custom_id": custom_id},
+                },
+                "response": {
+                    "candidates": [candidate],
+                    "modelVersion": "gemini-3.8-flash",
+                    "usageMetadata": usage_metadata,
+                },
+            }
+
+        text_parts: Final = {"role": "model", "parts": [{"text": "Paris is 12C."}]}
+        rows: Final = (
+            row("call", {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}),
+            row("response", {"finishReason": "MALFORMED_RESPONSE"}),
+            row("call-with-text", {"content": text_parts, "finishReason": "MALFORMED_FUNCTION_CALL"}),
+            row("stop", {"content": text_parts, "finishReason": "STOP"}),
+        )
+
+        transformed: Final = config._try_transform_vertex_batch_output_to_openai(
+            "\n".join(json.dumps(r) for r in rows).encode("utf-8")
+        )
+        results: Final = {r["custom_id"]: r for r in map(json.loads, transformed.decode("utf-8").splitlines())}
+
+        for custom_id, native_reason in (("call", "MALFORMED_FUNCTION_CALL"), ("response", "MALFORMED_RESPONSE")):
+            failed: Final = results[custom_id]
+            assert failed["error"] is None
+            assert failed["response"]["status_code"] == 500
+            assert failed["response"]["body"]["error"]["code"] == "vertex_ai_error"
+            assert native_reason in failed["response"]["body"]["error"]["message"]
+            assert failed["response"]["body"]["usage"]["total_tokens"] == usage_metadata["totalTokenCount"]
+            assert "choices" not in failed["response"]["body"]
+        for custom_id in ("call-with-text", "stop"):
+            assert results[custom_id]["error"] is None
+            assert results[custom_id]["response"]["status_code"] == 200
+            assert results[custom_id]["response"]["body"]["choices"][0]["message"]["content"] == "Paris is 12C."
 
     def test_transform_exception_path_sets_response_null(self, config):
         """
@@ -855,7 +968,6 @@ class TestVertexBatchOutputTransformation:
         assert config._try_transform_vertex_batch_output_to_openai(binary) == binary
 
 
-
 class TestTryTransformDoesNotMutateCallerLoggingObj:
     """Regression tests: _try_transform_vertex_batch_output_to_openai must not mutate
     the caller's logging_obj (model, start_time, optional_params)."""
@@ -961,7 +1073,7 @@ def _wrap_entries(openai_jsonl_content):
     return [
         row
         for entry in openai_jsonl_content
-        for row in _openai_batch_jsonl_entry_to_vertex_rows(entry, cfg._map_openai_to_vertex_params)
+        for row in _openai_batch_jsonl_entry_to_vertex_line(entry, cfg._map_openai_to_vertex_params).rows
     ]
 
 
@@ -1220,6 +1332,14 @@ def _embeddings_entry(**overrides):
     return entry
 
 
+def _clip_entry(custom_id: str, video_metadata: Mapping[str, object], **body: object) -> dict[str, object]:
+    clip: Final = {
+        "type": "file",
+        "file": {"file_id": "gs://my-bucket/clip.mp4", "video_metadata": dict(video_metadata)},
+    }
+    return _embeddings_entry(custom_id=custom_id, body={"model": "gemini-embedding-2", "input": [clip], **body})
+
+
 class TestVertexEmbeddingsBatchInputTranslation:
     """
     /v1/embeddings batch lines must be translated to Vertex's Gemini Embedding batch
@@ -1337,6 +1457,59 @@ class TestVertexEmbeddingsBatchInputTranslation:
                 "video_metadata": {"startOffset": "3s", "endOffset": "6s"},
             }
         ]
+
+    def test_should_refuse_the_upload_naming_the_line_whose_window_samples_no_frames(
+        self, config: VertexAIFilesConfig
+    ) -> None:
+        from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+        entries: Final = (
+            _clip_entry("request-1", {"start_offset": "0s", "end_offset": "10s"}),
+            _clip_entry("request-2", {"fps": 0.2, "start_offset": "0s", "end_offset": "1s"}),
+        )
+        with pytest.raises(VertexAIError, match=r"line 2 .*\(1s\) at 0\.2 fps rounds to 0 frames") as exc_info:
+            _uploaded_rows(config, {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-embedding-2"}, entries)
+        assert exc_info.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        "extraction",
+        [
+            {"audio_track_extraction": True},
+            {"extra_body": {"embedContentConfig": {"audioTrackExtraction": True}}},
+        ],
+    )
+    def test_should_keep_a_window_with_no_frames_when_the_row_carries_audio_track_extraction(
+        self, extraction: Mapping[str, object]
+    ) -> None:
+        (row,) = _wrap_entries(
+            [_clip_entry("request-1", {"fps": 0.2, "start_offset": "0s", "end_offset": "2s"}, **extraction)]
+        )
+
+        assert row["request"]["embed_content_config"] == {"audio_track_extraction": True}
+        assert row["request"]["content"]["parts"][0]["video_metadata"] == {
+            "fps": 0.2,
+            "startOffset": "0s",
+            "endOffset": "2s",
+        }
+
+    @pytest.mark.parametrize(
+        "extra_body",
+        [
+            {"embed_content_config": {"audio_track_extraction": True}},
+            {"embedContentConfig": {"audio_track_extraction": True}},
+        ],
+    )
+    def test_should_refuse_a_window_with_no_frames_when_the_row_drops_audio_track_extraction(
+        self, config: VertexAIFilesConfig, extra_body: Mapping[str, object]
+    ) -> None:
+        from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+        entry: Final = _clip_entry(
+            "request-1", {"fps": 0.2, "start_offset": "0s", "end_offset": "2s"}, extra_body=extra_body
+        )
+        with pytest.raises(VertexAIError, match=r"line 1 .*\(2s\) at 0\.2 fps rounds to 0 frames") as exc_info:
+            _uploaded_rows(config, {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-embedding-2"}, (entry,))
+        assert exc_info.value.status_code == 400
 
     def test_should_translate_multimodal_gcs_input(self):
         (row,) = _wrap_entries(
@@ -2218,6 +2391,23 @@ class TestVertexClaudeBatch:
             _uploaded_rows(config, {**CLAUDE_DEPLOYMENT, "model": "vertex_ai/claude-zeta-9"}, [entry])
         assert exc_info.value.status_code == 400
 
+    def test_claude_responses_row_drops_service_tier_under_its_own_drop_params(self, config):
+        entry: Final = _responses_entry(
+            {
+                "model": "claude-sonnet-4-6",
+                "input": "Hello!",
+                "max_output_tokens": 50,
+                "service_tier": "priority",
+                "drop_params": True,
+            },
+            custom_id="r1",
+        )
+
+        (row,) = _uploaded_rows(config, CLAUDE_DEPLOYMENT, [entry])
+
+        assert row["request"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello!"}]}]
+        assert "service_tier" not in row["request"]
+
     def test_claude_deployment_wins_over_a_gemini_body_model(self, config):
         entry: Final = _claude_chat_entry("r1", "hi", max_tokens=10, model="gemini-2.5-flash")
 
@@ -2244,7 +2434,7 @@ class TestVertexClaudeBatch:
             "body": {"model": "claude-sonnet-4-6", "input": "hi"},
         }
         with pytest.raises(VertexAIError) as exc_info:
-            _openai_batch_jsonl_entry_to_vertex_rows(entry, VertexAIFilesConfig()._map_openai_to_vertex_params)
+            _openai_batch_jsonl_entry_to_vertex_line(entry, VertexAIFilesConfig()._map_openai_to_vertex_params)
         assert exc_info.value.status_code == 400
 
     def test_claude_output_rows_become_openai_batch_rows(self, config):
@@ -2468,7 +2658,9 @@ class TestVertexClaudeBatch:
 
         with pytest.raises(VertexAIError, match=r"line 2 .*custom_id") as exc_info:
             _uploaded_rows(
-                config, CLAUDE_DEPLOYMENT, [_claude_chat_entry("r1", "hi", max_tokens=10), _claude_chat_entry(None, "hi")]
+                config,
+                CLAUDE_DEPLOYMENT,
+                [_claude_chat_entry("r1", "hi", max_tokens=10), _claude_chat_entry(None, "hi")],
             )
 
         assert exc_info.value.status_code == 400
@@ -2490,6 +2682,77 @@ class TestVertexClaudeBatch:
         (row,) = (json.loads(line) for line in body.splitlines())
         assert row["custom_id"] == "a"
         assert row["response"]["body"]["choices"][0]["message"]["content"] == "first"
+
+
+def _image_edit_entry(**body: object) -> Mapping[str, object]:
+    assistant_turn: Final = {
+        "role": "assistant",
+        "content": "Here is your cat.",
+        "images": [
+            {
+                "image_url": {"url": "data:image/png;base64,Y2F0"},
+                "index": 0,
+                "type": "image_url",
+                "provider_specific_fields": {"thought_signature": "sig-cat"},
+            }
+        ],
+        "provider_specific_fields": {"thought_signatures": ["sig-text", {"bad": 1}, "sig-cat"]},
+    }
+    return {
+        "custom_id": "request-1",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "gemini-3.1-flash-image",
+            "messages": [
+                {"role": "user", "content": "Draw a cat"},
+                assistant_turn,
+                {"role": "user", "content": "Make the chair blue"},
+            ],
+            **body,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("entry_body", "deployment_params"),
+    [
+        pytest.param({"drop_params": True}, {}, id="line-drop-params"),
+        pytest.param({}, {"drop_params": True}, id="deployment-drop-params"),
+    ],
+)
+def test_batch_line_drops_a_malformed_history_signature_under_drop_params(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_body: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    (row,) = _uploaded_rows(
+        config,
+        {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-3.1-flash-image", **deployment_params},
+        [_image_edit_entry(**entry_body)],
+    )
+
+    model_turn: Final = row["request"]["contents"][1]
+    assert [part.get("thoughtSignature") for part in model_turn["parts"]] == ["sig-text", "sig-cat"]
+
+
+def test_batch_line_with_a_malformed_history_signature_is_refused_without_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(VertexAIError, match="thought_signatures") as exc_info:
+        _uploaded_rows(
+            config,
+            {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-3.1-flash-image"},
+            [_image_edit_entry()],
+        )
+    assert exc_info.value.status_code == 400
 
 
 _SAMPLING_KNOBS: Final = MappingProxyType({"temperature": 0, "top_p": 0.5, "top_k": 3})
@@ -2561,6 +2824,158 @@ def test_batch_row_for_an_unflagged_gemini_model_keeps_the_knobs(monkeypatch: py
     monkeypatch.setattr(litellm, "drop_params", False)
     (row,) = _wrap_entries([_chat_entry("gemini-2.5-flash", _SAMPLING_KNOBS)])
     assert _generation_config(row) == {"max_output_tokens": 5, **_SAMPLING_KNOBS}
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "claude-sonnet-4-6"])
+def test_batch_row_with_a_hosted_mcp_tool_is_refused_with_advice_a_batch_row_can_follow(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = _claude_chat_entry(
+        "r1",
+        "hi",
+        model=model,
+        max_tokens=10,
+        tools=[{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+    )
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket", "model": f"vertex_ai/{model}"}, [entry])
+
+    assert exc_info.value.status_code == 400
+    assert "`deepwiki`" in exc_info.value.message
+    assert "A batch row cannot reach the LiteLLM MCP gateway" in exc_info.value.message
+    assert "litellm_proxy/mcp" not in exc_info.value.message
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "claude-sonnet-4-6"])
+def test_batch_responses_row_drops_a_hosted_mcp_tool_under_its_own_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = {
+        "custom_id": "r1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {
+            "model": model,
+            "input": "hi",
+            "max_output_tokens": 10,
+            "drop_params": True,
+            "tools": [
+                {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+            ],
+        },
+    }
+
+    (row,) = _uploaded_rows(config, {"gcs_bucket_name": "my-bucket", "model": f"vertex_ai/{model}"}, [entry])
+
+    assert "get_weather" in json.dumps(row)
+    assert "deepwiki" not in json.dumps(row)
+    assert "drop_params" not in json.dumps(row)
+
+
+_DEEPWIKI_SERVER: Final = {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}
+_RESPONSES_WEATHER_TOOL: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "claude-sonnet-4-6"])
+@pytest.mark.parametrize(
+    ("url", "body", "unsent_server"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 10,
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+                "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+            },
+            "deepwiki",
+            id="chat-no-mcp-tool",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {
+                "input": "hi",
+                "max_output_tokens": 10,
+                "tools": [_RESPONSES_WEATHER_TOOL],
+                "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+            },
+            "deepwiki",
+            id="responses-no-mcp-tool",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {
+                "input": "hi",
+                "max_output_tokens": 10,
+                "tools": [_DEEPWIKI_SERVER, _RESPONSES_WEATHER_TOOL],
+                "tool_choice": {"type": "mcp", "server_label": "docs"},
+            },
+            "docs",
+            id="responses-another-server",
+        ),
+    ],
+)
+def test_batch_row_is_refused_like_a_real_time_call_when_its_mcp_tool_choice_names_a_server_it_does_not_send(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    body: Mapping[str, object],
+    unsent_server: str,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = {"custom_id": "r1", "method": "POST", "url": url, "body": {"model": model, **body}}
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(
+            config, {"gcs_bucket_name": "my-bucket", "model": f"vertex_ai/{model}", "drop_params": True}, [entry]
+        )
+
+    assert exc_info.value.status_code == 400
+    assert (
+        "tool_choice type 'mcp' forces an OpenAI hosted tool and is only supported for azure, litellm_proxy, openai"
+        in exc_info.value.message
+    )
+    assert exc_info.value.message.endswith(
+        f"This request sends no hosted MCP tool with server_label `{unsent_server}`. "
+        "Send that tool or remove the tool_choice."
+    )
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "claude-sonnet-4-6"])
+def test_batch_row_with_a_null_drop_params_takes_its_deployments_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = _claude_chat_entry(
+        "r1",
+        "hi",
+        model=model,
+        max_tokens=10,
+        drop_params=None,
+        tools=[
+            {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+            {
+                "type": "function",
+                "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+            },
+        ],
+    )
+
+    (row,) = _uploaded_rows(
+        config, {"gcs_bucket_name": "my-bucket", "model": f"vertex_ai/{model}", "drop_params": True}, [entry]
+    )
+
+    assert "get_weather" in json.dumps(row)
+    assert "deepwiki" not in json.dumps(row)
 
 
 _ANSWER_SCHEMA: Final = MappingProxyType(
@@ -2667,6 +3082,23 @@ def test_a_json_schema_row_with_defs_holds_no_key_bigquery_refuses() -> None:
     ] == {"type": "object", "properties": {"capital": city, "largest": city}, "required": ["capital", "largest"]}
 
 
+def test_a_json_schema_row_builds_with_a_const_beside_a_union_whose_branch_is_a_ref() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"source": {"anyOf": [{"$ref": "#/$defs/Ledger"}, {"type": "null"}], "const": "ledger-7"}},
+        "$defs": {"Ledger": {"type": "string", "enum": ["ledger-7", "ledger-9"]}},
+    }
+    (row,) = _wrap_entries(
+        [
+            _chat_entry(
+                "gemini-2.5-flash",
+                {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}}},
+            )
+        ]
+    )
+    assert not any("$" in key for key in _keys_anywhere(row))
+
+
 _GEMINI_DEPLOYMENT: Final = MappingProxyType({"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-2.5-flash"})
 _ANNOTATED_ANSWER_SCHEMA: Final = MappingProxyType(
     {
@@ -2693,9 +3125,7 @@ def _uploaded_json_schema(
     (row,) = TypeAdapter(tuple[dict[str, object]]).validate_python(
         _uploaded_rows(config, deployment, [_schema_entry(schema, **body)])
     )
-    return TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])[
-        "response_json_schema"
-    ]
+    return TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])["response_json_schema"]
 
 
 def test_a_json_schema_annotation_bigquery_refuses_answers_400_without_drop_params(config, monkeypatch) -> None:
@@ -2710,8 +3140,12 @@ def test_a_json_schema_annotation_bigquery_refuses_answers_400_without_drop_para
 
 @pytest.mark.parametrize(
     ("deployment", "body"),
-    [({**_GEMINI_DEPLOYMENT, "drop_params": True}, {}), (_GEMINI_DEPLOYMENT, {"drop_params": True})],
-    ids=["deployment", "request"],
+    [
+        ({**_GEMINI_DEPLOYMENT, "drop_params": True}, {}),
+        (_GEMINI_DEPLOYMENT, {"drop_params": True}),
+        ({**_GEMINI_DEPLOYMENT, "drop_params": True}, {"drop_params": None}),
+    ],
+    ids=["deployment", "request", "null_request"],
 )
 def test_drop_params_drops_json_schema_annotations_bigquery_refuses(
     config: VertexAIFilesConfig,
@@ -2751,7 +3185,10 @@ def test_a_responses_row_drop_params_drops_json_schema_annotations_bigquery_refu
             {
                 "$ref": "#/$defs/Node",
                 "$defs": {
-                    "Node": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}}}
+                    "Node": {
+                        "type": "object",
+                        "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}},
+                    }
                 },
             },
             r"\$ref",
@@ -2848,9 +3285,612 @@ def test_a_dollar_key_inside_a_json_schema_literal_answers_400_even_with_drop_pa
         "properties": {"answer": {"type": "object", **literal}},
         "$defs": {"City": {"type": "object", "properties": {"name": {"type": "string"}}}},
     }
-    with pytest.raises(VertexAIError, match=r"line 1 .*\$.*inside a const") as exc_info:
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys \['\$") as exc_info:
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "@type",
+        "user.name",
+        "a~b",
+        "price(usd)",
+        "tags[0]",
+        "a/b",
+        "price€",
+        "price😀",
+        "_TABLE_x",
+        "__root__id",
+        "n" * 301,
+        "",
+        "a\tb",
+        "a\nb",
+        "a\u00a0b",
+        "_change_type",
+        "_CHANGE_TIMESTAMP_x",
+        "_adjusted_change_timestamp",
+        "_CHANGE_SEQUENCE_NUMBER",
+    ],
+)
+def test_a_json_schema_property_name_bigquery_refuses_answers_400_even_with_drop_params(config, name: str) -> None:
+    """Vertex loads a batch file into BigQuery, so a property name that is not a BigQuery column name failed the
+    whole batch at import with errors=None instead of answering 400 at upload. Rules per
+    https://cloud.google.com/bigquery/docs/schemas#column_names and Vertex's own job errors, checked 2026-11-30"""
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
+    with pytest.raises(VertexAIError, match=rf"line 1 .*keys \[{re.escape(repr(name[:300]))}") as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
+
+
+def test_one_400_names_every_json_schema_key_bigquery_refuses(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "$price": {"type": "number"},
+            "item": {"type": "object", "properties": {"$sku": {"type": "string"}, "@type": {"type": "string"}}},
+            "note": {"type": "object", "default": {"user.name": "ada"}, "const": {"$id": "note"}},
+        },
+    }
+
+    with pytest.raises(VertexAIError, match=re.escape("keys ['$id', '$price', '$sku', '@type', 'user.name']")):
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+
+
+def test_json_schema_keys_differing_only_in_case_answer_400(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {"type": "object", "properties": {"Name": {"type": "string"}, "name": {"type": "string"}}}
+    with pytest.raises(VertexAIError, match=re.escape("keys ['Name', 'name']")) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+    assert "differ by more than case" in str(exc_info.value)
+    assert exc_info.value.status_code == 400
+
+
+def test_json_schema_property_names_bigquery_takes_reach_vertex_unchanged(config: VertexAIFilesConfig) -> None:
+    names: Final = ("#tag", "first name", "first-name", "1st", "a&b%c=d+e:f'g<h>i|j", "café", "名前", "n" * 300)
+    schema: Final = {"type": "object", "properties": {name: {"type": "string"} for name in names}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def _nested_object_schema(depth: int, leaf: Mapping[str, object]) -> Mapping[str, object]:
+    return functools.reduce(lambda inner, _: {"type": "object", "properties": {"a": inner}}, range(depth), leaf)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="json's C encoder shares the recursion limit before 3.12")
+def test_refs_chained_deeper_than_the_python_recursion_limit_answer_400_for_their_inlined_nesting(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    depth: Final = sys.getrecursionlimit() // 6
+    schema: Final = {
+        **_nested_object_schema(depth, {"$ref": "#/$defs/first"}),
+        "$defs": {
+            "first": _nested_object_schema(depth, {"$ref": "#/$defs/second"}),
+            "second": _nested_object_schema(depth, {"$ref": "#/$defs/third"}),
+            "third": _nested_object_schema(depth, {"type": "string"}),
+        },
+    }
+
+    with pytest.raises(VertexAIError, match=rf"line 1 .*keys nest {4 + 8 * depth} levels deep") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert "a json_schema $ref counts as the $defs entry it points to" in str(exc_info.value)
+    assert exc_info.value.status_code == 400
+
+
+def _schema_whose_row_nests(levels: int) -> Mapping[str, object]:
+    grid: Final = functools.reduce(
+        lambda inner, _: {"type": "array", "items": inner}, range(levels - 6), {"type": "string"}
+    )
+    return {"type": "object", "properties": {"grid": grid}}
+
+
+def test_a_json_schema_row_as_deep_as_bigquery_takes_reaches_vertex_unchanged(config: VertexAIFilesConfig) -> None:
+    schema: Final = _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS)
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_json_schema_row_one_level_deeper_than_bigquery_takes_answers_400_naming_its_line(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = (
+        _schema_entry(_schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS)),
+        {**_schema_entry(_schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS + 1)), "custom_id": "request-2"},
+    )
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert re.search(
+        rf"line 2 .*keys nest {_BIGQUERY_MAX_NESTED_LEVELS + 1} levels deep under "
+        r"request\.generation_config\.response_json_schema\.properties\.grid\.items\.items",
+        str(exc_info.value),
+    )
+    assert "line 1" not in str(exc_info.value)
+    assert exc_info.value.status_code == 400
+
+
+def test_tool_parameters_nested_past_bigquery_levels_answer_400(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entry: Final = _chat_entry_with_tool("request-1", "lookup", _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS))
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys nest \d+ levels deep under request\.tools") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_nesting_400_shows_only_the_start_of_a_key_longer_than_bigquery_allows(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    key: Final = "k" * 1_000_000
+    schema: Final = {
+        "type": "object",
+        "properties": {key: _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS + 1)},
+    }
+
+    with pytest.raises(VertexAIError, match="levels deep under") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert len(exc_info.value.message) < 3_000
+    assert f"{len(key)} characters" in exc_info.value.message
+
+
+def test_the_drop_params_advice_names_only_the_keys_drop_params_would_drop(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    schema: Final = {"type": "object", "$id": "answer", "properties": {"$price": {"type": "number"}}}
+
+    with pytest.raises(VertexAIError, match=re.escape("keys ['$id', '$price']")) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert "Remove ['$id'], or set drop_params to drop them" in str(exc_info.value)
+
+
+def test_json_schema_keys_differing_only_in_case_across_anyof_branches_answer_400(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    branches: Final = [
+        {"type": "object", "properties": {"Name": {"type": "string"}}},
+        {"type": "object", "properties": {"name": {"type": "string"}}},
+    ]
+    schema: Final = {"type": "object", "properties": {"who": {"anyOf": branches}}}
+
+    with pytest.raises(VertexAIError, match=re.escape("keys ['Name', 'name']")) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+    assert "differ by more than case" in str(exc_info.value)
+
+
+def test_json_schema_keys_differing_only_in_case_under_different_properties_reach_vertex_unchanged(
+    config: VertexAIFilesConfig,
+) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "home": {"type": "object", "properties": {"Name": {"type": "string"}}},
+            "work": {"type": "object", "properties": {"name": {"type": "string"}}},
+        },
+    }
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def _string_properties_schema(*names: str) -> Mapping[str, object]:
+    return {"type": "object", "properties": {name: {"type": "string"} for name in names}}
+
+
+def _upload_status(config: VertexAIFilesConfig, entry: Mapping[str, object]) -> int:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    try:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry])
+    except VertexAIError as e:
+        return e.status_code
+    return 200
+
+
+def test_json_schema_keys_differing_only_in_case_across_rows_answer_400(config: VertexAIFilesConfig) -> None:
+    """Vertex loads every row of a batch file into one BigQuery table, so `name` on one row and `Name` on another
+    failed the whole batch at import with "Duplicate(Case Insensitive) field names: name and Name" and errors=None"""
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("city")),
+        _schema_entry(_string_properties_schema("name")),
+        _schema_entry(_string_properties_schema("Name")),
+    ]
+
+    with pytest.raises(
+        VertexAIError, match=r"^Batch input file line 3 .*keys \['Name'\].*line 2 spelled the same columns \['name'\]"
+    ) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert exc_info.value.status_code == 400
+
+
+def test_a_400_for_more_than_10_case_clashes_across_rows_lists_each_key_beside_its_first_spelling(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    first_spellings: Final = (*(f"a{index}" for index in range(5)), *(f"B{index}" for index in range(6)))
+    later_spellings: Final = tuple(name.swapcase() for name in first_spellings)
+    entries: Final = [
+        _schema_entry(_string_properties_schema(*first_spellings)),
+        _schema_entry(_string_properties_schema(*later_spellings)),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    listed: Final = re.search(
+        r"keys (\[.*?\]) and 1 more cannot go .* spelled the same columns (\[.*?\]) and 1 more", exc_info.value.message
+    )
+    assert listed is not None
+    later_listed, first_listed = (ast.literal_eval(group) for group in listed.groups())
+    assert len(later_listed) == 10
+    assert [name.casefold() for name in later_listed] == [name.casefold() for name in first_listed]
+
+
+def test_rows_spelling_a_column_one_way_or_putting_a_case_variant_elsewhere_reach_vertex(
+    config: VertexAIFilesConfig,
+) -> None:
+    schemas: Final = (
+        _string_properties_schema("name"),
+        _string_properties_schema("name", "city"),
+        {"type": "object", "properties": {"home": _string_properties_schema("Name")}},
+    )
+
+    rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema) for schema in schemas])
+
+    assert [_request_of(row)["generation_config"]["response_json_schema"] for row in rows] == list(schemas)
+
+
+def test_one_400_names_every_line_with_a_key_bigquery_refuses(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    names: Final = ("ok", "@type", "ok", "@type", "a.b")
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(name)) for name in names])
+    problems: Final = exc_info.value.message.splitlines()
+    assert exc_info.value.status_code == 400
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file lines 2, 4 could not be converted to a Vertex AI request",
+        "Batch input file line 5 could not be converted to a Vertex AI request",
+    ]
+    assert "keys ['@type']" in problems[0]
+    assert "keys ['a.b']" in problems[1]
+
+
+@pytest.mark.parametrize(
+    ("second_line", "refused_keys"),
+    [(("Name",), ()), (("@type", "Name"), ("keys ['@type']",))],
+    ids=["clean_line", "line_with_another_refused_key"],
+)
+def test_a_case_clash_with_a_line_refused_for_another_key_is_in_the_same_400(
+    config: VertexAIFilesConfig, second_line: tuple[str, ...], refused_keys: tuple[str, ...]
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("@type", "name")),
+        _schema_entry(_string_properties_schema(*second_line)),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "keys ['Name'] cannot go in a Vertex AI batch" in problems[1]
+    assert "line 1 spelled the same columns ['name']" in problems[1]
+    assert all(refused in problems[1] for refused in refused_keys)
+
+
+def test_keys_bigquery_refuses_are_no_case_clash_on_later_lines(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [_schema_entry(_string_properties_schema(name)) for name in ("@Type", "@type")]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert "spelled the same columns" not in exc_info.value.message
+
+
+def test_a_line_that_cannot_be_converted_ends_the_check_after_the_lines_refused_before_it(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("@type")),
+        {"custom_id": "no-body", "method": "POST", "url": "/v1/chat/completions"},
+        _schema_entry(_string_properties_schema("a.b")),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "keys ['@type']" in problems[0]
+    assert "`body` on batch requests must be a JSON object" in problems[1]
+
+
+def _user_image_messages(url: str) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+
+
+def _assistant_image_messages(url: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Draw a cat"},
+        {"role": "assistant", "content": "Here it is", "images": [{"image_url": {"url": url}}]},
+        {"role": "user", "content": "Make it bigger"},
+    ]
+
+
+@pytest.mark.parametrize("image_messages", [_user_image_messages, _assistant_image_messages])
+@pytest.mark.respx(assert_all_called=False)
+def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    image_messages: Callable[[str], list[dict[str, object]]],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    gif: Final = httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+    host: Final = f"http://images.example/{image_messages.__name__}"
+    respx_mock.get(f"{host}/before-the-refused-line").mock(return_value=gif)
+    after_the_refused_line: Final = respx_mock.get(f"{host}/after-the-refused-line").mock(return_value=gif)
+
+    def image_entry(url: str) -> dict[str, object]:
+        return dict(_chat_entry("gemini-2.5-flash", {"messages": image_messages(url)}))
+
+    entries: Final = [
+        image_entry(f"{host}/before-the-refused-line"),
+        _schema_entry(_string_properties_schema("@type")),
+        _schema_entry(_string_properties_schema("a.b")),
+        image_entry(f"{host}/after-the-refused-line"),
+        _schema_entry(_string_properties_schema("c.d")),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    problems: Final = exc_info.value.message.splitlines()
+    assert not after_the_refused_line.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 2 could not be converted to a Vertex AI request",
+        "Batch input file line 3 could not be converted to a Vertex AI request",
+        "Batch input file line 4 and the lines after it were not checked, "
+        "because checking line 4 would fetch its media",
+    ]
+    assert "keys ['a.b']" in problems[1]
+
+
+def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    names: Final = tuple(f"@key{index:02}" for index in range(25))
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(*names))])
+    message: Final = exc_info.value.message
+    assert [name for name in names if repr(name) in message] == list(names[:10])
+    assert "and 15 more cannot go in a Vertex AI batch" in message
+
+
+def test_a_400_shows_only_the_start_of_a_key_longer_than_bigquery_allows(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    key: Final = "k" * 1_000_000
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(key))])
+    assert len(exc_info.value.message) < 2_000
+    assert f"{len(key)} characters" in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("names", "listed"),
+    [
+        (("@type",) * 25, ["Batch input file lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10"]),
+        (tuple(f"@key{index}" for index in range(12)), [f"Batch input file line {line}" for line in range(1, 11)]),
+    ],
+    ids=["one_problem_on_many_lines", "many_problems"],
+)
+def test_a_400_for_many_bad_lines_stays_short_and_counts_the_lines_it_does_not_list(
+    config: VertexAIFilesConfig, names: tuple[str, ...], listed: list[str]
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(name)) for name in names])
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems[:-1]] == listed
+    assert problems[-1] == (
+        f"Batch input file has {len(names) - 10} more lines that could not be converted to a Vertex AI request"
+    )
+
+
+def test_long_keys_bigquery_refuses_are_not_kept_in_memory_after_their_uploads_fail(
+    config: VertexAIFilesConfig,
+) -> None:
+    import gc
+    import tracemalloc
+
+    def long_key_entry(index: int) -> Mapping[str, object]:
+        return _schema_entry(_string_properties_schema(f"{index}" + "k" * 1_000_000))
+
+    assert _upload_status(config, long_key_entry(0)) == 400
+    tracemalloc.start()
+    try:
+        statuses: Final = tuple(_upload_status(config, long_key_entry(index)) for index in range(1, 6))
+        gc.collect()
+        retained: Final = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+
+    assert statuses == (400,) * 5
+    assert retained < 1_000_000
+
+
+def _tool_history_entry(arguments: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "custom_id": "request-1",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {"role": "user", "content": "Who am I?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": json.dumps(arguments)},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-1", "content": "Ada"},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _chat_entry_with_tool("request-1", "lookup", {"type": "object", "properties": {"@type": {"type": "string"}}}),
+        _tool_history_entry({"@type": "person"}),
+    ],
+    ids=["tool_parameters", "tool_call_arguments"],
+)
+def test_a_tool_key_bigquery_refuses_answers_400(config: VertexAIFilesConfig, entry: Mapping[str, object]) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys \['@type'\]") as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [entry])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "capital", "ref_problem"),
+    [
+        (True, {"$ref": "#/properties/city"}, "json_schema refs ['#/properties/city']"),
+        (False, {"$ref": "#/$defs/City", "minLength": 2}, "json_schema keys ['minLength'] next to a $ref"),
+    ],
+    ids=["ref_not_into_defs", "constraint_next_to_a_ref"],
+)
+def test_one_400_names_a_json_schema_ref_problem_and_every_key_bigquery_refuses(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    capital: Mapping[str, object],
+    ref_problem: str,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    schema: Final = {
+        "type": "object",
+        "properties": {"capital": capital, "@type": {"type": "string"}},
+        "$defs": {"City": {"type": "string"}},
+    }
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": drop_params}, [_schema_entry(schema)])
+    assert ref_problem in str(exc_info.value)
+    assert "keys ['@type']" in str(exc_info.value)
+
+
+def test_one_400_names_every_json_schema_ref_not_into_defs(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {
+        "type": "object",
+        "properties": {"a": {"$ref": "#/properties/b"}, "b": {"$ref": "https://example.com/schemas/City"}},
+    }
+
+    with pytest.raises(
+        VertexAIError, match=re.escape("json_schema refs ['#/properties/b', 'https://example.com/schemas/City']")
+    ):
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "schema", "listed"),
+    [
+        (
+            True,
+            {
+                "type": "object",
+                "properties": {f"p{index:02}": {"$ref": f"#/properties/q{index:02}"} for index in range(25)},
+            },
+            tuple(f"#/properties/q{index:02}" for index in range(25)),
+        ),
+        (
+            False,
+            {
+                "type": "object",
+                "properties": {"city": {"$ref": "#/$defs/City", **{f"k{index:02}": 1 for index in range(25)}}},
+                "$defs": {"City": {"type": "string"}},
+            },
+            tuple(f"k{index:02}" for index in range(25)),
+        ),
+    ],
+    ids=["refs_not_into_defs", "keys_next_to_a_ref"],
+)
+def test_a_400_lists_at_most_10_json_schema_refs_or_keys_next_to_a_ref_and_counts_the_rest(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    schema: Mapping[str, object],
+    listed: tuple[str, ...],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": drop_params}, [_schema_entry(schema)])
+    message: Final = exc_info.value.message
+    assert [name for name in listed if repr(name) in message] == list(listed[:10])
+    assert "and 15 more" in message
+
+
+def test_rows_sharing_a_json_schema_each_follow_their_own_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entries: Final = [
+        _schema_entry(_ANNOTATED_ANSWER_SCHEMA, drop_params=True),
+        _schema_entry(_ANNOTATED_ANSWER_SCHEMA),
+    ]
+
+    with pytest.raises(VertexAIError, match=r"line 2 .*\$id.*\$schema.*drop_params"):
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
 
 
 def test_drop_params_drops_annotations_inside_properties_named_like_json_schema_keywords(
@@ -2880,6 +3920,39 @@ def test_json_schema_defs_named_like_json_schema_keywords_are_inlined(config: Ve
     }
 
 
+_GOOGLE_MAPS_TOOLS: Final = ({"googleMaps": {"enableWidget": False}},)
+
+
+def test_a_json_schema_sent_with_the_google_maps_tool_reaches_vertex_inlined(config: VertexAIFilesConfig) -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"home": {"$ref": "#/$defs/Address"}},
+        "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+    (row,) = _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema, tools=list(_GOOGLE_MAPS_TOOLS))])
+
+    assert _request_of(row)["generationConfig"]["responseFormat"]["text"]["schema"] == {
+        "type": "object",
+        "properties": {"home": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+
+def test_a_case_variant_in_a_google_maps_row_schema_is_no_clash_with_a_plain_row_schema(
+    config: VertexAIFilesConfig,
+) -> None:
+    entries: Final = [
+        _schema_entry(_string_properties_schema("name")),
+        _schema_entry(_string_properties_schema("Name"), tools=list(_GOOGLE_MAPS_TOOLS)),
+    ]
+
+    rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert _request_of(rows[1])["generationConfig"]["responseFormat"]["text"]["schema"] == (
+        _string_properties_schema("Name")
+    )
+
+
 def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations(config: VertexAIFilesConfig) -> None:
     answer: Final = {
         "type": "object",
@@ -2893,6 +3966,426 @@ def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations
         "type": "object",
         "properties": {"answer": answer},
     }
+
+
+_OPTIONAL_TAGS: Final = MappingProxyType(
+    {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "title": "Tags"}
+)
+_OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
+    {
+        "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null", "items": {"type": "string"}}],
+        "title": "Tags",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("field", "uploaded_field"),
+    [
+        (_OPTIONAL_TAGS, _OPTIONAL_TAGS_ALIGNED),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+            {
+                "anyOf": [
+                    {"type": "string", "items": {"type": "string"}},
+                    {"type": "array", "items": {"type": "string"}},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null", "format": "date-time"}]},
+        ),
+        (
+            {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string", "maxLength": 3}]},
+            {
+                "oneOf": [
+                    {"type": "integer", "minimum": 0, "maxLength": 3},
+                    {"type": "string", "maxLength": 3, "minimum": 0},
+                ]
+            },
+        ),
+        (
+            {"type": "array", "prefixItems": [{"type": "string", "format": "date"}, {"type": "integer", "minimum": 1}]},
+            {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "string", "format": "date", "minimum": 1},
+                    {"type": "integer", "minimum": 1, "format": "date"},
+                ],
+            },
+        ),
+        (
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "null"}]
+                        },
+                    },
+                    {"type": "null"},
+                ]
+            },
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                                {"type": "null", "items": {"type": "integer", "minimum": 1}},
+                            ]
+                        },
+                    },
+                    {"type": "null", "items": {}},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+        ),
+        (
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "string", "format": "date", "title": "Due", "description": "A date"},
+                    {"type": "integer"},
+                ]
+            },
+            {
+                "anyOf": [
+                    {"type": "string", "format": "date", "title": "Due", "description": "A date"},
+                    {"type": "integer", "format": "date", "title": "", "description": ""},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "readOnly": True, "nullable": True}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "readOnly": True, "nullable": True},
+                    {"type": "integer", "readOnly": False, "nullable": False},
+                ]
+            },
+        ),
+        (
+            {
+                "anyOf": [
+                    {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
+                    {"type": "null"},
+                ]
+            },
+            {
+                "anyOf": [
+                    {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
+                    {"type": "null", "minContains": 1, "maxContains": 3},
+                ]
+            },
+        ),
+    ],
+    ids=[
+        "optional_list",
+        "string_or_list",
+        "optional_datetime",
+        "integer_or_string",
+        "tuple_items",
+        "nested_optional_lists",
+        "already_aligned",
+        "null_beside_object",
+        "null_beside_schema_list",
+        "annotations_beside_another_type",
+        "read_only_and_nullable",
+        "contains_bounds",
+    ],
+)
+def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do_not_apply_to_it(
+    config: VertexAIFilesConfig, field: Mapping[str, object], uploaded_field: Mapping[str, object]
+) -> None:
+    """Vertex loads a batch file into BigQuery, which merges the keys of every anyOf branch, so one Optional[list[str]]
+    field failed its row with 'schema at properties.tags.anyOf.1.items must be a boolean or an object'"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"tags": dict(field)}}
+    ) == {"type": "object", "properties": {"tags": uploaded_field}}
+
+
+@pytest.mark.parametrize(
+    ("branches", "uploaded_branches"),
+    [
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}],
+            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}],
+        ),
+        (
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string"}],
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string", "format": "", "minLength": 0}],
+        ),
+        (
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string"}],
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string", "pattern": ""}],
+        ),
+        (
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": False, "minItems": 0},
+            ],
+        ),
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}, {"type": "null"}],
+            [
+                {"type": "string", "format": "date-time"},
+                {"type": "string", "format": ""},
+                {"type": "null", "format": ""},
+            ],
+        ),
+    ],
+    ids=["datetime_or_string", "url_or_string", "pattern_or_string", "set_or_list", "optional_datetime_or_string"],
+)
+def test_a_json_schema_union_gives_a_branch_of_the_same_type_the_value_that_changes_nothing(
+    config: VertexAIFilesConfig, branches: list[dict[str, object]], uploaded_branches: list[dict[str, object]]
+) -> None:
+    """A `datetime | str` field still failed its row with 'value at properties.when.anyOf.1 must be a string', since a
+    copied `format` would stop the plain string branch from taking any string"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"when": {"anyOf": branches}}}
+    ) == {"type": "object", "properties": {"when": {"anyOf": uploaded_branches}}}
+
+
+def test_a_json_schema_optional_object_gives_its_null_branch_the_objects_keys_but_not_its_required_list(
+    config: VertexAIFilesConfig,
+) -> None:
+    address_keys: Final = {
+        "title": "Address",
+        "description": "A mailing address",
+        "properties": {
+            "city": {"type": "string", "title": "City"},
+            "zip": {"type": "string", "pattern": "^[0-9]{5}$", "examples": ["94133"]},
+        },
+        "additionalProperties": False,
+    }
+    address: Final = {"type": "object", **address_keys, "required": ["city"]}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, {"type": "null"}]}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == {
+        "type": "object",
+        "properties": {
+            "address": {
+                "anyOf": [
+                    address,
+                    {
+                        "type": "null",
+                        "title": "",
+                        "description": "",
+                        "properties": {
+                            "city": {"type": "string", "title": ""},
+                            "zip": {"type": "string", "pattern": "^[0-9]{5}$"},
+                        },
+                        "additionalProperties": False,
+                    },
+                ]
+            }
+        },
+    }
+
+
+def test_a_responses_row_json_schema_union_gives_each_branch_the_keys_its_siblings_set(
+    config: VertexAIFilesConfig,
+) -> None:
+    entry: Final = _responses_entry(
+        {
+            "model": "gemini-2.5-flash",
+            "input": "hi",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "post",
+                    "schema": {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}},
+                }
+            },
+        }
+    )
+
+    (row,) = TypeAdapter(tuple[dict[str, object]]).validate_python(_uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry]))
+
+    assert TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])[
+        "response_json_schema"
+    ] == {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}
+
+
+_UNMERGEABLE_PET: Final = MappingProxyType(
+    {
+        "anyOf": [
+            {"type": "object", "properties": {"bark": {"type": "boolean"}}},
+            {"type": "object", "properties": {"meow": {"type": "boolean"}}},
+        ]
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        dict(_UNMERGEABLE_PET),
+        {"anyOf": [{}, {"type": "null"}]},
+        {"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]},
+        {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
+        {"anyOf": [True, {"type": "string"}]},
+        {"anyOf": [{"type": "string", "maxLength": 3}, {"type": "string"}]},
+        {
+            "anyOf": [
+                {"type": "object", "properties": {"format": {"type": "string"}}},
+                {"type": "object", "properties": {}},
+            ]
+        },
+    ],
+    ids=[
+        "objects_with_different_properties",
+        "untyped_branch",
+        "type_list_beside_type_name",
+        "boolean_items_beside_schema_items",
+        "boolean_branch_beside_schema_branch",
+        "bound_with_no_value_that_changes_nothing",
+        "objects_with_a_property_named_like_a_keyword",
+    ],
+)
+def test_a_json_schema_union_bigquery_cannot_merge_goes_as_is_even_with_drop_params(
+    config: VertexAIFilesConfig, field: Mapping[str, object]
+) -> None:
+    schema: Final = {"type": "object", "properties": {"pet": field}}
+
+    assert _uploaded_json_schema(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, schema) == schema
+
+
+def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_every_row(
+    config: VertexAIFilesConfig,
+) -> None:
+    unmergeable: Final = {"type": "object", "properties": {"pet": dict(_UNMERGEABLE_PET)}}
+    optional_tags: Final = {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}}
+    entries: Final = (
+        dict(_chat_entry("gemini-2.5-flash", {})),
+        _schema_entry(unmergeable),
+        _schema_entry(optional_tags),
+    )
+
+    rows: Final = TypeAdapter(tuple[dict[str, object], ...]).validate_python(
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    )
+
+    assert [
+        TypeAdapter(dict[str, object])
+        .validate_python(_request_of(row).get("generation_config", {}))
+        .get("response_json_schema")
+        for row in rows
+    ] == [None, unmergeable, {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}]
+
+
+def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_goes_as_is(
+    config: VertexAIFilesConfig,
+) -> None:
+    lines: Final = {f"line_{index}": {"type": "string", "description": "x" * 100} for index in range(1000)}
+    address: Final = {"type": "object", "properties": lines}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 300]}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_json_schema_union_counts_escaped_json_bytes_against_the_growth_budget(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
+
+    fields: Final = {f"{'я' * 100}{index}": {"type": "string"} for index in range(1000)}
+    null_branches: Final = DEFS_MAX_INLINED_BYTES // len(json.dumps({"properties": fields})) + 1
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_small_json_schema_union_that_would_grow_past_the_budget_goes_as_is_without_building_it(
+    config: VertexAIFilesConfig,
+) -> None:
+    import tracemalloc
+
+    fields: Final = {f"field_{index}": {"type": "string"} for index in range(1500)}
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null", "properties": {}}] * 1500]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    tracemalloc.start()
+    try:
+        uploaded: Final = _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert uploaded == schema
+    assert peak_bytes < 32 * 1024 * 1024
+
+
+def test_a_json_schema_nested_past_the_recursion_cap_answers_400_for_its_nesting(config: VertexAIFilesConfig) -> None:
+    from functools import reduce
+
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    nested: Final = reduce(
+        lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), dict(_OPTIONAL_TAGS)
+    )
+    schema: Final = {"type": "object", "properties": {"grid": nested}}
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*keys nest \d+ levels deep") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
+
+
+def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
+    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+    return {
+        "type": "object",
+        "properties": {
+            "value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("field_count", "null_branches"),
+    [(8000, 1), (200, 100)],
+    ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
+)
+def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
+    config: VertexAIFilesConfig, field_count: int, null_branches: int
+) -> None:
+    import gc
+    import tracemalloc
+
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    gc.collect()
+    # 4 frames reach from json.dumps's encoder back to the vertex files code that called it, and each
+    # extra frame makes every allocation of these 8000-field schemas slower to trace
+    tracemalloc.start(4)
+    try:
+        for seed in range(8):
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+        gc.collect()
+        snapshot: Final = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+
+    vertex_files_code: Final = tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True)
+    assert sum(trace.size for trace in snapshot.filter_traces((vertex_files_code,)).traces) < 1024 * 1024
 
 
 @pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",), ("logprobs", "top_logprobs")])
@@ -2912,3 +4405,86 @@ def test_batch_row_keeps_flagged_logprobs_only_when_the_row_allows_them(
 
     assert _generation_config(allowed_row) == {"max_output_tokens": 5, "responseLogprobs": True, "logprobs": 3}
     assert _generation_config(dropped_row) == {"max_output_tokens": 5}
+
+
+def _generation_config_of(row: Mapping[str, object]) -> dict[str, object]:
+    return TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generationConfig"])
+
+
+def test_batch_row_asking_for_n_image_candidates_uploads_with_n_beside_a_plain_row(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    (image_row, plain_row) = _uploaded_rows(
+        config,
+        _GEMINI_DEPLOYMENT,
+        [
+            dict(_chat_entry("gemini-2.5-flash", {"modalities": ["image", "text"], "n": 2})),
+            dict(_chat_entry("gemini-2.5-flash", {})),
+        ],
+    )
+
+    assert _generation_config_of(image_row)["candidate_count"] == 2
+    assert _generation_config_of(plain_row) == {"max_output_tokens": 5}
+
+
+@pytest.mark.parametrize(
+    ("globally", "deployment_params", "row_params"),
+    [(True, {}, {}), (False, {"drop_params": True}, {}), (False, {}, {"drop_params": True})],
+    ids=["global", "deployment", "row"],
+)
+def test_drop_params_drops_n_from_a_batch_row_asking_for_image_candidates(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    globally: bool,
+    deployment_params: Mapping[str, object],
+    row_params: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", globally)
+    entry: Final = dict(_chat_entry("gemini-2.5-flash", {"modalities": ["image", "text"], "n": 2, **row_params}))
+
+    (row,) = _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, **deployment_params}, [entry])
+
+    assert "candidate_count" not in _generation_config_of(row)
+
+
+_SYSTEM_VIDEO_MESSAGES: Final = (
+    {
+        "role": "system",
+        "content": [
+            {"type": "text", "text": "be terse"},
+            {"type": "video_url", "video_url": {"url": "gs://my-bucket/clip.mp4"}},
+        ],
+    },
+    {"role": "user", "content": "hi"},
+)
+
+
+def test_a_gemini_batch_row_with_a_system_video_answers_400_without_drop_params(config, monkeypatch) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = dict(_chat_entry("gemini-2.5-flash", {"messages": list(_SYSTEM_VIDEO_MESSAGES)}))
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*system instructions take text only") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("deployment", "body"),
+    [({**_GEMINI_DEPLOYMENT, "drop_params": True}, {}), (_GEMINI_DEPLOYMENT, {"drop_params": True})],
+    ids=["deployment", "request"],
+)
+def test_drop_params_drops_a_system_video_from_a_gemini_batch_row(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, object],
+    body: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    entry: Final = dict(_chat_entry("gemini-2.5-flash", {"messages": list(_SYSTEM_VIDEO_MESSAGES), **body}))
+
+    (row,) = TypeAdapter(tuple[dict[str, object]]).validate_python(_uploaded_rows(config, deployment, [entry]))
+
+    assert _request_of(row)["system_instruction"] == {"parts": [{"text": "be terse"}]}

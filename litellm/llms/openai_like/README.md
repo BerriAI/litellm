@@ -72,6 +72,9 @@ That's it! The provider will be automatically loaded and available.
     // round_reasoning_effort_to_declared_levels sends reasoning_effort as the
     // nearest level in the model's reasoning_effort_levels cost map row, and
     // drops a level the row does not declare under drop_params
+    // starts_background_runs marks a /v1/responses provider that answers a
+    // background: true request with a queued run instead of the reply, so chat
+    // completions bridged to it refuse background unless the call streams
     "special_handling": {
       "convert_content_list_to_string": true
     },
@@ -169,11 +172,14 @@ When only some models need a `special_handling` flag, set it under `model_specia
 {
   "your_provider": {
     "model_special_handling": {
-      "legacy-model": {"convert_content_list_to_string": true}
+      "legacy-model": {"convert_content_list_to_string": true},
+      "vendor/*": {"reads_prompt_cache_breakpoint": true}
     }
   }
 }
 ```
+
+A key ending in `/*` covers every model whose name starts with that prefix, including models added after the JSON was written. An exact model key wins over a prefix key
 
 ### How It Works
 

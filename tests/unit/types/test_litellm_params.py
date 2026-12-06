@@ -134,6 +134,11 @@ CONNECTION_NAMES: Final = (
     "openai_identity_provider_id",
     "openai_service_account_id",
     "openai_identity_token_file",
+    "oauth_client_credentials",
+    "oauth_token_url",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_scope",
 )
 
 OPTION_NAMES: Final = (
@@ -143,6 +148,7 @@ OPTION_NAMES: Final = (
     "use_chat_completions_api",
     "use_in_pass_through",
     "kubernetes_pod_discovery",
+    "check_provider_endpoint",
     "allowed_openai_params",
     "fallbacks",
     "context_window_fallback_dict",
@@ -189,6 +195,7 @@ OPTION_NAMES: Final = (
     "quality_router_default_model",
     "caching",
     "cache",
+    "allowed_response_cache_overrides",
     "ttl",
     "enable_prompt_caching",
     "caching_groups",

@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -24,6 +24,7 @@ from litellm.llms.anthropic.common_utils import (
     carried_thinking_keys,
     carries_signed_compaction_block,
     validated_object_mapping,
+    without_unsupported_server_side_fallback_beta,
 )
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
@@ -38,7 +39,9 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     apply_bedrock_invoke_structured_output,
+    bedrock_capability_model,
     bedrock_supports_per_turn_control,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -91,6 +94,20 @@ class AmazonAnthropicClaudeMessagesConfig(
     def beta_headers_provider(self) -> str:
         return self.custom_llm_provider or "bedrock"
 
+    def _drop_clear_thinking_edits(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
+    ) -> None:
+        """Keep the clear_thinking edit: it makes
+        ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
+        and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
+
     def should_strip_billing_metadata(self) -> bool:
         return True
 
@@ -120,15 +137,15 @@ class AmazonAnthropicClaudeMessagesConfig(
     ) -> BedrockError:
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object):
         BaseAnthropicMessagesConfig.__init__(self, **kwargs)
         AmazonInvokeConfig.__init__(self, **kwargs)
 
     def sign_request(
         self,
-        headers: dict,
+        headers: dict[str, object],
         optional_params: dict,
-        request_data: dict,
+        request_data: dict[str, object],
         api_base: str,
         api_key: str | None = None,
         model: str | None = None,
@@ -184,7 +201,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         if model:
             supports_ttl = self._supports_prompt_cache_ttl(model)
 
-        def _sanitize_cache_control(cache_control: dict) -> None:
+        def _sanitize_cache_control(cache_control: object) -> None:
             if not isinstance(cache_control, dict):
                 return
             # Bedrock doesn't support scope (e.g., "global" for cross-request caching)
@@ -196,7 +213,7 @@ class AmazonAnthropicClaudeMessagesConfig(
                     return
                 cache_control.pop("ttl", None)
 
-        def _process_content_list(content: list) -> None:
+        def _process_content_list(content: Sequence[object]) -> None:
             for item in content:
                 if isinstance(item, dict) and "cache_control" in item:
                     _sanitize_cache_control(item["cache_control"])
@@ -260,7 +277,7 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def _ensure_thinking_for_clear_thinking_context_management(
         self,
-        anthropic_messages_request: dict,
+        anthropic_messages_request: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> bool:
@@ -353,7 +370,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return "low"
 
     def _inject_adaptive_thinking_for_clear_thinking(
-        self, anthropic_messages_request: dict, budget_tokens: int, model: str, drop_params: bool
+        self, anthropic_messages_request: dict[str, object], budget_tokens: int, model: str, drop_params: bool
     ) -> None:
         """Adaptive-thinking models (Opus 4.7/4.8, Fable 5) reject
         ``thinking.type=enabled`` on Bedrock. Use ``thinking.type=adaptive`` plus
@@ -423,7 +440,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         tool_search_used: bool,
         programmatic_tool_calling_used: bool,
         input_examples_used: bool,
-        beta_set: set,
+        beta_set: set[str],
     ) -> None:
         """
         Adjust tool search beta header for Bedrock.
@@ -463,8 +480,8 @@ class AmazonAnthropicClaudeMessagesConfig(
     @classmethod
     def _filter_context_management_for_bedrock_invoke(
         cls,
-        anthropic_messages_request: dict,
-        beta_set: set,
+        anthropic_messages_request: dict[str, object],
+        beta_set: set[str],
     ) -> None:
         """
         Filter ``context_management.edits`` to the subset that Bedrock InvokeModel
@@ -523,9 +540,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _get_bedrock_invoke_anthropic_beta_headers(
         self,
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         anthropic_messages_optional_request_params: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         anthropic_messages_request: dict,
         injected_thinking_for_clear_thinking: bool,
         litellm_params: GenericLiteLLMParams,
@@ -623,7 +640,15 @@ class AmazonAnthropicClaudeMessagesConfig(
                 dropped_user_betas,
             )
 
-        return filtered_betas
+        return list(
+            without_unsupported_server_side_fallback_beta(
+                filtered_betas,
+                model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+                custom_llm_provider="bedrock",
+                model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+                drop_params=getattr(litellm_params, "drop_params", None),
+            )
+        )
 
     @staticmethod
     def _reject_unsupported_web_search_tools(anthropic_messages_request: dict[str, object], model: str) -> None:
@@ -666,8 +691,8 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def _strip_unsupported_bedrock_invoke_fields(
         self,
-        anthropic_messages_request: dict,
-    ) -> dict:
+        anthropic_messages_request: Mapping[str, object],
+    ) -> dict[str, object]:
         allowed: Final = self.BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS
         stripped: Final = sorted(k for k in anthropic_messages_request if k not in allowed)
         if stripped:
@@ -678,7 +703,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return {k: v for k, v in anthropic_messages_request.items() if k in allowed}
 
     @staticmethod
-    def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, optional_params: dict) -> None:
+    def _clamp_adaptive_reasoning_effort_for_bedrock(model: str, optional_params: dict[str, object]) -> None:
         """Lower ``reasoning_effort`` to the Bedrock effort ceiling before validation.
 
         The shared ``/v1/messages`` effort gate rejects tiers a model does not
@@ -701,10 +726,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         self,
         model: str,
         messages: list[dict],
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> dict:
+        headers: dict[str, str],
+    ) -> dict[str, object]:
         requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")
         requested_display_updates: Final = AnthropicModelInfo().is_thinking_display_updates_used(requested_thinking)
         drop_params: Final = getattr(litellm_params, "drop_params", None) is True
@@ -820,6 +845,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             final_request.get("messages"),
             body_betas=filtered_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")
         if gated.thinking_stripped:

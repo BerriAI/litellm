@@ -20,6 +20,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_MAX_RECURSE_DEPTH,
     SESSION_ID_GENERATED_METADATA_KEY,
+    SESSION_ID_INHERITED_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
@@ -35,9 +36,10 @@ from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the row builder shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
+from litellm.proxy.common_utils.ai_tool_identity import proxy_request_ai_tool
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
 
@@ -70,6 +72,7 @@ _REQUEST_METADATA_KEYS: Final = frozenset(
         "session_id",
         "trace_id",
         SESSION_ID_GENERATED_METADATA_KEY,
+        SESSION_ID_INHERITED_METADATA_KEY,
     }
 )
 _MESSAGE_REDACTION_HEADERS: Final = frozenset({"litellm-disable-message-redaction", *MESSAGE_REDACTION_ENABLE_HEADERS})
@@ -113,6 +116,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
 _HIDDEN_PARAMS_KEYS: Final = frozenset(
     {
         "litellm_overhead_time_ms",
+        "model_id",
         "upstream_provider",
         "batch_models",
         "batch_successful_requests",
@@ -367,6 +371,7 @@ def spend_log_row_input(
             metadata,
         ),
         "call_type": _bounded(call_type),
+        "ai_tool": proxy_request_ai_tool(kwargs),
         "cache_hit": _bounded(kwargs.get("cache_hit", False)),
         "served_from_cache": served_from_cache(response_obj),
         "stores_prompts": stores_prompts,
@@ -477,6 +482,7 @@ def _spend_logs_payload(row: NativeSpendLogRow) -> SpendLogsPayload:
         prompt_tokens=row["prompt_tokens"],
         completion_tokens=row["completion_tokens"],
         request_tags=row["request_tags"],
+        ai_tool=row.get("ai_tool"),
         end_user=row["end_user"],
         api_base=row["api_base"],
         model_group=row["model_group"],
@@ -517,8 +523,8 @@ def uses_spend_logs_ledger() -> bool:
 
 
 @lru_cache(maxsize=8)
-def _row_builder(config: SpendLogRowConfig) -> _native.RustSpendLogRowBuilder:
-    return _native.RustSpendLogRowBuilder(token_redactor=_token_redactor(), **config._asdict())
+def _row_builder(config: SpendLogRowConfig) -> _rust.RustSpendLogRowBuilder:
+    return _rust.RustSpendLogRowBuilder(token_redactor=_token_redactor(), config=config._asdict())
 
 
 def spendlogs_payload_rust(
@@ -537,7 +543,7 @@ def ledger_columns(payload: SpendLogsPayload, ledger: LedgerRowInput) -> LedgerC
         _savings_or_zero,  # pyright: ignore[reportPrivateUsage]  # savings pricing stays in Python and feeds the Rust row
     )
 
-    return _native.RustSpendLogRowBuilder.ledger_columns(
+    return _rust.RustSpendLogRowBuilder.ledger_columns(
         {key: _iso_text(value) for key, value in payload.items()},
         billable_cost=ledger.billable_cost,
         org_id=None,

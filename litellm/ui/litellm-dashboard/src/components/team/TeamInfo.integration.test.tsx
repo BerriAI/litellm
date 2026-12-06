@@ -221,7 +221,6 @@ vi.mock("../key_team_helpers/filter_helpers", () => ({
     userIds: [],
   }),
   fetchAllKeyAliases: vi.fn().mockResolvedValue([]),
-  fetchAllOrganizations: vi.fn().mockResolvedValue([]),
 }));
 
 import { useAllProxyModels } from "@/app/(dashboard)/hooks/models/useModels";
@@ -905,6 +904,39 @@ describe("TeamInfoView - team settings", () => {
     seedDefaultMocks();
   });
 
+  it("shows shared tool limits on Overview and member tool limits inside Edit Member", async () => {
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData({ models: [] }));
+    const scope = {
+      budget_id: "budget",
+      match: { team_id: ["team-1"], ai_tool: ["claude-code"] },
+      max_budget: 0.01,
+      budget_duration: "30d",
+      resets_at: "2026-12-07T00:00:00Z",
+    };
+    vi.stubGlobal("fetch", async () =>
+      Response.json([
+        { ...scope, scope_id: "team", group_by: [], spend: 0.16, by_user: {} },
+        { ...scope, scope_id: "members", group_by: ["user_id"], spend: 0.008, by_user: { "dev-example": 0.008 } },
+      ]),
+    );
+
+    try {
+      const overview = renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+      const teamLimits = await screen.findByRole("region", { name: "Per AI tool limits" });
+      expect(await within(teamLimits).findByText("$0.16 of $0.01")).toBeInTheDocument();
+
+      overview.unmount();
+      renderWithProviders(<TeamInfoView {...props} userModels={[]} />, { searchParams: { detail_tab: "members" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+      const dialog = await screen.findByRole("dialog", { name: "Edit Member" });
+      expect(within(dialog).getByLabelText(/Team Member Budget/)).toBeInTheDocument();
+      const memberLimits = within(dialog).getByRole("region", { name: "Per AI tool limits" });
+      expect(await within(memberLimits).findByText("<$0.01 of $0.01")).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows custom team metadata without opening the settings editor", async () => {
     const user = userEvent.setup({ delay: null });
     vi.mocked(networking.teamInfoCall).mockResolvedValue(
@@ -986,6 +1018,27 @@ describe("TeamInfoView - team settings", () => {
     const payload = vi.mocked(networking.teamUpdateCall).mock.calls[0][1];
     expect(payload).toMatchObject({ team_id: "123", max_budget: 100 });
     expect(payload).not.toHaveProperty("models");
+  });
+
+  it("submits a semantic cache threshold in team metadata", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockUseUISettings.mockReturnValue({
+      data: { values: {}, supports_similarity_threshold: true },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useUISettings>);
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData({ metadata: { region: "us" } }));
+    renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByLabelText("Similarity threshold"), { target: { value: "0" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].metadata).toMatchObject({
+      region: "us",
+      cache_params: { similarity_threshold: 0 },
+    });
   });
 
   it("discards a cancelled model clear but saves an intentional clear of unrestricted access", async () => {

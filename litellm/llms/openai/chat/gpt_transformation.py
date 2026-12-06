@@ -18,18 +18,21 @@ from typing_extensions import TypedDict
 import litellm
 from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     drops_unsupported_params,
     map_finish_reason,
     require_attributes,
     subscript,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    decoded_json,
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
     system_messages_first,
@@ -46,12 +49,17 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
     tool_with_sanitized_parameters,
 )
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    place_mid_conversation_system,
+    split_leading_system_run,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoints_for_wire,
     with_only_content_part_prompt_cache_breakpoints,
     without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
@@ -79,9 +87,9 @@ from litellm.types.utils import (
     ModelResponseStream,
     chat_completion_tool_call_from_dict,
 )
-from litellm.utils import convert_to_model_response_object, declared_mid_conversation_system_support
+from litellm.utils import convert_to_model_response_object, declares_system_first
 
-from ..common_utils import OpenAIError, without_cache_control
+from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -130,6 +138,11 @@ def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
     return tuple(message["role"] for message in messages)
 
 
+def _placed_for_system_first_model(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    leading, conversation = split_leading_system_run(hoist_developer_messages_into_leading_system_message(messages))
+    return (*leading, *place_mid_conversation_system(conversation, supports_mid_conversation_system=False))
+
+
 def translate_developer_role_for_openai_compatible_endpoint(
     messages: Sequence[AllMessageValues],
     *,
@@ -141,10 +154,12 @@ def translate_developer_role_for_openai_compatible_endpoint(
     in_place: Final = map_developer_role_to_system_role(messages=messages)
     if targets_openai_hosted_endpoint(custom_llm_provider, api_base):
         return in_place
-    placed: Final = hoist_developer_messages_into_leading_system_message(messages=messages)
-    if _roles(placed) == _roles(in_place):
+    if not any(message["role"] in ("system", "developer") for message in messages[1:]):
         return in_place
-    if declared_mid_conversation_system_support(model, custom_llm_provider, model_info) is not False:
+    if not declares_system_first(model, custom_llm_provider, model_info):
+        return in_place
+    placed: Final = _placed_for_system_first_model(messages)
+    if _roles(placed) == _roles(in_place):
         return in_place
     return placed
 
@@ -198,6 +213,62 @@ def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | Non
     return extra_body.get("prompt_cache_options")
 
 
+def _models_url(api_base: str | None) -> str:
+    base_url: Final = httpx.URL((api_base.strip() if api_base else None) or "https://api.openai.com/v1")
+    path: Final = base_url.path.rstrip("/").removesuffix("/chat/completions")
+    models_path: Final = path if path.endswith("/models") else f"{path}/models" if path else "/v1/models"
+    return str(base_url.copy_with(path=models_path))
+
+
+def _litellm_params_mapping(litellm_params: Mapping[str, object] | None, key: str) -> Mapping[str, object] | None:
+    if litellm_params is None:
+        return None
+    value: Final = litellm_params.get(key)
+    if value is None:
+        return None
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> bool | str | None:
+    value: Final = litellm_params.get("ssl_verify") if litellm_params is not None else None
+    return value if isinstance(value, (bool, str)) else None
+
+
+def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    headers: Final = _litellm_params_mapping(litellm_params, "headers") or {}
+    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or {}
+    if not headers and not extra_headers:
+        return _OBJECT_MAPPING.validate_python(litellm.headers) if litellm.headers else None
+    overridden: Final = frozenset(name.lower() for name in extra_headers)
+    kept: Final = {name: value for name, value in headers.items() if name.lower() not in overridden}
+    return MappingProxyType({**kept, **extra_headers})
+
+
+def _without_authorization(headers: Mapping[str, object] | None) -> Mapping[str, object]:
+    return MappingProxyType({name: value for name, value in (headers or {}).items() if name.lower() != "authorization"})
+
+
+def _discovery_headers(
+    bearer_token: str | None, extra_headers: Mapping[str, object] | None = None
+) -> MappingProxyType[str, str]:
+    custom: Final = {key: value for key, value in (extra_headers or {}).items() if isinstance(value, str)}
+    if any(key.lower() == "authorization" for key in custom):
+        return MappingProxyType(custom)
+    return MappingProxyType({**custom, "Authorization": f"Bearer {bearer_token}"})
+
+
+def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: bool | str) -> httpx.Response:
+    from litellm.llms.custom_httpx.http_handler import (
+        get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy dict param lacks type args
+    )
+
+    client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
+    return client.client.get(url=url, headers=headers, timeout=litellm.request_timeout)
+
+
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     """
     Reference: https://platform.openai.com/docs/api-reference/chat/create
@@ -240,16 +311,16 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     def __init__(
         self,
         frequency_penalty: int | None = None,
-        function_call: str | dict | None = None,
-        functions: list | None = None,
-        logit_bias: dict | None = None,
+        function_call: str | Mapping[str, object] | None = None,
+        functions: Sequence[object] | None = None,
+        logit_bias: Mapping[str, object] | None = None,
         max_tokens: int | None = None,
         n: int | None = None,
         presence_penalty: int | None = None,
-        stop: str | list | None = None,
+        stop: str | Sequence[object] | None = None,
         temperature: int | None = None,
         top_p: int | None = None,
-        response_format: dict | None = None,
+        response_format: Mapping[str, object] | None = None,
     ) -> None:
         locals_: Final[Mapping[str, object]] = dict(locals())
         for key, value in locals_.items():
@@ -260,7 +331,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     def get_config(cls):
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         base_params: Final = [
             "frequency_penalty",
             "logit_bias",
@@ -314,11 +385,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     def _map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         If any supported_openai_params are in non_default_params, add them to optional_params, so they are use in API call
 
@@ -338,8 +409,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict:
@@ -478,7 +549,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(stripped_messages)
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
@@ -549,7 +621,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         A developer message only changes role, except on a model whose deployment or cost
         map declares `supports_mid_conversation_system` false, where the instructions are
-        placed in one leading system message for its chat template.
+        placed in one leading system message for its chat template and every later system
+        message becomes a user turn in place.
         """
         return translate_developer_role_for_openai_compatible_endpoint(
             messages, model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, model_info=model_info
@@ -739,9 +812,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
     ) -> dict:
         if not has_file_id_urls(messages, _PDF_URL_STARTS):
             return self.transform_request(model, messages, optional_params, litellm_params, headers)
@@ -763,7 +836,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         finally:
             _prefetched_pdf_urls.reset(reset_token)
 
-    def _passed_in_tools(self, optional_params: dict) -> bool:
+    def _passed_in_tools(self, optional_params: dict[str, object]) -> bool:
         return optional_params.get("tools", None) is not None
 
     def _check_and_fix_if_content_is_tool_call(
@@ -805,7 +878,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self,
         choices: list[OpenAIChatCompletionChoices],
         json_mode: bool | None = None,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
     ) -> list[Choices]:
         transformed_choices: Final = []
 
@@ -883,10 +956,10 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -908,7 +981,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final[dict[str, object]] = raw_response.json()
+            completion_response: Final = decoded_json(raw_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
@@ -938,8 +1011,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -966,8 +1039,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         headers: dict,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -995,24 +1068,45 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return super().discover_models(litellm_params)
         api_key: Final = _litellm_params_str(litellm_params, "api_key")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
+        resolved_api_base: Final = self.get_api_base(api_base)
+        extra_headers: Final = _deployment_headers(litellm_params)
+        ssl_verify: Final = _litellm_params_ssl_verify(litellm_params)
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
-        if workload_identity_config is None:
-            return self.get_models(api_key=api_key, api_base=api_base)
+        if workload_identity_config is not None:
+            return self._fetch_model_ids(
+                api_base=resolved_api_base,
+                bearer_token=get_workload_identity_bearer_token(workload_identity_config),
+                extra_headers=_without_authorization(extra_headers),
+                ssl_verify=ssl_verify,
+            )
+        oauth_token: Final = provider_oauth_token(
+            litellm_params or {},
+            api_base=api_base,
+            provider="openai",
+            model=_litellm_params_str(litellm_params, "model") or "openai",
+        )
         return self._fetch_model_ids(
-            api_base=api_base, bearer_token=get_workload_identity_bearer_token(workload_identity_config)
+            api_base=resolved_api_base,
+            bearer_token=oauth_token or self.get_api_key(api_key),
+            extra_headers=extra_headers if oauth_token is None else oauth_credential_free_headers(extra_headers),
+            ssl_verify=ssl_verify,
         )
 
     @staticmethod
     def _fetch_model_ids(
-        api_base: str | None, bearer_token: str | None
+        api_base: str | None,
+        bearer_token: str | None,
+        extra_headers: Mapping[str, object] | None = None,
+        ssl_verify: bool | str | None = None,
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        parsed_url: Final = httpx.URL(api_base or "https://api.openai.com")
-        port_suffix: Final = f":{parsed_url.port}" if parsed_url.port else ""
-        response: Final = litellm.module_level_client.get(
-            url=f"{parsed_url.scheme}://{parsed_url.host}{port_suffix}/v1/models",
-            headers={"Authorization": f"Bearer {bearer_token}"},
+        headers: Final = _discovery_headers(bearer_token=bearer_token, extra_headers=extra_headers)
+        url: Final = _models_url(api_base)
+        response: Final = (
+            _http_get_with_ssl_verify(url=url, headers=headers, ssl_verify=ssl_verify)
+            if ssl_verify is not None
+            else litellm.module_level_client.get(url=url, headers=headers)
         )
         if response.status_code != 200:
             raise Exception(f"Failed to get models: {response.text}")
@@ -1060,11 +1154,26 @@ class OpenAIUnknownModelConfig(OpenAIGPTConfig):
     """A model the openai provider does not recognize is typically a LiteLLM proxy alias, so
     forward reasoning_effort and let the server decide whether it is supported."""
 
-    def get_supported_openai_params(self, model: str) -> list:  # mutable-ok: inherited contract
+    def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: inherited contract
         return super().get_supported_openai_params(model) + ["reasoning_effort"]
 
 
 class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
+    passthrough_top_level_fields: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse | None,
+        sync_stream: bool,
+        json_mode: bool | None = False,
+        *,
+        passthrough_top_level_fields: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # base iterator leaves streaming_response untyped
+            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
+        )
+        self.passthrough_top_level_fields = passthrough_top_level_fields
+
     def _map_reasoning_to_reasoning_content(self, choices: list) -> list:
         """
         Map 'reasoning' field to 'reasoning_content' field in delta.
@@ -1085,7 +1194,7 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
         return choices
 
     @staticmethod
-    def _extract_error_from_chunk(chunk: dict) -> tuple[str, int] | None:
+    def _extract_error_from_chunk(chunk: Mapping[str, object]) -> tuple[str, int] | None:
         """OpenAI-compatible backends (vLLM, sglang) can return an HTTP 200
         stream whose body carries an error payload, e.g.
         ``data: {"error": {"message": "...", "code": 400}}``."""
@@ -1104,9 +1213,10 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
             error_details: Final = self._extract_error_from_chunk(chunk)
             if error_details is not None:
                 error_message, error_status_code = error_details
-                raise OpenAIError(
+                raise RelayOnlyBodyOpenAIError(
                     status_code=error_status_code,
                     message=error_message,
+                    body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
                 )
             raw_choices: Final = chunk.get("choices") or []
             if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
@@ -1124,6 +1234,11 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                 "created": chunk.get("created"),
                 "model": chunk.get("model"),
                 "choices": choices,
+                **{
+                    field: chunk[field]
+                    for field in self.passthrough_top_level_fields
+                    if field in chunk and chunk[field] is not None
+                },
             }
             if "usage" in chunk and chunk["usage"] is not None:
                 kwargs["usage"] = chunk["usage"]
