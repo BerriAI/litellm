@@ -3100,8 +3100,9 @@ class AttemptShape:
     @property
     def drops_mock_timeout(self) -> bool: ...
 
-class _AttemptStep(_Step):
-    kind: Literal["attempt"]
+# One attempt, readied by a `prepare_attempt` step and then sent by an `attempt` step once router-core
+# admits it.
+class _AttemptFields(_Step):
     deployment_id: str
     # The deployment as a `model_list` entry, with its id in `model_info`.
     deployment: dict[str, JsonValue]
@@ -3121,6 +3122,17 @@ class _AttemptStep(_Step):
     max_retries: int
     model_group_size: int
     shape: AttemptShape
+
+# Answered with None once the attempt is ready to send, or with the failure that ended it unsent.
+class _PrepareAttemptStep(_AttemptFields):
+    kind: Literal["prepare_attempt"]
+
+class _AttemptStep(_AttemptFields):
+    kind: Literal["attempt"]
+
+# router-core refused the prepared attempt: what readying it holds goes back, answered with None.
+class _ReleaseAttemptStep(_Step):
+    kind: Literal["release_attempt"]
 
 class _SleepStep(_Step):
     kind: Literal["sleep"]
@@ -3376,7 +3388,9 @@ class _Resolution(TypedDict):
 
 # The steps each kind of `RouterCall` returns, by the handle method that starts it.
 _CallSteps = (
-    _AttemptStep
+    _PrepareAttemptStep
+    | _AttemptStep
+    | _ReleaseAttemptStep
     | _SleepStep
     | _AllowFallbackStep
     | _RefuseFallbacksStep

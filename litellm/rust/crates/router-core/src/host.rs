@@ -701,8 +701,26 @@ pub trait RouterHost: Send + Sync {
 
     // Attempt
 
-    /// Run one attempt against the picked deployment. The core records its outcome (cooldowns,
-    /// allowed-fails counters, usage) itself; the host only runs it.
+    /// Ready an attempt to send: whatever the host waits on or holds before it reaches the
+    /// provider (a queue turn, a parallel-request slot). The core admits the attempt only once it
+    /// is ready, so a wait the host gives up on never counts against the deployment's limits. A
+    /// failure here ends the attempt unsent, as [`RouterHost::attempt`] failing would.
+    fn prepare(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<(), AttemptFailure<Self::Failure>>> + Send {
+        let _ = attempt;
+        async { Ok(()) }
+    }
+
+    /// Give back what [`RouterHost::prepare`] holds for an attempt the core refused to send.
+    fn release(&self, attempt: &Attempt) -> impl Future<Output = ()> + Send {
+        let _ = attempt;
+        async {}
+    }
+
+    /// Send a prepared attempt to the picked deployment. The core records its outcome
+    /// (cooldowns, allowed-fails counters, usage) itself; the host only runs it.
     fn attempt(
         &self,
         attempt: &Attempt,
