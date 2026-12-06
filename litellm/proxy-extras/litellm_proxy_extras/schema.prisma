@@ -570,7 +570,31 @@ model LiteLLM_ObjectPermissionTable {
   agents_table          LiteLLM_AgentsTable[]
 }
 
-// Holds the MCP server configuration 
+model LiteLLM_MCPAccessRequest {
+  request_id String @id @default(uuid())
+  server_id String
+  server_name String?
+  target_type String @default("user")
+  target_user_id String?
+  team_id String?
+  team_alias String?
+  requested_by String
+  requested_by_email String?
+  reason String?
+  status String @default("pending")
+  reviewed_by String?
+  reviewed_at DateTime?
+  review_notes String?
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+  @@index([status, created_at])
+  @@index([team_id, status])
+  @@index([server_id, status])
+  @@index([requested_by])
+  @@index([target_user_id, status])
+}
+
+// Holds the MCP server configuration
 model LiteLLM_MCPServerTable {
   server_id    String         @id @default(uuid())
   server_name  String?
@@ -625,6 +649,7 @@ model LiteLLM_MCPServerTable {
   dcr_bridge Boolean?
   per_server_oauth_discovery Boolean @default(false)
   forward_client_meta Boolean @default(false)
+  discoverable Boolean @default(false)
   is_byok               Boolean  @default(false)
   byok_description      String[] @default([])
   byok_api_key_help_url String?
