@@ -4751,6 +4751,8 @@ class _Driver:
         self._plan: Final = plan
         self._op: Final = plan.endpoint
         self._request: Final = request
+        self._pick_reasoning: Mapping[str, object] | None = None
+        self._pick_pinned: bool = False
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
         self._caller_key_origin: str | None = caller_key_origin
@@ -5140,6 +5142,7 @@ class _Driver:
             if event is None:
                 continue
             if event.get("kind") == "pick_started":
+                self._reset_pick_state()
                 self.close_route_phase()
                 self.open_route_phase(event.get("model"))
                 continue
@@ -5160,6 +5163,7 @@ class _Driver:
                 self._walk.retry_budget(event)
                 continue
             if event.get("kind") == "pick_failed":
+                self._reset_pick_state()
                 self.close_route_phase()
                 self._pick_failed(event)
                 continue
@@ -5199,6 +5203,7 @@ class _Driver:
                 self._fallbacks_failed(event)
                 continue
             if event.get("kind") == "fallback":
+                self._reset_pick_state()
                 self._log_hop(event)
                 hop_to = event.get("level")
                 self._hop_first.pop(hop_to if isinstance(hop_to, int) else 0, None)
@@ -5632,7 +5637,8 @@ class _Driver:
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
         try:
-            answered: Final = await passthrough(self._request if params is None else {**self._request, **params}, name)
+            base: Final = self._take_attempt_request()
+            answered: Final = await passthrough(base if params is None else {**base, **params}, name)
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
@@ -5698,6 +5704,30 @@ class _Driver:
         cache: Final = {**(as_str_mapping(params["cache"]) or {}), SEMANTIC_CACHE_POLICY_KEY: policy}
         return {**request, **params, "cache": cache}
 
+    def _reset_pick_state(self) -> None:
+        self._pick_reasoning = None
+        self._pick_pinned = False
+
+    def _reasoning_overlay(self) -> Mapping[str, object]:
+        if self._pick_reasoning is None:
+            self._pick_reasoning = EncryptedContentAffinityCheck.isolated_reasoning_fields(self._request)
+        return self._pick_reasoning
+
+    def _request_for_pick(self) -> Mapping[str, object]:
+        overlay: Final = self._reasoning_overlay()
+        if not overlay and not self._pick_pinned:
+            return self._request
+        return {
+            **self._request,
+            **overlay,
+            **({"_encrypted_content_affinity_pinned": True} if self._pick_pinned else {}),
+        }
+
+    def _take_attempt_request(self) -> Mapping[str, object]:
+        overlay: Final = self._reasoning_overlay()
+        self._reset_pick_state()
+        return self._request if not overlay else {**self._request, **overlay}
+
     def _inherited_request(
         self, step: Mapping[str, object], deployment: Mapping[str, object], shape: "AttemptShape", group: str
     ) -> Mapping[str, object]:
@@ -5707,7 +5737,7 @@ class _Driver:
         if not shape.is_fallback and self._caller_key_origin is None:
             self._caller_key_origin = deployment_provider(params)
         return attempt_inherited_request(
-            self._request,
+            self._take_attempt_request(),
             target_params=as_str_mapping(step.get("params")) or {},
             owner_provider=partial(self._caller_key_owner, deployment),
             deployment_params=params,
@@ -5955,10 +5985,12 @@ class _Driver:
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:
-        request: Final = self._request
+        request: Final = self._request_for_pick()
         messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
             answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            if request.get("_encrypted_content_affinity_pinned"):
+                self._pick_pinned = True
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)
@@ -5969,7 +6001,7 @@ class _Driver:
             return self._pick_raised(error, logged=True)
 
     def select_sync(self, step: Mapping[str, object]) -> object:
-        request: Final = self._request
+        request: Final = self._request_for_pick()
         messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         try:
             return self._core._answer_select_sync(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # see above

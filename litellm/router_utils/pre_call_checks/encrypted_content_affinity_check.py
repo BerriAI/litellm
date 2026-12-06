@@ -41,6 +41,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache, partial
 from time import monotonic
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, TypeVar, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -55,6 +56,7 @@ from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     anthropic_content_lists,
     encrypted_content_of_block,
+    is_encrypted_reasoning_block,
     strip_encrypted_reasoning_from_messages,
 )
 from litellm.litellm_core_utils.routing_common_utils import as_excluded_deployment_ids, as_retry_skipped_deployment_ids
@@ -161,6 +163,19 @@ class EncryptedContentAffinityCheck(CustomLogger):
         )
 
     @staticmethod
+    def _extract_model_ids_from_input(request_input: object) -> tuple[str, ...]:
+        if not isinstance(request_input, list):
+            return ()
+        items: Final = cast(list[object], request_input)  # cast-ok: narrowed by isinstance
+        return tuple(
+            dict.fromkeys(
+                model_id
+                for item in items
+                if (model_id := EncryptedContentAffinityCheck._model_id_of_input_item(item)) is not None
+            )
+        )
+
+    @staticmethod
     def _extract_model_id_from_input(request_input: object) -> str | None:
         """
         Scan ``input`` items for litellm-encoded encrypted-content markers and
@@ -174,17 +189,8 @@ class EncryptedContentAffinityCheck(CustomLogger):
         - a plain string  -> no encoded markers
         - a list of items -> check each item's ``id`` and ``encrypted_content`` fields
         """
-        if not isinstance(request_input, list):
-            return None
-
-        return next(
-            (
-                model_id
-                for item in request_input
-                if (model_id := EncryptedContentAffinityCheck._model_id_of_input_item(item)) is not None
-            ),
-            None,
-        )
+        model_ids: Final = EncryptedContentAffinityCheck._extract_model_ids_from_input(request_input)
+        return model_ids[0] if model_ids else None
 
     @staticmethod
     def _model_id_of_input_item(item: object) -> str | None:
@@ -229,15 +235,82 @@ class EncryptedContentAffinityCheck(CustomLogger):
         return EncryptedContentAffinityCheck._model_id_from_wrapped_encrypted_content(encrypted_content)
 
     @staticmethod
-    def _extract_model_id_from_anthropic_messages(messages: object) -> str | None:
-        return next(
-            (
+    def _extract_model_ids_from_anthropic_messages(messages: object) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
                 model_id
                 for block in EncryptedContentAffinityCheck._anthropic_content_blocks(messages)
                 if (model_id := EncryptedContentAffinityCheck._model_id_of_anthropic_block(block)) is not None
-            ),
-            None,
+            )
         )
+
+    @staticmethod
+    def _extract_model_id_from_anthropic_messages(messages: object) -> str | None:
+        model_ids: Final = EncryptedContentAffinityCheck._extract_model_ids_from_anthropic_messages(messages)
+        return model_ids[0] if model_ids else None
+
+    @staticmethod
+    def _input_carries_encrypted_reasoning_or_markers(items: Sequence[object]) -> bool:
+        return any(
+            EncryptedContentAffinityCheck._model_id_of_input_item(item) is not None
+            or ResponsesAPIRequestUtils.is_encrypted_reasoning_item(item)
+            for item in items
+        )
+
+    @staticmethod
+    def _clone_input_with_reasoning(raw_input: object) -> Sequence[object] | None:
+        if not isinstance(raw_input, list):
+            return None
+        items: Final = cast(list[object], raw_input)  # cast-ok: narrowed by isinstance
+        if not EncryptedContentAffinityCheck._input_carries_encrypted_reasoning_or_markers(items):
+            return None
+        return [
+            dict(cast(Mapping[object, object], item))  # cast-ok: narrowed by isinstance
+            if isinstance(item, dict)
+            else item
+            for item in items
+        ]
+
+    @staticmethod
+    def _message_with_copied_content(message: object) -> object:
+        if not isinstance(message, Mapping):
+            return message
+        mapping: Final = cast(Mapping[str, object], message)  # cast-ok: narrowed by isinstance
+        content: Final = mapping.get("content")
+        if not isinstance(content, list):
+            return mapping
+        blocks: Final = [
+            dict(cast(Mapping[object, object], block))  # cast-ok: narrowed by isinstance
+            if isinstance(block, dict)
+            else block
+            for block in cast(list[object], content)  # cast-ok: narrowed by isinstance
+        ]
+        return {**mapping, "content": blocks}
+
+    @staticmethod
+    def _clone_messages_with_reasoning(raw_messages: object) -> Sequence[object] | None:
+        if not isinstance(raw_messages, list):
+            return None
+        messages: Final = cast(list[object], raw_messages)  # cast-ok: narrowed by isinstance
+        if not any(
+            is_encrypted_reasoning_block(block)
+            for block in EncryptedContentAffinityCheck._anthropic_content_blocks(messages)
+        ):
+            return None
+        return [EncryptedContentAffinityCheck._message_with_copied_content(message) for message in messages]
+
+    @staticmethod
+    def isolated_reasoning_fields(request: Mapping[str, object]) -> Mapping[str, object]:
+        """Shallow-copy ``input`` and/or ``messages`` when ``request`` carries encrypted reasoning or
+        affinity markers so per-pick stripping and marker unwrapping leave the walk's request intact."""
+        copied_input: Final = EncryptedContentAffinityCheck._clone_input_with_reasoning(request.get("input"))
+        copied_messages: Final = EncryptedContentAffinityCheck._clone_messages_with_reasoning(request.get("messages"))
+        if copied_input is None and copied_messages is None:
+            return MappingProxyType({})
+        return {
+            **({} if copied_input is None else {"input": copied_input}),
+            **({} if copied_messages is None else {"messages": copied_messages}),
+        }
 
     @staticmethod
     def _deployment_model_id(deployment: Mapping[str, object]) -> str | None:
@@ -248,9 +321,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         return None if deployment_id is None else str(deployment_id)
 
     @staticmethod
-    def _find_deployment_by_model_id(
-        healthy_deployments: list[dict[str, object]], model_id: str
-    ) -> dict[str, object] | None:
+    def _find_deployment_by_model_id(healthy_deployments: Sequence[_DeploymentT], model_id: str) -> _DeploymentT | None:
         for deployment in healthy_deployments:
             model_info = deployment.get("model_info")
             if not isinstance(model_info, dict):
@@ -447,9 +518,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
 
     def _find_deployments_on_same_encryption_boundary(
         self,
-        healthy_deployments: list[dict[str, object]],
+        healthy_deployments: Sequence[_DeploymentT],
         model_id: str,
-    ) -> tuple[list[dict[str, object]], Deployment | None]:
+    ) -> tuple[list[_DeploymentT], Deployment | None]:  # mutable-ok: caller returns deployment list to router contract
         """
         Deployments in ``healthy_deployments`` sharing the originating
         deployment's encryption boundary, alongside the originating
@@ -572,6 +643,27 @@ class EncryptedContentAffinityCheck(CustomLogger):
         kept_identities: Final = frozenset(map(id, kept))
         return tuple(deployment for deployment in pinned if id(deployment) in kept_identities)
 
+    @staticmethod
+    def _untried_candidates(
+        candidates: Sequence[_DeploymentT],
+        *,
+        excluded_ids: frozenset[str],
+        retry_skipped_ids: frozenset[str],
+    ) -> tuple[_DeploymentT, ...]:
+        not_excluded: Final = tuple(
+            candidate
+            for candidate in candidates
+            if EncryptedContentAffinityCheck._deployment_model_id(candidate) not in excluded_ids
+        )
+        return (
+            tuple(
+                candidate
+                for candidate in not_excluded
+                if EncryptedContentAffinityCheck._deployment_model_id(candidate) not in retry_skipped_ids
+            )
+            or not_excluded
+        )
+
     async def async_filter_deployments(
         self,
         model: str,
@@ -617,85 +709,84 @@ class EncryptedContentAffinityCheck(CustomLogger):
 
         request_input: Final = typed_request_kwargs.get("input")
         anthropic_messages: Final = messages or typed_request_kwargs.get("messages")
-        model_id: Final = self._extract_model_id_from_input(
+        model_ids: Final = self._extract_model_ids_from_input(
             request_input
-        ) or self._extract_model_id_from_anthropic_messages(anthropic_messages)
-        if not model_id:
+        ) or self._extract_model_ids_from_anthropic_messages(anthropic_messages)
+        if not model_ids:
             return typed_healthy_deployments
 
+        primary_model_id: Final = model_ids[0]
         verbose_router_logger.debug(
             "EncryptedContentAffinityCheck: decoded model_id=%s from the request's encrypted content markers",
-            model_id,
+            primary_model_id,
         )
 
         previous_response_id: Final = typed_request_kwargs.get("previous_response_id")
         previous_response_origin: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(
             None if previous_response_id is None else str(previous_response_id)
         )
-        previous_response_binds_origin: Final = previous_response_origin == model_id
-        excluded_ids: Final[frozenset[str]] = (
-            frozenset()
-            if previous_response_binds_origin
-            else frozenset(as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids")))
+        raw_excluded_ids: Final[frozenset[str]] = frozenset(
+            as_excluded_deployment_ids(typed_request_kwargs.get("_excluded_deployment_ids"))
         )
-        retry_skipped_ids: Final[frozenset[str]] = (
-            frozenset()
-            if previous_response_binds_origin
-            else frozenset(as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids")))
+        raw_retry_skipped_ids: Final[frozenset[str]] = frozenset(
+            as_retry_skipped_deployment_ids(typed_request_kwargs.get("_retry_skipped_deployment_ids"))
         )
-        not_excluded_candidates: Final = [
-            candidate for candidate in candidates if self._deployment_model_id(candidate) not in excluded_ids
-        ]
-        untried_candidates: Final = [
-            candidate
-            for candidate in not_excluded_candidates
-            if self._deployment_model_id(candidate) not in retry_skipped_ids
-        ] or not_excluded_candidates
-        deployment: Final = self._find_deployment_by_model_id(
-            healthy_deployments=untried_candidates,
-            model_id=model_id,
+
+        untried_default: Final = self._untried_candidates(
+            candidates,
+            excluded_ids=raw_excluded_ids,
+            retry_skipped_ids=raw_retry_skipped_ids,
         )
-        if deployment is not None and await self._tag_routable(model, (deployment,), typed_request_kwargs):
-            verbose_router_logger.debug(
-                "EncryptedContentAffinityCheck: pinning -> deployment=%s",
-                model_id,
+
+        for candidate_model_id in model_ids:
+            pool = candidates if previous_response_origin == candidate_model_id else untried_default
+            deployment = self._find_deployment_by_model_id(
+                healthy_deployments=pool,
+                model_id=candidate_model_id,
             )
-            request_kwargs["_encrypted_content_affinity_pinned"] = True
-            self.strip_reasoning_the_targets_cannot_decrypt(
-                self.ctx,
-                request_input,
-                anthropic_messages,
-                (deployment,),
-                unmarked_origin=model_id,
-                clock=self._clock,
-            )
-            return [deployment]
+            if deployment is not None and await self._tag_routable(model, (deployment,), typed_request_kwargs):
+                verbose_router_logger.debug(
+                    "EncryptedContentAffinityCheck: pinning -> deployment=%s",
+                    candidate_model_id,
+                )
+                request_kwargs["_encrypted_content_affinity_pinned"] = True
+                self.strip_reasoning_the_targets_cannot_decrypt(
+                    self.ctx,
+                    request_input,
+                    anthropic_messages,
+                    (deployment,),
+                    unmarked_origin=primary_model_id,
+                    clock=self._clock,
+                )
+                return [deployment]
 
         # Follow-up switched model_name (LIT-2531): pin by Azure resource instead.
-        boundary_matches, _originating = self._find_deployments_on_same_encryption_boundary(
-            healthy_deployments=untried_candidates,
-            model_id=model_id,
-        )
-        routable_peers: Final = (
-            await self._tag_routable(model, boundary_matches, typed_request_kwargs) if boundary_matches else ()
-        )
-        if routable_peers:
-            verbose_router_logger.debug(
-                "EncryptedContentAffinityCheck: model_id=%s cannot serve this turn; "
-                "pinning to %d deployment(s) on same encryption boundary",
-                model_id,
-                len(routable_peers),
+        for candidate_model_id in model_ids:
+            pool = candidates if previous_response_origin == candidate_model_id else untried_default
+            boundary_matches, _originating = self._find_deployments_on_same_encryption_boundary(
+                healthy_deployments=pool,
+                model_id=candidate_model_id,
             )
-            request_kwargs["_encrypted_content_affinity_pinned"] = True
-            self.strip_reasoning_the_targets_cannot_decrypt(
-                self.ctx,
-                request_input,
-                anthropic_messages,
-                routable_peers,
-                unmarked_origin=model_id,
-                clock=self._clock,
+            routable_peers = (
+                await self._tag_routable(model, boundary_matches, typed_request_kwargs) if boundary_matches else ()
             )
-            return boundary_matches
+            if routable_peers:
+                verbose_router_logger.debug(
+                    "EncryptedContentAffinityCheck: model_id=%s cannot serve this turn; "
+                    "pinning to %d deployment(s) on same encryption boundary",
+                    candidate_model_id,
+                    len(routable_peers),
+                )
+                request_kwargs["_encrypted_content_affinity_pinned"] = True
+                self.strip_reasoning_the_targets_cannot_decrypt(
+                    self.ctx,
+                    request_input,
+                    anthropic_messages,
+                    routable_peers,
+                    unmarked_origin=primary_model_id,
+                    clock=self._clock,
+                )
+                return boundary_matches
 
         # The origin cannot serve this turn and no peer shares its encryption boundary, so its
         # encrypted reasoning can never decrypt here. Strip it, keep the readable history, and dispatch
@@ -705,9 +796,11 @@ class EncryptedContentAffinityCheck(CustomLogger):
         verbose_router_logger.warning(
             "EncryptedContentAffinityCheck: model_id=%s cannot serve group %s and no deployment on the same "
             "encryption boundary is configured; forwarding without its encrypted reasoning",
-            model_id[:64],
+            primary_model_id[:64],
             model,
         )
         ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
         strip_encrypted_reasoning_from_messages(anthropic_messages)
-        return untried_candidates if excluded_ids or retry_skipped_ids else candidates
+        if previous_response_origin != primary_model_id and (raw_excluded_ids or raw_retry_skipped_ids):
+            return list(untried_default)
+        return candidates
