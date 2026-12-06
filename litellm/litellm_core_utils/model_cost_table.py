@@ -67,6 +67,7 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_WINDOW_RATES: Final = TypeAdapter(Mapping[object, object])
 
 
 class _ScheduleCheck:
@@ -139,7 +140,17 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
 
 
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
-    return name in row if value is None else row.get(name) != value
+    if value is None:
+        return name in row
+    current: Final = row.get(name)
+    if current != value:
+        return True
+    if name != "off_peak_pricing" or not isinstance(current, Mapping) or not isinstance(value, Mapping):
+        return False
+    # Python equates False and True with 0 and 1, but billing rejects boolean rates.
+    old_rates: Final = _WINDOW_RATES.validate_python(current)
+    new_rates: Final = _WINDOW_RATES.validate_python(value)
+    return any(isinstance(rate, bool) != isinstance(new_rates.get(key), bool) for key, rate in old_rates.items())
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:

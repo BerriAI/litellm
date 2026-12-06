@@ -4475,14 +4475,22 @@ def _rate_table_with_flat_prices(
     name: str,
     table: object,
     overridden_fields: tuple[str, ...],
-    replacement_rates: Mapping[str, object],
+    flat_prices: Mapping[str, object],
     *,
     preserve_scheduled_precedence: bool,
+    registered_reasoning: object,
 ) -> object:
     try:
         if name == "tiered_pricing":
+            # Scheduled token tiers can inherit row-level output and reasoning, including Priority reasoning.
+            token_tier_rates: Final = {
+                field: price for field, price in flat_prices.items() if field != "output_cost_per_token"
+            }
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **replacement_rates}
+                {
+                    **_without_overridden_rates(tier, overridden_fields),
+                    **(token_tier_rates if preserve_scheduled_precedence and "range" in tier else flat_prices),
+                }
                 for tier in _RATE_TIERS.validate_python(table)
             ]
         if name == "off_peak_pricing":
@@ -4490,15 +4498,20 @@ def _rate_table_with_flat_prices(
             kept: Final = _without_overridden_rates(rates, overridden_fields)
             if not preserve_scheduled_precedence:
                 return dict(kept)
-            # Only a billable window rate takes precedence. Drop rejected values so a boolean
-            # cannot compare equal to the numeric rate from the previous window.
-            overrides: Final = {_REASONING_RATE: replacement_rates.get("output_cost_per_token"), **replacement_rates}
+            # Only a billable window rate takes precedence over the underlying rate.
+            overrides: Final = dict(flat_prices)
+            if "output_cost_per_token" in flat_prices:
+                overrides[_REASONING_RATE] = (
+                    registered_reasoning
+                    if RustPrices.is_unit_price(registered_reasoning)
+                    else flat_prices["output_cost_per_token"]
+                )
             return {
                 **kept,
                 **{
-                    rate_field: price
-                    for rate_field, price in overrides.items()
-                    if price is not None and RustPrices.is_unit_price(rates.get(rate_field))
+                    rate_field: overrides[rate_field] if RustPrices.is_unit_price(original) else original
+                    for rate_field, original in rates.items()
+                    if rate_field in overrides
                 },
             }
     except ValidationError:
@@ -4515,7 +4528,7 @@ def without_overridden_price_variants(
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead. Scheduled rates also preserve an explicitly registered reasoning rate.
+    each tier carries the flat price instead. Scheduled token tiers inherit output prices from the registered row.
     Scheduled windows carry these registered prices only in place of billable rates the window already sets."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
@@ -4525,23 +4538,16 @@ def without_overridden_price_variants(
     )
     if not overridden_fields:
         return entry
-    reasoning: Final = value.get(_REASONING_RATE)
-    reasoning_override: Final = (
-        {_REASONING_RATE: reasoning}
-        if preserve_scheduled_precedence
-        and "output_cost_per_token" in flat_prices
-        and RustPrices.is_unit_price(reasoning)
-        else {}
-    )
-    replacement_rates: Final = {**flat_prices, **reasoning_override}
+    registered_reasoning: Final = value.get(_REASONING_RATE)
     return MappingProxyType(
         {
             name: _rate_table_with_flat_prices(
                 name,
                 field_value,
                 overridden_fields,
-                replacement_rates,
+                flat_prices,
                 preserve_scheduled_precedence=preserve_scheduled_precedence,
+                registered_reasoning=registered_reasoning,
             )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)

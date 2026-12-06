@@ -437,8 +437,9 @@ def test_scheduled_off_peak_reasoning_replaces_only_a_valid_window_rate(
     ],
 )
 @pytest.mark.parametrize("reasoning_rate", [4.0, 0.0])
+@pytest.mark.parametrize("service_tier", [None, "priority"])
 def test_scheduled_rates_preserve_registered_reasoning(
-    scheduled_rates: Mapping[str, object], reasoning_rate: float
+    scheduled_rates: Mapping[str, object], reasoning_rate: float, service_tier: str | None
 ) -> None:
     publish(
         {
@@ -446,7 +447,15 @@ def test_scheduled_rates_preserve_registered_reasoning(
             _MODEL: _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", **scheduled_rates}),
         }
     )
-    litellm.register_model({_MODEL: {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": reasoning_rate}})
+    litellm.register_model(
+        {
+            _MODEL: {
+                "output_cost_per_token": 8.0,
+                "output_cost_per_reasoning_token": reasoning_rate,
+                "output_cost_per_reasoning_token_priority": 5.0,
+            }
+        }
+    )
     usage: Final = Usage(
         prompt_tokens=1,
         completion_tokens=2,
@@ -454,9 +463,12 @@ def test_scheduled_rates_preserve_registered_reasoning(
     )
 
     with time_machine.travel(_SWITCH, tick=False):
-        billed: Final = generic_cost_per_token(_MODEL, usage, "openai", current_time=_SWITCH)
+        billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH)
 
-    assert billed == (1.0, 8.0 + reasoning_rate)
+    expected_reasoning: Final = (
+        5.0 if service_tier == "priority" and "tiered_pricing" in scheduled_rates else reasoning_rate
+    )
+    assert billed == (1.0, 8.0 + expected_reasoning)
 
 
 @pytest.mark.parametrize(("flat_rate", "rejected_rate"), [(0.0, False), (1.0, True)])
@@ -487,6 +499,52 @@ def test_a_later_boolean_window_rate_falls_back_to_priority(flat_rate: float, re
         replaced: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
 
     assert (initial, replaced) == ((flat_rate, _PROMO), (9.0, _PROMO))
+
+
+@pytest.mark.parametrize(
+    ("initial_rate", "later_rate", "expected"),
+    [
+        pytest.param(0.0, False, (0.0, 9.0), id="numeric-to-boolean"),
+        pytest.param(False, 0.0, (9.0, 0.0), id="boolean-to-numeric"),
+    ],
+)
+def test_unregistered_window_rate_switches_when_the_registered_output_stays_flat(
+    initial_rate: float | bool, later_rate: float | bool, expected: tuple[float, float]
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "off_peak_pricing": {
+                            "hours_utc": "00:00-02:00",
+                            "input_cost_per_token": initial_rate,
+                            "output_cost_per_token": 3.0,
+                        },
+                    },
+                    {
+                        "effective_at": "2026-12-01T01:00:00Z",
+                        "off_peak_pricing": {
+                            "hours_utc": "00:00-02:00",
+                            "input_cost_per_token": later_rate,
+                            "output_cost_per_token": 4.0,
+                        },
+                    },
+                ),
+                "input_cost_per_token_priority": 9.0,
+            },
+        }
+    )
+    litellm.register_model({_MODEL: {"output_cost_per_token": 8.0}})
+
+    with time_machine.travel(_SWITCH, tick=False):
+        initial: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    with time_machine.travel(_SWITCH + timedelta(hours=1), tick=False):
+        replaced: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+
+    assert (initial, replaced) == ((expected[0], 8.0), (expected[1], 8.0))
 
 
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:
