@@ -34,7 +34,7 @@ use litellm_app::error::AppError;
 use litellm_domain::limits::{RateLimits, ScopeKind};
 use litellm_test_suite::tenant::GroupPolicy;
 
-fn settled(w: &World) -> Vec<SettleItem> {
+pub(super) fn settled(w: &World) -> Vec<SettleItem> {
     w.rig
         .settled
         .lock()
@@ -46,7 +46,7 @@ fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-fn json_reply(status: u16, body: &Value) -> Reply {
+pub(super) fn json_reply(status: u16, body: &Value) -> Reply {
     Reply {
         status,
         body: body.to_string().into_bytes(),
@@ -374,7 +374,7 @@ async fn error_response_reported_cost_is_adopted() {
     .await;
 }
 
-fn priced_like_the_catalog(w: &World, item: &SettleItem, provider: &str, model: &str) {
+pub(super) fn priced_like_the_catalog(w: &World, item: &SettleItem, provider: &str, model: &str) {
     let snapshot = w.rig.svc.snapshot.load();
     let catalog = snapshot.catalog.as_deref().expect("a catalog");
     let entry = litellm_app::catalog::lookup(catalog, provider, model).expect("a catalog entry");

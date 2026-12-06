@@ -169,7 +169,7 @@ async fn anthropic_headers_cross_and_a_provider_cannot_be_reached_through_anothe
         let cred = credential(&w.rig, None).await;
         let dep = w
             .rig
-            .deployment(group, "anthropic", at(&w.capture, ""), "claude-x")
+            .deployment(group, "anthropic", at(&w.capture, ""), "claude-haiku-4-5-20251001")
             .await;
         equip(&w.rig, dep, Some(cred), 1).await;
         republish(&mut w).await;
@@ -250,11 +250,11 @@ async fn a_model_the_caller_cannot_use_does_not_exist_for_it() {
         let other = w.rig.other_org().await;
         let theirs = w.rig.private_group(other, "ptp-theirs").await;
         w.rig
-            .deployment(theirs, "openai", at(&w.capture, ""), "gpt")
+            .deployment(theirs, "openai", at(&w.capture, ""), "gpt-4o")
             .await;
         let ungranted = w.rig.ungranted_group("ptp-ungranted").await;
         w.rig
-            .deployment(ungranted, "openai", at(&w.capture, ""), "gpt")
+            .deployment(ungranted, "openai", at(&w.capture, ""), "gpt-4o")
             .await;
         w.rig.bump_org(other).await;
         w.rig.bump_org(w.rig.org()).await;
@@ -296,11 +296,11 @@ async fn a_deployment_without_its_own_credential_is_unavailable_and_never_borrow
             .await;
         let global = w
             .rig
-            .deployment(group, "openai", at(&w.capture, ""), "gpt")
+            .deployment(group, "openai", at(&w.capture, ""), "gpt-4o")
             .await;
         equip(&w.rig, global, None, 1).await;
         let own = w.rig.private_group(w.rig.org(), "ptp-own").await;
-        w.rig.deployment(own, "openai", public_base(), "gpt").await;
+        w.rig.deployment(own, "openai", public_base(), "gpt-4o").await;
         w.rig.bump_org(w.rig.org()).await;
         republish(&mut w).await;
 
@@ -333,7 +333,7 @@ async fn an_organization_deployment_injects_only_its_own_organizations_credentia
         let org = w.rig.org();
         let own_cred = credential(&w.rig, Some(org)).await;
         let own = w.rig.private_group(org, "ptp-own").await;
-        let dep = w.rig.deployment(own, "openai", public_base(), "gpt").await;
+        let dep = w.rig.deployment(own, "openai", public_base(), "gpt-4o").await;
         equip(&w.rig, dep, Some(own_cred), 1).await;
         w.rig.bump_org(org).await;
         republish(&mut w).await;
@@ -374,11 +374,11 @@ async fn the_deployment_is_chosen_by_weight_then_by_id() {
             .await;
         let light = w
             .rig
-            .deployment(weighted, "openai", at(&w.capture, ""), "gpt")
+            .deployment(weighted, "openai", at(&w.capture, ""), "gpt-4o")
             .await;
         let heavy = w
             .rig
-            .deployment(weighted, "openai", at(&second, ""), "gpt")
+            .deployment(weighted, "openai", at(&second, ""), "gpt-4o")
             .await;
         equip(&w.rig, light, Some(cred), 5).await;
         equip(&w.rig, heavy, Some(cred), 9).await;
@@ -388,11 +388,11 @@ async fn the_deployment_is_chosen_by_weight_then_by_id() {
             .await;
         let on_first = w
             .rig
-            .deployment(tied, "openai", at(&w.capture, ""), "gpt")
+            .deployment(tied, "openai", at(&w.capture, ""), "gpt-4o")
             .await;
         let on_second = w
             .rig
-            .deployment(tied, "openai", at(&second, ""), "gpt")
+            .deployment(tied, "openai", at(&second, ""), "gpt-4o")
             .await;
         equip(&w.rig, on_first, Some(cred), 3).await;
         equip(&w.rig, on_second, Some(cred), 3).await;
@@ -434,7 +434,7 @@ async fn the_caller_cannot_leave_the_deployments_origin_or_the_provider_prefix()
         let cred = credential(&w.rig, None).await;
         let dep = w
             .rig
-            .deployment(group, "openai", at(&w.capture, "/v1"), "gpt")
+            .deployment(group, "openai", at(&w.capture, "/v1"), "gpt-4o")
             .await;
         equip(&w.rig, dep, Some(cred), 1).await;
         republish(&mut w).await;
@@ -1158,6 +1158,104 @@ async fn a_cloud_route_to_a_group_the_caller_cannot_use_does_not_exist_and_asks_
         }
         assert!(w.capture.seen().is_empty());
         assert!(cloud_asked(&w).is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+/// Ruling 114: every built-in provider route, not only the cloud ones, refuses before anything is
+/// sent with `price_required` when its deployment's upstream model is unpriced or a non-GET path
+/// is one its parser does not meter; neither could settle at anything but 0.
+#[tokio::test]
+async fn a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_refused_before_anything_is_sent()
+ {
+    bounded(async {
+        let mut w = world("ptp_builtin_unpriced").await;
+        let unpriced = w
+            .rig
+            .group("ptp-unpriced", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        let cred = credential(&w.rig, None).await;
+        let dep = w
+            .rig
+            .deployment(
+                unpriced,
+                "openai",
+                at(&w.capture, "/v1"),
+                "ptp-model-without-a-price",
+            )
+            .await;
+        equip(&w.rig, dep, Some(cred), 1).await;
+        let priced = w
+            .rig
+            .group("ptp-claude", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        let dep = w
+            .rig
+            .deployment(priced, "anthropic", at(&w.capture, ""), "claude-haiku-4-5-20251001")
+            .await;
+        equip(&w.rig, dep, Some(cred), 1).await;
+        republish(&mut w).await;
+
+        for (handler, path, model) in [
+            (Handler::Openai, "/openai/v1/chat/completions", "ptp-unpriced"),
+            (Handler::Anthropic, "/anthropic/v1/files", "ptp-claude"),
+        ] {
+            let error = w
+                .service
+                .call_provider(
+                    &w.principal,
+                    handler,
+                    request(Post, path, &body_of(model)),
+                )
+                .await
+                .unwrap_err();
+            assert!(price_refused(&error), "{path}: {error:?}");
+        }
+        assert!(w.capture.seen().is_empty(), "nothing reached the provider");
+        assert!(owners(&w).is_empty(), "no credential was asked for");
+        assert!(super::usage::settled(&w).is_empty(), "nothing was admitted");
+        w.close().await;
+    })
+    .await;
+}
+
+/// Ruling 114: a response of a built-in provider route that names a model the catalog does not
+/// price is priced under the deployment's upstream model, never settled at 0.
+#[tokio::test]
+async fn a_builtin_route_response_naming_an_unknown_model_settles_at_the_deployment_models_price() {
+    bounded(async {
+        let mut w = world("ptp_builtin_fallback").await;
+        let group = w
+            .rig
+            .group("ptp-model", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        let cred = credential(&w.rig, None).await;
+        let dep = w
+            .rig
+            .deployment(group, "openai", at(&w.capture, "/v1"), "gpt-4o")
+            .await;
+        equip(&w.rig, dep, Some(cred), 1).await;
+        republish(&mut w).await;
+
+        let usage = json!({"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500});
+        w.capture.reply_with(super::usage::json_reply(
+            200,
+            &json!({"model": "no-such-model", "choices": [], "usage": usage}),
+        ));
+        let response = w
+            .service
+            .call_provider(
+                &w.principal,
+                Handler::Openai,
+                request(Post, "/openai/v1/chat/completions", &body_of("ptp-model")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_all(response).await.0, 200);
+        let items = super::usage::settled(&w);
+        assert_eq!(items.len(), 1);
+        super::usage::priced_like_the_catalog(&w, &items[0], "openai", "gpt-4o");
         w.close().await;
     })
     .await;

@@ -149,16 +149,17 @@ pub struct PassthroughTarget {
     /// What a cloud provider route adds (user ruling 45 of 2026-12-05); `None` for a configured
     /// endpoint and the other provider routes.
     pub cloud: Option<Arc<CloudRoute>>,
+    /// The deployment's upstream model a built-in provider route is priced under when the response
+    /// names no model or one the catalog does not price; the catalog prices it (an unpriced one is
+    /// refused before the target exists, ruling 114). `None` for a configured endpoint.
+    pub priced_model: Option<String>,
 }
 
 /// The deployment of a cloud provider route whose own credential is resolved by its provider's
-/// rules, the model the call is priced under, and the SigV4 region of a Bedrock deployment.
+/// rules, and the SigV4 region of a Bedrock deployment.
 #[derive(Debug, Clone)]
 pub struct CloudRoute {
     pub deployment: DeploymentRow,
-    /// The deployment's upstream model; the catalog prices it (an unpriced one is refused before
-    /// the target exists).
-    pub model: String,
     pub region: Option<String>,
 }
 
@@ -1105,7 +1106,7 @@ impl PassthroughService {
                 &target.usage,
                 l.derived.unwrap_or_else(|| target.cost.bound()),
                 l.derived.or(target.cost.max_per_request),
-                target.cloud.as_deref().map(|cloud| cloud.model.as_str()),
+                target.priced_model.as_deref(),
             )
         });
         let max = ledger

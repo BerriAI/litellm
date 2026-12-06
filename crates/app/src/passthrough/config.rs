@@ -186,6 +186,7 @@ impl PassthroughTarget {
             group: None,
             response_id_fields: Vec::new(),
             cloud: None,
+            priced_model: None,
         })
     }
 }

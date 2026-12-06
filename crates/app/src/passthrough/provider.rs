@@ -104,20 +104,18 @@ fn price_required() -> AppError {
     }))
 }
 
-/// What a cloud provider route (user ruling 45 of 2026-12-05) adds to the target, with `req`
-/// rewritten for the deployment: the deployment's upstream model replaces the one the caller
-/// named, and the deployment's own API version and watsonx scope are the ones that go upstream. A
-/// request the gateway cannot meter, or whose upstream model the catalog does not price, is
-/// refused before anything is sent.
-fn cloud_route(
+/// The upstream model of `deployment` that a built-in provider route is priced under, once the
+/// request is known to be billable (user ruling 45 of 2026-12-05 for the cloud routes, ruling 114
+/// for every built-in route): a non-GET request the handler's parser does not meter, and a
+/// deployment whose upstream model the catalog does not price, are refused before anything is
+/// sent, so neither is ever settled at 0.
+fn priced_model(
     snapshot: &Snapshot,
     handler: Handler,
-    prefix: &str,
     captured: Option<&str>,
     deployment: &DeploymentRow,
-    base: &Url,
-    req: &mut PassthroughRequest,
-) -> Result<CloudRoute, AppError> {
+    req: &PassthroughRequest,
+) -> Result<String, AppError> {
     let model = upstream_model_of(deployment, captured).into_owned();
     let metered = parser(handler).applies(&Exchange {
         method: req.method,
@@ -146,18 +144,32 @@ fn cloud_route(
         );
         return Err(price_required());
     }
+    Ok(model)
+}
+
+/// What a cloud provider route (user ruling 45 of 2026-12-05) adds to the target, with `req`
+/// rewritten for the deployment: the deployment's upstream `model` (from [`priced_model`])
+/// replaces the one the caller named, and the deployment's own API version and watsonx scope are
+/// the ones that go upstream.
+fn cloud_route(
+    handler: Handler,
+    prefix: &str,
+    model: &str,
+    deployment: &DeploymentRow,
+    base: &Url,
+    req: &mut PassthroughRequest,
+) -> Result<CloudRoute, AppError> {
     let region = match handler {
-        Handler::Bedrock => Some(bedrock_region(deployment, base, &model).ok_or(
+        Handler::Bedrock => Some(bedrock_region(deployment, base, model).ok_or(
             AppError::ModelUnavailable {
                 group: deployment.model_group_id,
             },
         )?),
         _ => None,
     };
-    rewrite(handler, prefix, deployment, &model, req)?;
+    rewrite(handler, prefix, deployment, model, req)?;
     Ok(CloudRoute {
         deployment: deployment.clone(),
-        model,
         region,
     })
 }
@@ -411,13 +423,19 @@ impl PassthroughService {
             );
             return Err(AppError::ModelUnavailable { group: row.id });
         };
+        let model = priced_model(
+            &snapshot,
+            handler,
+            resolved.captured.as_deref(),
+            deployment,
+            req,
+        )?;
         let cloud = takes_deployment_credential(handler)
             .then(|| {
                 cloud_route(
-                    &snapshot,
                     handler,
                     prefix,
-                    resolved.captured.as_deref(),
+                    &model,
                     deployment,
                     base,
                     req,
@@ -458,6 +476,7 @@ impl PassthroughService {
             group: Some(row.id),
             response_id_fields: Vec::new(),
             cloud,
+            priced_model: Some(model),
         })
     }
 }

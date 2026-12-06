@@ -1168,7 +1168,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 ### 双向审查结论（ruling 106 补行）
 
-**核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由在请求推导不出上界时仍以 `max_cost_per_request_missing` 只在硬预算下拒绝，不在 ruling 106 范围内，见 lane 报告 DESIGN-GAP。
+**核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由不在 ruling 106 范围内，由 ruling 114 补行关闭。
 
 ## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 107 与 ruling 113，passthrough-pricing lane）
 
@@ -1181,3 +1181,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 107、113 补行）
 
 **核对范围**：本节三行与设计 §8.18.9 ruling 107 条（含 ruling 113 修订）、§9 表 `passthrough_endpoints` 行。**正向**：创建必填、DDL 与"不实现存量标记"各一行。**反向**：改动文件（`scripts/schema.sql`、`app/admin/passthrough.rs`、`api-http/admin/passthrough.rs`、控制台 `models.ts`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 114，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 费用上界 ruling 114 拒绝：每条内置 provider 路由在 deployment 上游模型无价或非 GET 路径不计量时准入前 `PRICE_REQUIRED` 拒绝，不发上游、不取凭证 | `passthrough::provider::priced_model`（从 `cloud_route` 抽出，云路由与其余路由共用）；测试 `app::passthrough::provider::a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_refused_before_anything_is_sent`，既有 `a_cloud_route_the_gateway_cannot_price_or_meter_is_refused_before_anything_is_sent` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 回退定价：响应模型缺失或无价时按 deployment 上游模型定价，从不为 0 | `PassthroughTarget.priced_model`（取代 `CloudRoute.model`），`Rater::new` 回退取它（`mod.rs`、`ws.rs`）；测试 `app::passthrough::provider::a_builtin_route_response_naming_an_unknown_model_settles_at_the_deployment_models_price` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 不变项：有价但推导不出上界时按推理规则（软/无预算 0 预留，硬预算 Unboundable） | 无改动；既有 `app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402`、`app::passthrough::usage::anthropic_request_is_bounded_by_its_own_size_and_max_tokens` | 不变 |
+| 测试夹具 | 内置路由测试的 deployment 改用目录有价模型（`gpt-4o`、`claude-haiku-4-5-20251001`）：`app::passthrough::provider`、`api_http::passthrough_routes`；断言未放宽 | 已改 |
+
+### 双向审查结论（ruling 114 补行）
+
+**核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。

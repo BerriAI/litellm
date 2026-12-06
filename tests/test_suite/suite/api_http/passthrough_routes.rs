@@ -264,7 +264,7 @@ async fn provider_route_needs_a_key_and_never_takes_a_path_the_router_serves() {
                 group,
                 "anthropic",
                 url::Url::parse(&s.capture.url()).unwrap(),
-                "claude-x",
+                "claude-haiku-4-5-20251001",
             )
             .await;
         equip(&s.site.rig, dep, Some(cred), 1).await;
@@ -494,7 +494,7 @@ async fn switching_passthrough_off_refuses_registered_and_provider_routes_before
                 group,
                 "anthropic",
                 url::Url::parse(&s.capture.url()).unwrap(),
-                "claude-x",
+                "claude-haiku-4-5-20251001",
             )
             .await;
         equip(&s.site.rig, dep, Some(cred), 1).await;
@@ -672,7 +672,7 @@ async fn builtin_provider_routes_serve_the_group_the_request_names_after_authent
                     group,
                     provider,
                     url::Url::parse(&s.capture.url()).unwrap(),
-                    "upstream-model",
+                    "gpt-4o",
                 )
                 .await;
             equip(&s.site.rig, dep, Some(cred), 1).await;
@@ -802,7 +802,7 @@ async fn builtin_provider_routes_without_a_readable_model_are_refused_before_any
                     group,
                     provider,
                     url::Url::parse(&s.capture.url()).unwrap(),
-                    "upstream-model",
+                    "gpt-4o",
                 )
                 .await;
             equip(&s.site.rig, dep, Some(cred), 1).await;
