@@ -2607,6 +2607,34 @@ async def test_self_update_cannot_change_or_remove_semantic_cache_metadata(
 
 
 @pytest.mark.asyncio
+async def test_email_alias_update_preserves_each_matching_users_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    email: Final = "shared@example.test"
+    spruce: Final = LiteLLM_UserTable(user_id="spruce", user_email=email, metadata={"region": "west"})
+    fir: Final = LiteLLM_UserTable(user_id="fir", user_email=email, metadata={"region": "east"})
+    table: Final = UserTable(spruce, fir)
+    prisma_client: Final = prisma_over(table)
+    prisma_client.get_data = AsyncMock(return_value=[fir, spruce])
+
+    async def update_data(user_id: str, data: Mapping[str, object], table_name: str) -> Mapping[str, object]:
+        return {"user_id": user_id, "data": await table.update({"user_id": user_id}, data)}
+
+    prisma_client.update_data = update_data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    result: Final = await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_email=email, user_alias="Updated"),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert {row.user_id: row.metadata for row in table.rows} == {
+        spruce.user_id: spruce.metadata,
+        fir.user_id: fir.metadata,
+    }
+    assert [row.user_id for row in table.rows if row.user_alias == "Updated"] == [result["user_id"]]
+
+
+@pytest.mark.asyncio
 async def test_user_model_budget_update_by_email_refreshes_cached_user(mocker: MockerFixture) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache

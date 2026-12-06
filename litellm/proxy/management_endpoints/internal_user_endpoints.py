@@ -1853,10 +1853,10 @@ async def _update_single_user_helper(
     # must not be able to raise their own budget/spend fields.
     # can_user_call_user_update() already restricts non-admins to self-updates,
     # so this guard only fires for self-escalation attempts.
-    _target_user_id: Final = user_request.user_id or (
-        getattr(existing_user_row, "user_id", None) if existing_user_row is not None else None
+    resolved_user_id: Final = user_request.user_id or (
+        existing_user_row.user_id if existing_user_row is not None else None
     )
-    _is_self_update: Final = _target_user_id is not None and user_api_key_dict.user_id == _target_user_id
+    _is_self_update: Final = resolved_user_id is not None and user_api_key_dict.user_id == resolved_user_id
     if _is_self_update and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
         # object_permission is a CEILING on what this human may reach, so a self-write is an
         # escalation path: sending an empty grant list means "no restriction" and would lift a
@@ -1941,39 +1941,20 @@ async def _update_single_user_helper(
     # Perform the update
     response: Mapping[str, object] | None = None
 
-    if user_request.user_id and len(user_request.user_id) > 0:
-        non_default_values["user_id"] = user_request.user_id
+    if resolved_user_id is not None:
+        non_default_values["user_id"] = resolved_user_id
         response = await _write_user_update(
             prisma_client,
-            user_request.user_id,
+            resolved_user_id,
             _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
             existing_user_row,
         )
     elif user_request.user_email:
-        # Handle email-based updates
-        existing_user_rows: Final = await prisma_client.get_data(
-            key_val={"user_email": user_request.user_email},
-            table_name="user",
-            query_type="find_all",
-        )
-
-        if existing_user_rows and isinstance(existing_user_rows, list) and len(existing_user_rows) > 0:
-            for existing_user in existing_user_rows:
-                non_default_values["user_id"] = existing_user.user_id
-                response = await _write_user_update(
-                    prisma_client,
-                    TypeAdapter(str).validate_python(existing_user.user_id),
-                    _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
-                    existing_user_row,
-                )
-                break  # Update first matching user
-        else:
-            # Create new user if not found
-            _validate_new_user_rollover(non_default_values, user_request.rollover_max_budget)
-            non_default_values["user_id"] = str(uuid.uuid4())
-            non_default_values["user_email"] = user_request.user_email
-            inserted_user_row: Final = await prisma_client.insert_data(data=non_default_values, table_name="user")
-            response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
+        _validate_new_user_rollover(non_default_values, user_request.rollover_max_budget)
+        non_default_values["user_id"] = str(uuid.uuid4())
+        non_default_values["user_email"] = user_request.user_email
+        inserted_user_row: Final = await prisma_client.insert_data(data=non_default_values, table_name="user")
+        response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
 
     if response is not None:
         if "password" in non_default_values:
