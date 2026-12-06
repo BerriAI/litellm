@@ -635,6 +635,13 @@ _WITHOUT_ROLE: Final = {"input": [{"content": "What is the weather in SF?"}]}
         ),
         pytest.param(
             "bridged-group",
+            ("anthropic/claude-haiku-5-5",),
+            None,
+            {**_WITHOUT_ROLE, "max_fallbacks": -1},
+            id="a-request-the-router-cannot-resolve-is-queued-without-a-role",
+        ),
+        pytest.param(
+            "bridged-group",
             ("anthropic/claude-haiku-5-5", "fireworks_ai/accounts/fireworks/models/kimi-k3"),
             None,
             _WITHOUT_ROLE,

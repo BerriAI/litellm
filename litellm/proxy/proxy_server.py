@@ -16412,7 +16412,9 @@ def background_responses_input_error(
     if missing_message_role(responses_request.get("input"), request_model, None) is None:
         return None
     deployments: Final = (
-        (_TokenCountDeployment(),) if llm_router is None else _routable_deployments(request_model, responses_request)
+        (_TokenCountDeployment(),)
+        if llm_router is None
+        else _deployments_the_router_resolves(request_model, responses_request)
     )
     refusals: Final = tuple(
         _missing_role_on_the_bridge(
@@ -16602,6 +16604,15 @@ def _routable_deployments(served: str, select_request: Mapping[str, object]) -> 
     if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
+
+
+def _deployments_the_router_resolves(
+    served: str, select_request: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _routable_deployments(served, select_request)
+    except litellm.BadRequestError:
+        return ()
 
 
 async def _routed_count_deployment(
