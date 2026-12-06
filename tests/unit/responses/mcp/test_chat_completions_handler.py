@@ -1807,7 +1807,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_w
                 "model_name": "mcp-chat-rounds",
                 "litellm_params": {
                     "model": "openai/gpt-5.6",
-                    "api_key": "sk-mcp-chat-rounds",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://mcp-chat-rounds.example.com/v1",
                 },
             }
@@ -1854,6 +1854,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_w
     assert failed["response_cost"] == pytest.approx(
         _priced_on_gpt_5_6(failed["prompt_tokens"], failed["completion_tokens"])
     )
+    assert failed["api_base"] == "https://mcp-chat-rounds.example.com/v1"
 
 
 def _responses_round(
@@ -1934,7 +1935,7 @@ def _serve_both_rounds_as_responses(respx_mock: respx.MockRouter) -> Mapping[str
             ),
         ]
     )
-    return {"model": "openai/gpt-5.6", "api_key": "sk-bridged"}
+    return {"model": "openai/gpt-5.6", "api_key": "<API_KEY>"}
 
 
 def _serve_both_rounds_as_chat(respx_mock: respx.MockRouter) -> Mapping[str, object]:
@@ -1943,7 +1944,7 @@ def _serve_both_rounds_as_chat(respx_mock: respx.MockRouter) -> Mapping[str, obj
     )
     return {
         "model": "openai/gpt-5.6",
-        "api_key": "sk-mcp-chat-rounds",
+        "api_key": "<API_KEY>",
         "api_base": "https://mcp-chat-rounds.example.com/v1",
     }
 

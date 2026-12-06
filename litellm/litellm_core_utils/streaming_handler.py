@@ -2564,10 +2564,11 @@ class CustomStreamWrapper:
     def has_dispatched_failure_logging(self) -> bool:
         return self._failure_logging is not None
 
-    def record_streamed_usage_for_failure(self) -> None:
-        if self.has_dispatched_failure_logging:
-            return
+    def record_streamed_usage_for_failure(self) -> bool:
+        if self.has_dispatched_failure_logging or not self.chunks:
+            return False
         self._record_partial_usage_for_failure()
+        return True
 
     def _record_partial_usage_for_failure(self) -> None:
         """
@@ -2578,11 +2579,11 @@ class CustomStreamWrapper:
         later recovers via a router fallback overwrites this with the combined
         success log on the same request id, so this never double counts.
         """
-        if self.logging_obj is None or not self.chunks:
-            return
         streamed: Final = cast(  # cast-ok: chunks is a bare list that only ever collects ModelResponseStream frames
             list[ModelResponseStream], self.chunks
         )
+        if self.logging_obj is None or not streamed:
+            return
         try:
             partial_response: Final = litellm.stream_chunk_builder(
                 chunks=(

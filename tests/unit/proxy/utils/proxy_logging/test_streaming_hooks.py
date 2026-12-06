@@ -21,7 +21,7 @@ import openai
 import pytest
 import respx
 from fastapi import HTTPException
-from httpx import Response
+from httpx import HTTPStatusError, Request, Response
 
 import litellm
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
@@ -716,37 +716,54 @@ async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_suc
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_generic_callback_error_after_stream_end_still_flushes_success_logging(
-    proxy_logging, make_user_api_key_auth, monkeypatch
+@pytest.mark.parametrize(
+    "error",
+    [
+        StreamingCallbackError("RepelloAI flagged the buffered reply"),
+        RuntimeError("callback crashed"),
+        HTTPStatusError(
+            "Server error '503 Service Unavailable'",
+            request=Request("POST", "https://guardrail.example/scan"),
+            response=Response(503),
+        ),
+    ],
+    ids=["streaming_callback_error", "generic_error", "buffering_guardrail_api_error_failing_closed"],
+)
+async def test_chat_stream_error_raised_after_the_stream_completed_bills_it_on_one_failure_row(
+    proxy_logging, make_user_api_key_auth, monkeypatch, error
 ):
-    """
-    ``post_call_failure_hook`` only routes proxy-level errors (HTTPException,
-    ProxyException, GuardrailRaisedException) through failure logging. A
-    callback that dies with any other exception after the stream completed
-    must keep flushing the parked success dispatch, or the request ends with
-    no terminal log at all.
-    """
-    events: list[str] = []
-    request_data: dict[str, object] = {"metadata": {}}
-    logging_obj, upstream = _armed_chat_stream("test_chat_stream_generic_callback_error", request_data, events)
-    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(RuntimeError("callback crashed"))])
+    events: Final[list[str]] = []
+    request_data: Final[dict[str, object]] = {"metadata": {}}
+    logging_obj, upstream = _armed_chat_stream("test_chat_stream_error_after_completion", request_data, events)
+    failures: Final[list[dict[str, object]]] = []
 
-    with pytest.raises(RuntimeError):
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            failures.append(kwargs["standard_logging_object"])
+
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(error)])
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    user_api_key_dict: Final = make_user_api_key_auth(request_route="/chat/completions")
+
+    with pytest.raises(type(error)) as raised:
         async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
-            response=upstream,
-            user_api_key_dict=make_user_api_key_auth(),
-            request_data=request_data,
+            response=upstream, user_api_key_dict=user_api_key_dict, request_data=request_data
         ):
             pass
     await asyncio.sleep(0)
     await asyncio.sleep(0)
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=raised.value,
+        user_api_key_dict=user_api_key_dict,
+        route="/chat/completions",
+    )
 
-    snapshot = {
-        "events": events,
-        "args_cleared": logging_obj._deferred_stream_complete_args is None,
-        "failure_usage_recorded": "combined_usage_object" in logging_obj.model_call_details,
-    }
-    assert snapshot == {"events": ["success_dispatched"], "args_cleared": True, "failure_usage_recorded": False}
+    assert (events, [(failure["total_tokens"], failure["response_cost"] > 0) for failure in failures]) == (
+        [],
+        [(8, True)],
+    )
 
 
 _CUT_MODEL: Final = "gpt-6-luna"
@@ -990,8 +1007,9 @@ class _RecordsWhileTheLoopRuns:
         self.loop_ran: Final = loop_ran
         self.saw_the_loop_run: bool | None = None
 
-    def record_streamed_usage_for_failure(self) -> None:
+    def record_streamed_usage_for_failure(self) -> bool:
         self.saw_the_loop_run = self.loop_ran.wait(timeout=5)
+        return True
 
 
 @pytest.mark.asyncio
@@ -1002,9 +1020,7 @@ async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requ
     stream: Final = _RecordsWhileTheLoopRuns(loop_ran)
     asyncio.get_running_loop().call_soon(loop_ran.set)
 
-    flushed: Final = await ProxyLogging.bill_stream_ended_by_proxy_error(
-        {"litellm_logging_obj": logging_obj}, stream, HTTPException(status_code=400)
-    )
+    flushed: Final = await ProxyLogging.bill_stream_ended_by_proxy_error({"litellm_logging_obj": logging_obj}, stream)
 
     assert (stream.saw_the_loop_run, flushed) == (True, False)
 
@@ -1106,7 +1122,7 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
                 "model_name": "a",
                 "litellm_params": {
                     "model": f"openai/{_CUT_MODEL}",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://primary.test/v1",
                 },
             },
@@ -1114,7 +1130,7 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
                 "model_name": "b",
                 "litellm_params": {
                     "model": f"{fallback_provider}/{fallback_model}",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://fallback.test/v1",
                 },
             },
@@ -1168,7 +1184,7 @@ def _router_with_fallback() -> litellm.Router:
                 "model_name": "a",
                 "litellm_params": {
                     "model": f"openai/{_CUT_MODEL}",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://primary.test/v1",
                 },
             },
@@ -1176,7 +1192,7 @@ def _router_with_fallback() -> litellm.Router:
                 "model_name": "b",
                 "litellm_params": {
                     "model": f"openai/{_FALLBACK_MODEL}",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://fallback.test/v1",
                     "max_retries": 0,
                 },
@@ -1210,7 +1226,7 @@ async def _stream_cut_by_its_provider(shape: str, logging_obj: LiteLLMLoggingObj
         case "cut_without_a_router":
             return await litellm.acompletion(
                 model=f"openai/{_CUT_MODEL}",
-                api_key="sk-test",
+                api_key="<API_KEY>",
                 api_base="https://primary.test/v1",
                 messages=messages,
                 stream=True,
@@ -1331,7 +1347,11 @@ def _completions_router() -> litellm.Router:
         model_list=[
             {
                 "model_name": deployment.values[0],
-                "litellm_params": {"model": deployment.values[0], "api_key": "sk-test", "api_base": _COMPLETIONS_API_BASE},
+                "litellm_params": {
+                    "model": deployment.values[0],
+                    "api_key": "<API_KEY>",
+                    "api_base": _COMPLETIONS_API_BASE,
+                },
             }
             for deployment in _COMPLETIONS_DEPLOYMENTS
         ],

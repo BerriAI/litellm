@@ -1780,6 +1780,7 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        ("cache_hit", True if _model_call_details.get("cache_hit") is True else None),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         (
@@ -4175,8 +4176,10 @@ class ProxyLogging:
             request_data["metadata"].update(user_api_key_logged_metadata)
 
         if litellm_logging_obj is not None:
-            provider_call_logged: Final = (
-                isinstance(litellm_logging_obj, Logging) and litellm_logging_obj.stream_success_refused
+            logged_provider_call: Final = (
+                litellm_logging_obj
+                if isinstance(litellm_logging_obj, Logging) and litellm_logging_obj.stream_success_refused
+                else None
             )
             ## UPDATE LOGGING INPUT
             _optional_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
@@ -4217,8 +4220,12 @@ class ProxyLogging:
                 dispatched=_reached_deployment(litellm_logging_obj),
             )
 
+            provider_call_details: Final[Mapping[str, object]] = (
+                MappingProxyType({}) if logged_provider_call is None else logged_provider_call.model_call_details
+            )
+            called_model: Final = provider_call_details.get("model")
             litellm_logging_obj.update_environment_variables(
-                model=request_data.get("model", ""),
+                model=called_model if isinstance(called_model, str) else request_data.get("model", ""),
                 user=request_data.get("user", ""),
                 optional_params=_optional_params,
                 litellm_params=litellm_params,
@@ -4259,8 +4266,9 @@ class ProxyLogging:
             # fabricate an LLM-call span for a call that did not happen (and, since
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
-            if not provider_call_logged:
+            if logged_provider_call is None or provider_call_details.get("cache_hit") is True:
                 litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+            if logged_provider_call is None:
                 litellm_logging_obj.pre_call(
                     input=input,
                     api_key="",
@@ -4848,9 +4856,9 @@ class ProxyLogging:
             await ProxyLogging._close_guarded_layers(guarded_layers)
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
-        except Exception as e:
+        except Exception:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-            if not await ProxyLogging.bill_stream_ended_by_proxy_error(request_data, upstream, e):
+            if not await ProxyLogging.bill_stream_ended_by_proxy_error(request_data, upstream):
                 ProxyLogging.fire_deferred_stream_logging(request_data)
             raise
 
@@ -5146,19 +5154,10 @@ class ProxyLogging:
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
     @staticmethod
-    async def bill_stream_ended_by_proxy_error(
-        request_data: Mapping[str, object], stream: object, error: Exception
-    ) -> bool:
-        """Bill a stream a proxy-side error ended on its failure row: a refusal moves a parked success there, and any
-        error that cut the stream mid-flight bills what streamed before the cut. Returns False when a parked success
-        dispatch should still be flushed by the caller."""
-        if ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error):
-            return True
-        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
-        return False
-
-    @staticmethod
-    async def bill_stream_ended_by_chunk_hook_error(request_data: Mapping[str, object], stream: object) -> bool:
+    async def bill_stream_ended_by_proxy_error(request_data: Mapping[str, object], stream: object) -> bool:
+        """Bill a stream a proxy-side error ended on its failure row: a parked success moves there whatever the error,
+        and an error that cut the stream mid-flight bills what streamed before the cut. Returns False when a parked
+        success dispatch should still be flushed by the caller."""
         if ProxyLogging._bill_parked_stream_on_failure_row(request_data):
             return True
         if await ProxyLogging._bill_bridged_stream_on_failure_row(request_data, stream):
@@ -5176,9 +5175,9 @@ class ProxyLogging:
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return
         recorder: Final = partial_usage_recorder(stream)
-        if recorder is None:
+        if recorder is None or not await offload_token_count(recorder.record_streamed_usage_for_failure)():
             return
-        await offload_token_count(recorder.record_streamed_usage_for_failure)()
+        logging_obj.refuse_stream_success()
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

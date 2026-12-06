@@ -19,7 +19,7 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, create_autospec
@@ -30,21 +30,26 @@ import respx
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from openai import APIError as OpenAIAPIError
+from prometheus_client import REGISTRY
 from pydantic import BaseModel
 
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm import Router
+from litellm.caching.caching import Cache
 from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel.model.metadata import LLMCallEvent
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import SpendLogsPayload, StreamingCallbackError, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.proxy_server import (
     _apply_streaming_chunk_hooks,
@@ -62,7 +67,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponseCreatedEvent,
@@ -769,6 +774,7 @@ async def test_apply_streaming_chunk_hooks_block_bills_what_the_provider_already
 
 
 _FULL_REPLY: Final = "amber birch cedar dune"
+_VIRTUAL_KEY: Final = "-".join(("sk", "test", "key"))
 
 
 class _HoldsTheWholeStream(CustomLogger):
@@ -795,7 +801,9 @@ class _LoggedEvents(CustomLogger):
         super().__init__()
         self.successes: tuple[StandardLoggingPayload, ...] = ()
         self.failures: tuple[StandardLoggingPayload, ...] = ()
+        self.failures_without_a_provider_call: tuple[bool, ...] = ()
         self.failed: Final = asyncio.Event()
+        self.logged: Final = asyncio.Event()
         self.provider_calls_started = 0
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
@@ -803,10 +811,16 @@ class _LoggedEvents(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.successes = (*self.successes, kwargs["standard_logging_object"])
+        self.logged.set()
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         self.failures = (*self.failures, kwargs["standard_logging_object"])
+        self.failures_without_a_provider_call = (
+            *self.failures_without_a_provider_call,
+            LLMCallEvent.from_dict(kwargs).is_no_upstream_call,
+        )
         self.failed.set()
+        self.logged.set()
 
 
 def _spend_rows(spend_writer: MagicMock) -> tuple[SpendLogsPayload, ...]:
@@ -822,12 +836,12 @@ def _spend_rows(spend_writer: MagicMock) -> tuple[SpendLogsPayload, ...]:
 
 
 _CHAT_DEPLOYMENT: Final = MappingProxyType(
-    {"model": "openai/gpt-6-luna", "mock_response": _FULL_REPLY, "api_key": "sk-x"}
+    {"model": "openai/gpt-6-luna", "mock_response": _FULL_REPLY, "api_key": "<API_KEY>"}
 )
 _TEXT_COMPLETION_DEPLOYMENT: Final = MappingProxyType(
     {
         "model": "text-completion-openai/gpt-3.5-turbo-instruct",
-        "api_key": "sk-x",
+        "api_key": "<API_KEY>",
         "api_base": "https://text-completion.example.com/v1",
     }
 )
@@ -855,19 +869,94 @@ def _serve_the_full_reply_as_text_completion_events(respx_mock: respx.MockRouter
     )
 
 
-async def _stream_past_a_chunk_hook_crash(
+_BRIDGED_DEPLOYMENT: Final = MappingProxyType(
+    {"model": "openai/responses/gpt-6-luna", "api_key": "<API_KEY>", "api_base": "https://responses.example.com/v1"}
+)
+
+
+def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> None:
+    completed: Final = {
+        "id": "resp_four_trees",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-6-luna",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_four_trees",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": _FULL_REPLY, "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**completed, "status": "in_progress", "output": [], "usage": None}},
+        *(
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_four_trees",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            }
+            for text in ("amber ", "birch ", "cedar ", "dune")
+        ),
+        {"type": "response.completed", "response": completed},
+    )
+    respx_mock.post("https://responses.example.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            text="".join(
+                f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
+                for index, event in enumerate(events)
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+
+_FOUR_TREES_STREAM: Final = MappingProxyType(
+    {"model": "luna", "messages": [{"role": "user", "content": "name four trees"}], "stream": True}
+)
+
+_FOUR_TREES_AS_A_RESPONSES_STREAM: Final = MappingProxyType(
+    {
+        "model": "luna",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "name four trees"}]}],
+        "stream": True,
+    }
+)
+
+_FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM: Final = MappingProxyType(
+    {"model": "luna", "prompt": "name four trees", "stream": True}
+)
+
+_ROUTE_PATHS: Final = MappingProxyType(
+    {"acompletion": "/v1/chat/completions", "aresponses": "/v1/responses", "atext_completion": "/v1/completions"}
+)
+
+
+def _luna_router(deployment: Mapping[str, object], **router_settings: bool) -> Router:
+    return Router(model_list=[{"model_name": "luna", "litellm_params": dict(deployment)}], **router_settings)
+
+
+async def _open_a_proxy_stream(
     monkeypatch: pytest.MonkeyPatch,
-    error: Exception,
+    router: Router,
+    callbacks: list[object],
     logged: _LoggedEvents,
-    deployment: Mapping[str, object],
-) -> tuple[str, str, tuple[SpendLogsPayload, ...]]:
+    body: Mapping[str, object] = _FOUR_TREES_STREAM,
+    route_type: Literal["acompletion", "aresponses", "atext_completion"] = "acompletion",
+) -> tuple[StreamingResponse, MagicMock]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    router: Final = Router(model_list=[{"model_name": "luna", "litellm_params": dict(deployment)}])
     proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
     proxy_logging.db_spend_update_writer = spend_writer
-    monkeypatch.setattr(litellm, "callbacks", [_HoldsTheWholeStream(), _CrashesOnCedar(error), ProxyDBLogger(), logged])
+    monkeypatch.setattr(litellm, "callbacks", [*callbacks, logged])
     for name, value in (
         ("proxy_logging_obj", proxy_logging),
         ("llm_router", router),
@@ -875,19 +964,17 @@ async def _stream_past_a_chunk_hook_crash(
         ("general_settings", {}),
     ):
         monkeypatch.setattr(ps, name, value)
-    response: Final = await ProxyBaseLLMRequestProcessing(
-        data={"model": "luna", "messages": [{"role": "user", "content": "name four trees"}], "stream": True}
-    ).base_process_llm_request(
-        request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+    response: Final = await ProxyBaseLLMRequestProcessing(data=dict(body)).base_process_llm_request(
+        request=Request({"type": "http", "method": "POST", "path": _ROUTE_PATHS[route_type], "headers": []}),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(
-            api_key="sk-test-key",
+            api_key=_VIRTUAL_KEY,
             token="hashed-key",
             user_id="u",
             team_id="team-luna",
-            request_route="/v1/chat/completions",
+            request_route=_ROUTE_PATHS[route_type],
         ),
-        route_type="acompletion",
+        route_type=route_type,
         proxy_logging_obj=proxy_logging,
         general_settings={},
         proxy_config=ps.ProxyConfig(),
@@ -896,16 +983,47 @@ async def _stream_past_a_chunk_hook_crash(
         is_streaming_request=True,
     )
     assert isinstance(response, StreamingResponse)
+    return response, spend_writer
+
+
+async def _logged_spend_rows(logged: _LoggedEvents, spend_writer: MagicMock) -> tuple[SpendLogsPayload, ...]:
+    await asyncio.wait_for(logged.logged.wait(), timeout=5)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    return _spend_rows(spend_writer)
+
+
+async def _stream_through_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    router: Router,
+    callbacks: list[object],
+    logged: _LoggedEvents,
+    body: Mapping[str, object] = _FOUR_TREES_STREAM,
+    route_type: Literal["acompletion", "aresponses", "atext_completion"] = "acompletion",
+) -> tuple[tuple[dict[str, object], ...], tuple[SpendLogsPayload, ...]]:
+    response, spend_writer = await _open_a_proxy_stream(monkeypatch, router, callbacks, logged, body, route_type)
     events: Final = tuple(
         json.loads(frame.removeprefix("data: "))
         for part in [_sse_text(part) async for part in response.body_iterator]
         for frame in part.split("\n\n")
         if frame.startswith("data: {")
     )
-    await asyncio.wait_for(logged.failed.wait(), timeout=5)
-    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    return events, await _logged_spend_rows(logged, spend_writer)
+
+
+async def _stream_past_a_chunk_hook_crash(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    logged: _LoggedEvents,
+    deployment: Mapping[str, object],
+) -> tuple[str, str, tuple[SpendLogsPayload, ...]]:
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(deployment),
+        [_HoldsTheWholeStream(), _CrashesOnCedar(error), ProxyDBLogger()],
+        logged,
+    )
     served_text: Final = "".join(event["choices"][0]["delta"].get("content") or "" for event in events[:-1])
-    return served_text, events[-1]["error"]["message"], _spend_rows(spend_writer)
+    return served_text, events[-1]["error"]["message"], rows
 
 
 _BLOCKED_REPLY: Final = ModifyResponseException(message="cedar is not allowed", model="luna", request_data={})
@@ -965,10 +1083,270 @@ async def test_a_chunk_hook_crash_after_the_stream_ended_logs_the_provider_call_
         _TEXT_COMPLETION_DEPLOYMENT["model"],
     )
     assert (rows[0]["api_key"], rows[0]["team_id"], rows[0]["user"]) == (
-        hashlib.sha256(b"sk-test-key").hexdigest(),
+        hashlib.sha256(_VIRTUAL_KEY.encode()).hexdigest(),
         "team-luna",
         "u",
     )
+
+
+def _cedar_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cedar-filter",
+        blocked_words=[BlockedWord(keyword="cedar", action=ContentFilterAction.BLOCK)],
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    )
+
+
+_CHAT_API_DEPLOYMENT: Final = MappingProxyType(
+    {"model": "openai/gpt-6-luna", "api_key": "<API_KEY>", "api_base": "https://chat.example.com/v1"}
+)
+
+
+def _serve_the_full_reply_as_chat_events(respx_mock: respx.MockRouter) -> None:
+    events: Final = tuple(
+        json.dumps(
+            {
+                "id": "chatcmpl-four-trees",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-6-luna",
+                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+            }
+        )
+        for text in ("amber ", "birch ", "cedar ", "dune")
+    )
+    respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text="".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment", "provider_api_base"),
+    [
+        (_CHAT_API_DEPLOYMENT, "https://chat.example.com/v1"),
+        (_TEXT_COMPLETION_DEPLOYMENT, "https://text-completion.example.com/v1"),
+        (_BRIDGED_DEPLOYMENT, "https://responses.example.com/v1/responses"),
+    ],
+    ids=["chat", "text-completion-model", "bridged"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_content_filter_block_mid_stream_logs_the_provider_call_it_made_once_on_its_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    provider_api_base: str,
+) -> None:
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    response, spend_writer = await _open_a_proxy_stream(
+        monkeypatch, _luna_router(deployment), [_cedar_filter(), ProxyDBLogger()], logged
+    )
+
+    with pytest.raises(HTTPException, match="Content blocked: keyword 'cedar' detected"):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, spend_writer)
+    assert (
+        logged.provider_calls_started,
+        len(logged.successes),
+        logged.failures_without_a_provider_call,
+    ) == (1, 0, (False,))
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", provider_api_base)]
+    assert logged.failures[0]["api_base"] == provider_api_base
+    assert rows[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] > 0
+
+
+class _BlocksTheStreamAfterItsFirstChunk(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="blocks-the-stream-after-its-first-chunk",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+            raise HTTPException(status_code=400, detail="cedar is not allowed")
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_cutting_a_completions_stream_logs_the_provider_call_it_made_once_on_its_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    response, spend_writer = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(_TEXT_COMPLETION_DEPLOYMENT),
+        [_BlocksTheStreamAfterItsFirstChunk(), ProxyDBLogger()],
+        logged,
+        _FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM,
+        "atext_completion",
+    )
+
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, spend_writer)
+    assert (
+        logged.provider_calls_started,
+        len(logged.successes),
+        logged.failures_without_a_provider_call,
+    ) == (1, 0, (False,))
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "https://text-completion.example.com/v1")]
+    assert rows[0]["completion_tokens"] > 0
+
+
+class _BlocksTheStreamAtItsEnd(CustomGuardrail):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(
+            guardrail_name="blocks-the-stream-at-its-end", event_hook=GuardrailEventHooks.post_call, default_on=True
+        )
+        self.error: Final = error
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [_CHAT_DEPLOYMENT, _TEXT_COMPLETION_DEPLOYMENT, _BRIDGED_DEPLOYMENT],
+    ids=["chat", "text-completion-model", "bridged"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_streaming_callback_error_at_the_end_of_a_stream_bills_it_on_one_failure_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, deployment: Mapping[str, object]
+) -> None:
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(deployment),
+        [_BlocksTheStreamAtItsEnd(StreamingCallbackError("cedar is not allowed")), ProxyDBLogger()],
+        logged,
+    )
+
+    assert events[-1]["error"]["message"] == "cedar is not allowed"
+    assert ([row["status"] for row in rows], logged.successes, len(logged.failures)) == (["failure"], (), 1)
+    failure: Final = logged.failures[0]
+    assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"], rows[0]["spend"]) == (
+        failure["prompt_tokens"],
+        failure["completion_tokens"],
+        failure["response_cost"],
+    )
+    assert failure["completion_tokens"] > 0
+    assert failure["response_cost"] > 0
+
+
+@pytest.fixture
+def _a_fresh_prometheus_registry() -> Iterator[None]:
+    def _unregister_every_collector() -> None:
+        for collector in tuple(REGISTRY._collector_to_names):
+            REGISTRY.unregister(collector)
+
+    _unregister_every_collector()
+    yield
+    _unregister_every_collector()
+
+
+def _deployment_states(prometheus: PrometheusLogger) -> dict[frozenset[tuple[str, str]], float]:
+    return {
+        frozenset(sample.labels.items()): sample.value
+        for sample in prometheus.litellm_deployment_state.collect()[0].samples
+    }
+
+
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_the_next_success_clears_the_deployment_outage_a_chunk_hook_crash_after_the_stream_ended_set(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    prometheus: Final = PrometheusLogger()
+    router: Final = _luna_router(_TEXT_COMPLETION_DEPLOYMENT)
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_HoldsTheWholeStream(), _CrashesOnCedar(ValueError("chunk hook crashed")), prometheus],
+        _LoggedEvents(),
+    )
+    after_the_crash: Final = _deployment_states(prometheus)
+    await _stream_through_the_proxy(monkeypatch, router, [prometheus], _LoggedEvents())
+
+    assert list(after_the_crash.values()) == [1.0]
+    assert _deployment_states(prometheus) == dict.fromkeys(after_the_crash, 0.0)
+
+
+_USE_THE_CACHE: Final = MappingProxyType({"cache": {"use-cache": True}})
+
+
+@pytest.mark.parametrize(
+    ("deployment", "primed_by", "prime"),
+    [
+        (_CHAT_DEPLOYMENT, "acompletion", _FOUR_TREES_STREAM),
+        (_TEXT_COMPLETION_DEPLOYMENT, "acompletion", _FOUR_TREES_STREAM),
+        (_BRIDGED_DEPLOYMENT, "acompletion", {**_FOUR_TREES_STREAM, "stream_options": {"include_usage": True}}),
+        (_BRIDGED_DEPLOYMENT, "aresponses", _FOUR_TREES_AS_A_RESPONSES_STREAM),
+    ],
+    ids=["chat", "text-completion-model", "bridged-cached-by-a-chat-call", "bridged-cached-by-a-responses-call"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_chunk_hook_crash_on_a_cache_hit_logs_a_cache_hit_that_never_called_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    primed_by: Literal["acompletion", "aresponses"],
+    prime: Mapping[str, object],
+) -> None:
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _luna_router(deployment, cache_responses=True)
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], _LoggedEvents(), {**prime, **_USE_THE_CACHE}, primed_by
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_HoldsTheWholeStream(), _CrashesOnCedar(ValueError("chunk hook crashed")), ProxyDBLogger()],
+        logged,
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE},
+    )
+
+    assert primed[0]["spend"] > 0
+    assert events[-1]["error"]["message"] == "chunk hook crashed"
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [("failure", "True", 0.0)]
+    assert rows[0]["completion_tokens"] > 0
+    assert (
+        logged.provider_calls_started,
+        [failure["cache_hit"] for failure in logged.failures],
+        logged.failures_without_a_provider_call,
+    ) == (0, [True], (True,))
 
 
 @pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cache-hit", "provider-call"])
@@ -996,7 +1374,7 @@ async def test_a_chunk_hook_crash_after_the_stream_ended_bills_a_cache_hit_at_no
 
     stream.logging_obj._on_deferred_stream_complete = _dispatch_success
     assert [chunk async for chunk in stream]
-    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-test-key", user_id="u", request_route="/v1/chat/completions")
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/chat/completions")
     request_data: Final[dict[str, object]] = {"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna"}
 
     with pytest.raises(ValueError, match="chunk hook crashed"):
@@ -1048,7 +1426,7 @@ async def test_a_proxy_error_from_a_chunk_hook_after_a_bridged_stream_ended_bill
     parked_success_log: Final = _native_stream_success_log()
     stream.logging_obj._deferred_stream_complete_args = (parked_success_log,)
     user_api_key_dict: Final = UserAPIKeyAuth(
-        api_key="sk-test-key", token="hashed-key", user_id="u", request_route="/v1/chat/completions"
+        api_key=_VIRTUAL_KEY, token="hashed-key", user_id="u", request_route="/v1/chat/completions"
     )
     request_data: Final[dict[str, object]] = {"litellm_logging_obj": stream.logging_obj}
     tasks_before: Final = asyncio.all_tasks()
@@ -1107,7 +1485,7 @@ async def test_a_chunk_hook_error_after_a_native_stream_ended_still_runs_its_par
     with pytest.raises(type(error)) as raised:
         await _apply_streaming_chunk_hooks(
             chunk=_simple_chunk(content="cedar "),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test-key", user_id="u", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/messages"),
             request_data={"litellm_logging_obj": stream.logging_obj},
             str_so_far="amber birch ",
             stream=_native_byte_stream(),
