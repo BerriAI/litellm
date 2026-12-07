@@ -12352,6 +12352,60 @@ async def test_include_usage_without_continuous_usage_stats_still_emits_only_a_f
     assert getattr(emitted[-1], "usage", None) is not None
 
 
+@pytest.mark.parametrize("stream_mode", _CONTINUOUS_USAGE_STREAM_MODES)
+@pytest.mark.asyncio
+async def test_continuous_usage_stats_stream_without_provider_usage_bills_the_estimate(stream_mode: str) -> None:
+    model: Final = "gpt-4o"
+    messages: Final = [{"role": "user", "content": "Write a long sentence about a fox. " * 30}]
+    text: Final = "The quick brown fox jumps over the lazy dog. " * 20
+    closing_text: Final = " The end."
+    recorder: Final = _LoggedResponseRecorder()
+    logging_obj: Final = Logging(
+        model=model,
+        messages=messages,
+        stream=True,
+        call_type="completion" if stream_mode == "sync" else "acompletion",
+        start_time=datetime.datetime(2025, 3, 3, 21, 38, 10),
+        litellm_call_id="continuous-usage-no-usage-call",
+        function_id="continuous-usage-no-usage-fn",
+        dynamic_success_callbacks=[recorder],
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model=model, user=None, optional_params={}, litellm_params={"litellm_call_id": "continuous-usage-no-usage-call"}
+    )
+    chunks: Final = [
+        ModelResponseStream(id="chatcmpl-cu", created=1741037890, model=model, choices=choices)
+        for choices in (
+            [StreamingChoices(index=0, delta=Delta(role="assistant", content=text))],
+            [StreamingChoices(index=0, delta=Delta(content=closing_text), finish_reason="stop")],
+        )
+    ]
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=(
+            iter(chunks)
+            if stream_mode == "async-over-sync-iterator"
+            else ModelResponseListIterator(model_responses=chunks)
+        ),
+        model=model,
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True, "continuous_usage_stats": True},
+    )
+
+    emitted: Final = list(wrapper) if stream_mode == "sync" else [chunk async for chunk in wrapper]
+
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    estimate: Final = (
+        litellm.token_counter(model=model, messages=messages),
+        litellm.token_counter(model=model, text=text + closing_text, count_response_tokens=True),
+    )
+    logged: Final = recorder.responses[0]
+    assert isinstance(logged, ModelResponse)
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == estimate
+    assert (emitted[-1].usage.prompt_tokens, emitted[-1].usage.completion_tokens) == estimate
+
+
 def _on_event_loop() -> bool:
     try:
         asyncio.get_running_loop()

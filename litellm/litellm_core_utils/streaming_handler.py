@@ -2768,6 +2768,9 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk)
 
+    def _continuous_usage(self) -> Usage | None:
+        return _reported_total_usage(chunks=self.chunks) if self._continuous_usage_stats else None
+
     def defer_response_cost_to_stream_end(self) -> None:
         self._response_cost_pending = True
 
@@ -2967,8 +2970,8 @@ class CustomStreamWrapper:
                 if final_chunk_for_logging is not None:
                     self.chunks.append(final_chunk_for_logging)
                 self._maybe_set_final_chunk_usage(processed_chunk)
-                if self._continuous_usage_stats:
-                    processed_chunk.usage = calculate_total_usage(chunks=self.chunks)
+                if (continuous_usage := self._continuous_usage()) is not None:
+                    processed_chunk.usage = continuous_usage
                 ## LOGGING
                 executor.submit(
                     _with_agent_context(self.run_success_logging_and_cache_storage),
@@ -3228,8 +3231,8 @@ class CustomStreamWrapper:
             if final_chunk_for_logging is not None:
                 self.chunks.append(final_chunk_for_logging)
             self._maybe_set_final_chunk_usage(processed_chunk)
-            if self._continuous_usage_stats:
-                processed_chunk.usage = calculate_total_usage(chunks=self.chunks)
+            if (continuous_usage := self._continuous_usage()) is not None:
+                processed_chunk.usage = continuous_usage
             # see sync __next__'s sibling branch: deliberately do NOT restore
             # here - this chunk is still this call's own data, and restoring
             # before returning it would corrupt the caller's own log
