@@ -154,7 +154,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._rust import ModelCostMap, RustRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
@@ -4449,10 +4449,12 @@ def _without_synthesized_costs(
     )
 
 
+_REASONING_RATE: Final = "output_cost_per_reasoning_token"
+_SERVICE_REASONING_TIERS: Final = ("priority", "flex", "ultrafast", "balanced")
 _DIRECTION_RATE_FIELDS: Final = MappingProxyType(
     {
         "input_cost_per_token": ("input_cost_per_token",),
-        "output_cost_per_token": ("output_cost_per_token", "output_cost_per_reasoning_token"),
+        "output_cost_per_token": ("output_cost_per_token", _REASONING_RATE),
     }
 )
 _RATE_TABLE: Final = TypeAdapter(Mapping[str, object])
@@ -4470,31 +4472,112 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
     )
 
 
+def _scheduled_token_tier_overrides(
+    tier: Mapping[str, object],
+    flat_prices: Mapping[str, object],
+    input_rates: Mapping[str, object],
+) -> Mapping[str, object]:
+    # Billing inherits the registered row's text output rather than falling back to image output
+    # when the override replaced a tier's billable text rate.
+    registered_output: Final = "output_cost_per_token" in flat_prices and RustPrices.is_unit_price(
+        tier.get("output_cost_per_token")
+    )
+    return {**input_rates, **({"_use_registered_text_output": True} if registered_output else {})}
+
+
 def _rate_table_with_flat_prices(
-    name: str, table: object, overridden_fields: tuple[str, ...], flat_prices: Mapping[str, object]
+    name: str,
+    table: object,
+    overridden_fields: tuple[str, ...],
+    flat_prices: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool,
+    registered_prices: Mapping[str, object],
 ) -> object:
     try:
         if name == "tiered_pricing":
+            tiers: Final = _RATE_TIERS.validate_python(table)
+            input_price: Final = flat_prices.get("input_cost_per_token")
+            # Once the ladder prices input, every prompt band must keep the registered input rate.
+            input_rates: Final = (
+                {"input_cost_per_token": input_price}
+                if preserve_scheduled_precedence
+                and input_price is not None
+                and RustPrices.token_tiers_price_input(tiers)
+                else {}
+            )
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **flat_prices}
-                for tier in _RATE_TIERS.validate_python(table)
+                {
+                    **_without_overridden_rates(tier, overridden_fields),
+                    **(
+                        _scheduled_token_tier_overrides(tier, flat_prices, input_rates)
+                        if preserve_scheduled_precedence and "range" in tier
+                        else flat_prices
+                    ),
+                }
+                for tier in tiers
             ]
         if name == "off_peak_pricing":
-            return dict(_without_overridden_rates(_RATE_TABLE.validate_python(table), overridden_fields))
+            rates: Final = _RATE_TABLE.validate_python(table)
+            kept: Final = _without_overridden_rates(rates, overridden_fields)
+            if not preserve_scheduled_precedence:
+                return dict(kept)
+            # Only a billable window rate takes precedence over the underlying rate.
+            registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
+            overrides: Final = (
+                {
+                    **flat_prices,
+                    _REASONING_RATE: (
+                        registered_reasoning
+                        if RustPrices.is_unit_price(registered_reasoning)
+                        else flat_prices["output_cost_per_token"]
+                    ),
+                }
+                if "output_cost_per_token" in flat_prices
+                else flat_prices
+            )
+            # Only exact customer reasoning rates take precedence over the masked window rate.
+            service_reasoning: Final = (
+                {
+                    tier: rate
+                    for tier in _SERVICE_REASONING_TIERS
+                    if RustPrices.is_unit_price(rate := registered_prices.get(f"{_REASONING_RATE}_{tier}"))
+                }
+                if _REASONING_RATE in overrides and RustPrices.is_unit_price(rates.get(_REASONING_RATE))
+                else {}
+            )
+            return {
+                **kept,
+                **{
+                    rate_field: overrides[rate_field] if RustPrices.is_unit_price(original) else original
+                    for rate_field, original in rates.items()
+                    if rate_field in overrides
+                },
+                **({"_registered_reasoning_by_tier": service_reasoning} if service_reasoning else {}),
+            }
     except ValidationError:
         return table
     return table
 
 
-def _without_overridden_price_variants(
-    entry: Mapping[str, object], value: Mapping[str, object]
+def without_overridden_price_variants(
+    entry: Mapping[str, object],
+    value: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool = False,
 ) -> Mapping[str, object]:
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead."""
+    each tier carries the flat price instead. Scheduled token tiers inherit output prices from the registered row.
+    Scheduled windows carry these registered prices only in place of billable rates the window already sets."""
     flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
+        {
+            cost_field: price
+            for cost_field in _TOKEN_COST_FIELDS
+            if (price := value.get(cost_field)) is not None
+            and (not preserve_scheduled_precedence or RustPrices.is_unit_price(price))
+        }
     )
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
@@ -4503,7 +4586,14 @@ def _without_overridden_price_variants(
         return entry
     return MappingProxyType(
         {
-            name: _rate_table_with_flat_prices(name, field_value, overridden_fields, flat_prices)
+            name: _rate_table_with_flat_prices(
+                name,
+                field_value,
+                overridden_fields,
+                flat_prices,
+                preserve_scheduled_precedence=preserve_scheduled_precedence,
+                registered_prices=value,
+            )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)
         }
@@ -4518,7 +4608,7 @@ def pricing_with_overrides(
     overrides: Final = {
         name: value for name, value in registration.items() if value is not None and is_server_derived_pricing_key(name)
     }
-    return update_dictionary(dict(_without_overridden_price_variants(model_info, overrides)), overrides)
+    return update_dictionary(dict(without_overridden_price_variants(model_info, overrides)), overrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4547,7 +4637,7 @@ def _fallback_registration(key: str, provider: str, value: Mapping[str, object])
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
-    inherited: Final = match.entry if match.names_the_row else _without_overridden_price_variants(match.entry, value)
+    inherited: Final = match.entry if match.names_the_row else without_overridden_price_variants(match.entry, value)
     own_fields: Final = {name: field_value for name, field_value in inherited.items() if name != "litellm_provider"}
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 
