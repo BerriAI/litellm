@@ -1360,7 +1360,7 @@ class TestDerivedTraceFields:
         attributes: Final = _emitted(
             {
                 "call_type": "acompletion",
-                "litellm_params": {"metadata": {"tags": proxy_tags, "requester_metadata": {"tags": sent_tags}}},
+                "litellm_params": {"metadata": {"tags": proxy_tags, "_replaced_string_tags": sent_tags}},
                 "standard_logging_object": {"request_tags": proxy_tags},
             }
         )
@@ -1382,7 +1382,7 @@ class TestDerivedTraceFields:
                     "metadata": {
                         "existing_trace_id": "abc123",
                         "tags": ["litellm:ai-tool:claude-code"],
-                        "requester_metadata": {"tags": sent_tags},
+                        "_replaced_string_tags": sent_tags,
                     }
                 },
                 "standard_logging_object": {"request_tags": ["injected"]},
@@ -1396,7 +1396,7 @@ class TestDerivedTraceFields:
         attributes: Final = _emitted(
             {
                 "call_type": "acompletion",
-                "litellm_params": {"metadata": {"tags": "new", "requester_metadata": {"tags": "old"}}},
+                "litellm_params": {"metadata": {"tags": "new", "_replaced_string_tags": "old"}},
             }
         )
 

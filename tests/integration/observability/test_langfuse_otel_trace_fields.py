@@ -16,6 +16,7 @@ from integration._support.wire import Reply, Request, wire_server
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
+from pydantic import JsonValue
 
 REDACTED: Final = "redacted-by-litellm"
 TRACE_FIELDS: Final = ("langfuse.trace.name", "langfuse.trace.input", "langfuse.trace.output", "langfuse.trace.tags")
@@ -418,6 +419,67 @@ def test_string_caller_tags_keep_the_tags_langfuse_split_them_into(
     assert span.tags()[: len(expected)] == expected, span.attributes
 
 
+def _metadata_route_call(
+    rig: Rig, route: str, content: str, litellm_metadata: Mapping[str, str] | None, metadata: Mapping[str, str]
+) -> None:
+    payload: Final[Mapping[str, JsonValue]] = (
+        {"model": rig.openai_model, "input": content}
+        if route == "/v1/responses"
+        else {"model": rig.anthropic_model, "max_tokens": 16, "messages": [{"role": "user", "content": content}]}
+    )
+    response: Final = rig.proxy.request(
+        "POST",
+        route,
+        {
+            **payload,
+            "metadata": dict(metadata),
+            **({"litellm_metadata": dict(litellm_metadata)} if litellm_metadata is not None else {}),
+        },
+        key=rig.key,
+        headers={"User-Agent": "python-httpx/1"},
+    )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("route", ["/v1/responses", "/v1/messages"])
+def test_string_caller_tags_on_a_litellm_metadata_route_come_from_litellm_metadata_alone(v1: Rig, route: str) -> None:
+    marker: Final = "lit8281-lmstr-" + uuid.uuid4().hex
+    _metadata_route_call(v1, route, marker, {"tags": "r1, r2"}, {"tags": "om1, om2"})
+    tags: Final = v1.sink.one(marker).tags()
+    assert tags[:2] == ("r1", "r2"), tags
+    assert AI_TOOL_TAG in tags, tags
+    assert not {"om1", "om2"} & set(tags), tags
+
+
+@pytest.mark.parametrize("route", ["/v1/responses", "/v1/messages"])
+def test_string_tags_in_plain_metadata_on_a_litellm_metadata_route_stay_off_the_trace(v1: Rig, route: str) -> None:
+    marker: Final = "lit8281-plainstr-" + uuid.uuid4().hex
+    _metadata_route_call(v1, route, marker, None, {"tags": "om1, om2"})
+    tags: Final = v1.sink.one(marker).tags()
+    assert AI_TOOL_TAG in tags, tags
+    assert not {"om1", "om2"} & set(tags), tags
+
+
+def test_string_caller_tags_replaced_by_top_level_tags_stay_off_the_trace(v1: Rig) -> None:
+    marker: Final = "lit8281-toplevel-" + uuid.uuid4().hex
+    response: Final = v1.proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": v1.openai_model,
+            "messages": [{"role": "user", "content": marker}],
+            "metadata": {"tags": "c1, c2"},
+            "tags": ["top1"],
+        },
+        key=v1.key,
+        headers={"User-Agent": "python-httpx/1"},
+    )
+    assert response.status_code == 200, response.text
+    tags: Final = v1.sink.one(marker).tags()
+    assert tags[:2] == ("top1", AI_TOOL_TAG), tags
+    assert not {"c1", "c2"} & set(tags), tags
+
+
 def test_trace_name_header_wins_over_the_derived_name(v1: Rig) -> None:
     marker: Final = "lit8281-header-" + uuid.uuid4().hex
     _chat(v1, marker, headers={"langfuse_trace_name": "header-trace"})
@@ -443,9 +505,10 @@ def test_joined_trace_without_caller_tags_gets_only_the_ai_tool_tag(v1: Rig) -> 
     marker: Final = "lit8281-join-bare-" + uuid.uuid4().hex
     _chat(v1, marker, metadata={"existing_trace_id": uuid.uuid4().hex})
     span: Final = v1.sink.one(marker)
-    assert {
-        key for key in span.attributes if key.startswith("langfuse.trace.")
-    } == {"langfuse.trace.existing_id", "langfuse.trace.tags"}, span.attributes
+    assert {key for key in span.attributes if key.startswith("langfuse.trace.")} == {
+        "langfuse.trace.existing_id",
+        "langfuse.trace.tags",
+    }, span.attributes
     assert span.tags() == (AI_TOOL_TAG,), span.attributes
 
 

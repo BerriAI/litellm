@@ -42,6 +42,7 @@ from litellm.constants import (
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     REDACTED_HEADER_VALUE,
+    REPLACED_STRING_TAGS_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
@@ -673,6 +674,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
+    REPLACED_STRING_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
@@ -3638,6 +3640,8 @@ async def add_litellm_data_to_request(
     tool: Final = ai_tool_id(user_agent)
     current_tags: Final = trusted_metadata.get("tags")
     if tool is not None:
+        if isinstance(current_tags, str):
+            trusted_metadata[REPLACED_STRING_TAGS_METADATA_KEY] = current_tags
         trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
             tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],

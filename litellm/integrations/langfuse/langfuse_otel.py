@@ -19,7 +19,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, REDACTED_BY_LITELLM, SYSTEM_TAG_PREFIX
+from litellm.constants import (
+    FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
+    REDACTED_BY_LITELLM,
+    REPLACED_STRING_TAGS_METADATA_KEY,
+    SYSTEM_TAG_PREFIX,
+)
 from litellm.integrations._types.open_inference import ErrorAttributes
 from litellm.integrations.arize import _utils
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
@@ -102,10 +107,9 @@ def _mask_flag(value: object) -> bool:
 def _replaced_string_tags(metadata: Mapping[str, object]) -> tuple[str, ...]:
     """The tags a caller sent as a string, when the proxy put its own list in their place.
 
-    A string ``metadata["tags"]`` is the caller's own value or a ``langfuse_tags`` header that overrides the body,
-    so nothing was replaced.
+    A string ``metadata["tags"]`` is a ``langfuse_tags`` header that overrides the body, so the body tags stay out.
     """
-    sent_tags: Final = (_as_gettable(metadata.get("requester_metadata")) or _NOTHING).get("tags")
+    sent_tags: Final = metadata.get(REPLACED_STRING_TAGS_METADATA_KEY)
     if not isinstance(sent_tags, str) or isinstance(metadata.get("tags"), str):
         return ()
     return tuple(tag for tag in _caller_tag_list(sent_tags) if not tag.startswith(SYSTEM_TAG_PREFIX))
