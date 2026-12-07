@@ -518,7 +518,6 @@ def without_baggage_mapped_tags(
 
 
 def _without_system_tags(request_tags: Sequence[str] | None) -> Sequence[str] | None:
-    """Drop the tags the proxy stamps on a request for its own bookkeeping: they describe it, they do not route it."""
     if request_tags is None or not any(tag.startswith(SYSTEM_TAG_PREFIX) for tag in request_tags):
         return request_tags
     return [tag for tag in request_tags if not tag.startswith(SYSTEM_TAG_PREFIX)] or None
