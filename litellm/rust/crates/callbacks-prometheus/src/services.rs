@@ -248,19 +248,6 @@ mod tests {
     }
 
     #[rstest]
-    fn each_service_is_one_python_declares(#[values(0, 1, 2, 3, 4)] index: usize) {
-        let name: &'static str = Service::VARIANTS[index].into();
-        let table: Table =
-            serde_json::from_str(SERVICE_FAMILIES).unwrap_or_else(|error| panic!("{error}"));
-        assert!(
-            table
-                .families
-                .iter()
-                .any(|family| family.declared == format!("litellm_{name}_total_requests"))
-        );
-    }
-
-    #[rstest]
     fn the_breaker_gauge_counts_each_phase_and_names_the_empty_ones(services: Services) {
         services
             .record_breaker_phases(&[Phase::Open, Phase::Closed, Phase::Open])

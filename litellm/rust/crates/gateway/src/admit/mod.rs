@@ -13,13 +13,10 @@ mod checks;
 mod claude_code;
 mod python_enforced;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use axum::{body::Body, extract::Request, http::request::Parts};
-use litellm_callbacks_prometheus::services::{Service, ServiceCall, ServiceOutcome, Services};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
@@ -120,23 +117,6 @@ enum EndUsers {
     /// The proxy reads a database the gateway does not, so only the proxy knows what an end
     /// user's row holds.
     Unread,
-}
-
-/// Python's `return_user_api_key_auth_obj` records `auth` for a virtual key, its own or one a JWT
-/// maps to, and for the master key whose admin identity it has not cached. The Rust host caches
-/// none, so every master key is that one. A JWT acting as itself records nothing.
-fn record_auth(services: &Services, caller: &Caller<RustRows>, took: Duration) {
-    if matches!(caller.credential, Credential::Jwt { .. }) {
-        return;
-    }
-    let call = ServiceCall {
-        service: Service::Auth,
-        duration: took,
-        outcome: ServiceOutcome::Succeeded,
-    };
-    if let Err(error) = services.record(&call) {
-        tracing::warn!(%error, "recording the auth service call failed");
-    }
 }
 
 fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
@@ -480,7 +460,7 @@ impl Admit {
         }
         if let Some(caller) = authenticated {
             if let Some(services) = &self.services {
-                record_auth(services, &caller, authenticating.elapsed());
+                crate::services::authenticated(services, &caller, authenticating.elapsed());
             }
             parts.extensions.insert(Preauthenticated(caller));
         }

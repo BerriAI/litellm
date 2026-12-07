@@ -13,10 +13,14 @@ use litellm_callbacks_prometheus::services::{
 use litellm_circuit_breaker::{State, Transition};
 use litellm_config::{Config, Value};
 use litellm_db::{Observer, Outcome, QueryEvent};
+use litellm_gateway_auth_core::{Caller, Credential};
+use litellm_inference::outbound::ExchangeObserver;
 use litellm_redis_client::{
     CallEvent, FailureKind, Operation, Outcome as RedisOutcome, RedisEvents,
 };
 use litellm_redis_connect::RedisHosts;
+
+use crate::host::RustRows;
 
 /// The `service_callback` entry for the Prometheus services logger.
 const PROMETHEUS_SYSTEM: &str = "prometheus_system";
@@ -64,6 +68,44 @@ fn pre_call(services: &Services, took: Duration) {
 fn record(services: &Services, call: &ServiceCall<'_>) {
     if let Err(error) = services.record(call) {
         tracing::warn!(service = ?call.service, %error, "recording a service call failed");
+    }
+}
+
+/// One caller `admit` authenticated and hands the route, recorded as Python's `auth` service.
+/// Python's `return_user_api_key_auth_obj` records `auth` for a virtual key, its own or one a JWT
+/// maps to, and for the master key whose admin identity it has not cached. The Rust host caches
+/// none, so every master key is that one. A JWT acting as itself records nothing.
+pub(crate) fn authenticated(services: &Services, caller: &Caller<RustRows>, took: Duration) {
+    if matches!(caller.credential, Credential::Jwt { .. }) {
+        return;
+    }
+    record(
+        services,
+        &ServiceCall {
+            service: Service::Auth,
+            duration: took,
+            outcome: ServiceOutcome::Succeeded,
+        },
+    );
+}
+
+/// Each HTTP exchange a route makes with a provider, recorded as Python's `self` service: one
+/// success with how long it took, failed or not, as Python's timed `AsyncHTTPHandler.post` records
+/// `ServiceTypes.LITELLM` from a `finally`.
+pub(crate) struct ProviderCalls {
+    pub(crate) services: Arc<Services>,
+}
+
+impl ExchangeObserver for ProviderCalls {
+    fn exchanged(&self, took: Duration) {
+        record(
+            &self.services,
+            &ServiceCall {
+                service: Service::Provider,
+                duration: took,
+                outcome: ServiceOutcome::Succeeded,
+            },
+        );
     }
 }
 
