@@ -105,7 +105,7 @@ class TotalTimeoutExpired(TimeoutError):
 
 
 class TotalDeadline:
-    __slots__ = ("_at", "_clock", "_released", "_scope", "_scope_at", "from_body")
+    __slots__ = ("_at", "_clock", "_held_depth", "_released", "_scope", "_scope_at", "from_body")
 
     def __init__(
         self, at: float, clock: Callable[[], float], scope: _Scope, scope_at: float, *, from_body: bool
@@ -114,6 +114,7 @@ class TotalDeadline:
         self._clock: Final = clock
         self._scope: Final = scope
         self._scope_at: Final = scope_at
+        self._held_depth: int = 0
         self._released: bool = False
         self.from_body: Final = from_body
 
@@ -132,11 +133,14 @@ class TotalDeadline:
         if self._released:
             yield
             return
-        _disarm(self._scope)
+        if self._held_depth == 0:
+            _disarm(self._scope)
+        self._held_depth += 1
         try:
             yield
         finally:
-            if not self._released:
+            self._held_depth -= 1
+            if self._held_depth == 0 and not self._released:
                 _rearm(self._scope, self._scope_at)
 
     def release(self) -> None:
