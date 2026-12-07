@@ -292,11 +292,15 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         if key is None:
             self._error(401, _RELOGIN)
             return
-        headers: Final = {
-            **{name: self.headers[name] for name in _REQUEST_HEADERS if name in self.headers},
-            "Authorization": f"Bearer {key}",
-            "x-litellm-tags": "client=lite-local-proxy",
-        }
+        tags: Final = self.headers.get_all("x-litellm-tags", [])
+        headers: Final = httpx.Headers(
+            {
+                **{name: self.headers[name] for name in _REQUEST_HEADERS if name in self.headers},
+                "Authorization": f"Bearer {key}",
+                "x-litellm-tags": ", ".join((*tags, "client=lite-local-proxy")),
+            },
+            encoding="latin-1",
+        )
         with (
             httpx.Client(
                 verify=self.relay.tls,

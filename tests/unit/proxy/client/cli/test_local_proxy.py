@@ -221,7 +221,13 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
         host="localhost:8766",
         auth="anthropic",
         body=body,
-        headers=("Content-Type: application/json", "anthropic-version: 2023-06-01", "x-litellm-api-key: ignored"),
+        headers=(
+            "Content-Type: application/json",
+            "anthropic-version: 2023-06-01",
+            "x-litellm-api-key: ignored",
+            "x-litellm-tags: team:inference, project:copilot",
+            "x-litellm-tags: cost-center:engineering",
+        ),
     )
     assert len(state.requests) == 1
     request: Final = state.requests[0]
@@ -229,7 +235,10 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
     assert request.content == body
     assert request.headers["Authorization"] == f"Bearer {state.gateway_key}"
     assert request.headers["anthropic-version"] == "2023-06-01"
-    assert request.headers["x-litellm-tags"] == "client=lite-local-proxy"
+    assert (
+        request.headers["x-litellm-tags"]
+        == "team:inference, project:copilot, cost-center:engineering, client=lite-local-proxy"
+    )
     assert "x-api-key" not in request.headers
     assert "x-litellm-api-key" not in request.headers
     assert b"Transfer-Encoding: chunked" in response
@@ -244,6 +253,7 @@ def test_local_proxy_forwards_model_list_presentation_options(relay: _Relay) -> 
 
     assert relay.send("GET", path).startswith(b"HTTP/1.1 200 ")
     assert relay.state.requests[0].url == f"{_BASE}{path}"
+    assert relay.state.requests[0].headers["x-litellm-tags"] == "client=lite-local-proxy"
 
 
 def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Relay) -> None:
