@@ -15,7 +15,14 @@ use std::{
 use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_gateway_auth_core::Token;
-use litellm_redis_store::auth_cache::{AuthCache, Settings};
+use litellm_redis_client::{
+    Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Target, Timeouts,
+};
+use litellm_redis_store::{
+    Remote,
+    auth_cache::{AuthCache, Settings},
+};
+use litellm_redis_testing::RedisServer;
 use litellm_repositories::Database;
 use litellm_secret_value::SecretValue;
 use serde_json::{Value, json};
@@ -162,6 +169,22 @@ impl Held {
         transaction
     }
 
+    /// Returns once a read waits on a lock, as one does on a table [`Self::locking`] holds.
+    pub async fn until_a_read_waits(&self) {
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Fixture statements are outside the compile-checked query set"
+            )]
+            let waiting =
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted");
+            if waiting.fetch_one(self.postgres.pool()).await.unwrap() > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Where a config names this database, as `general_settings.database_url`.
     pub fn url(&self) -> &str {
         self.postgres.url()
@@ -181,6 +204,32 @@ impl Held {
 /// The auth cache of a gateway with no coordination Redis: this process's memory alone.
 pub fn memory_cache() -> Arc<AuthCache> {
     Arc::new(AuthCache::new(None, Settings::default()))
+}
+
+/// The auth cache of a gateway whose coordination Redis is `server`.
+pub fn redis_cache(server: &RedisServer) -> Arc<AuthCache> {
+    let client = RedisClient::new(RedisConfig {
+        target: Target::Url(RedisUrl {
+            url: SecretValue::new(server.url().to_owned()),
+            tls: None,
+            db: None,
+            username: None,
+            password: None,
+        }),
+        credentials: Credentials::NONE,
+        namespace: Namespace::default(),
+        timeouts: Timeouts::new(std::time::Duration::from_millis(500), None),
+        breaker: None,
+        events: None,
+        health_check: None,
+        keepalive: true,
+    })
+    .unwrap();
+    let remote = Remote {
+        client,
+        default_ttl: std::time::Duration::from_secs(60),
+    };
+    Arc::new(AuthCache::new(Some(remote), Settings::default()))
 }
 
 /// A database nothing listens on, whose every read fails.

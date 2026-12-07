@@ -416,19 +416,35 @@ impl AuthStore {
         }
     }
 
-    /// `AppStore.definition`: the cached app definition, else the database's, which it caches.
-    /// `None` when the database did not give it in time or holds one its model refuses, which
-    /// tells nothing about whether apps are defined.
+    /// `AppStore.definition`: the cached app definition, else the database's, which it caches
+    /// under a lease, so a read that an eviction overtook is not cached. `None` when the database
+    /// did not give it in time or holds one its model refuses, which tells nothing about whether
+    /// apps are defined.
     pub async fn find_app_definition(&self) -> Option<AppDefinitionEntry> {
         let object = AuthObject::CustomerAppDefinition;
         if let Some(definition) = self.read(&object).await {
             return Some(definition);
         }
+        let lease = self.cache.lease(&object).await;
         let read = self.app_definitions.find_definition();
         let definition = self
             .bounded_db_lookup("customer_app_definition", read)
             .await?;
-        self.write(&object, definition.clone(), None).await;
+        let value = definition.clone().into_value();
+        let leased = self
+            .cache
+            .set_leased(None, &object, lease.as_deref(), value.clone(), None)
+            .await;
+        if let Err(error) = leased
+            .then(|| self.cache.set_local(&object, value, None))
+            .transpose()
+        {
+            tracing::warn!(
+                error = %litellm_error::Report::new(&error),
+                key = object.key(),
+                "an object was not cached"
+            );
+        }
         Some(definition)
     }
 
@@ -589,6 +605,9 @@ fn mapping_object(claim: MappedClaim<'_>) -> AuthObject {
 mod tests {
     use rstest::rstest;
     use serde_json::json;
+
+    use litellm_redis_store::auth_cache::AppResourceType;
+    use litellm_redis_testing::RedisServer;
 
     use super::*;
     use crate::host::auth::keys::{self, Held};
@@ -788,6 +807,67 @@ mod tests {
                 spend(&store, "eu-spent").await
             ),
             (Err(()), Ok(Some(0.0)), Ok(Some(3.0)))
+        );
+    }
+
+    const A_TEAM_DEFINITION: &str = r#"INSERT INTO "LiteLLM_Config" (param_name, param_value)
+        VALUES ('customer_app_definition', '{"resource_type": "team"}')"#;
+
+    async fn resource_type(store: &AuthStore) -> Option<Option<AppResourceType>> {
+        let definition = store.find_app_definition().await;
+        definition.map(|definition| definition.resource_type)
+    }
+
+    /// Python writes the definition, then evicts it. A gateway read that started before that write
+    /// may return the old definition after the eviction, and caching it would hide the new one
+    /// from every pod until it expires. The next read is cached as usual.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_definition_read_an_eviction_overtook_is_not_cached() {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let proxy = keys::redis_cache(&redis);
+        let store = AuthStore::new(keys::redis_cache(&redis), held.database());
+        let stalled = held.locking("LiteLLM_Config").await;
+
+        let (overtaken, ()) = tokio::join!(resource_type(&store), async {
+            held.until_a_read_waits().await;
+            proxy
+                .delete(&[AuthObject::CustomerAppDefinition.key()])
+                .await
+                .unwrap();
+            stalled.rollback().await.unwrap();
+        });
+        held.execute(A_TEAM_DEFINITION).await;
+        let read_after = resource_type(&store).await;
+        held.execute(r#"DELETE FROM "LiteLLM_Config""#).await;
+
+        assert_eq!(
+            (overtaken, read_after, resource_type(&store).await),
+            (
+                Some(None),
+                Some(Some(AppResourceType::Team)),
+                Some(Some(AppResourceType::Team))
+            )
+        );
+    }
+
+    /// Python caches a user under its bare id, and `AppDefinition` forbids fields it does not
+    /// name, so a user whose id is the definition's cache key never reads as a definition.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_cached_under_the_definition_key_is_not_read_as_one() {
+        let held = Held::start().await;
+        let squatter = AuthObject::CustomerAppDefinition.key();
+        held.insert_named("LiteLLM_UserTable", &json!({"user_id": squatter}))
+            .await;
+        held.execute(A_TEAM_DEFINITION).await;
+        let store = store(&held);
+        let cached_user = store.find_sign_in_user(&SignIn::by_id(&squatter)).await;
+
+        assert_eq!(
+            (cached_user.is_ok(), resource_type(&store).await),
+            (true, Some(Some(AppResourceType::Team)))
         );
     }
 }

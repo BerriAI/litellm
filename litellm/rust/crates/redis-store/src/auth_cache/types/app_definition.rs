@@ -20,4 +20,11 @@ record! {
         resource_type: Option<AppResourceType>,
         auto_create_customers_without_app: bool = true,
     }
+    refuse_unless names_only_its_fields;
+}
+
+/// `AppDefinition` forbids extra fields, so a user cached under the definition's key, which a
+/// user whose id is that key would be, is no definition.
+fn names_only_its_fields(definition: &AppDefinitionEntry) -> bool {
+    definition.unread.is_empty()
 }
