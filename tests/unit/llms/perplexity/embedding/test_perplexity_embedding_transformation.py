@@ -4,6 +4,7 @@ Unit tests for Perplexity embedding transformation logic.
 
 import base64
 import datetime
+import json
 import struct
 from unittest.mock import MagicMock
 
@@ -16,7 +17,9 @@ from litellm.llms.perplexity.embedding.transformation import (
     PerplexityEmbeddingConfig,
     PerplexityEmbeddingError,
 )
+import litellm
 from litellm import completion_cost
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.utils import EmbeddingResponse
 
 
@@ -437,3 +440,30 @@ def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_to
     )
 
     assert billed == pytest.approx(reported_cost)
+
+
+def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_default(monkeypatch):
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "test-key")
+    sent_bodies = []
+
+    def perplexity_api(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "pplx-embed-v1-0.6b",
+                "data": [{"object": "embedding", "index": 0, "embedding": base64.b64encode(b"\x7f\x00").decode()}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    response = litellm.embedding(
+        model="perplexity/pplx-embed-v1-0.6b",
+        input=["hi"],
+        encoding_format="float",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(perplexity_api))),
+    )
+
+    assert sent_bodies == [{"model": "pplx-embed-v1-0.6b", "input": ["hi"]}]
+    assert response.data[0]["embedding"] == [1.0, 0.0]
