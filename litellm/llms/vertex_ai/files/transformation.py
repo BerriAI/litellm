@@ -171,6 +171,10 @@ _BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES: Final = (
     "_ADJUSTED_CHANGE_TIMESTAMP",
     "_CHANGE_SEQUENCE_NUMBER",
 )
+_BIGQUERY_RESERVED_COLUMN_NAME_PATTERN: Final = re.compile(
+    "|".join(map(re.escape, _BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES)),
+    re.IGNORECASE | re.ASCII,
+)
 _Node = TypeVar("_Node")
 _ColumnPath: TypeAlias = tuple[str, ...]
 _Columns: TypeAlias = Mapping[_ColumnPath, frozenset[str]]
@@ -1045,8 +1049,8 @@ def _is_bigquery_column_name(name: str) -> bool:
 
 @lru_cache(maxsize=4096)
 def _is_bigquery_column_name_spelling(name: str) -> bool:
-    return all(map(_is_bigquery_column_name_character, name)) and not name.upper().startswith(
-        _BIGQUERY_RESERVED_COLUMN_NAME_PREFIXES
+    return all(map(_is_bigquery_column_name_character, name)) and (
+        _BIGQUERY_RESERVED_COLUMN_NAME_PATTERN.match(name) is None
     )
 
 

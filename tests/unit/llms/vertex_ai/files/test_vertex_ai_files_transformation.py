@@ -3302,6 +3302,7 @@ def test_a_dollar_key_inside_a_json_schema_literal_answers_400_even_with_drop_pa
         "price€",
         "price😀",
         "_TABLE_x",
+        "_fIlE_名前",
         "__root__id",
         "n" * 301,
         "",
@@ -3353,7 +3354,18 @@ def test_json_schema_keys_differing_only_in_case_answer_400(config: VertexAIFile
 
 
 def test_json_schema_property_names_bigquery_takes_reach_vertex_unchanged(config: VertexAIFilesConfig) -> None:
-    names: Final = ("#tag", "first name", "first-name", "1st", "a&b%c=d+e:f'g<h>i|j", "café", "名前", "n" * 300)
+    names: Final = (
+        "#tag",
+        "first name",
+        "first-name",
+        "1st",
+        "a&b%c=d+e:f'g<h>i|j",
+        "café",
+        "名前",
+        "_ﬁle_x",
+        "_fıle_x",
+        "n" * 300,
+    )
     schema: Final = {"type": "object", "properties": {name: {"type": "string"} for name in names}}
 
     assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
