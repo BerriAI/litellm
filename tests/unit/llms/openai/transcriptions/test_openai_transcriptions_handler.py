@@ -233,7 +233,8 @@ def _transcribe_with_groq_stub(expected_granularities: list[bytes], **params: ob
 
 @pytest.mark.parametrize("granularities", [["word", "segment"], ["word"], "word"])
 def test_groq_transcription_forwards_timestamp_granularities(granularities: list[str] | str) -> None:
-    expected: Final = [granularity.encode() for granularity in ([granularities] if isinstance(granularities, str) else granularities)]
+    normalized: Final = [granularities] if isinstance(granularities, str) else granularities
+    expected: Final = [granularity.encode() for granularity in normalized]
 
     response: Final = _transcribe_with_groq_stub(
         expected, response_format="verbose_json", timestamp_granularities=granularities
