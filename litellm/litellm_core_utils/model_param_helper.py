@@ -63,7 +63,9 @@ _ENTRY_CREDENTIAL_KEYS: Final = frozenset({"authorization", "authorization_token
 
 
 _IMAGE_UPLOAD_PARAMS: Final = frozenset({"image", "mask"})
-_GEMINI_IMAGE_PARAMS: Final = frozenset({*IMAGE_CONFIG_FIELDS, "imageSize", "image_size", "aspectRatio", "aspect_ratio"})
+_GEMINI_IMAGE_PARAMS: Final = frozenset(
+    {*IMAGE_CONFIG_FIELDS, "imageSize", "image_size", "aspectRatio", "aspect_ratio"}
+)
 
 _CREDENTIAL_ENTRY: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _CREDENTIAL_ENTRIES: Final = TypeAdapter[list[object]](list[object])

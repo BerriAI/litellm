@@ -66,7 +66,9 @@ def test_standard_logging_model_parameters_redact_mcp_credentials():
                 },
                 {"type": "function", "name": "lookup"},
             ],
-            "mcp_servers": [{"type": "url", "url": server_url, "name": "deepwiki", "authorization_token": "oauth-secret"}],
+            "mcp_servers": [
+                {"type": "url", "url": server_url, "name": "deepwiki", "authorization_token": "oauth-secret"}
+            ],
         }
     )
 
