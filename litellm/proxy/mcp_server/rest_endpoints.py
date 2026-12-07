@@ -25,6 +25,7 @@ from litellm.exceptions import (
     GuardrailRaisedException,
     ModifyResponseException,
 )
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
 from litellm.proxy._types import (
     LitellmUserRoles,
@@ -1362,7 +1363,12 @@ if MCP_AVAILABLE:
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
             if tool_name in VIRTUAL_TOOL_NAMES:
-                return await _handle_virtual_mcp_tool(request, data, tool_name, user_api_key_dict)
+                body_without_server_guardrails: Final = {
+                    key: value for key, value in data.items() if key != MCP_SERVER_GUARDRAILS_KEY
+                }
+                return await _handle_virtual_mcp_tool(
+                    request, body_without_server_guardrails, tool_name, user_api_key_dict
+                )
 
             # Validate required parameters early
             server_id: Final[str | None] = body.get("server_id")
