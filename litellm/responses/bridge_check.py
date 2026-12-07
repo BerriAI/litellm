@@ -159,10 +159,11 @@ def _catalog_candidates(name: str) -> tuple[str, ...]:
 
 def _is_listed_as_openai(name: str) -> bool:
     """True when the loaded catalog lists the name as OpenAI's own, matched ignoring case as other catalog
-    lookups are."""
+    lookups are. A key a concurrent catalog refresh just added has no row in this snapshot and is not a match."""
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
     keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in _catalog_candidates(name))
-    return any(key is not None and catalog[key].get("litellm_provider") == "openai" for key in keys)
+    rows: Final = (catalog.get(key) for key in keys if key is not None)
+    return any(row is not None and row.get("litellm_provider") == "openai" for row in rows)
 
 
 def _is_openai_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
