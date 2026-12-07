@@ -4938,6 +4938,75 @@ def test_transform_response_hands_encrypted_reasoning_to_messages_clients_only()
     assert content[0]["data"] == encrypted_reasoning_signature(encrypted)
 
 
+def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thinking():
+    """Regression for https://github.com/BerriAI/litellm/issues/56800."""
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+    )
+    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.utils import ModelResponse, Usage
+
+    encrypted: Final = "opaque-reasoning-handle"
+    reasoning: Final = ResponseReasoningItem.model_validate(
+        {
+            "id": "rs_raw",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+            "encrypted_content": encrypted,
+        }
+    )
+    answer: Final = ResponseOutputMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "391", "annotations": []}],
+        }
+    )
+    raw: Final = ResponsesAPIResponse.model_construct(
+        id="resp_raw",
+        created_at=1,
+        error=None,
+        incomplete_details=None,
+        model="deepseek-flash",
+        output=[reasoning, answer],
+        status="completed",
+        usage=None,
+    )
+    result: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model="deepseek-flash",
+        raw_response=raw,
+        model_response=ModelResponse(
+            id="chatcmpl-raw",
+            created=1,
+            model=None,
+            object="chat.completion",
+            system_fingerprint=None,
+            choices=[],
+            usage=Usage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
+        ),
+        logging_obj=Mock(),
+        request_data={"model": "deepseek-flash"},
+        messages=[{"role": "user", "content": "What is 17 * 23?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=Mock(),
+    )
+
+    anthropic_response: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        response=result, tool_name_mapping=None
+    )
+    assert anthropic_response["content"] == [
+        {"type": "thinking", "thinking": "17 * 23 is 391.", "signature": encrypted_reasoning_signature(encrypted)},
+        {"type": "text", "text": "391"},
+    ]
+
+
 @pytest.mark.parametrize(
     ("call_type", "kept_ids"),
     [

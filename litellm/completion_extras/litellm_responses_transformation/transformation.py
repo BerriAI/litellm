@@ -20,6 +20,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm import ModelResponse
@@ -361,11 +362,36 @@ class _ReasoningSummaryText(TypedDict):
     text: str
 
 
+class _ReasoningText(TypedDict):
+    type: ReadOnly[Literal["reasoning_text"]]
+    text: ReadOnly[str]
+
+
 class _BuiltReasoningItem(TypedDict):
     type: Literal["reasoning"]
     id: str
     encrypted_content: str | None
     summary: Sequence[_ReasoningSummaryText]
+    content: ReadOnly[NotRequired[Sequence[_ReasoningText]]]
+
+
+def _reasoning_part_text(part: object) -> str | None:
+    mapping: Final = as_str_mapping(part)
+    text: Final[object] = mapping.get("text") if mapping is not None else getattr(part, "text", None)
+    return text if isinstance(text, str) and text else None
+
+
+_REASONING_PARTS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _reasoning_text_parts(content_raw: object) -> tuple[_ReasoningText, ...]:
+    if not isinstance(content_raw, (list, tuple)):
+        return ()
+    return tuple(
+        _ReasoningText(type="reasoning_text", text=text)
+        for part in _REASONING_PARTS.validate_python(content_raw)
+        if (text := _reasoning_part_text(part)) is not None
+    )
 
 
 def serves_anthropic_messages(logging_obj: object) -> bool:
@@ -402,6 +428,7 @@ def _build_reasoning_item(
     item_id: str,
     encrypted_content: str | None,
     summary_raw: Iterable[object] | None,
+    content_raw: object = None,
 ) -> _BuiltReasoningItem:
     """Build a ChatCompletionReasoningItem-shaped dict from raw response data.
 
@@ -418,12 +445,14 @@ def _build_reasoning_item(
                     "text": getattr(s, "text", ""),
                 }
             )
-    return {
+    content: Final = _reasoning_text_parts(content_raw)
+    built: Final[_BuiltReasoningItem] = {
         "id": item_id,
         "type": "reasoning",
         "encrypted_content": encrypted_content,
         "summary": summary,
     }
+    return {**built, "content": content} if content else built
 
 
 def _reasoning_item_from_output_item(item: object) -> _BuiltReasoningItem | None:
@@ -434,12 +463,15 @@ def _reasoning_item_from_output_item(item: object) -> _BuiltReasoningItem | None
             item_id=item.id,
             encrypted_content=getattr(item, "encrypted_content", None),
             summary_raw=item.summary,
+            content_raw=item.content,
         )
+    content_raw: Final = (as_str_mapping(item) or {}).get("content")
     if isinstance(item, dict) and item.get("type") == "reasoning":
         return _build_reasoning_item(
             item_id=item.get("id", ""),
             encrypted_content=item.get("encrypted_content"),
             summary_raw=item.get("summary"),
+            content_raw=content_raw,
         )
     return None
 
@@ -1721,6 +1753,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         item_id=item.id,
                         encrypted_content=getattr(item, "encrypted_content", None),
                         summary_raw=item.summary,
+                        content_raw=item.content,
                     ),
                 )
                 reasoning_content = " ".join(
