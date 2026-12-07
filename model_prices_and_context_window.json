@@ -130955,5 +130955,44 @@
         "mode": "image_generation",
         "output_cost_per_billable_unit": 0.0003,
         "source": "https://fal.ai/models/kandinsky/video-sr/v2"
+    },
+    "fal_ai/alibaba/happy-wan/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
+        "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
