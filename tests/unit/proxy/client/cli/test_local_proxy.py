@@ -34,6 +34,8 @@ from litellm.litellm_core_utils.cli_keyring import (
 )
 from litellm.proxy.client.cli.commands import local_proxy
 from litellm.proxy.client.cli.commands.auth import logout
+from litellm.proxy.client.cli.commands.pkce_login import CLI_AUTH_DISCOVERY_PATH
+from litellm.proxy.client.cli.main import cli
 
 _NOW: Final = 1_000_000
 _BASE: Final = "https://gateway.example"
@@ -42,7 +44,7 @@ _CLIENT_ID: Final = "test-client"
 
 
 class _MemoryVault:
-    def __init__(self, blob: str) -> None:
+    def __init__(self, blob: str | None) -> None:
         self.blob: str | None = blob
         self.writable = True
 
@@ -92,6 +94,7 @@ class _RelayState:
     record: dict[str, str | int]
     vault: _MemoryVault
     local_key_vault: _MemoryVault
+    pending: _MemoryVault
     gateway_key: str
     oauth: requests_mock.Mocker
     response_status: int = 200
@@ -163,9 +166,11 @@ def relay(monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker) 
     marker.touch()
     vault: Final = _MemoryVault(json.dumps(record))
     key_vault: Final = _MemoryVault(key)
-    state: Final = _RelayState(marker, record, vault, key_vault, gateway_key, requests_mock)
+    pending: Final = _MemoryVault(None)
+    state: Final = _RelayState(marker, record, vault, key_vault, pending, gateway_key, requests_mock)
     monkeypatch.setattr(local_proxy, "_GATEWAY_LOGIN", vault)
     monkeypatch.setattr(local_proxy, "_LOCAL_KEY", key_vault)
+    monkeypatch.setattr(local_proxy, "_PENDING_REVOCATIONS", pending)
     requests_mock.post(
         f"{_OAUTH_BASE}/token",
         json={"access_token": "renewed-access", "refresh_token": "renewed-refresh", "expires_in": 600},
@@ -449,6 +454,56 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     next_key: Final = local_proxy._key(state.local_key_vault)
     assert next_key != relay.key
     assert local_proxy._key(state.local_key_vault) == next_key
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_retryable(
+    relay: _Relay, corrupt: bool
+) -> None:
+    state: Final = relay.state
+    if corrupt:
+        state.vault.write("{bad-json")
+    replacement: Final = "https://replacement.example"
+    discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
+    old_revocation: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
+    args: Final = ["--base-url", replacement, "local-proxy", "--recover-login"]
+
+    assert CliRunner().invoke(cli, args).exit_code == 1
+    assert not discovery.called
+    assert CliRunner().invoke(logout).exit_code == 1
+    result: Final = CliRunner().invoke(cli, args)
+    assert discovery.call_count == 1, result.output
+    assert "revocation is unconfirmed" in result.output
+    assert state.vault.read() == SecretMissing()
+    new_key: Final = state.local_key_vault.read()
+    assert isinstance(new_key, SecretFound) and new_key != SecretFound(relay.key)
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
+    assert old_revocation.call_count == (0 if corrupt else 1)
+
+    CliRunner().invoke(cli, args)
+    assert discovery.call_count == 2
+    assert state.local_key_vault.read() == new_key
+
+    retry: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
+    assert CliRunner().invoke(logout).exit_code == 0
+    assert retry.call_count == (0 if corrupt else 1)
+    assert state.pending.read() == SecretMissing()
+
+
+def test_recovery_leaves_saved_login_when_a_pending_revocation_cannot_be_saved(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
+    assert CliRunner().invoke(logout).exit_code == 1
+    state.pending.writable = False
+    args: Final = ["--base-url", "https://replacement.example", "local-proxy", "--recover-login"]
+
+    result: Final = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 1
+    assert "Could not update pending local proxy revocations" in result.output
+    assert state.vault.read() == SecretFound(json.dumps(state.record))
+    assert state.local_key_vault.read() == SecretFound(relay.key)
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
 
 
 def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are_unavailable(

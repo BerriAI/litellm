@@ -52,6 +52,7 @@ from litellm.proxy.client.cli.commands.claude_settings import (
 def empty_local_proxy_keychain(monkeypatch, secret_vault_factory):
     monkeypatch.setattr(local_proxy, "_GATEWAY_LOGIN", secret_vault_factory())
     monkeypatch.setattr(local_proxy, "_LOCAL_KEY", secret_vault_factory())
+    monkeypatch.setattr(local_proxy, "_PENDING_REVOCATIONS", secret_vault_factory())
 
 
 @pytest.fixture
