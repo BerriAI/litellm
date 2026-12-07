@@ -367,22 +367,22 @@ def test_speech_keeps_undocumented_and_internal_kwargs_out_of_the_mistral_reques
     }
 
 
-def _model_that_rejects_expressiveness_and_phoneme_hints(monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "mistral/tts-model-without-expressiveness",
-        {"supports_speech_expressiveness": False, "supports_speech_phoneme_hints": False},
-    )
-    return "tts-model-without-expressiveness"
-
-
 @pytest.mark.parametrize("drop_params", [None, True])
-def test_speech_leaves_out_only_the_fields_the_cost_map_says_the_mistral_model_does_not_support(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, drop_params: bool | None
+@pytest.mark.parametrize(
+    "cost_map_row",
+    [{"supports_speech_expressiveness": False, "supports_speech_phoneme_hints": False}, {}],
+    ids=["marked_unsupported", "not_marked"],
+)
+def test_speech_leaves_out_the_fields_the_cost_map_does_not_say_the_mistral_model_supports(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    cost_map_row: dict[str, bool],
+    drop_params: bool | None,
 ) -> None:
     monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
     route: Final = _mistral_speech_route(respx_mock)
-    model: Final = _model_that_rejects_expressiveness_and_phoneme_hints(monkeypatch)
+    model: Final = "tts-model-without-expressiveness"
+    monkeypatch.setitem(litellm.model_cost, f"mistral/{model}", cost_map_row)
 
     litellm.speech(
         model=f"mistral/{model}",

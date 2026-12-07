@@ -115,7 +115,9 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         rejected_fields: Final = tuple(key for key in requested_params if self._model_rejects(model, key))
         if rejected_fields:
             verbose_logger.warning(
-                "Mistral model %s does not support %s, so LiteLLM is not sending them", model, list(rejected_fields)
+                "The cost map does not list %s as supported by Mistral model %s, so LiteLLM is not sending them",
+                list(rejected_fields),
+                model,
             )
         forwarded_params: Final = {key: value for key, value in requested_params.items() if key not in rejected_fields}
         return mapped_voice, {**string_params, **forwarded_params}
@@ -127,8 +129,8 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         try:
             model_row: Final = _JSON_OBJECT.validate_python(model_cost_table.published().get(f"mistral/{model}"))
         except ValidationError:
-            return False
-        return model_row.get(flag_name) is False
+            return True
+        return model_row.get(flag_name) is not True
 
     def validate_environment(
         self,
