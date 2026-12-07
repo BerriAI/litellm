@@ -1424,9 +1424,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
 
     def cancel_response_locally(
-        self, realtime_response_transform_input: RealtimeResponseTransformInput
+        self,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+        requested_response_id: str | None = None,
     ) -> RealtimeResponseTypedDict | None:
         response_id: Final = realtime_response_transform_input["current_response_id"]
+        if requested_response_id not in (None, response_id):
+            return {**realtime_response_transform_input, "response": []}
         if response_id is None:
             self._discarding_cancelled_turn = self._discarding_cancelled_turn or self._awaiting_response
             self._awaiting_response = False
@@ -1485,11 +1489,19 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if "turnComplete" in server_content:
             self._discarding_cancelled_turn = server_content.get("interactionStatus") == "IN_PROGRESS"
             self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(remaining_frame)
+        avatar_parts: Final = self._model_turn_parts(
+            cast(BidiGenerateContentServerContent, server_content)  # cast-ok: a serverContent frame
+        )
+        is_avatar_video: Final = bool(avatar_parts) and all(
+            self._video_mime_type(part) is not None for part in avatar_parts
+        )
         return json.dumps(
             {
                 **remaining_frame,
                 "serverContent": {
-                    key: value for key, value in server_content.items() if key not in _CANCELLED_TURN_OUTPUT_KEYS
+                    key: value
+                    for key, value in server_content.items()
+                    if (is_avatar_video and key == "modelTurn") or key not in _CANCELLED_TURN_OUTPUT_KEYS
                 },
             }
         )
@@ -1870,7 +1882,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
         cancelled_response_id: Final = self._cancelled_response_id
-        unbilled_cancellation: Final = self._pending_usage_metadata is not None and cancelled_response_id is not None
+        unbilled_cancellation: Final = self._pending_usage_metadata is not None and (
+            cancelled_response_id is not None or self._discarding_cancelled_turn
+        )
         if not unbilled_cancellation and self._carried_usage_metadata is None:
             return None
         response_id: Final = cancelled_response_id or self._in_progress_response_id

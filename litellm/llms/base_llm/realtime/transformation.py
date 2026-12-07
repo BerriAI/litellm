@@ -142,7 +142,9 @@ class BaseRealtimeConfig(ABC):
         return client_event.get("type") == "response.create"
 
     def cancel_response_locally(
-        self, realtime_response_transform_input: RealtimeResponseTransformInput
+        self,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+        requested_response_id: str | None = None,
     ) -> RealtimeResponseTypedDict | None:
         return None
 
