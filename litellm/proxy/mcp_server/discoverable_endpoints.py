@@ -1043,10 +1043,15 @@ async def _resolve_oauth_authorization_user(
     redirect_uri: str,
     state: str,
     enforce_binding: bool,
+    authenticated_user_id: str | None = None,
 ) -> str | RedirectResponse:
     """Resolve the authorization subject without replacing denied credentials with cookie grants."""
-    use_gateway_credential: Final = enforce_binding and await oauth_authorization_uses_gateway_credential(request)
-    request_user_id: Final = (
+    use_gateway_credential: Final = (
+        not authenticated_user_id
+        and enforce_binding
+        and await oauth_authorization_uses_gateway_credential(request)
+    )
+    request_user_id: Final = authenticated_user_id or (
         await authorize_oauth_credential_request(request, mcp_server.server_id) if use_gateway_credential else None
     )
     if use_gateway_credential and request_user_id is None:
@@ -1135,6 +1140,7 @@ async def authorize_with_server(
     response_type: str | None = None,
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
+    authenticated_user_id: str | None = None,
 ):
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
@@ -1195,7 +1201,12 @@ async def authorize_with_server(
     litellm_user_id: str | None = None
     if enforce_binding or (resolved_server.is_dcr_bridge and resolved_server.is_oauth_delegate):
         subject: Final = await _resolve_oauth_authorization_user(
-            request, resolved_server, redirect_uri, state, enforce_binding
+            request,
+            resolved_server,
+            redirect_uri,
+            state,
+            enforce_binding,
+            authenticated_user_id=authenticated_user_id,
         )
         if isinstance(subject, RedirectResponse):
             return subject
@@ -1207,7 +1218,9 @@ async def authorize_with_server(
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
     selected_scope, scope_user_id = (
-        await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
+        await _managed_authorization_scope(
+            request, resolved_server, initial_scope, litellm_user_id or authenticated_user_id
+        )
         if managed_per_user
         else (initial_scope, None)
     )

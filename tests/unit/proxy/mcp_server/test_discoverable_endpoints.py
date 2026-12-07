@@ -6567,43 +6567,47 @@ async def test_interactive_bridge_gateway_code_for_another_server_is_rejected_40
         await _exchange_for_bridge_server(server, upstream, key_hash=None, code=gateway_code)
     assert exc.value.status_code == 400
 
-
 @pytest.mark.asyncio
-async def test_interactive_bridge_authorize_seals_sso_user_into_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On the short-circuit bridge oauth_delegate arm, authorize captures the SSO user from the UI
-    session cookie and seals it (and the target server) into the encrypted OAuth state, so the
-    callback can later mint a user-bound gateway code; it still proceeds to the upstream redirect.
-    The access gate runs for real against a granted resolver, so its interface stays exercised."""
-    from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.mcp_server.discoverable_endpoints import authorize_with_server
-    from litellm.proxy.mcp_server.mcp_server_manager import (
-        global_mcp_server_manager,
+@pytest.mark.parametrize(
+    ("cookie_user_id", "authenticated_user_id"),
+    [("sso-user-42", None), ("stale-user", "sso-user-42")],
+)
+async def test_interactive_bridge_authorize_seals_authenticated_user_into_state(
+    monkeypatch, cookie_user_id, authenticated_user_id
+):
+    from http.cookies import SimpleCookie
+    from urllib.parse import parse_qs, urlparse
+
+    from litellm.proxy.mcp_server.discoverable_endpoints import (
+        _oauth_state_cookie_name,
+        authorize_with_server,
+        decode_state_hash,
     )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.mcp import MCPAuth
 
-    server = _bridge_server(auth_type=MCPAuth.oauth_delegate, client_id="admin-client", registration_url=None)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-for-bridge-oauth-32bytes-minimum-key")
+    server = _bridge_server(
+        auth_type=MCPAuth.oauth_delegate,
+        client_id="admin-client",
+        registration_url=None,
+    )
     admitted = UserAPIKeyAuth(user_id="sso-user-42")
     admitted.mcp_admitted_user_subject = True
-    captured: dict = {}
-    cookie: Final = _browser_session_cookie(monkeypatch, "sso-user-42")
 
-    def _capture(**kwargs):
-        captured.update(kwargs)
-        return "mocked_encrypted_state"
+    cookie = _browser_session_cookie(monkeypatch, cookie_user_id)
+    reload_mock = AsyncMock(return_value=admitted)
 
     with (
         patch(
             "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.MCPRequestHandler.reload_admitted_user",
-            new=AsyncMock(return_value=admitted),
+            new=reload_mock,
         ),
         patch.object(
             global_mcp_server_manager,
             "get_allowed_mcp_servers",
             new=AsyncMock(return_value=[server.server_id]),
-        ),
-        patch(
-            "litellm.proxy.mcp_server.discoverable_endpoints.encode_state_with_base_url",
-            side_effect=_capture,
         ),
     ):
         response = await authorize_with_server(
@@ -6614,12 +6618,24 @@ async def test_interactive_bridge_authorize_seals_sso_user_into_state(monkeypatc
             state="s",
             code_challenge="chal",
             code_challenge_method="S256",
+            authenticated_user_id=authenticated_user_id,
         )
 
-    assert captured["litellm_user_id"] == "sso-user-42"
-    assert captured["mcp_server_id"] == server.server_id
     assert "/sso/key/generate" not in response.headers["location"]
+    reload_mock.assert_awaited_once_with("sso-user-42")
 
+    relay_state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+    raw_cookies = SimpleCookie()
+    for header_name, header_val in response.raw_headers:
+        if header_name.lower() == b"set-cookie":
+            raw_cookies.load(header_val.decode("latin-1"))
+
+    state_cookie_name = _oauth_state_cookie_name(relay_state)
+    assert state_cookie_name in raw_cookies
+
+    decoded = decode_state_hash(raw_cookies[state_cookie_name].value)
+    assert decoded["litellm_user_id"] == "sso-user-42"
+    assert decoded["mcp_server_id"] == server.server_id
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_can_reach_server", [True, False])
