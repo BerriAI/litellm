@@ -2,7 +2,7 @@
 
 import AllModelsTab from "@/app/(dashboard)/models-and-endpoints/components/AllModelsTab";
 import { ALL_MODEL_GROUPS_VALUE } from "@/app/(dashboard)/models-and-endpoints/components/AllModelsTable";
-import { useModelDashboardData } from "@/app/(dashboard)/models-and-endpoints/useModelDashboardData";
+import { useModelFilterOptions } from "@/app/(dashboard)/hooks/models/useModels";
 import {
   useModelDetailRouting,
   useModelGroupFilterRouting,
@@ -10,7 +10,7 @@ import {
 
 export default function AllModelsPanel() {
   const { modelGroup, setModelGroup } = useModelGroupFilterRouting();
-  const { availableModelGroups, availableModelAccessGroups } = useModelDashboardData();
+  const { availableModelGroups, availableModelAccessGroups } = useModelFilterOptions();
   const { openModel, openTeam } = useModelDetailRouting();
 
   return (

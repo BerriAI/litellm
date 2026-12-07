@@ -137,6 +137,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     created_at?: string | null;
     updated_at?: string | null;
     team_id?: string | null;
+    access_groups?: string[] | null;
     created_by?: string | null;
   } | null;
 }
@@ -234,6 +235,19 @@ const useDeployments = <TSelected>(
   };
   return useQuery(options);
 };
+
+const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => ({
+  availableModelGroups: Array.from(
+    new Set(deployments.flatMap(({ model_name }) => (model_name ? [model_name] : []))),
+  ).sort(),
+  availableModelAccessGroups: Array.from(
+    new Set(deployments.flatMap(({ model_info }) => model_info?.access_groups ?? [])),
+  ),
+});
+
+const NO_MODEL_FILTER_OPTIONS = selectModelFilterOptions(NO_DEPLOYMENTS);
+
+export const useModelFilterOptions = () => useDeployments(selectModelFilterOptions).data ?? NO_MODEL_FILTER_OPTIONS;
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
   useDeployments(selectAutoRouterModelGroups).data ?? NO_AUTO_ROUTERS;
