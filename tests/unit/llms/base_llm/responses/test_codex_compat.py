@@ -11,7 +11,7 @@ from functools import partial
 
 import pytest
 
-from litellm.llms.base_llm.responses.codex_compat import normalize_codex_input_items
+from litellm.llms.base_llm.responses.codex_compat import has_encrypted_agent_messages, normalize_codex_input_items
 
 normalize = partial(normalize_codex_input_items, keep_encrypted_agent_messages=True)
 
@@ -132,3 +132,43 @@ class TestPassthroughAndShape:
         a tuple silently yields zero messages and the provider rejects the request."""
         out, _ = normalize([{"type": "agent_message", "content": [{"text": "x"}]}, USER])
         assert isinstance(out, list)
+
+
+class TestHasEncryptedAgentMessages:
+    def test_detects_encrypted_agent_message(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "encrypted_content", "encrypted_content": "BASE64=="}],
+        }
+        assert has_encrypted_agent_messages([item, USER]) is True
+
+    def test_mixed_plaintext_and_encrypted_block_is_detected(self):
+        item = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "readable part"},
+                {"type": "encrypted_content", "encrypted_content": "CIPHER=="},
+            ],
+        }
+        assert has_encrypted_agent_messages([item]) is True
+
+    def test_plaintext_only_agent_message_is_not_detected(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "input_text", "text": "plain"}],
+        }
+        assert has_encrypted_agent_messages([item, USER]) is False
+
+    def test_non_agent_message_encrypted_block_is_ignored(self):
+        item = {
+            "type": "message",
+            "role": "user",
+            "content": [{"encrypted_content": "something"}],
+        }
+        assert has_encrypted_agent_messages([item]) is False
+
+    def test_string_input_returns_false(self):
+        assert has_encrypted_agent_messages("plain prompt") is False
+
+    def test_empty_list_returns_false(self):
+        assert has_encrypted_agent_messages([]) is False

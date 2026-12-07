@@ -669,6 +669,17 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
     )
+    convert_agent_messages: bool | None = Field(
+        default=None,
+        description=(
+            "Opt-in: convert Responses API ``agent_message`` input items to standard "
+            "assistant messages for backends that do not natively support the multi-agent "
+            "item type (e.g. hosted_vllm, custom_openai). Disabled by default; the default "
+            "is pass-through so backends that do support ``agent_message`` are unaffected. "
+            "Encrypted ``agent_message`` items raise a 400 when this is True, since the "
+            "ciphertext is not meaningful to the backend."
+        ),
+    )
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
     merge_reasoning_content_in_choices: bool | None = False
     thought_signature_in_tool_call_id: Annotated[
