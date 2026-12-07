@@ -8,7 +8,7 @@ upper bound enforced by some model APIs while remaining stable across
 processes/restarts and tolerant of mixed-version clients.
 """
 
-from typing import List
+from contextlib import ExitStack
 
 import pytest
 from mcp.types import Tool as MCPTool
@@ -266,7 +266,7 @@ class TestIsToolNamePrefixedBoundary:
 # ---------------------------------------------------------------------------
 
 
-def _stub_tools() -> List[MCPTool]:
+def _stub_tools() -> list[MCPTool]:
     return [
         MCPTool(name="get_repo", description="", inputSchema={"type": "object"}),
         MCPTool(name="list_issues", description="", inputSchema={"type": "object"}),
@@ -274,6 +274,29 @@ def _stub_tools() -> List[MCPTool]:
 
 
 class TestManagerShortPrefix:
+    def test_listing_defers_bare_tool_routing_without_copying_the_response_again(self):
+        class CountedSchema(dict):
+            copies = 0
+
+            def __deepcopy__(self, memo):
+                self.copies += 1
+                return dict(self)
+
+        manager = MCPServerManager()
+        server = _make_server()
+        manager.registry[server.server_id] = server
+        schema = CountedSchema(type="object")
+        tool = MCPTool(name="lookup", inputSchema={"nested": schema})
+        with ExitStack() as updates:
+            result = manager._create_prefixed_tools([tool], server, listing_updates=updates)
+            assert manager.get_mcp_server_from_tool_name("lookup") is None
+            assert manager.get_mcp_server_from_tool_name("github_onprem-lookup") is server
+
+        assert manager.get_mcp_server_from_tool_name("lookup") is server
+        assert result[0].input_schema == tool.input_schema
+        assert result[0].input_schema["nested"] is not tool.input_schema["nested"]
+        assert schema.copies == 1
+
     def test_list_batch_reuses_prefix_ownership_and_keeps_longest_prefix(self, monkeypatch):
         manager = MCPServerManager()
         shorter = _make_server(server_id="first", server_name="team", alias="team")

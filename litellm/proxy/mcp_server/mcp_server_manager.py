@@ -6284,37 +6284,42 @@ class MCPServerManager:
         Returns:
             List of tools with prefixed names
         """
+        prefix: Final = get_server_prefix(server)
+        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        if defer_bare_names and listing_updates is not None:
+            listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
+        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        prefixed_tools: Final = [
+            to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
+            for tool in tools
+        ]
+        verbose_logger.info("Successfully fetched %s tools from server %s", len(prefixed_tools), server.name)
+        return prefixed_tools
+
+    def _register_tool_spellings(
+        self, tools: Sequence[MCPTool], server: MCPServer, *, register_bare_names: bool
+    ) -> None:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
-        if register_bare_names and listing_updates is not None:
-            listing_updates.callback(self._create_prefixed_tools, tools, server, add_prefix=add_prefix)
-            register_bare_names = False
-
-        prefixed_tools: Final = list[MCPTool]()
         prefix: Final = get_server_prefix(server)
+        known_prefixes: Final = tuple(iter_known_server_prefixes(server)) if tools else ()
         prefix_to_server: Final[Mapping[str, MCPServer]] = (
             self._known_prefix_to_server() if tools else MappingProxyType({})
         )
 
         for tool in tools:
-            original_name = tool.name
-            prefixed_name = add_server_prefix_to_name(original_name, prefix)
-            prefixed_tools.append(to_gateway_tool(tool, prefixed_name if add_prefix else original_name))
-
             # Register every known prefix form (alias, server_name, server_id,
             # short ID) so call_tool can resolve regardless of which form a
             # caller / cached client is using.
-            for spelling in iter_known_tool_name_spellings(original_name, server):
+            for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
+                if not register_bare_names and spelling == tool.name:
+                    continue
                 namespace_owner = self._prefix_owner(spelling, prefix_to_server)
                 if namespace_owner is not None and namespace_owner.server_id != server.server_id:
                     continue
                 if namespace_owner is None and global_mcp_tool_registry.get_tool(spelling) is not None:
                     continue
-                if register_bare_names or spelling != original_name:
-                    self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
-
-        verbose_logger.info("Successfully fetched %s tools from server %s", len(prefixed_tools), server.name)
-        return prefixed_tools
+                self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
         identity: Final = self._listed_tools_identity(server, caller)
