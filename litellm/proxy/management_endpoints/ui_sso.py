@@ -102,6 +102,7 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
 )
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.jwt import ClaimReading
+from litellm.proxy.auth.microsoft_sso_credentials import microsoft_sso_credential, require_microsoft_sso_credential
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.team_grants import TeamModelAliasTable
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -3296,10 +3297,10 @@ async def sso_readiness():
             missing_vars.append("GOOGLE_CLIENT_SECRET")
 
     elif configured_provider == "microsoft":
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        credential: Final = microsoft_sso_credential()
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
-            missing_vars.append("MICROSOFT_CLIENT_SECRET")
+        if isinstance(credential, str):
+            missing_vars.append(credential)
         if microsoft_tenant is None:
             missing_vars.append("MICROSOFT_TENANT")
 
@@ -3592,26 +3593,15 @@ class SSOAuthenticationHandler:
                 return await google_sso.get_login_redirect(state=state, params=google_params)
         # Microsoft SSO Auth
         elif microsoft_client_id is not None:
-            microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
             microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-            if microsoft_client_secret is None:
-                raise ProxyException(
-                    message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
-                    type=ProxyErrorTypes.auth_error,
-                    param="MICROSOFT_CLIENT_SECRET",
-                    code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                )
-            microsoft_sso: Final = CustomMicrosoftSSO(
+            microsoft_sso: Final = CustomMicrosoftSSO.with_credential(
+                credential=require_microsoft_sso_credential(),
                 client_id=microsoft_client_id,
-                client_secret=microsoft_client_secret,
                 tenant=microsoft_tenant,
                 redirect_uri=redirect_url,
-                allow_insecure_http=True,
-                scope=(
-                    [*CustomMicrosoftSSO.scope, MICROSOFT_REFRESH_TOKEN_SCOPE]
-                    if await login_asks_for_refresh_token(retention_enabled)
-                    else None
-                ),
+                extra_scope=MICROSOFT_REFRESH_TOKEN_SCOPE
+                if await login_asks_for_refresh_token(retention_enabled)
+                else None,
             )
             with microsoft_sso:
                 return await microsoft_sso.get_login_redirect(state=state)
@@ -4956,15 +4946,8 @@ class MicrosoftSSOHandler:
         Args:
             return_raw_sso_response: If True, return the raw SSO response
         """
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        credential: Final = require_microsoft_sso_credential()
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
-            raise ProxyException(
-                message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
-                type=ProxyErrorTypes.auth_error,
-                param="MICROSOFT_CLIENT_SECRET",
-                code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
         if microsoft_tenant is None:
             raise ProxyException(
                 message="MICROSOFT_TENANT not set. Set it in .env file",
@@ -4972,12 +4955,11 @@ class MicrosoftSSOHandler:
                 param="MICROSOFT_TENANT",
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        microsoft_sso: Final = CustomMicrosoftSSO(
+        microsoft_sso: Final = CustomMicrosoftSSO.with_credential(
+            credential=credential,
             client_id=microsoft_client_id,
-            client_secret=microsoft_client_secret,
             tenant=microsoft_tenant,
             redirect_uri=redirect_url,
-            allow_insecure_http=True,
         )
         original_msft_result: Final = (
             await microsoft_sso.verify_and_process(

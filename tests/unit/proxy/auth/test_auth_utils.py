@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from types import MappingProxyType, SimpleNamespace
+from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
 
@@ -5462,6 +5463,9 @@ class TestIsSsoProviderFullyConfigured:
         for key in (
             "GOOGLE_CLIENT_ID",
             "GOOGLE_CLIENT_SECRET",
+            "MICROSOFT_CLIENT_AUTH_METHOD",
+            "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID",
+            "AZURE_FEDERATED_TOKEN_FILE",
             "MICROSOFT_CLIENT_ID",
             "MICROSOFT_CLIENT_SECRET",
             "MICROSOFT_TENANT",
@@ -5513,6 +5517,24 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "ms-secret")
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
+
+    @pytest.mark.parametrize("method", ["projected_token", "managed_identity", "unknown"])
+    def test_federation_needs_the_selected_source_before_disabling_password_login(
+        self, method: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "sso-app")
+        monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+        monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "old-secret")
+        monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", method)
+        monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(tmp_path / "missing"))
+        assert not is_sso_provider_fully_configured()
+        projected: Final = tmp_path / "projected"
+        projected.write_text("workload-token")
+        monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(projected))
+        monkeypatch.setenv("MICROSOFT_MANAGED_IDENTITY_CLIENT_ID", "identity")
+        assert is_sso_provider_fully_configured() == (method in {"projected_token", "managed_identity"})
 
     def test_generic_client_id_alone_is_not_ready(self, monkeypatch):
         from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured

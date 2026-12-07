@@ -7398,6 +7398,27 @@ class TestSSOReadinessEndpoint:
                 [],
             ),
             (
+                {
+                    "MICROSOFT_CLIENT_ID": "sso-app",
+                    "MICROSOFT_TENANT": "tenant",
+                    "MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity",
+                    "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker",
+                },
+                200,
+                "microsoft",
+                [],
+            ),
+            (
+                {
+                    "MICROSOFT_CLIENT_ID": "sso-app",
+                    "MICROSOFT_TENANT": "tenant",
+                    "MICROSOFT_CLIENT_AUTH_METHOD": "projected_token",
+                },
+                503,
+                "microsoft",
+                ["AZURE_FEDERATED_TOKEN_FILE"],
+            ),
+            (
                 {"MICROSOFT_CLIENT_ID": "test-microsoft-client-id"},
                 503,
                 "microsoft",
