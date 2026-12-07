@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+strum.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

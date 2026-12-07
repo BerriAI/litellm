@@ -97,15 +97,17 @@ pub(crate) async fn connect(
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(RedisCalls {
+    let hosts = Arc::new(RedisHosts::default());
+    let calls = Arc::new(RedisCalls {
         logged: Arc::new(TracingEvents::new(environment)),
         services,
+        hosts: hosts.clone(),
     });
+    let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
         .core
         .pool
         .client(&resources.http, ClientVariant::Provider)?;
-    let hosts = RedisHosts::default();
     let client = |params: Params| -> Result<RedisClient, Error> {
         Ok(hosts.client(
             params,
@@ -141,6 +143,7 @@ pub(crate) async fn connect(
         Some(params) => Some(client(params)?),
         None => coordination.clone(),
     };
+    calls.record_breaker_phases();
     Ok(RedisClients {
         coordination,
         transaction_buffer,

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use litellm_circuit_breaker::{Breaker, Config as BreakerConfig, WeakBreaker};
+use litellm_circuit_breaker::{Breaker, Config as BreakerConfig, Phase, WeakBreaker};
 use litellm_redis_client::{RedisClient, RedisEvents, WeakRedisClient};
 use litellm_redis_types::{Endpoint, Resolution};
 
@@ -11,8 +11,15 @@ use crate::{Error, HostServices, breaker, connect};
 /// with its last user and the next caller builds a fresh one.
 #[derive(Default)]
 pub struct RedisHosts {
-    breakers: Mutex<Vec<(Option<Endpoint>, WeakBreaker)>>,
+    breakers: Mutex<Vec<(BreakerKey, WeakBreaker)>>,
     clients: Mutex<Vec<(ClientKey, WeakRedisClient)>>,
+}
+
+/// A breaker's server and the phase its transitions mirror, which is read without the breaker's own lock, so a
+/// transition observer, which runs under that lock, can read every breaker's phase.
+struct BreakerKey {
+    endpoint: Option<Endpoint>,
+    phase: Arc<Mutex<Phase>>,
 }
 
 #[derive(PartialEq)]
@@ -33,13 +40,14 @@ impl RedisHosts {
         let mut breakers = live(&self.breakers, WeakBreaker::upgrade);
         if let Some(shared) = breakers
             .iter()
-            .filter(|(key, _)| key.is_some() && *key == endpoint)
+            .filter(|(key, _)| key.endpoint.is_some() && key.endpoint == endpoint)
             .find_map(|(_, weak)| weak.upgrade())
         {
             return shared;
         }
-        let built = breaker(config, events);
-        breakers.push((endpoint, built.downgrade()));
+        let phase = Arc::new(Mutex::new(Phase::Closed));
+        let built = breaker(config, events, phase.clone());
+        breakers.push((BreakerKey { endpoint, phase }, built.downgrade()));
         built
     }
 
@@ -77,6 +85,15 @@ impl RedisHosts {
             .filter_map(|(_, weak)| weak.upgrade())
             .collect()
     }
+
+    /// The phase of every breaker a caller still holds. It takes no breaker's lock, so a transition observer may
+    /// call it.
+    pub fn breaker_phases(&self) -> Vec<Phase> {
+        live(&self.breakers, WeakBreaker::upgrade)
+            .iter()
+            .map(|(key, _)| *key.phase.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
 }
 
 fn live<K, W, V>(
@@ -96,7 +113,8 @@ mod tests {
     };
 
     use futures_util::FutureExt;
-    use litellm_circuit_breaker::{Config, Failure, State};
+    use litellm_circuit_breaker::{Config, Failure, Phase, State, Transition};
+    use litellm_redis_client::{CallEvent, RedisEvents};
     use litellm_redis_types::{
         Auth, Endpoint, HealthCheck, Resolution, Standalone, StaticAuth, Target,
     };
@@ -186,6 +204,57 @@ mod tests {
 
         assert!(matches!(again.state(), State::Closed { .. }));
         assert_eq!(hosts.breakers().len(), 1);
+    }
+
+    #[rstest]
+    fn each_live_breaker_reports_the_phase_it_last_moved_to() {
+        let hosts = RedisHosts::default();
+        let opened = hosts.breaker(endpoint("r1", 0), CONFIG, None);
+        let closed = hosts.breaker(endpoint("r2", 0), CONFIG, None);
+        let dropped = hosts.breaker(endpoint("r3", 0), CONFIG, None);
+        open(&opened);
+        open(&dropped);
+        drop(dropped);
+
+        let mut phases = hosts.breaker_phases();
+        phases.sort_by_key(|phase| *phase as u8);
+
+        assert_eq!(phases, vec![Phase::Closed, Phase::Open]);
+        drop(closed);
+    }
+
+    struct PhasesOnTransition {
+        hosts: Arc<RedisHosts>,
+        seen: std::sync::mpsc::Sender<Vec<Phase>>,
+    }
+
+    impl RedisEvents for PhasesOnTransition {
+        fn call(&self, _: &CallEvent) {}
+
+        fn breaker(&self, _: &Transition<State>) {
+            let _ = self.seen.send(self.hosts.breaker_phases());
+        }
+    }
+
+    #[rstest]
+    fn a_transition_observer_reads_every_phase_including_its_own_new_one() {
+        let hosts = Arc::new(RedisHosts::default());
+        let (seen, transitions) = std::sync::mpsc::channel();
+        let events: Arc<dyn RedisEvents> = Arc::new(PhasesOnTransition {
+            hosts: hosts.clone(),
+            seen,
+        });
+        let breaker = hosts.breaker(endpoint("r1", 0), CONFIG, Some(events.clone()));
+        let other = hosts.breaker(endpoint("r2", 0), CONFIG, Some(events));
+
+        let opener = std::thread::spawn(move || open(&breaker));
+
+        assert_eq!(
+            transitions.recv_timeout(Duration::from_secs(5)),
+            Ok(vec![Phase::Open, Phase::Closed])
+        );
+        opener.join().unwrap();
+        drop(other);
     }
 
     #[rstest]

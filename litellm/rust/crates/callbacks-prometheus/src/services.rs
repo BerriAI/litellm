@@ -7,9 +7,13 @@
 //! A call that succeeded observes its latency and counts one request. A failed one counts one
 //! request and one failure under its error class and call type, and observes no latency, as
 //! `async_service_failure_hook` does.
+//!
+//! The Redis circuit breaker families are the ones `redis_breaker_hook` records: a gauge of how many breakers sit
+//! in each phase, the transitions counted by the phase moved to, and the Redis failures the breaker counts.
 
 use std::{sync::Arc, time::Duration};
 
+use litellm_circuit_breaker::Phase;
 use serde::Deserialize;
 use strum::VariantArray;
 
@@ -70,16 +74,34 @@ pub struct ServiceCall<'a> {
     pub outcome: ServiceOutcome<'a>,
 }
 
+/// A Redis failure the circuit breaker counts, named as Python's `HealthFailure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum BreakerFailure {
+    /// The call timed out.
+    #[strum(serialize = "timeout")]
+    Timeout,
+    /// The connection failed.
+    #[strum(serialize = "connectivity")]
+    Connectivity,
+}
+
 struct Families {
     latency: FamilyId,
     total: FamilyId,
     failed: FamilyId,
 }
 
+struct BreakerFamilies {
+    state: FamilyId,
+    transitions: FamilyId,
+    failures: FamilyId,
+}
+
 /// The service families registered in a store, and what each call records in them.
 pub struct Services {
     store: Arc<Store>,
     families: Box<[Families]>,
+    breaker: BreakerFamilies,
 }
 
 impl Services {
@@ -105,7 +127,49 @@ impl Services {
             .iter()
             .map(|service| families(*service))
             .collect::<Result<_, _>>()?;
-        Ok(Self { store, families })
+        let breaker_family = |kind: &str| {
+            let declared = format!("litellm_redis_circuit_breaker_{kind}");
+            store
+                .family(&declared)
+                .ok_or(FamiliesError::Undeclared(declared))
+        };
+        let breaker = BreakerFamilies {
+            state: breaker_family("state")?,
+            transitions: breaker_family("transitions")?,
+            failures: breaker_family("failures")?,
+        };
+        Ok(Self {
+            store,
+            families,
+            breaker,
+        })
+    }
+
+    /// Sets the breaker state gauge to how many of `phases` sit in each phase, every phase included.
+    pub fn record_breaker_phases(&self, phases: &[Phase]) -> Result<(), StoreError> {
+        Phase::VARIANTS.iter().try_for_each(|phase| {
+            let count = phases.iter().filter(|seen| *seen == phase).count();
+            let label: &'static str = phase.into();
+            self.store.record(
+                self.breaker.state,
+                &[label.to_owned()],
+                Op::Set(count as f64),
+            )
+        })
+    }
+
+    /// Counts one breaker transition to `to`.
+    pub fn record_breaker_transition(&self, to: Phase) -> Result<(), StoreError> {
+        let label: &'static str = to.into();
+        self.store
+            .record(self.breaker.transitions, &[label.to_owned()], Op::Inc(1.0))
+    }
+
+    /// Counts one Redis failure the breaker counts.
+    pub fn record_breaker_failure(&self, failure: BreakerFailure) -> Result<(), StoreError> {
+        let label: &'static str = failure.into();
+        self.store
+            .record(self.breaker.failures, &[label.to_owned()], Op::Inc(1.0))
     }
 
     /// Records `call` in its service's families.
@@ -194,6 +258,65 @@ mod tests {
                 .iter()
                 .any(|family| family.declared == format!("litellm_{name}_total_requests"))
         );
+    }
+
+    #[rstest]
+    fn the_breaker_gauge_counts_each_phase_and_names_the_empty_ones(services: Services) {
+        services
+            .record_breaker_phases(&[Phase::Open, Phase::Closed, Phase::Open])
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(scrape(&services).contains(
+            "# TYPE litellm_redis_circuit_breaker_state gauge\n\
+             litellm_redis_circuit_breaker_state{state=\"closed\"} 1.0\n\
+             litellm_redis_circuit_breaker_state{state=\"open\"} 2.0\n\
+             litellm_redis_circuit_breaker_state{state=\"half_open\"} 0.0\n"
+        ));
+    }
+
+    #[rstest]
+    fn a_later_gauge_reading_replaces_the_earlier_one(services: Services) {
+        services
+            .record_breaker_phases(&[Phase::Closed])
+            .unwrap_or_else(|error| panic!("{error}"));
+        services
+            .record_breaker_phases(&[Phase::HalfOpen])
+            .unwrap_or_else(|error| panic!("{error}"));
+        let text = scrape(&services);
+        assert!(text.contains("litellm_redis_circuit_breaker_state{state=\"closed\"} 0.0\n"));
+        assert!(text.contains("litellm_redis_circuit_breaker_state{state=\"half_open\"} 1.0\n"));
+    }
+
+    #[rstest]
+    #[case::closed(Phase::Closed, "closed")]
+    #[case::open(Phase::Open, "open")]
+    #[case::half_open(Phase::HalfOpen, "half_open")]
+    fn a_transition_is_counted_under_the_phase_moved_to(
+        services: Services,
+        #[case] to: Phase,
+        #[case] state: &str,
+    ) {
+        services
+            .record_breaker_transition(to)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(scrape(&services).contains(&format!(
+            "litellm_redis_circuit_breaker_transitions_total{{state=\"{state}\"}} 1.0\n"
+        )));
+    }
+
+    #[rstest]
+    #[case::timeout(BreakerFailure::Timeout, "timeout")]
+    #[case::connectivity(BreakerFailure::Connectivity, "connectivity")]
+    fn a_breaker_failure_is_counted_under_its_class(
+        services: Services,
+        #[case] failure: BreakerFailure,
+        #[case] failure_class: &str,
+    ) {
+        services
+            .record_breaker_failure(failure)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(scrape(&services).contains(&format!(
+            "litellm_redis_circuit_breaker_failures_total{{failure_class=\"{failure_class}\"}} 1.0\n"
+        )));
     }
 
     #[rstest]
