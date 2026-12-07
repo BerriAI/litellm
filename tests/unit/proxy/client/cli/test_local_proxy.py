@@ -12,9 +12,10 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
-import requests as oauth_http
+import requests_mock
 from click.testing import CliRunner
 from filelock import FileLock
+from requests import ConnectionError as GatewayConnectionError
 from typing_extensions import ReadOnly, override
 
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
@@ -77,39 +78,13 @@ class _RelayState:
     vault: _MemoryVault
     local_key_vault: _MemoryVault
     gateway_key: str
-    token_status: int | Exception = 200
-    revoke_status: int = 200
+    oauth: requests_mock.Mocker
     response_status: int = 200
-    oauth_requests: list[tuple[str, dict[str, list[str]]]] = field(default_factory=list)
     requests: list[httpx.Request] = field(default_factory=list)
 
-
-class _OAuthAdapter(oauth_http.adapters.BaseAdapter):
-    def __init__(self, state: _RelayState) -> None:
-        self.state = state
-
-    @override
-    def send(self, request: oauth_http.PreparedRequest, **_kwargs: object) -> oauth_http.Response:
-        assert request.url is not None
-        assert request.url.startswith(_BASE)
-        assert isinstance(request.body, str)
-        path: Final = request.path_url
-        self.state.oauth_requests.append((path, parse_qs(request.body)))
-        status: Final = self.state.token_status if path == "/token" else self.state.revoke_status
-        if isinstance(status, Exception):
-            raise status
-        response: Final = oauth_http.Response()
-        response.status_code = status
-        response._content = (
-            b'{"access_token":"renewed-access","refresh_token":"renewed-refresh","expires_in":600}'
-            if response.status_code == 200
-            else b'{"error":"temporarily_unavailable"}'
-        )
-        return response
-
-    @override
-    def close(self) -> None:
-        pass
+    @property
+    def oauth_requests(self) -> tuple[tuple[str, dict[str, list[str]]], ...]:
+        return tuple((request.path, parse_qs(request.text)) for request in self.oauth.request_history)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +130,7 @@ class _Relay:
 
 
 @pytest.fixture
-def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Relay]:
+def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, requests_mock: requests_mock.Mocker) -> Iterator[_Relay]:
     key: Final = secrets.token_urlsafe(32)
     gateway_key: Final = secrets.token_urlsafe(32)
     record: Final[dict[str, str | int]] = {
@@ -173,17 +148,13 @@ def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Relay]:
     marker.touch()
     vault: Final = _MemoryVault(json.dumps(record))
     key_vault: Final = _MemoryVault(key)
-    state: Final = _RelayState(marker, record, vault, key_vault, gateway_key)
+    state: Final = _RelayState(marker, record, vault, key_vault, gateway_key, requests_mock)
     monkeypatch.setattr(local_proxy, "_GATEWAY_LOGIN", vault)
     monkeypatch.setattr(local_proxy, "_LOCAL_KEY", key_vault)
-    create_session: Final = local_proxy._oauth_session
-
-    def oauth_session() -> oauth_http.Session:
-        session: Final = create_session()
-        session.mount("https://", _OAuthAdapter(state))
-        return session
-
-    monkeypatch.setattr(local_proxy, "_oauth_session", oauth_session)
+    requests_mock.post(
+        f"{_OAUTH_BASE}/token",
+        json={"access_token": "renewed-access", "refresh_token": "renewed-refresh", "expires_in": 600},
+    )
 
     def upstream(request: httpx.Request) -> httpx.Response:
         state.requests.append(request)
@@ -237,15 +208,14 @@ def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Relay]:
 def test_local_proxy_rejects_unauthorized_requests_without_contacting_gateway(
     relay: _Relay, method: str, path: str, options: _SendOptions, status: int
 ) -> None:
-    send, requests = relay.send, relay.state.requests
-    assert send(method, path, **options).startswith(f"HTTP/1.1 {status} ".encode())
-    assert not requests
+    assert relay.send(method, path, **options).startswith(f"HTTP/1.1 {status} ".encode())
+    assert not relay.state.requests
 
 
 def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_auth(relay: _Relay) -> None:
-    send, requests, state = relay.send, relay.state.requests, relay.state
+    state: Final = relay.state
     body: Final = b'{"model":"sample","stream":true}'
-    response: Final = send(
+    response: Final = relay.send(
         "POST",
         "/v1/messages",
         host="localhost:8766",
@@ -253,7 +223,8 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
         body=body,
         headers=("Content-Type: application/json", "anthropic-version: 2023-06-01", "x-litellm-api-key: ignored"),
     )
-    (request,) = requests
+    assert len(state.requests) == 1
+    request: Final = state.requests[0]
     assert request.url == "https://gateway.example/v1/messages"
     assert request.content == body
     assert request.headers["Authorization"] == f"Bearer {state.gateway_key}"
@@ -269,15 +240,16 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
 
 
 def test_local_proxy_forwards_model_list_presentation_options(relay: _Relay) -> None:
-    send, requests = relay.send, relay.state.requests
-    path = "/v1/models?include_metadata=true&fallback_type=general"
+    path: Final = "/v1/models?include_metadata=true&fallback_type=general"
 
-    assert send("GET", path).startswith(b"HTTP/1.1 200 ")
-    assert requests[0].url == f"{_BASE}{path}"
+    assert relay.send("GET", path).startswith(b"HTTP/1.1 200 ")
+    assert relay.state.requests[0].url == f"{_BASE}{path}"
 
 
 def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Relay) -> None:
-    send, requests, state = relay.send, relay.state.requests, relay.state
+    send: Final = relay.send
+    state: Final = relay.state
+    requests: Final = state.requests
     state.response_status = 307
     redirect: Final = send("GET", "/v1/models")
     assert redirect.startswith(b"HTTP/1.1 502 ")
@@ -290,14 +262,19 @@ def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Rel
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("failure", [503, oauth_http.ConnectionError("gateway down")])
+@pytest.mark.parametrize("failure", [503, GatewayConnectionError("gateway down")])
 @pytest.mark.parametrize("remaining_seconds", [0, 10])
 def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
-    relay: _Relay, failure: int | Exception, remaining_seconds: int
+    relay: _Relay, failure: int | GatewayConnectionError, remaining_seconds: int
 ) -> None:
-    send, requests, state = relay.send, relay.state.requests, relay.state
+    send: Final = relay.send
+    state: Final = relay.state
+    requests: Final = state.requests
     state.vault.write(json.dumps({**state.record, "expires_at": _NOW + remaining_seconds}))
-    state.token_status = failure
+    if isinstance(failure, GatewayConnectionError):
+        state.oauth.post(f"{_OAUTH_BASE}/token", exc=failure)
+    else:
+        state.oauth.post(f"{_OAUTH_BASE}/token", status_code=failure, json={"error": "temporarily_unavailable"})
 
     first_response: Final = send("GET", "/v1/models")
     if remaining_seconds:
@@ -307,7 +284,10 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
         assert first_response.startswith(b"HTTP/1.1 401 ")
         assert not requests
 
-    state.token_status = 200
+    state.oauth.post(
+        f"{_OAUTH_BASE}/token",
+        json={"access_token": "renewed-access", "refresh_token": "renewed-refresh", "expires_in": 600},
+    )
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
     assert requests[-1].headers["Authorization"] == "Bearer renewed-access"
@@ -318,7 +298,7 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
         "client_id": ["test-client"],
         "resource": [state.record["resource"]],
     }
-    assert state.oauth_requests == [("/token", payload), ("/token", payload)]
+    assert state.oauth_requests == (("/token", payload), ("/token", payload))
     assert state.vault.blob is not None
     stored: Final = json.loads(state.vault.blob)
     assert (stored["key"], stored["refresh_token"], stored["expires_at"]) == (
@@ -331,13 +311,15 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
 def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_token(
     relay: _Relay, tmp_path: Path, launch_claude: Callable[[bool], Path]
 ) -> None:
-    send, requests, state = relay.send, relay.state.requests, relay.state
+    send: Final = relay.send
+    state: Final = relay.state
+    requests: Final = state.requests
     token_file: Final = tmp_path / ".litellm" / "token.json"
     token_file.write_text(json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
     settings: Final = launch_claude(False)
     state.vault.write(json.dumps({**state.record, "expires_at": _NOW}))
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
-    state.revoke_status = 503
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=503)
 
     result: Final = CliRunner().invoke(logout)
     assert result.exit_code == 1
@@ -352,7 +334,7 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     assert json.loads(state.vault.blob)["refresh_token"] == "renewed-refresh"
     assert len(requests) == 1
 
-    state.revoke_status = 200
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
     retried: Final = CliRunner().invoke(logout)
     assert retried.exit_code == 0, retried.output
     assert not state.marker.exists()
@@ -360,12 +342,12 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     assert state.local_key_vault.read() == SecretMissing()
     assert (
         state.oauth_requests[1:]
-        == [
+        == (
             (
                 "/revoke",
                 {"token": ["renewed-refresh"], "token_type_hint": ["refresh_token"], "client_id": ["test-client"]},
-            )
-        ]
+            ),
+        )
         * 2
     )
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
@@ -378,14 +360,19 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
 def test_local_logout_reports_failure_when_the_state_lock_is_busy(
     relay: _Relay, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    send, requests, state = relay.send, relay.state.requests, relay.state
-    monkeypatch.setattr(local_proxy, "FileLock", lambda path, **options: FileLock(path, **{**options, "timeout": 0}))
+    send: Final = relay.send
+    state: Final = relay.state
+
+    def nonblocking_lock(path: Path, *, timeout: float, mode: int) -> FileLock:
+        return FileLock(path, timeout=0, mode=mode)
+
+    monkeypatch.setattr(local_proxy, "FileLock", nonblocking_lock)
     with FileLock(state.marker.with_name("local-proxy-state.lock")):
         result: Final = CliRunner().invoke(logout)
         assert result.exit_code == 1
         assert "Could not clear the local proxy login. Run lite logout again." in result.output
         assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
-        assert not requests
+        assert not state.requests
 
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
     assert not state.oauth_requests
