@@ -3608,6 +3608,30 @@ async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cost_is_recorded", "priced_again"),
+    ((True, False), (False, True)),
+    ids=("skipped_once_its_cost_is_recorded", "priced_while_no_cost_is_recorded"),
+)
+async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_recorded(
+    retrieve_harness: RetrieveHarness, cost_is_recorded: bool, priced_again: bool
+):
+    """A retrieve of an already billed raw batch must not read its output file again to price it."""
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(endpoints, "unmanaged_batch_cost_is_recorded", AsyncMock(return_value=cost_is_recorded)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
+
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert (metadata.get("batch_ignore_default_logging") is not True) is priced_again
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is None
+
+
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="sk-restricted", team_id="team-a", team_models=list(models), models=list(models))
 

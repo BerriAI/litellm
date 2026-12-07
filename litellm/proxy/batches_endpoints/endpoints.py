@@ -71,6 +71,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
     prepare_data_with_credentials,
+    unmanaged_batch_cost_is_recorded,
     update_batch_in_database,
     validate_managed_id_requirement,
 )
@@ -740,7 +741,12 @@ async def retrieve_batch(
         poller_owns_accounting: Final = (
             batch_cost_poller_is_active() if unified_batch_id else poller_owns_unmanaged_batch
         )
-        if poller_owns_accounting:
+        cost_already_recorded: Final = (
+            not unified_batch_id
+            and not poller_owns_unmanaged_batch
+            and await unmanaged_batch_cost_is_recorded(batch_id, prisma_client)
+        )
+        if poller_owns_accounting or cost_already_recorded:
             accounting_metadata: Final = _litellm_metadata_of(data)
             accounting_metadata["batch_ignore_default_logging"] = True
             if poller_owns_unmanaged_batch:

@@ -1497,3 +1497,26 @@ def test_provider_file_id_spellings_unwraps_a_model_encoded_id_and_covers_the_st
 )
 def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respelling: str):
     assert "batch-out1" in provider_file_id_spellings(respelling)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("find_unique", "is_recorded"),
+    (
+        (AsyncMock(return_value=MagicMock()), True),
+        (AsyncMock(return_value=None), False),
+        (AsyncMock(side_effect=RuntimeError("database unavailable")), False),
+    ),
+    ids=("cost_row_exists", "no_cost_row", "unreadable_spend_logs"),
+)
+async def test_an_unmanaged_batch_cost_is_recorded_only_when_its_cost_row_exists(
+    find_unique: AsyncMock, is_recorded: bool
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import unmanaged_batch_cost_is_recorded
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = find_unique
+
+    assert await unmanaged_batch_cost_is_recorded("8823717160934178816", prisma_client) is is_recorded
+    assert find_unique.await_args.kwargs == {"where": {"request_id": "8823717160934178816_batch_cost"}}
+    assert await unmanaged_batch_cost_is_recorded("8823717160934178816", None) is False
