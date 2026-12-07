@@ -1,6 +1,6 @@
 import json
 from io import BufferedReader, BytesIO
-from typing import Dict, List
+from typing import Dict, Final, List
 from unittest.mock import MagicMock, mock_open, patch
 
 import httpx
@@ -15,7 +15,7 @@ from litellm.types.utils import ImageObject, ImageResponse
 
 
 def _multipart_text_fields(request: httpx.Request) -> dict[str, str]:
-    boundary = request.headers["content-type"].split("boundary=")[1].encode()
+    boundary: Final = request.headers["content-type"].split("boundary=")[1].encode()
     return {
         part.split(b'name="')[1].split(b'"')[0].decode(): part.partition(b"\r\n\r\n")[2].rstrip(b"\r\n-").decode()
         for part in request.content.split(b"--" + boundary)
@@ -24,11 +24,9 @@ def _multipart_text_fields(request: httpx.Request) -> dict[str, str]:
 
 
 def _recraft_edit_fields(**params: object) -> dict[str, str]:
-    requests: list[httpx.Request] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, json={"created": 1, "data": [{"url": "https://img.example/out.webp"}]})
+    respond: Final = MagicMock(
+        return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://img.example/out.webp"}]})
+    )
 
     litellm.image_edit(
         model="recraft/recraftv3",
@@ -39,13 +37,11 @@ def _recraft_edit_fields(**params: object) -> dict[str, str]:
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
         **params,
     )
-    return _multipart_text_fields(requests[0])
+    return _multipart_text_fields(respond.call_args.args[0])
 
 
 def test_image_edit_sends_the_callers_strength_negative_prompt_and_style_id_to_recraft():
-    fields = _recraft_edit_fields(strength=0.5, negative_prompt="people", style_id="style-1")
-
-    assert fields == {
+    assert _recraft_edit_fields(strength=0.5, negative_prompt="people", style_id="style-1") == {
         "model": "recraftv3",
         "prompt": "make it winter",
         "strength": "0.5",
@@ -55,9 +51,7 @@ def test_image_edit_sends_the_callers_strength_negative_prompt_and_style_id_to_r
 
 
 def test_image_edit_sends_the_default_strength_when_the_caller_gives_none():
-    fields = _recraft_edit_fields()
-
-    assert fields == {
+    assert _recraft_edit_fields() == {
         "model": "recraftv3",
         "prompt": "make it winter",
         "strength": str(RecraftImageEditConfig.DEFAULT_STRENGTH),
