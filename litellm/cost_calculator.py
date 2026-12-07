@@ -3231,7 +3231,7 @@ def foreign_deployment_model_info(
     if custom_pricing is not True or router_model_id is None:
         return None
     entry: Final = _raw_cost_map_entry(router_model_id)
-    if entry is None or not cost_map_entry_prices_anything(entry):
+    if entry is None or not _cost_map_entry_prices_anything(entry):
         return None
     declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
     if declared_provider is None:

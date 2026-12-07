@@ -15,6 +15,7 @@ JSON array of thinking blocks on the response side.
 
 import json
 from itertools import chain
+from typing import Final
 
 import pytest
 
