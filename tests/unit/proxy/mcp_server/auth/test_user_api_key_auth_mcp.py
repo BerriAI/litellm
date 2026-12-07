@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import json
 import os
@@ -29,6 +30,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+    CatalogEntitlements,
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
@@ -38,6 +40,64 @@ from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_count", [1, 10])
+async def test_catalog_teams_are_read_once_and_still_restrict_every_servers_tools(
+    monkeypatch: pytest.MonkeyPatch, server_count: int
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    server_ids = tuple(f"server-{i}" for i in range(server_count))
+    policy = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={server: ["allowed"] for server in server_ids}
+    )
+    team = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    read = AsyncMock(return_value=team)
+    monkeypatch.setattr(auth_checks, "get_team_object", read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants = await asyncio.gather(
+            *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in server_ids)
+        )
+
+    assert grants == [["allowed"]] * server_count
+    read.assert_awaited_once()
+    assert read.await_args.kwargs["check_db_only"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable", [True, False])
+async def test_catalog_reads_one_named_user_permission_and_preserves_denials(
+    monkeypatch: pytest.MonkeyPatch, readable: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    servers = ("allowed-server", "denied-server")
+    user = AsyncMock(return_value=LiteLLM_UserTable(user_id="user", object_permission_id="policy"))
+    policy = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={servers[0]: ["allowed"], servers[1]: []}
+    )
+    permission = AsyncMock(return_value=policy if readable else None)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(auth_checks, "get_user_object", user)
+    monkeypatch.setattr(auth_checks, "get_object_permission", permission)
+    auth = UserAPIKeyAuth(user_id="user").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants = await asyncio.gather(
+            *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in servers)
+        )
+
+    assert grants == ([["allowed"], []] if readable else [[], []])
+    user.assert_awaited_once()
+    permission.assert_awaited_once()
+    assert permission.await_args.kwargs["check_db_only"] is True
 
 
 @pytest.mark.parametrize(

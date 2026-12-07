@@ -390,7 +390,7 @@ def _otel_publish_transport_span_on_scope(scope: Scope) -> None:
         scope[_MCP_TRANSPORT_SPAN_SCOPE_KEY] = span
 
 
-def _otel_value_from_message_scope(req_ctx: object, key: str) -> object:
+def _value_from_message_scope(req_ctx: object, key: str) -> object:
     request: Final = getattr(req_ctx, "request", None)
     scope: Final = getattr(request, "scope", None)
     if not isinstance(scope, Mapping):
@@ -400,7 +400,7 @@ def _otel_value_from_message_scope(req_ctx: object, key: str) -> object:
 
 def _otel_transport_span_from_message(req_ctx: object) -> object:
     """The tracing span of the HTTP request that carried this MCP message."""
-    return _otel_value_from_message_scope(req_ctx, _MCP_TRANSPORT_SPAN_SCOPE_KEY)
+    return _value_from_message_scope(req_ctx, _MCP_TRANSPORT_SPAN_SCOPE_KEY)
 
 
 def _otel_set_mcp_transport_span(span: object) -> object:
@@ -443,7 +443,7 @@ def _otel_publish_request_destinations_on_scope(scope: Scope) -> None:
 
 
 def _otel_set_mcp_request_destinations(req_ctx: object) -> object:
-    destinations: Final = _otel_value_from_message_scope(req_ctx, _MCP_DESTINATIONS_SCOPE_KEY)
+    destinations: Final = _value_from_message_scope(req_ctx, _MCP_DESTINATIONS_SCOPE_KEY)
     if not isinstance(destinations, tuple):
         return None
     try:
@@ -946,6 +946,9 @@ if MCP_AVAILABLE:
         if ctx.protocol_version != "2026-07-28" and ctx.method in ("tools/list", "prompts/list", "resources/list"):
             await subscriptions.wait_initialized(ctx)
         with contextlib.ExitStack() as cleanup:
+            revision: Final = _value_from_message_scope(ctx, _CATALOG_REQUEST_REVISION_SCOPE_KEY)
+            if isinstance(revision, CatalogRequestRevision) and ctx.method == "tools/list":
+                cleanup.enter_context(revision.bind())
             cleanup.callback(active_mcp_request_ctx_var.reset, active_mcp_request_ctx_var.set(ctx))
             cleanup.callback(active_mcp_session_var.reset, active_mcp_session_var.set(ctx.session))
             if trace:
@@ -1923,7 +1926,9 @@ if MCP_AVAILABLE:
             await operations.global_mcp_server_manager.resolve_toolset_tool_permissions(toolset_ids=[toolset_id])
         )
 
-    from litellm.proxy.mcp_server.catalog import catalog_operation
+    from litellm.proxy.mcp_server.catalog import CatalogRequestRevision, catalog_operation
+
+    _CATALOG_REQUEST_REVISION_SCOPE_KEY: Final = "litellm.mcp_catalog_request_revision"
 
     @catalog_operation(lambda: operations.global_mcp_server_manager)
     async def _raise_preemptive_401_for_unauthenticated_servers(
@@ -2524,6 +2529,25 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        if scope.get("method") != "POST":
+            await _handle_streamable_http_mcp(scope, receive, send, None)
+            return
+        revision: Final = CatalogRequestRevision()
+        with revision.bind():
+            try:
+                await _handle_streamable_http_mcp(scope, receive, send, revision)
+            finally:
+                scope.pop(_CATALOG_REQUEST_REVISION_SCOPE_KEY, None)
+                revision.close()
+
+    def _mark_catalog_tool_list(scope: Scope, revision: CatalogRequestRevision | None, body: bytes) -> None:
+        if revision is not None and _jsonrpc_request_method(body) == "tools/list":
+            revision.mark_tool_list()
+            scope[_CATALOG_REQUEST_REVISION_SCOPE_KEY] = revision  # rebind-ok: carry revision into the SDK request
+
+    async def _handle_streamable_http_mcp(
+        scope: Scope, receive: Receive, send: Send, revision: CatalogRequestRevision | None
+    ) -> None:
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -2573,6 +2597,7 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
+            _mark_catalog_tool_list(scope, revision, body)
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1

@@ -171,6 +171,7 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.proxy.mcp_server.utils import (
     server_answers_to as _server_answers_to,
 )
+from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.mcp import (
     DEFAULT_CREDENTIAL_HEADER,
     MCP_LEGACY_VERSIONS,
@@ -1349,6 +1350,16 @@ async def find_mcp_proxy_tool(
             lookup.cancel()
 
 
+async def _log_tool_listing_success(
+    logging_obj: LiteLLMLoggingObj, tools: Sequence[object], start_time: datetime, end_time: datetime
+) -> None:
+    await logging_obj.async_success_handler(
+        result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in tools],
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
 @catalog_operation(lambda: global_mcp_server_manager)
 async def _get_tools_from_mcp_servers(
     user_api_key_auth: UserAPIKeyAuth | None,
@@ -1561,19 +1572,11 @@ async def _get_tools_from_mcp_servers(
                 }
 
             end_time: Final = datetime.now()
-            try:
-                await litellm_logging_obj.async_success_handler(
-                    result=[tool.model_dump(mode="json") if isinstance(tool, MCPTool) else tool for tool in all_tools],
-                    start_time=list_tools_start_time,
-                    end_time=end_time,
-                )
-            except Exception as log_exc:
-                # list_tools responses must not be dropped due to non-blocking
-                # observability/serialization failures.
-                verbose_logger.warning(
-                    "MCP list_tools success logging failed (continuing): %s",
-                    log_exc,
-                )
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                _log_tool_listing_success(litellm_logging_obj, tuple(all_tools), list_tools_start_time, end_time),
+                task_name="mcp.list_tools.success",
+            )
 
         verbose_logger.info("Successfully fetched %s tools total from all MCP servers", len(all_tools))
 

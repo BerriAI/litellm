@@ -8,8 +8,8 @@ import hashlib
 import json
 import time
 from collections import UserDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
-from contextlib import ExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Generator, Mapping, MutableMapping, Sequence
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial, wraps
@@ -62,6 +62,35 @@ class CatalogSnapshot:
     identity: str
     tools: Mapping[str, MCPTool]
     routing: MutableMapping[str, str]
+
+
+@dataclass(slots=True)
+class CatalogRequestRevision:
+    snapshot: CatalogSnapshot | None = None
+    is_tool_list: bool = False
+
+    @contextmanager
+    def bind(self) -> Generator[None]:
+        token: Final = _request_revision.set(self)
+        try:
+            yield
+        finally:
+            _request_revision.reset(token)
+
+    def close(self) -> None:
+        self.is_tool_list = False
+        self.snapshot = None
+
+    def remember(self, snapshot: CatalogSnapshot) -> None:
+        self.snapshot = snapshot
+
+    def mark_tool_list(self) -> None:
+        self.is_tool_list = True
+
+
+_request_revision: Final[ContextVar[CatalogRequestRevision | None]] = ContextVar(
+    "mcp_catalog_request_revision", default=None
+)
 
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
@@ -223,7 +252,8 @@ class CatalogSnapshots:
             return
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
-        shared: Final = await self._fresh_snapshot()
+        request: Final = _request_revision.get()
+        shared: Final = await self._request_snapshot(request)
         initial_routing: Final = self._unchanged_routing(shared.servers, self.manager.published_tool_routes)
         routing: Final = _OperationRoutes(initial_routing)
         snapshot: Final = replace(
@@ -240,6 +270,14 @@ class CatalogSnapshots:
             closed.set()
             self._operation.reset(token)
             self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
+
+    async def _request_snapshot(self, request: CatalogRequestRevision | None) -> CatalogSnapshot:
+        if request is not None and request.is_tool_list and request.snapshot is not None:
+            return request.snapshot
+        snapshot: Final = await self._fresh_snapshot()
+        if request is not None:
+            request.remember(snapshot)
+        return snapshot
 
     def _retain_discovered_routing(self, snapshot: CatalogSnapshot, written_names: frozenset[str]) -> None:
         self.manager.published_tool_routes = self.manager.published_tool_routes | self._unchanged_routing(
@@ -1194,7 +1232,7 @@ async def list_gateway_catalog(
     )
 
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
         global_mcp_server_manager,
@@ -1204,7 +1242,8 @@ async def list_gateway_catalog(
     context = replace(context, _caller=await MCPRequestHandler.refresh_catalog_authority(context.user_api_key_auth))
     params: Final = request.params or PaginatedRequestParams()
     if isinstance(request, ListToolsRequest):
-        return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
+        with CatalogEntitlements().bind():
+            return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
     caller: Final = context.user_api_key_auth
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip

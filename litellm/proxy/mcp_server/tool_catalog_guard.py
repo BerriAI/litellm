@@ -14,9 +14,15 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
+from litellm.proxy.guardrails.guardrail_helpers import (
+    reject_unregistered_guardrails_enabled,
+    reject_unregistered_request_guardrails,
+)
 from litellm.proxy.mcp_server.utils import logging_safe_mcp_headers, strip_known_server_prefix
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
 from litellm.types.utils import CallTypes
@@ -165,6 +171,11 @@ async def scan_tool_descriptions(
     guardrail_context: Mapping[str, object] | None = None,
     litellm_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> ToolDescriptionScan:
+    probe: Final = next((tool for tool in tools if _has_scannable_text(tool)), None)
+    if probe is None or not _needs_catalog_scan(
+        probe, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
+    ):
+        return ToolDescriptionScan(served=tuple(tools), blocked=())
     batches: Final = tuple(
         [
             await asyncio.gather(
@@ -194,6 +205,55 @@ def _has_scannable_text(tool: MCPTool) -> bool:
     return bool(tool.description) or bool(tool.input_schema)
 
 
+def _has_catalog_guardrail_metadata(auth: UserAPIKeyAuth | None) -> bool:
+    if auth is None:
+        return False
+    return any(
+        isinstance(metadata, Mapping) and ("guardrails" in metadata or "policies" in metadata)
+        for metadata in map(auth.__getattribute__, ("metadata", "team_metadata", "project_metadata"))
+    )
+
+
+def _needs_catalog_scan(
+    tool: MCPTool,
+    server: MCPServer,
+    proxy_logging_obj: ProxyLogging,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    raw_headers: Mapping[str, str] | None,
+    guardrail_context: Mapping[str, object] | None,
+) -> bool:
+    from litellm.proxy.proxy_server import current_general_settings
+
+    try:
+        capabilities: Final = proxy_logging_obj.callback_capabilities()
+        reject_unknown: Final = reject_unregistered_guardrails_enabled(current_general_settings())
+        if not (
+            capabilities.has_guardrail
+            or capabilities.has_content_enforcer
+            or guardrail_context
+            or reject_unknown
+            or _has_catalog_guardrail_metadata(user_api_key_auth)
+        ):
+            return False
+        if any(
+            isinstance(callback, CustomGuardrail)
+            and type(callback).should_run_guardrail is not CustomGuardrail.should_run_guardrail  # pyright: ignore[reportUnknownMemberType]  # compare hook identity without calling it
+            for callback in capabilities.resolved_callbacks
+        ):
+            return True
+        data: Final = _catalog_guardrail_payload(
+            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
+        )
+        if proxy_logging_obj.request_has_pre_call_guardrails(data, GuardrailEventHooks.pre_mcp_call):
+            return True
+        if reject_unknown:
+            reject_unregistered_request_guardrails(data)
+    except Exception:  # noqa: BLE001  # let the existing per-tool failure handling run
+        return True
+    else:
+        return False
+
+
 async def _scan_tool(
     tool: MCPTool,
     server: MCPServer,
@@ -214,15 +274,14 @@ async def _scan_tool(
     return tool if guarded is None else _masked_tool(tool, guarded)
 
 
-async def _guarded_catalog_entry(
+def _catalog_guardrail_payload(
     tool: MCPTool,
     server: MCPServer,
     proxy_logging_obj: ProxyLogging,
     user_api_key_auth: UserAPIKeyAuth | None,
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
-    litellm_logging_obj: LiteLLMLoggingObj | None,
-) -> Mapping[str, object] | None:
+) -> dict[str, object]:  # mutable-ok: matches the guardrail hook payload
     request: Final[_ScanRequest] = {"tool_name": tool.name, "arguments": {}, "server_name": server.name}
     request_obj: Final = MCPPreCallRequestObject.model_validate(request)
     kwargs: Final[_ScanKwargs] = {
@@ -240,9 +299,21 @@ async def _guarded_catalog_entry(
         "mcp_tool_description": tool.description or "",
         "mcp_input_schema": tool.input_schema,
     }
+    return proxy_logging_obj.convert_mcp_to_llm_format(request_obj, kwargs)
+
+
+async def _guarded_catalog_entry(
+    tool: MCPTool,
+    server: MCPServer,
+    proxy_logging_obj: ProxyLogging,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    raw_headers: Mapping[str, str] | None,
+    guardrail_context: Mapping[str, object] | None,
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+) -> Mapping[str, object] | None:
     data: Final = {
-        **_JSON_OBJECT.validate_python(
-            proxy_logging_obj._convert_mcp_to_llm_format(request_obj, kwargs)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the tool-call path builds its guardrail payload through this same untyped helper
+        **_catalog_guardrail_payload(
+            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
         ),
         **({"litellm_logging_obj": litellm_logging_obj} if litellm_logging_obj is not None else {}),
     }

@@ -50,6 +50,36 @@ OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTe
 
 
 @pytest.mark.asyncio
+async def test_tool_list_checks_the_revision_once_and_the_next_list_checks_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: True)
+    read_revision = AsyncMock(return_value="revision")
+    monkeypatch.setattr(db, "get_mcp_catalog_revision", read_revision)
+    manager = catalog.global_manager()
+    snapshots = catalog.CatalogSnapshots(manager)
+    initial = catalog._snapshot(manager, "database")
+    snapshots._applied_revision = "revision"
+    snapshots._shared_snapshot = initial
+
+    for _ in range(2):
+        revision = catalog.CatalogRequestRevision()
+        with revision.bind():
+            async with snapshots.operation() as ingress:
+                assert ingress.identity == initial.identity
+        revision.is_tool_list = True
+        with revision.bind():
+            for _ in range(3):
+                async with snapshots.operation() as listing:
+                    assert listing.identity == ingress.identity
+        revision.close()
+
+    assert read_revision.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selected,revoked,expected",
     [

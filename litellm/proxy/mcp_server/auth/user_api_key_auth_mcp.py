@@ -2,13 +2,15 @@ import asyncio
 import functools
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Generic, Literal, TypeAlias, TypeVar
 
 import jwt
 from fastapi import HTTPException
@@ -649,6 +651,44 @@ class DcrBridgeTarget:
 
     requested_name: str
     server: MCPServer
+
+
+_Entitlement = TypeVar("_Entitlement")
+
+
+class _EntitlementReads(Generic[_Entitlement]):
+    def __init__(self) -> None:
+        self._tasks: dict[tuple[str, bool], asyncio.Task[_Entitlement]] = {}  # mutable-ok: share in-flight reads
+
+    async def get(
+        self, key: tuple[str, bool], load: Callable[[], Coroutine[object, object, _Entitlement]]
+    ) -> _Entitlement:
+        read: Final = self._tasks.get(key)
+        if read is not None:
+            return await read
+        task: Final = asyncio.create_task(load())
+        self._tasks[key] = task
+        return await task
+
+
+class CatalogEntitlements:
+    def __init__(self) -> None:
+        self.teams = _EntitlementReads[LiteLLM_TeamTable]()
+        self.permissions = _EntitlementReads[LiteLLM_ObjectPermissionTable | None]()
+        self.user_permission_ids = _EntitlementReads[str | None]()
+
+    @contextmanager
+    def bind(self) -> Generator[None]:
+        token: Final = _catalog_entitlements.set(self)
+        try:
+            yield
+        finally:
+            _catalog_entitlements.reset(token)
+
+
+_catalog_entitlements: Final[ContextVar[CatalogEntitlements | None]] = ContextVar(
+    "mcp_catalog_entitlements", default=None
+)
 
 
 class MCPRequestHandler:
@@ -2924,12 +2964,7 @@ class MCPRequestHandler:
 
     @staticmethod
     async def permission_team(user_api_key_auth: UserAPIKeyAuth | None) -> LiteLLM_TeamTable | None:
-        from litellm.proxy.auth.auth_checks import get_team_object
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
+        from litellm.proxy.proxy_server import prisma_client
 
         verbose_logger.debug(
             "MCP team permission lookup: team_id=%s", user_api_key_auth.team_id if user_api_key_auth else None
@@ -2940,15 +2975,51 @@ class MCPRequestHandler:
         if user_api_key_auth.team_id == UI_TEAM_ID:
             return None
 
-        # Get the team object (which has object_permission already loaded)
-        return await get_team_object(
-            team_id=user_api_key_auth.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=user_api_key_auth.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-            check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-        )
+        return await MCPRequestHandler._read_permission_team(user_api_key_auth.team_id, user_api_key_auth)
+
+    @staticmethod
+    async def _read_permission_team(team_id: str, auth: UserAPIKeyAuth | None) -> LiteLLM_TeamTable:
+        from litellm.proxy.auth.auth_checks import get_team_object
+        from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+        fresh: Final = bool(auth and auth.requires_fresh_policy)
+
+        async def load() -> LiteLLM_TeamTable:
+            return await get_team_object(
+                team_id=team_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                parent_otel_span=auth.parent_otel_span if auth is not None else None,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=fresh,
+            )
+
+        snapshot: Final = _catalog_entitlements.get()
+        return await snapshot.teams.get((team_id, fresh), load) if snapshot is not None else await load()
+
+    @staticmethod
+    async def _read_object_permission(
+        permission_id: str, prisma_client: "PrismaClient", auth: UserAPIKeyAuth
+    ) -> LiteLLM_ObjectPermissionTable | None:
+        from litellm.proxy.auth.auth_checks import get_object_permission
+        from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+        fresh: Final = bool(auth.requires_fresh_policy)
+
+        async def load() -> LiteLLM_ObjectPermissionTable | None:
+            return await get_object_permission(
+                object_permission_id=permission_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                parent_otel_span=auth.parent_otel_span,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=fresh,
+            )
+
+        snapshot: Final = _catalog_entitlements.get()
+        if snapshot is None:
+            return await load()
+        return await snapshot.permissions.get((permission_id, fresh), load)
 
     @staticmethod
     async def _toolset_tool_permissions(
@@ -3137,19 +3208,14 @@ class MCPRequestHandler:
     async def _team_access_group_tools_for_server(
         user_api_key_auth: UserAPIKeyAuth, server_id: str
     ) -> Sequence[str] | None:
-        from litellm.proxy.auth.auth_checks import get_access_group_tables, get_team_object
+        from litellm.proxy.auth.auth_checks import get_access_group_tables
         from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
         if not user_api_key_auth.team_id or user_api_key_auth.team_id == UI_TEAM_ID or prisma_client is None:
             return None
         try:
-            team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
-                team_id=user_api_key_auth.team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=bool(user_api_key_auth.requires_fresh_policy),
+            team_obj: Final = await MCPRequestHandler._read_permission_team(
+                user_api_key_auth.team_id, user_api_key_auth
             )
         except Exception as e:  # noqa: BLE001  # a team we cannot read must deny, not widen
             raise UnloadableEntitlementError(f"team unreadable: {e}") from e
@@ -3180,22 +3246,12 @@ class MCPRequestHandler:
         loaded: Final = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
         if loaded is not None or not user_api_key_auth.object_permission_id:
             return loaded
-        from litellm.proxy.auth.auth_checks import get_object_permission
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
+        from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
             return None
-        return await get_object_permission(
-            object_permission_id=user_api_key_auth.object_permission_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=user_api_key_auth.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-            check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
+        return await MCPRequestHandler._read_object_permission(
+            user_api_key_auth.object_permission_id, prisma_client, user_api_key_auth
         )
 
     @staticmethod
@@ -3774,10 +3830,7 @@ class MCPRequestHandler:
           the gate (no assigned_team_ids check needed here).
         """
         try:
-            from litellm.proxy.auth.auth_checks import (
-                get_mcp_server_ids_from_access_groups,
-                get_team_object,
-            )
+            from litellm.proxy.auth.auth_checks import get_mcp_server_ids_from_access_groups
             from litellm.proxy.proxy_server import (
                 prisma_client,
                 proxy_logging_obj,
@@ -3787,15 +3840,7 @@ class MCPRequestHandler:
             if not team_id or team_id == UI_TEAM_ID or prisma_client is None:
                 return []
 
-            parent_otel_span: Final = user_api_key_auth.parent_otel_span if user_api_key_auth is not None else None
-            team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
-                team_id=team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-            )
+            team_obj: Final = await MCPRequestHandler._read_permission_team(team_id, user_api_key_auth)
             if team_obj is None:
                 return []
             if team_obj.blocked:
@@ -3840,20 +3885,12 @@ class MCPRequestHandler:
         as "known entitlement, unknown contents". ``get_object_permission`` answers None for both an
         absent row and a failed read, and neither is evidence the principal is unrestricted: the link
         proves an entitlement was configured, so both must deny."""
-        from litellm.proxy.auth.auth_checks import get_object_permission
-        from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
         unloadable: Final = UnloadableEntitlementError(
             f"{principal} names object_permission_id {object_permission_id!r} which could not be loaded"
         )
         try:
-            object_permission: Final = await get_object_permission(
-                object_permission_id=object_permission_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
+            object_permission: Final = await MCPRequestHandler._read_object_permission(
+                object_permission_id, prisma_client, user_api_key_auth
             )
         except Exception as e:  # noqa: BLE001  # a named entitlement we cannot read denies, whatever the read failed with
             raise unloadable from e
@@ -4089,12 +4126,7 @@ class MCPRequestHandler:
         level existed, so it places no ceiling; a row that NAMES a permission we cannot read is a
         KNOWN entitlement with unknown contents, so it raises and the caller denies.
         """
-        from litellm.proxy.auth.auth_checks import get_object_permission
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
+        from litellm.proxy.proxy_server import prisma_client
 
         if not user_api_key_auth or not user_api_key_auth.user_id:
             return None
@@ -4110,13 +4142,8 @@ class MCPRequestHandler:
         if object_permission_id is None:
             return None
 
-        object_permission: Final = await get_object_permission(
-            object_permission_id=object_permission_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=user_api_key_auth.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-            check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
+        object_permission: Final = await MCPRequestHandler._read_object_permission(
+            object_permission_id, prisma_client, user_api_key_auth
         )
         if object_permission is None:
             raise ValueError(
@@ -4128,6 +4155,20 @@ class MCPRequestHandler:
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def _user_object_permission_id(
         user_id: str, prisma_client: "PrismaClient", *, check_db_only: bool = False
+    ) -> str | None:
+        async def load() -> str | None:
+            return await MCPRequestHandler._query_user_object_permission_id(
+                user_id, prisma_client, check_db_only=check_db_only
+            )
+
+        snapshot: Final = _catalog_entitlements.get()
+        if snapshot is None:
+            return await load()
+        return await snapshot.user_permission_ids.get((user_id, check_db_only), load)
+
+    @staticmethod
+    async def _query_user_object_permission_id(
+        user_id: str, prisma_client: "PrismaClient", *, check_db_only: bool
     ) -> str | None:
         """The permission row this human's user row links to, or None when they link none.
 
@@ -4863,12 +4904,7 @@ class MCPRequestHandler:
         """
         Get MCP access groups for the team
         """
-        from litellm.proxy.auth.auth_checks import get_team_object
-        from litellm.proxy.proxy_server import (
-            prisma_client,
-            proxy_logging_obj,
-            user_api_key_cache,
-        )
+        from litellm.proxy.proxy_server import prisma_client
 
         if user_api_key_auth is None:
             return []
@@ -4884,13 +4920,8 @@ class MCPRequestHandler:
             return []
 
         try:
-            team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
-                team_id=user_api_key_auth.team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                parent_otel_span=user_api_key_auth.parent_otel_span,
-                proxy_logging_obj=proxy_logging_obj,
-                check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
+            team_obj: Final = await MCPRequestHandler._read_permission_team(
+                user_api_key_auth.team_id, user_api_key_auth
             )
             if team_obj is None:
                 verbose_logger.debug("team_obj is None")
