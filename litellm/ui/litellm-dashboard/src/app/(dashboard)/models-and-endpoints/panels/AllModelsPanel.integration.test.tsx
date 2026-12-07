@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResponse, renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
@@ -55,18 +55,31 @@ it.each([
   expect(await within(screen.getByRole("table")).findAllByText("late-model")).toHaveLength(2);
 });
 
-it("keeps first-page choices when a later catalog page fails", async () => {
-  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
-    const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
-    if (url.pathname === "/v2/model/info" && Number(url.searchParams.get("page")) > 1) {
-      return Promise.resolve(jsonResponse({ error: "Page unavailable" }, 503));
+it.each(["empty", "warm"])(
+  "uses the latest first-page choices after a catalog failure with a %s cache",
+  async (cache) => {
+    const unavailablePage = (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+      if (url.pathname !== "/v2/model/info") return fetchCatalog(input);
+      if (Number(url.searchParams.get("page")) > 1)
+        return Promise.resolve(jsonResponse({ error: "Page unavailable" }, 503));
+      const row = { ...catalog[0], model_info: { id: "updated", access_groups: ["updated-group"] } };
+      const page = { data: [row], current_page: 1, size: 1, total_pages: 2, total_count: 2 };
+      return Promise.resolve(jsonResponse(page));
+    };
+    vi.stubGlobal("fetch", cache === "warm" ? fetchCatalog : unavailablePage);
+    const user = userEvent.setup();
+    renderWithProviders(<AllModelsPanel />);
+    if (cache === "warm") {
+      await user.click(await screen.findByTestId("datatable-filters-trigger"));
+      await user.click(await screen.findByPlaceholderText("Filter by Model Access Group"));
+      expect(await screen.findByRole("option", { name: "late-group" })).toBeInTheDocument();
+      vi.stubGlobal("fetch", unavailablePage);
+      await act(() => testQueryClient.invalidateQueries());
+    } else {
+      await user.click(screen.getByTestId("datatable-filters-trigger"));
+      await user.click(await screen.findByPlaceholderText("Filter by Model Access Group"));
     }
-    return fetchCatalog(input);
-  });
-  const user = userEvent.setup();
-  renderWithProviders(<AllModelsPanel />);
-  await screen.findAllByText("early-model");
-  await user.click(screen.getByTestId("datatable-filters-trigger"));
-  await user.click(await screen.findByPlaceholderText("Filter by Model Access Group"));
-  expect(await screen.findByRole("option", { name: "early-group" })).toBeInTheDocument();
-});
+    expect(await screen.findByRole("option", { name: "updated-group" })).toBeInTheDocument();
+  },
+);
