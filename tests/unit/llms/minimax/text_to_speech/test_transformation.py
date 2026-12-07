@@ -81,6 +81,10 @@ def test_transform_text_to_speech_response_reports_api_status_errors(payload: di
         ({"status_code": 2042, "status_msg": "no access"}, 403, "MiniMax TTS error 2042: no access"),
         ({"status_code": 2022, "status_msg": "model is not exist"}, 404, "MiniMax TTS error 2022: model is not exist"),
         ({"status_code": 1026, "status_msg": "sensitive"}, 400, "MiniMax TTS error 1026: sensitive"),
+        ({"status_code": 2069, "status_msg": "model gone"}, 404, "MiniMax TTS error 2069: model gone"),
+        ({"status_code": 2068, "status_msg": "plan tier"}, 403, "MiniMax TTS error 2068: plan tier"),
+        ({"status_code": 2057, "status_msg": "not token plan token"}, 401, "MiniMax TTS error 2057: not token plan token"),
+        ({"status_code": 2064, "status_msg": "high load"}, 503, "MiniMax TTS error 2064: high load"),
     ],
 )
 def test_transform_text_to_speech_response_reports_base_resp_errors_sent_with_http_200(
