@@ -9994,8 +9994,13 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "无法加载 {{serverName}} 的工具，该服务器将从此消息中排除。",
-      "noServers": "尚未配置 MCP 服务器"
+      "accessDenied": "你没有使用这些工具的权限。请联系网关管理员。",
+      "retry": "重试",
+      "toolsUnavailable": "无法加载这些工具，请重试。",
+      "unreachable": "网关无法连接到 {{serverName}} 以加载工具。请重试。",
+      "noTools": "此集成没有你可用的工具。",
+      "loadFailed": "无法加载集成。",
+      "noServers": "没有你可用的集成。"
     },
     "mcpAppsPanel": {
       "connect": "连接",
