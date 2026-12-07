@@ -2025,6 +2025,38 @@ def test_prompt_cache_key_stays_unsupported_for_vertex_hosted_mistral(local_mode
     assert "prompt_cache_key" not in dropped
 
 
+_LOGPROBS_AND_PREDICTION: Final[Mapping[str, object]] = {
+    "logprobs": True,
+    "top_logprobs": 2,
+    "prediction": {"type": "content", "content": "ok"},
+}
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["mistral", "codestral"])
+def test_logprobs_and_prediction_are_sent_to_the_mistral_api(
+    local_model_cost_map: None, custom_llm_provider: str
+) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="mistral-small-latest", custom_llm_provider=custom_llm_provider, **_LOGPROBS_AND_PREDICTION
+    )
+
+    assert {param: sent.get(param) for param in _LOGPROBS_AND_PREDICTION} == _LOGPROBS_AND_PREDICTION
+
+
+@pytest.mark.parametrize("param", list(_LOGPROBS_AND_PREDICTION))
+def test_logprobs_and_prediction_stay_unsupported_for_vertex_hosted_mistral(
+    local_model_cost_map: None, param: str
+) -> None:
+    import litellm
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(
+            model="mistral-medium-3", custom_llm_provider="vertex_ai", **{param: _LOGPROBS_AND_PREDICTION[param]}
+        )
+
+
 class TestMistralToolChoice:
     """Mistral takes tool_choice as an enum or as {"type": "function", "function": {"name": ...}}, per
     https://docs.mistral.ai/api/endpoint/chat (checked 2026-11-03)"""
