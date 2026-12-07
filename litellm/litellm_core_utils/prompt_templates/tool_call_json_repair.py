@@ -12,12 +12,38 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _ARGUMENT_PREVIEW_CHARS: Final = 200
 
 
+def _message_logging_disabled() -> bool:
+    return bool(litellm.turn_off_message_logging)
+
+
 def _logged_arguments(arguments: str) -> str:
-    if litellm.turn_off_message_logging:
+    if _message_logging_disabled():
         return REDACTED_BY_LITELLM
     if len(arguments) <= _ARGUMENT_PREVIEW_CHARS:
         return arguments
     return f"{arguments[:_ARGUMENT_PREVIEW_CHARS]}..."
+
+
+def _logged_tool_name(tool_name: str | None) -> str:
+    if _message_logging_disabled():
+        return REDACTED_BY_LITELLM
+    return tool_name or "<unknown>"
+
+
+def _logged_context(context: str | None) -> str:
+    if _message_logging_disabled():
+        return REDACTED_BY_LITELLM
+    return context or "unknown context"
+
+
+def _json_decode_error_summary(error: json.JSONDecodeError) -> str:
+    return f"{error.msg} (char {error.pos})"
+
+
+def _logged_json_decode_error(error: json.JSONDecodeError) -> str:
+    if _message_logging_disabled():
+        return _json_decode_error_summary(error)
+    return str(error)
 
 
 def _attempt_json_repair(s: str) -> object | None:
@@ -109,6 +135,7 @@ def parse_tool_call_arguments(
     if not arguments or not arguments.strip():
         return {}
 
+    parse_error: json.JSONDecodeError | None = None
     try:
         return _DECODED_JSON.validate_python(json.loads(arguments))
     except json.JSONDecodeError as original_error:
@@ -116,23 +143,29 @@ def parse_tool_call_arguments(
         if repaired is not None:
             verbose_logger.warning(
                 "Repaired truncated tool call arguments for tool '%s' (%s). Original (%d chars): %s",
-                tool_name or "<unknown>",
-                context or "unknown context",
+                _logged_tool_name(tool_name),
+                _logged_context(context),
                 len(arguments),
                 _logged_arguments(arguments),
             )
             return repaired
+        parse_error = original_error
 
-        error_parts: Final = ["Failed to parse tool call arguments"]
+    assert parse_error is not None
+    if _message_logging_disabled():
+        raise ValueError(
+            "Failed to parse tool call arguments. "
+            f"Error: {_json_decode_error_summary(parse_error)}. "
+            f"Arguments: {REDACTED_BY_LITELLM}"
+        )
 
-        if tool_name:
-            error_parts.append(f"for tool '{tool_name}'")
-        if context:
-            error_parts.append(f"({context})")
-
-        error_message: Final = " ".join(error_parts) + f". Error: {original_error}. Arguments: {arguments}"
-
-        raise ValueError(error_message) from original_error
+    error_parts: Final = ["Failed to parse tool call arguments"]
+    if tool_name:
+        error_parts.append(f"for tool '{tool_name}'")
+    if context:
+        error_parts.append(f"({context})")
+    error_message: Final = " ".join(error_parts) + f". Error: {parse_error}. Arguments: {arguments}"
+    raise ValueError(error_message) from parse_error
 
 
 def split_concatenated_json_objects(raw: str) -> list[dict[str, object]]:
@@ -190,7 +223,7 @@ def split_concatenated_json_objects(raw: str) -> list[dict[str, object]]:
                 "arguments tail after %d complete object(s); decode_start=%d error=%s",
                 len(results),
                 idx,
-                e,
+                _logged_json_decode_error(e),
             )
             break
         obj = as_str_mapping(_DECODED_JSON.validate_python(decoded[0]))

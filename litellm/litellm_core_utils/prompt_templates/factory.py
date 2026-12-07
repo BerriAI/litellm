@@ -7299,12 +7299,18 @@ def _parse_tool_call_arguments(raw: object, tool_name: str | None, context: str)
     except ValueError as e:
         salvaged: Final = salvage_concatenated_tool_arguments(normalized_raw)
         if salvaged:
-            verbose_logger.warning(
-                "Recovered %d tool call(s) from concatenated JSON arguments for tool '%s' (%s)",
-                len(salvaged),
-                tool_name or "<unknown>",
-                context,
-            )
+            if litellm.turn_off_message_logging:
+                verbose_logger.warning(
+                    "Recovered %d tool call(s) from concatenated JSON arguments",
+                    len(salvaged),
+                )
+            else:
+                verbose_logger.warning(
+                    "Recovered %d tool call(s) from concatenated JSON arguments for tool '%s' (%s)",
+                    len(salvaged),
+                    tool_name or "<unknown>",
+                    context,
+                )
             return salvaged
         verbose_logger.warning("Failed to parse tool call arguments: %s", e)
         return ({},)
