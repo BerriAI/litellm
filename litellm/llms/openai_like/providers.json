@@ -416,5 +416,16 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "outrcore": {
+    "base_url": "https://api.outrcore.com/v1",
+    "api_key_env": "OUTRCORE_API_KEY",
+    "api_base_env": "OUTRCORE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
   }
 }
