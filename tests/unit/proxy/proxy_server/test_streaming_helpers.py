@@ -1542,7 +1542,6 @@ async def _stream_through_the_proxy(
         proxy_config=ps.ProxyConfig(),
         select_data_generator=select_data_generator,
         llm_router=router,
-        is_streaming_request=True,
     )
     assert isinstance(response, StreamingResponse)
     events: Final = tuple(
@@ -1860,6 +1859,32 @@ async def test_a_guardrail_block_at_the_end_of_a_responses_stream_logs_the_provi
     ]
     assert logged.failures[0]["api_base"] == "https://responses.example.com/v1/responses"
     assert rows[0]["completion_tokens"] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_block_at_the_end_of_a_responses_stream_a_chat_only_deployment_forces_bills_its_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = _LoggedEvents()
+
+    async with TestServer(_anthropic_api_streaming_the_full_reply()) as anthropic_api:
+        events, rows = await _stream_through_the_proxy(
+            monkeypatch,
+            _luna_router({**_claude_at(anthropic_api), "stream": True}),
+            [
+                _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+                ProxyDBLogger(),
+                logged,
+            ],
+            {key: value for key, value in _FOUR_TREES_AS_A_RESPONSES_STREAM.items() if key != "stream"},
+            "aresponses",
+        )
+
+    assert events[-1]["error"]["message"] == "cedar is not allowed"
+    assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
+    assert [row["status"] for row in rows] == ["failure"]
+    assert rows[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] > 0
 
 
 @pytest.mark.asyncio

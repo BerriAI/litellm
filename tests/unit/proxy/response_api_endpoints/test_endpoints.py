@@ -489,6 +489,95 @@ async def test_a_failed_cursor_stream_counts_a_custom_named_deployment_with_its_
     assert counted == count_request_input_tokens(counted_as, [turn], None)
 
 
+_BRIDGED_UPSTREAM: Final = "https://anthropic.example"
+_BRIDGED_MODEL: Final = "anthropic/claude-haiku-5-5"
+_BRIDGED_REPLY: Final = "".join(
+    f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+    for event in (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_bridged",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Biscuit"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    )
+)
+
+
+async def _cursor_reply_from_a_bridged_model(
+    monkeypatch: pytest.MonkeyPatch, router: litellm.Router | None, body: Mapping[str, object]
+) -> httpx.Response:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "user_model", _BRIDGED_MODEL if router is None else None)
+    monkeypatch.setattr(ps, "user_api_base", _BRIDGED_UPSTREAM if router is None else None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-key")
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    with respx.mock as transport:
+        transport.post(_BRIDGED_UPSTREAM + "/v1/messages").respond(
+            200, content=_BRIDGED_REPLY, headers={"Content-Type": "text/event-stream"}
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+            return await client.post("/cursor/chat/completions", json=dict(body))
+
+
+@pytest.mark.asyncio
+async def test_cursor_streams_a_chat_only_model_whose_deployment_forces_the_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "forced-stream",
+                "litellm_params": {
+                    "model": _BRIDGED_MODEL,
+                    "api_base": _BRIDGED_UPSTREAM,
+                    "api_key": "fixture-key",
+                    "stream": True,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    result: Final = await _cursor_reply_from_a_bridged_model(
+        monkeypatch, router, {"model": "forced-stream", "input": "what is the cat's name?"}
+    )
+
+    assert result.status_code == 200, result.text
+    assert '"content":"Biscuit"' in result.text.replace(" ", "")
+
+
+@pytest.mark.asyncio
+async def test_cursor_streams_a_chat_only_model_on_a_proxy_without_a_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    result: Final = await _cursor_reply_from_a_bridged_model(
+        monkeypatch, None, {"model": _BRIDGED_MODEL, "stream": True, "input": "what is the cat's name?"}
+    )
+
+    assert result.status_code == 200, result.text
+    assert '"content":"Biscuit"' in result.text.replace(" ", "")
+
+
 @pytest.mark.asyncio
 async def test_responses_api_background_polling_rejects_missing_input():
     from fastapi import Response as FastAPIResponse

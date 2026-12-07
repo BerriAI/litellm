@@ -2018,13 +2018,14 @@ async def _ended_by_a_proxy_stream_hook(
     hook: CustomLogger,
     client_error: str,
     first_round: Mapping[str, object] = _CHAT_ROUND_ONE,
+    answer: Mapping[str, object] = _CHAT_ROUND_TWO,
 ) -> _ChatRoundRecorder:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
-    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(first_round), _streamed(_CHAT_ROUND_TWO)))
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(first_round), _streamed(answer)))
     router: Final = _chat_rounds_router()
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -2794,10 +2795,45 @@ async def test_stream_auto_execute_routed_through_the_proxy_bills_the_partial_an
     _assert_one_row_bills_round_one_and_the_partial_answer(recorder, respx_mock)
 
 
-class _BlocksTheAnswerAsTheClientHangsUp(CustomLogger):
-    def __init__(self, hung_up: asyncio.Event) -> None:
+def _answers_ping(chunk: ModelResponseStream) -> bool:
+    return bool(chunk.choices) and chunk.choices[0].delta.content == "PING"
+
+
+def _carries_usage(chunk: ModelResponseStream) -> bool:
+    usage: Final = getattr(chunk, "usage", None)
+    return isinstance(usage, Usage) and usage.total_tokens > 0
+
+
+class _ReportsFailures(CustomLogger):
+    def __init__(self, ended: asyncio.Event) -> None:
         super().__init__()
-        self._hung_up: Final = hung_up
+        self._ended: Final = ended
+        self._reported: Final = asyncio.Event()
+        self.failure_reports: tuple[Exception, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: object,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failure_reports = (*self.failure_reports, original_exception)
+        self._reported.set()
+
+    async def reported(self) -> tuple[Exception, ...]:
+        await asyncio.wait_for(self._reported.wait(), timeout=_NEVER_LOGGED_SECONDS)
+        await _settled()
+        return self.failure_reports
+
+
+class _EndsTheStreamFromItsIteratorHook(_ReportsFailures):
+    def __init__(
+        self, ended: asyncio.Event, error: Exception, ends_after: Callable[[ModelResponseStream], bool] = _answers_ping
+    ) -> None:
+        super().__init__(ended)
+        self._error: Final = error
+        self._ends_after: Final = ends_after
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -2805,36 +2841,87 @@ class _BlocksTheAnswerAsTheClientHangsUp(CustomLogger):
         response: AsyncIterator[ModelResponseStream],
         request_data: Mapping[str, object],
     ) -> AsyncIterator[ModelResponseStream]:
-        from fastapi import HTTPException
-
         async for chunk in response:
             yield chunk
-            if chunk.choices and chunk.choices[0].delta.content == "PING":
-                self._hung_up.set()
-                raise HTTPException(status_code=400, detail="rejected by a stream hook")
+            if self._ends_after(chunk):
+                self._ended.set()
+                raise self._error
 
 
-class _CrashesOnTheAnswerAsTheClientHangsUp(CustomLogger):
-    def __init__(self, hung_up: asyncio.Event) -> None:
-        super().__init__()
-        self._hung_up: Final = hung_up
+class _EndsTheStreamFromItsChunkHook(_ReportsFailures):
+    def __init__(self, ended: asyncio.Event, error: Exception) -> None:
+        super().__init__(ended)
+        self._error: Final = error
 
     async def async_post_call_streaming_hook(self, user_api_key_dict: object, response: str) -> None:
         if "PING" in response:
-            self._hung_up.set()
-            raise ValueError("chunk hook crashed on PING")
+            self._ended.set()
+            raise self._error
+
+
+def _refused_by_a_stream_hook() -> Exception:
+    from fastapi import HTTPException
+
+    return HTTPException(status_code=400, detail="rejected by a stream hook")
+
+
+def _blocked_by_a_streaming_guardrail() -> Exception:
+    from litellm.proxy._types import StreamingCallbackError
+
+    return StreamingCallbackError("blocked by a streaming guardrail")
+
+
+def _crashed_a_chunk_hook() -> Exception:
+    return ValueError("chunk hook crashed on PING")
+
+
+_ANSWER_ENDINGS: Final = (
+    pytest.param(_EndsTheStreamFromItsIteratorHook, _refused_by_a_stream_hook, id="iterator-hook-refusal"),
+    pytest.param(_EndsTheStreamFromItsIteratorHook, _blocked_by_a_streaming_guardrail, id="iterator-hook-block"),
+    pytest.param(_EndsTheStreamFromItsChunkHook, _crashed_a_chunk_hook, id="chunk-hook-crash"),
+)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "blocks_the_answer",
-    [_BlocksTheAnswerAsTheClientHangsUp, _CrashesOnTheAnswerAsTheClientHangsUp],
-    ids=["iterator-hook-refusal", "chunk-hook-crash"],
-)
+@pytest.mark.parametrize("ends_the_answer, error", _ANSWER_ENDINGS[1:])
+async def test_stream_auto_execute_ended_by_a_proxy_hook_during_the_follow_up_bills_both_rounds_on_one_failure(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    ends_the_answer: Callable[[asyncio.Event, Exception], _ReportsFailures],
+    error: Callable[[], Exception],
+):
+    raised: Final = error()
+    hook: Final = ends_the_answer(asyncio.Event(), raised)
+
+    recorder: Final = await _ended_by_a_proxy_stream_hook(respx_mock, monkeypatch, hook, str(raised))
+
+    assert (recorder.logged, len(recorder.failed), await hook.reported()) == ((), 1, (raised,))
+    _assert_bills_round_one_and_the_partial_answer(recorder.failed[0], respx_mock)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_refused_during_a_follow_up_it_cannot_assemble_bills_round_one_on_the_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = await _ended_by_a_proxy_stream_hook(
+        respx_mock,
+        monkeypatch,
+        _RejectsTheStreamAfter(_answers_ping),
+        "rejected by a stream hook",
+        answer=_ANSWER_WITH_UNREADABLE_AUDIO,
+    )
+
+    assert recorder.logged == ()
+    _assert_one_row_bills_round_one(recorder.failed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_the_answer, error", _ANSWER_ENDINGS)
 async def test_stream_auto_execute_blocked_during_the_follow_up_as_the_client_hangs_up_bills_both_rounds_on_one_failure(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    blocks_the_answer: Callable[[asyncio.Event], CustomLogger],
+    ends_the_answer: Callable[[asyncio.Event, Exception], _ReportsFailures],
+    error: Callable[[], Exception],
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
@@ -2845,7 +2932,9 @@ async def test_stream_auto_execute_blocked_during_the_follow_up_as_the_client_ha
     router: Final = _chat_rounds_router()
     monkeypatch.setattr(proxy_server, "llm_router", router)
     hung_up: Final = asyncio.Event()
-    monkeypatch.setattr(litellm, "callbacks", [blocks_the_answer(hung_up)])
+    raised: Final = error()
+    hook: Final = ends_the_answer(hung_up, raised)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-blocked-as-it-hangs-up", stream=True)
 
@@ -2873,9 +2962,60 @@ async def test_stream_auto_execute_blocked_during_the_follow_up_as_the_client_ha
         assert isinstance(served, StreamingResponse)
         await _serve_until_the_client_hangs_up(served, hung_up)
         await recorder.settled(failed=1)
+        reports: Final = await hook.reported()
 
-    assert (recorder.logged, len(recorder.failed)) == ((), 1)
+    assert (recorder.logged, len(recorder.failed), reports) == ((), 1, (raised,))
     _assert_bills_round_one_and_the_partial_answer(recorder.failed[0], respx_mock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hangs_up", (False, True), ids=("reads-on", "hangs-up"))
+async def test_stream_auto_execute_refused_after_its_usage_chunk_keeps_its_success_row_and_reports_the_failure(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, hangs_up: bool
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import create_response
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    router: Final = _chat_rounds_router()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    refused: Final = asyncio.Event()
+    raised: Final = _refused_by_a_stream_hook()
+    hook: Final = _EndsTheStreamFromItsIteratorHook(refused, raised, _carries_usage)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-refused-after-usage", stream=True)
+
+    with _echo_tool_served():
+        stream: Final = await router.acompletion(
+            model="mcp-chat-rounds",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            litellm_logging_obj=logging_obj,
+        )
+        served: Final = await create_response(
+            proxy_server.async_data_generator(
+                response=stream,
+                user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+                request_data={"litellm_logging_obj": logging_obj, "model": "mcp-chat-rounds", "metadata": {}},
+            ),
+            "text/event-stream",
+            {},
+        )
+        assert isinstance(served, StreamingResponse)
+        await _serve_until_the_client_hangs_up(served, refused if hangs_up else asyncio.Event())
+        await recorder.settled(logged=1, failed=1)
+        reports: Final = await hook.reported()
+
+    charged_once: Final = _chat_round_cost(_CHAT_ROUND_ONE) + _chat_round_cost(_CHAT_ROUND_TWO) - _FIXED_MARGIN
+    assert (len(recorder.logged), len(recorder.failed), reports) == (1, 1, (raised,))
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.logged[0]["response_cost"] == pytest.approx(charged_once)
+    assert recorder.failed[0]["response_cost"] == 0
 
 
 async def _stop_reading_once_the_proxy_sent(served: AsyncIterator[object], content: str) -> None:

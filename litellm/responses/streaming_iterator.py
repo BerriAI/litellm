@@ -440,6 +440,7 @@ class BaseResponsesAPIStreamingIterator:
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
+    _completed_response_cache_hit: bool | None = None
 
     def __init__(
         self,
@@ -470,7 +471,6 @@ class BaseResponsesAPIStreamingIterator:
         self._reading_on_after_consumer_left = False
         self._ended_in_a_failed_response = False
         self._success_handed_to_logging = False
-        self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
 
