@@ -2160,7 +2160,7 @@ class LiteLLMProxyRequestSetup:
                 user_api_key_dict=user_api_key_dict
             )
             for k, v in litellm_logging_metadata_headers.items():
-                if v is None:
+                if v is None or k == "authenticated_with_virtual_key":
                     continue
                 # httpx requires header values to be str or bytes; coerce numbers/bools
                 # to str and JSON-encode dict/list (e.g. user_api_key_spend is float,

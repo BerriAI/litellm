@@ -657,6 +657,24 @@ interface RequestResponseSectionProps {
   logEntry: LogEntry;
 }
 
+function prettyMessageMetrics(logEntry: LogEntry) {
+  const promptTokens = logEntry.prompt_tokens || 0;
+  const completionTokens = logEntry.completion_tokens || 0;
+  const tokens = { prompt_tokens: promptTokens, completion_tokens: completionTokens };
+  if (isUnknownSubscriptionPrice(logEntry.call_type, logEntry.metadata?.subscription_price_unknown)) {
+    return tokens;
+  }
+  const totalSpend = logEntry.spend ?? 0;
+  const totalTokens = promptTokens + completionTokens;
+  const costBreakdown = logEntry.metadata?.cost_breakdown;
+  const useCostBreakdown = costBreakdown?.input_cost !== undefined && costBreakdown?.output_cost !== undefined;
+  const estimatedInputCost = totalTokens > 0 ? (totalSpend * promptTokens) / totalTokens : 0;
+  const estimatedOutputCost = totalTokens > 0 ? (totalSpend * completionTokens) / totalTokens : 0;
+  const inputCost = useCostBreakdown ? costBreakdown!.input_cost ?? 0 : estimatedInputCost;
+  const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
+  return { ...tokens, input_cost: inputCost, output_cost: outputCost };
+}
+
 function RequestResponseSection({
   hasResponse,
   hasError,
@@ -673,18 +691,6 @@ function RequestResponseSection({
     const data = activeTab === "request" ? getRawRequest() : getFormattedResponse();
     return JSON.stringify(data, null, 2);
   };
-
-  const totalSpend = logEntry.spend ?? 0;
-  const unknownPrice = isUnknownSubscriptionPrice(logEntry.call_type, logEntry.metadata?.subscription_price_unknown);
-  const promptTokens = logEntry.prompt_tokens || 0;
-  const completionTokens = logEntry.completion_tokens || 0;
-  const totalTokens = promptTokens + completionTokens;
-  const costBreakdown = logEntry.metadata?.cost_breakdown;
-  const useCostBreakdown = costBreakdown?.input_cost !== undefined && costBreakdown?.output_cost !== undefined;
-  const estimatedInputCost = totalTokens > 0 ? (totalSpend * promptTokens) / totalTokens : 0;
-  const estimatedOutputCost = totalTokens > 0 ? (totalSpend * completionTokens) / totalTokens : 0;
-  const inputCost = useCostBreakdown ? costBreakdown!.input_cost ?? 0 : estimatedInputCost;
-  const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
 
   return (
     <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
@@ -710,12 +716,7 @@ function RequestResponseSection({
                 <PrettyMessagesView
                   request={getRawRequest()}
                   response={getFormattedResponse()}
-                  metrics={{
-                    prompt_tokens: promptTokens,
-                    completion_tokens: completionTokens,
-                    input_cost: unknownPrice ? undefined : inputCost,
-                    output_cost: unknownPrice ? undefined : outputCost,
-                  }}
+                  metrics={prettyMessageMetrics(logEntry)}
                 />
               </TabsContent>
               <TabsContent value="json">

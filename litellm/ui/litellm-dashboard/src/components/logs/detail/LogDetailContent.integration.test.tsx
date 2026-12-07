@@ -139,17 +139,14 @@ describe("LogDetailContent", () => {
   });
 
   it("keeps tokens and never shows zero spend for an unmapped subscription model", () => {
-    render(
-      <LogDetailContent
-        logEntry={createLogEntry({
-          call_type: "antigravity_subscription_list_price_estimate",
-          prompt_tokens: 123,
-          completion_tokens: 56,
-          total_tokens: 179,
-          metadata: { subscription_price_unknown: true },
-        })}
-      />,
-    );
+    const overrides = {
+      call_type: "antigravity_subscription_list_price_estimate",
+      prompt_tokens: 123,
+      completion_tokens: 56,
+      total_tokens: 179,
+      metadata: { subscription_price_unknown: true },
+    };
+    render(<LogDetailContent logEntry={createLogEntry(overrides)} />);
 
     expect(screen.getByText("Unknown, no price mapping")).toBeInTheDocument();
     expect(screen.getAllByText(/\b123\b/).length).toBeGreaterThan(0);
