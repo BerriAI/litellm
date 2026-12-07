@@ -10,6 +10,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
+    RUNWAYML_DEFAULT_IMAGE_RATIO,
     RUNWAYML_POLLING_TIMEOUT,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
@@ -476,7 +477,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
                 "1920x1080": "1920:1080",
                 "1080x1920": "1080:1920",
             }
-            optional_params["ratio"] = size_to_ratio_map.get(size, "1920:1080")
+            optional_params["ratio"] = size_to_ratio_map.get(size, RUNWAYML_DEFAULT_IMAGE_RATIO)
 
         for k in non_default_params:
             if k not in optional_params:
@@ -513,11 +514,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         }
 
         # Add any RunwayML-specific parameters
-        if "ratio" in optional_params:
-            runwayml_request_body["ratio"] = optional_params["ratio"]
-        else:
-            # Set default ratio if not provided
-            runwayml_request_body["ratio"] = "1920:1080"
+        runwayml_request_body["ratio"] = optional_params.get("ratio", RUNWAYML_DEFAULT_IMAGE_RATIO)
 
         # Add any other optional parameters
         for k, v in optional_params.items():
