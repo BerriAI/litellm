@@ -2848,6 +2848,55 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert first == second
 
     @pytest.mark.asyncio
+    async def test_reads_of_a_finished_batch_that_arrive_while_it_is_priced_share_one_pricing(self) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+
+        priced: Final = BatchCostUsageResult(
+            cost=0.75,
+            usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
+            models=["fake-regional-batch-model"],
+            successful_requests=20000,
+            failed_requests=0,
+        )
+        output_downloaded: Final = asyncio.Event()
+
+        async def download_and_price() -> BatchCostUsageResult:
+            await output_downloaded.wait()
+            return priced
+
+        price: Final = AsyncMock(side_effect=download_and_price)
+        reads: Final = tuple(asyncio.ensure_future(finished_batch_cost("finished-batch", price)) for _ in range(5))
+        await asyncio.sleep(0)
+        reads[0].cancel()
+        reads[1].cancel()
+        output_downloaded.set()
+        answered: Final = await asyncio.gather(*reads[2:])
+
+        assert price.await_count == 1
+        assert answered == [priced, priced, priced]
+        assert await finished_batch_cost("finished-batch", price) == priced
+        assert price.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_finished_batch_whose_pricing_failed_is_priced_again_on_the_next_read(self) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+
+        priced: Final = BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+        price: Final = AsyncMock(side_effect=[RuntimeError("output download failed"), priced])
+
+        with pytest.raises(RuntimeError, match="output download failed"):
+            await finished_batch_cost("finished-batch", price)
+
+        assert await finished_batch_cost("finished-batch", price) == priced
+        assert price.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_a_finished_batch_that_takes_longer_to_price_than_the_logging_deadline_is_still_billed_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
