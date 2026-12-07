@@ -325,6 +325,9 @@ def _request_body(model: str, optional_params: dict[str, object] | None = None) 
         ("sd3.5-large", "sd3.5-large"),
         ("stability/sd3.5-medium", "sd3.5-medium"),
         ("stability/SD3.5-Medium", "sd3.5-medium"),
+        ("stability/sd3-medium", "sd3-medium"),
+        ("sd3-large-turbo", "sd3-large-turbo"),
+        ("sd3-large", "sd3-large"),
     ],
 )
 def test_sd3_request_names_the_selected_model(model: str, sent_model: str):
