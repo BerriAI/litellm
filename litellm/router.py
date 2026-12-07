@@ -733,13 +733,23 @@ def _is_keepalive_frame(chunk: object) -> bool:
 
 
 _SSE_MESSAGE_START_FRAME: Final = re.compile(rb"\A(?:(?!event:)[^\r\n]+\r?\n)*event: ?message_start\r?\n")
+_SSE_EVENT_FIELD: Final = re.compile(rb"^event:", re.MULTILINE)
+
+
+def _sse_frame_opens_message_start(frame: bytes) -> bool:
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import sse_frame_event
+
+    if _SSE_EVENT_FIELD.search(frame) is not None:
+        return _SSE_MESSAGE_START_FRAME.match(frame) is not None
+    event: Final = sse_frame_event(frame) if b"message_start" in frame else None
+    return event is not None and event.get("type") == "message_start"
 
 
 def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and _SSE_MESSAGE_START_FRAME.match(chunk) is not None
+    return isinstance(chunk, (bytes, bytearray)) and _sse_frame_opens_message_start(bytes(chunk))
 
 
 def _message_start_id(chunk: object) -> str | None:
