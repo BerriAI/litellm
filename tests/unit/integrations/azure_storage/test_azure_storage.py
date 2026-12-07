@@ -1188,20 +1188,26 @@ async def test_waiting_chain_token_readers_share_one_worker_thread(workload_iden
 
 @pytest.mark.asyncio
 async def test_waiting_service_principal_token_requests_share_one_worker_thread(mock_env_vars, monkeypatch):
+    from azure.core.credentials import AccessToken
+
     release: Final = threading.Event()
-    calls: Final[list[str | None]] = []
+    calls: Final[list[tuple[str, ...]]] = []
 
-    def slow_token_request(tenant_id: str | None, client_id: str | None, client_secret: str | None) -> str:
-        calls.append(tenant_id)
-        release.wait(timeout=5)
-        return "service-principal-token"
+    class SlowClientSecretCredential:
+        def __init__(self, *service_principal: str) -> None:
+            pass
 
-    logger: Final = AzureBlobStorageLogger()
-    monkeypatch.setattr(logger, "get_azure_ad_token_from_azure_storage", slow_token_request)
+        def get_token(self, *scopes: str, **_options: object) -> AccessToken:
+            calls.append(scopes)
+            release.wait(timeout=5)
+            return AccessToken("service-principal-token", int(time.time()) + 3600)
 
-    await _threads_held_while_tokens_are_requested(logger, release)
+    monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-with-a-slow-token-endpoint")
+    with patch("azure.identity.ClientSecretCredential", SlowClientSecretCredential):
+        logger: Final = AzureBlobStorageLogger()
+        await _threads_held_while_tokens_are_requested(logger, release)
 
-    assert len(calls) == 1
+    assert calls == [("https://storage.azure.com/.default",)]
     assert logger.azure_auth_token == "service-principal-token"
 
 
