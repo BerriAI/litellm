@@ -13872,7 +13872,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         assert provider.stream_closed is True
-        assert await _tokens_the_router_counted(router) == 2050
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     async def test_messages_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
@@ -13892,7 +13892,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert len(recorder.success_events) == 1, recorder.success_events
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
-        assert await _tokens_the_router_counted(router) == logged["total_tokens"]
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -14022,18 +14022,6 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
-
-
-async def _tokens_the_router_counted(router: Router) -> int | None:
-    async def counted() -> int | None:
-        while not (tokens := (await router.get_model_group_usage("m"))[0]):
-            await asyncio.sleep(0)
-        return tokens
-
-    try:
-        return await asyncio.wait_for(counted(), timeout=2)
-    except asyncio.TimeoutError:
-        return None
 
 
 async def _until_drained_and_closed(provider: _ProviderWithLateUsage) -> None:
