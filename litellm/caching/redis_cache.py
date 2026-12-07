@@ -272,7 +272,7 @@ def _cluster_node_pubsub_client(  # pyright: ignore[reportUnknownParameterType] 
 
 
 @functools.lru_cache(maxsize=1)
-def _redis_health_error_types() -> tuple[type, ...]:
+def _redis_health_error_types() -> tuple[type[Exception], ...]:
     """Exception types that mean the Redis backend itself is unhealthy.
 
     Command and data errors say nothing about connectivity: an INCR against a non-numeric
@@ -385,8 +385,8 @@ class RedisCircuitBreakerOpenError(Exception):
     pass
 
 
-def is_redis_unavailable(error: BaseException) -> bool:
-    return isinstance(error, RedisCircuitBreakerOpenError) or _is_redis_health_failure(error)
+def redis_unavailable_errors() -> tuple[type[Exception], ...]:
+    return (RedisCircuitBreakerOpenError, *_redis_health_error_types())
 
 
 class RedisTimeoutLogThrottle:

@@ -14,7 +14,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_cache import RedisCache, is_redis_unavailable, log_redis_failure
+from litellm.caching.redis_cache import RedisCache, log_redis_failure, redis_unavailable_errors
 from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -244,8 +244,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         return redis
 
     def _fall_back_to_local(self, key: str, error: Exception) -> None:
-        if not is_redis_unavailable(error):
-            raise error
         log_redis_failure(verbose_proxy_logger, logging.WARNING, "Using worker-local legacy rate limits", error)
         # Keep this worker's admissions and releases together until the minute rolls over.
         self.internal_usage_cache.set_cache(f"{key}::local_only", True, local_only=True, ttl=60)
@@ -259,11 +257,10 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         if redis is not None:
             try:
                 value: Final = await redis.async_get_cache(key, parent_otel_span=span, raise_on_error=True)
-                return _BUCKET_ROW.validate_python(value) if value is not None else None
-            except Exception as error:
-                if not is_redis_unavailable(error):
-                    raise
+            except redis_unavailable_errors() as error:
                 log_redis_failure(verbose_proxy_logger, logging.WARNING, "Reading local legacy rate limits", error)
+            else:
+                return _BUCKET_ROW.validate_python(value) if value is not None else None
         return self._local_bucket(key)
 
     async def _reserve_bucket(
@@ -291,7 +288,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 )
                 previous = CurrentItemRateLimit(current_requests=requests, current_tpm=tokens, current_rpm=rpm)
                 shared = True
-            except Exception as error:
+            except redis_unavailable_errors() as error:
                 self._fall_back_to_local(key, error)
         if not shared:
             previous = self._local_bucket(key)
@@ -326,14 +323,15 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 await redis.async_register_script(_SETTLE_BUCKET)(
                     keys=[key], args=[released, tokens, initial_slots, initial_rpm, refund_rpm]
                 )
-                return
-            except Exception as error:
+            except redis_unavailable_errors() as error:
                 if initial_slots < 0:
                     log_redis_failure(
                         verbose_proxy_logger, logging.WARNING, "Could not refund legacy reservation", error
                     )
                     return
                 self._fall_back_to_local(key, error)
+            else:
+                return
         current: Final = self._local_bucket(key)
         if current is None and initial_slots < 0:
             return
