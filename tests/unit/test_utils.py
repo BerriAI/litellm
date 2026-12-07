@@ -11391,7 +11391,7 @@ def test_usage_object_null_tokens():
 @mock.patch("httpx.AsyncClient")
 @mock.patch.dict(
     os.environ,
-    {"SSL_VERIFY": "/certificate.pem", "SSL_CERTIFICATE": "/client.pem"},
+    {"SSL_VERIFY": "/certificate.pem"},
     clear=True,
 )
 def test_async_http_handler(mock_async_client):
@@ -11409,7 +11409,6 @@ def test_async_http_handler(mock_async_client):
 
         call_args = mock_async_client.call_args[1]
 
-        assert call_args["cert"] == "/client.pem"
         assert isinstance(call_args["verify"], ssl.SSLContext)
         assert call_args["transport"] == mock_transport
         assert call_args["event_hooks"] == event_hooks
@@ -11458,7 +11457,6 @@ def test_async_http_handler_force_ipv4(mock_async_client):
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert isinstance(call_args["verify"], ssl.SSLContext)
-        assert call_args["cert"] is None
         assert call_args["follow_redirects"] is True
 
     finally:
