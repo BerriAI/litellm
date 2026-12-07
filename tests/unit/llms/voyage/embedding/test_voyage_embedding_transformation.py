@@ -1,10 +1,15 @@
 import datetime
+import json
+from unittest.mock import patch
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
+
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -106,3 +111,25 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/voyage/v1/embeddings"
     )
+
+
+def _sent_body(model: str, **embedding_kwargs: object) -> dict[str, object]:
+    upstream = httpx.Response(
+        200,
+        json={"object": "list", "data": [EMBEDDING_ROW], "model": "voyage-3", "usage": {"total_tokens": 1}},
+        request=httpx.Request("POST", "https://api.voyageai.com/v1/embeddings"),
+    )
+    with patch.object(HTTPHandler, "post", return_value=upstream) as post:
+        litellm.embedding(model=model, input=["hi"], api_key="test-key", **embedding_kwargs)
+    return json.loads(post.call_args.kwargs["data"])
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-3", "voyage/voyage-context-3"])
+def test_openai_float_encoding_format_is_not_sent_to_voyage(model: str):
+    # Voyage only accepts "base64" or an unset encoding_format, which returns floats (docs.voyageai.com/reference/embeddings-api, 2026-12-07)
+    assert "encoding_format" not in _sent_body(model, encoding_format="float")
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-3", "voyage/voyage-context-3"])
+def test_base64_encoding_format_is_sent_to_voyage(model: str):
+    assert _sent_body(model, encoding_format="base64")["encoding_format"] == "base64"
