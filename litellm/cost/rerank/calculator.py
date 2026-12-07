@@ -21,7 +21,7 @@ def _rerank_model_info(model: str, custom_llm_provider: str) -> ModelInfo | None
 def response_billed_units(completion_response: object) -> RerankBilledUnits | None:
     if not isinstance(completion_response, RerankResponse):
         return None
-    billed_units: Final = (completion_response.meta or {}).get("billed_units") or {}
+    billed_units: Final[RerankBilledUnits] = (completion_response.meta or {}).get("billed_units") or {}
     return RerankBilledUnits(
         search_units=billed_units.get("search_units"),
         total_tokens=billed_units.get("total_tokens"),
