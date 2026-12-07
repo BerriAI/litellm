@@ -3196,7 +3196,7 @@
         "chat_completions": true,
         "responses": true,
         "text_completion": true,
-        "embeddings": false,
+        "embeddings": true,
         "image_generations": false,
         "image_edits": false,
         "audio_transcriptions": false,
