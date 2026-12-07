@@ -8455,12 +8455,25 @@ async def test_gemini_live_tool_call_after_response_cancel_still_reaches_the_cli
 
 
 @pytest.mark.asyncio
-async def test_response_cancel_before_the_first_gemini_live_output_drops_the_whole_answer(monkeypatch):
+@pytest.mark.parametrize(
+    "event_that_starts_the_answer",
+    [
+        json.loads(_TEXT_ITEM_CREATE),
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_weather", "output": '{"weather": "sunny"}'},
+        },
+    ],
+    ids=["user_text", "function_call_output"],
+)
+async def test_response_cancel_before_the_first_gemini_live_output_drops_the_whole_answer(
+    monkeypatch, event_that_starts_the_answer
+):
     """A cancel sent while Gemini is still preparing the answer must drop it through the pause
     between a holding line and the answer, and the dropped answer's tokens and searches are still billed."""
     streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
     streaming.logging_obj = _mock_logging()
-    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE), {"type": "response.cancel"})
+    await _relay_client_events(streaming, event_that_starts_the_answer, {"type": "response.cancel"})
     before_answer: Final = _events_sent_to_client(streaming)
 
     await _relay_gemini_frames(

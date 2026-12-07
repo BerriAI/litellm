@@ -999,6 +999,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             function_response["name"] = function_name
 
         tool_response_message: Final = {"toolResponse": {"functionResponses": [function_response]}}
+        self._awaiting_response = True
 
         return [json.dumps(tool_response_message)]
 
