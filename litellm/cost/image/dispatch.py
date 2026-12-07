@@ -188,12 +188,6 @@ class CostCalculatorUtils:
             )
             if xai_cost is not None:
                 return xai_cost
-        if custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
-            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
-
-            return runwayml_image_cost_calculator(
-                model=model, image_response=completion_response, optional_params=optional_params, model_info=pricing
-            )
         model_priced_calculator: Final = _model_priced_image_cost_calculator(
             custom_llm_provider, model, pricing, report_token_cost
         )
@@ -264,6 +258,16 @@ class CostCalculatorUtils:
                 image_response=completion_response,
                 optional_params=optional_params,
                 model_info=pricing,
+            )
+        elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
+            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
+
+            return runwayml_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                optional_params=optional_params,
+                model_info=pricing,
+                size=size or completion_response.size or _requested_image_size(optional_params),
             )
         elif (
             custom_llm_provider == litellm.LlmProviders.OPENAI.value

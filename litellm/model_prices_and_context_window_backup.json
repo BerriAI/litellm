@@ -60993,11 +60993,7 @@
         "mode": "image_generation",
         "input_cost_per_image": 0.05,
         "output_cost_per_image": 0.05,
-        "provider_specific_entry": {
-            "runwayml_image": {
-                "output_cost_per_image_1080p": 0.08
-            }
-        },
+        "provider_specific_entry": {"runwayml_image": {"output_cost_per_image_720p": 0.05, "output_cost_per_image_1080p": 0.08}},
         "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
@@ -61007,7 +61003,7 @@
             "image"
         ],
         "metadata": {
-            "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. Base field is the 720p rate, billed for a ratio with a 720 side; provider_specific_entry.runwayml_image carries the 1080p rate billed for every other ratio (credits measured per ratio against the API on 2026-12-07)"
+            "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
         }
     },
     "runwayml/gen4_image_turbo": {
