@@ -2025,36 +2025,77 @@ def test_prompt_cache_key_stays_unsupported_for_vertex_hosted_mistral(local_mode
     assert "prompt_cache_key" not in dropped
 
 
-_LOGPROBS_AND_PREDICTION: Final[Mapping[str, object]] = {
-    "logprobs": True,
-    "top_logprobs": 2,
-    "prediction": {"type": "content", "content": "ok"},
-}
+_PREDICTION: Final[Mapping[str, object]] = {"type": "content", "content": "ok"}
+_LOGPROBS: Final[Mapping[str, object]] = {"logprobs": True, "top_logprobs": 2}
+
+
+@pytest.fixture
+def logprobs_capabilities(local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+
+    for model, extra in (("with-logprobs", {"supports_logprobs": True}), ("without-logprobs", {})):
+        monkeypatch.setitem(
+            litellm.model_cost, f"mistral/{model}", {"litellm_provider": "mistral", "mode": "chat", **extra}
+        )
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["mistral", "codestral"])
-def test_logprobs_and_prediction_are_sent_to_the_mistral_api(
-    local_model_cost_map: None, custom_llm_provider: str
-) -> None:
+def test_prediction_is_sent_to_the_mistral_api(logprobs_capabilities: None, custom_llm_provider: str) -> None:
     import litellm
 
     sent: Final = litellm.get_optional_params(
-        model="mistral-small-latest", custom_llm_provider=custom_llm_provider, **_LOGPROBS_AND_PREDICTION
+        model="without-logprobs", custom_llm_provider=custom_llm_provider, prediction=_PREDICTION
     )
 
-    assert {param: sent.get(param) for param in _LOGPROBS_AND_PREDICTION} == _LOGPROBS_AND_PREDICTION
+    assert sent["prediction"] == _PREDICTION
 
 
-@pytest.mark.parametrize("param", list(_LOGPROBS_AND_PREDICTION))
-def test_logprobs_and_prediction_stay_unsupported_for_vertex_hosted_mistral(
-    local_model_cost_map: None, param: str
+def test_logprobs_are_sent_for_a_model_that_returns_them(logprobs_capabilities: None) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(model="with-logprobs", custom_llm_provider="mistral", **_LOGPROBS)
+
+    assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
+
+
+@pytest.mark.parametrize(
+    ("model", "requested"),
+    [
+        ("without-logprobs", _LOGPROBS),
+        ("without-logprobs", {"logprobs": True}),
+        ("with-logprobs", {"top_logprobs": 2}),
+        ("with-logprobs", {"logprobs": False, "top_logprobs": 2}),
+    ],
+)
+def test_logprobs_params_mistral_would_refuse_are_rejected_or_dropped(
+    logprobs_capabilities: None, model: str, requested: Mapping[str, object]
 ) -> None:
     import litellm
 
     with pytest.raises(litellm.UnsupportedParamsError):
-        litellm.get_optional_params(
-            model="mistral-medium-3", custom_llm_provider="vertex_ai", **{param: _LOGPROBS_AND_PREDICTION[param]}
-        )
+        litellm.get_optional_params(model=model, custom_llm_provider="mistral", **requested)
+
+    dropped: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="mistral", drop_params=True, **requested
+    )
+    assert "top_logprobs" not in dropped
+    assert dropped.get("logprobs") in (None, False)
+
+
+@pytest.mark.parametrize("requested", [_LOGPROBS, {"prediction": _PREDICTION}])
+def test_logprobs_and_prediction_stay_unsupported_for_vertex_hosted_mistral(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/mistral-with-logprobs",
+        {"litellm_provider": "vertex_ai-mistral_models", "mode": "chat", "supports_logprobs": True},
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="mistral-with-logprobs", custom_llm_provider="vertex_ai", **requested)
 
 
 class TestMistralToolChoice:
