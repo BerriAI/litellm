@@ -2330,6 +2330,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budget/scope/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete Scopes
+         * @description Delete the selected budget scopes without deleting their budgets.
+         */
+        post: operations["delete_scopes_budget_scope_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budget/scope/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scope Info
+         * @description Read a scope's limit and spend for the current UTC budget window.
+         */
+        get: operations["scope_info_budget_scope_info_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budget/scope/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Scopes
+         * @description List budget scopes with current-window spend, optionally for one team or organization.
+         */
+        get: operations["list_scopes_budget_scope_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budget/scope/new": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Scope
+         * @description Create a budget scope for a team or its members, optionally limited to AI tools.
+         */
+        post: operations["create_scope_budget_scope_new_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budget/scope/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Update Scope
+         * @description Update a scope's request match, grouping, or limit. Limit fields change the linked budget,
+         *     so every scope sharing that budget gets the new limit. Changing the match or grouping returns
+         *     the scope under a new scope_id.
+         */
+        post: operations["update_scope_budget_scope_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/budget/settings": {
         parameters: {
             query?: never;
@@ -9644,6 +9746,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lens/admin/privacy/exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Lens Exclusions
+         * @description List user IDs excluded from Lens by a proxy admin, ordered by user ID.
+         */
+        get: operations["list_lens_exclusions_lens_admin_privacy_exclusions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/admin/privacy/exclusions/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Add Lens Exclusion
+         * @description Exclude a user from future gateway Lens collection regardless of their key settings.
+         */
+        put: operations["add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put"];
+        post?: never;
+        /**
+         * Remove Lens Exclusion
+         * @description Remove an admin exclusion without changing the user's own Lens preference.
+         */
+        delete: operations["remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lens/login": {
         parameters: {
             query?: never;
@@ -9676,6 +9822,30 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/lens/privacy/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Lens Privacy
+         * @description Get the signed-in dashboard user's Lens collection preference and admin exclusion status.
+         */
+        get: operations["get_lens_privacy_lens_privacy_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Lens Privacy
+         * @description Change the signed-in dashboard user's Lens preference if self-service is enabled.
+         */
+        patch: operations["update_lens_privacy_lens_privacy_me_patch"];
         trace?: never;
     };
     "/lens/service": {
@@ -18111,7 +18281,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -21412,6 +21584,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/identity/providers/okta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Okta Agent Identity Providers */
+        get: operations["get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/make_public": {
         parameters: {
             query?: never;
@@ -24577,7 +24766,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+         *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -27041,6 +27232,26 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
+    "/wrapped/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Wrapped Summary
+         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
+         */
+        get: operations["get_wrapped_summary_wrapped_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{mcp_server_name}/authorize": {
         parameters: {
             query?: never;
@@ -28025,7 +28236,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -28129,9 +28341,9 @@ export interface components {
             last_authenticated_at?: string | null;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "microsoft_entra";
+            provider: "microsoft_entra" | "okta";
             /**
              * Required Roles
              * @default []
@@ -28150,6 +28362,8 @@ export interface components {
             service_principal_id?: string | null;
             /** Tenant Id */
             tenant_id: string;
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /**
          * AgentInterface
@@ -30466,7 +30680,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30495,7 +30709,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30524,7 +30738,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -32128,6 +32342,10 @@ export interface components {
         };
         /** ChatCompletionAudioObject */
         ChatCompletionAudioObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
@@ -32252,6 +32470,10 @@ export interface components {
         };
         /** ChatCompletionImageUrlObject */
         ChatCompletionImageUrlObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Detail */
             detail?: string;
             /** Format */
@@ -32265,6 +32487,10 @@ export interface components {
         };
         /** ChatCompletionInputAudio */
         ChatCompletionInputAudio: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Data */
             data: string;
             /** Format */
@@ -32337,6 +32563,13 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionSpeechMetadata */
+        ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
+            /** Style */
+            style?: string;
+        };
         /** ChatCompletionSystemMessage */
         ChatCompletionSystemMessage: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
@@ -32353,6 +32586,7 @@ export interface components {
         /** ChatCompletionTextObject */
         ChatCompletionTextObject: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
+            speech_metadata?: components["schemas"]["ChatCompletionSpeechMetadata"];
             /** Text */
             text: string;
             /**
@@ -33855,6 +34089,12 @@ export interface components {
              * @default 3600
              */
             responses_websocket_session_limit_seconds: number;
+            /**
+             * Return Raw Model Name
+             * @description Preserve the upstream response model instead of replacing it with the requested model alias. Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported.
+             * @default false
+             */
+            return_raw_model_name: boolean;
             /**
              * Return Wildcard Routes
              * @description When true, `/v1/models` lists wildcard routes like `openai/*` unless the request passes `return_wildcard_routes=false`.
@@ -38113,6 +38353,34 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** LensExclusion */
+        LensExclusion: {
+            /** Excluded */
+            excluded: boolean;
+            /** User Id */
+            user_id: string;
+        };
+        /** LensExclusionPage */
+        LensExclusionPage: {
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** User Ids */
+            user_ids: string[];
+        };
+        /** LensPrivacyPreference */
+        LensPrivacyPreference: {
+            /** Opted Out */
+            opted_out: boolean;
+        };
+        /** LensPrivacyStatus */
+        LensPrivacyStatus: {
+            /** Allow Lens Self Opt Out */
+            allow_lens_self_opt_out: boolean;
+            /** Excluded */
+            excluded: boolean;
+            /** Opted Out */
+            opted_out: boolean;
+        };
         /** ListAccessGroupsResponse */
         ListAccessGroupsResponse: {
             /** Access Groups */
@@ -38795,6 +39063,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[];
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Has User Credential */
             has_user_credential?: boolean | null;
             /** Health Check Error */
@@ -39472,6 +39745,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -39826,6 +40101,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -42157,6 +42434,11 @@ export interface components {
              */
             embedding_model?: string | null;
             /**
+             * Rerank Model
+             * @description Rerank model from model_list that re-orders the best matches before top_k is applied. Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.
+             */
+            rerank_model?: string | null;
+            /**
              * Similarity Threshold
              * @description Lowest cosine similarity a tool needs to appear in semantic results (0.0 = no cutoff).
              * @default 0
@@ -43359,6 +43641,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**
@@ -44256,6 +44543,25 @@ export interface components {
             password?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** OktaIdentityConfig */
+        OktaIdentityConfig: {
+            /** Client Id */
+            client_id: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "okta";
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
@@ -45278,7 +45584,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -50053,6 +50360,76 @@ export interface components {
              */
             window_seconds: number;
         };
+        /** ScopeChange */
+        ScopeChange: {
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Id */
+            budget_id?: string | null;
+            /** Group By */
+            group_by?: string[] | null;
+            /** Match */
+            match?: {
+                [key: string]: string[];
+            } | null;
+            /** Max Budget */
+            max_budget?: number | null;
+        };
+        /** ScopeDelete */
+        ScopeDelete: {
+            /** Scope Ids */
+            scope_ids: string[];
+        };
+        /** ScopeMatch */
+        ScopeMatch: {
+            /** Ai Tool */
+            ai_tool?: string[] | null;
+            /** Org Id */
+            org_id?: string[] | null;
+            /** Team Id */
+            team_id: string[];
+            /** User Id */
+            user_id?: string[] | null;
+        };
+        /** ScopeUpdate */
+        ScopeUpdate: {
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Id */
+            budget_id?: string | null;
+            /** Group By */
+            group_by?: string[] | null;
+            /** Match */
+            match?: {
+                [key: string]: string[];
+            } | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /** ScopeView */
+        ScopeView: {
+            /** Budget Duration */
+            budget_duration: string;
+            /** Budget Id */
+            budget_id: string;
+            /** By User */
+            by_user: {
+                [key: string]: number;
+            };
+            /** Group By */
+            group_by: "user_id"[];
+            match: components["schemas"]["ScopeMatch"];
+            /** Max Budget */
+            max_budget: number;
+            /** Resets At */
+            resets_at: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Spend */
+            spend: number;
+        };
         /** ScoreAnswer */
         ScoreAnswer: {
             /** Confidence */
@@ -50195,6 +50572,8 @@ export interface components {
             max_retries?: number | null;
             /** Search Provider */
             search_provider: string;
+            /** Search Tool Name */
+            search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
         };
@@ -53293,6 +53672,8 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
             /** Messages */
             messages?: {
                 [key: string]: unknown;
@@ -54630,6 +55011,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**
@@ -55591,6 +55977,8 @@ export interface components {
         UserAPIKeyAuth: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Agent Binding Revision */
+            agent_binding_revision?: string | null;
             /** Agent Id */
             agent_id?: string | null;
             /**
@@ -56584,6 +56972,101 @@ export interface components {
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
         };
+        /** WrappedDay */
+        WrappedDay: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Requests */
+            requests: number;
+        };
+        /** WrappedGrowth */
+        WrappedGrowth: {
+            /** First Month */
+            first_month: number;
+            /** Last Month */
+            last_month: number;
+            /** Multiple */
+            multiple: number;
+        };
+        /** WrappedInsights */
+        WrappedInsights: {
+            /** Breakout Multiple */
+            breakout_multiple: number | null;
+            growth: components["schemas"]["WrappedGrowth"] | null;
+            /** Longest Streak Days */
+            longest_streak_days: number;
+            top_ai_tool: components["schemas"]["WrappedRank"] | null;
+            /** Top Model Share */
+            top_model_share: number | null;
+        };
+        /** WrappedProvider */
+        WrappedProvider: {
+            /** Name */
+            name: string | null;
+            /** Percent */
+            percent: number;
+        };
+        /** WrappedRank */
+        WrappedRank: {
+            /** Name */
+            name: string;
+            /** Requests */
+            requests: number;
+        };
+        /** WrappedStatus */
+        WrappedStatus: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "preparing" | "partial";
+        };
+        /** WrappedSummary */
+        WrappedSummary: {
+            /** Busiest Weekday */
+            busiest_weekday: string;
+            /** Cache Savings */
+            cache_savings: number;
+            /** Daily Requests */
+            daily_requests: components["schemas"]["WrappedDay"][];
+            /**
+             * Gateway Level
+             * @enum {string}
+             */
+            gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
+            insights?: components["schemas"]["WrappedInsights"] | null;
+            /** Models Used */
+            models_used: number;
+            /** Monthly Requests */
+            monthly_requests: number[];
+            /** Partial */
+            partial: boolean;
+            peak_day: components["schemas"]["WrappedDay"];
+            /** Providers */
+            providers: components["schemas"]["WrappedProvider"][];
+            /** Top Agents */
+            top_agents: components["schemas"]["WrappedRank"][];
+            /** Top Clients */
+            top_clients: components["schemas"]["WrappedRank"][];
+            /** Top Model */
+            top_model: string | null;
+            /**
+             * Top Models
+             * @default []
+             */
+            top_models: components["schemas"]["WrappedRank"][];
+            /** Total Requests */
+            total_requests: number;
+            /** Total Spend */
+            total_spend: number;
+            /** Total Tokens */
+            total_tokens: number;
+            /** Year */
+            year: number;
+        };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
             /** Error */
@@ -57073,6 +57556,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -57427,6 +57912,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -61225,6 +61712,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_scopes_budget_scope_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScopeDelete"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": number;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scope_info_budget_scope_info_get: {
+        parameters: {
+            query: {
+                scope_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_scopes_budget_scope_list_get: {
+        parameters: {
+            query?: {
+                team_id?: string | null;
+                org_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_scope_budget_scope_new_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScopeChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_scope_budget_scope_update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScopeUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeView"];
                 };
             };
             /** @description Validation Error */
@@ -71324,6 +71973,100 @@ export interface operations {
             };
         };
     };
+    list_lens_exclusions_lens_admin_privacy_exclusions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusionPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lens_login_lens_login_get: {
         parameters: {
             query?: never;
@@ -71360,6 +72103,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_lens_privacy_lens_privacy_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+        };
+    };
+    update_lens_privacy_lens_privacy_me_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LensPrivacyPreference"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -83832,6 +84628,203 @@ export interface operations {
                 } & {
                     [key: string]: unknown;
                 };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
+                };
             };
         };
         responses: {
@@ -84342,6 +85335,7 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
+                ai_tools?: boolean;
             };
             header?: never;
             path?: never;
@@ -88104,6 +89098,26 @@ export interface operations {
         };
     };
     get_agent_identity_providers_v1_agents_identity_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string[];
+                };
+            };
+        };
+    };
+    get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -93187,6 +94201,203 @@ export interface operations {
                 } & {
                     [key: string]: unknown;
                 };
+                "multipart/form-data": {
+                    /** DecisionsFormRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase. The proxy reads it from the bytes when they show it
+                                 */
+                                format?: ("png" | "jpg" | "jpeg") | null;
+                                /**
+                                 * Part
+                                 * @description The name of the multipart part holding the image's bytes
+                                 */
+                                part: string;
+                                /** Type */
+                                type?: "image" | null;
+                            } | {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
+                };
             };
         };
         responses: {
@@ -97184,6 +98395,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_wrapped_summary_wrapped_summary_get: {
+        parameters: {
+            query?: {
+                /** @description Calendar year, defaults to the current UTC year */
+                year?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
                 };
             };
             /** @description Validation Error */

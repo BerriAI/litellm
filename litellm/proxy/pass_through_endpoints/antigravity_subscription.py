@@ -2,6 +2,7 @@ import hashlib
 import inspect
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Annotated, Final
 from uuid import uuid4
 
@@ -35,25 +36,29 @@ _CACHE: Final = InMemoryCache(default_ttl=_TTL)
 _CLIENTS: Final = LLMClientCache()
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _CLIENT_IDS: Final = TypeAdapter(tuple[str, ...])
-_INFERENCE: Final = frozenset({"generateContent", "streamGenerateContent"})
-_METHODS: Final = _INFERENCE | frozenset(
-    {
-        "countTokens",
-        "fetchAdminControls",
-        "fetchAvailableModels",
-        "fetchUserInfo",
-        "loadCodeAssist",
-        "onboardUser",
-        "listExperiments",
-        "retrieveUserQuota",
-        "retrieveUserQuotaSummary",
-        "listModelConfigs",
-    }
-)
 _SPEND_LOGGER: Final = ProxyDBLogger()
 _MAX_BODY: Final = 16 * 1024 * 1024
 _RESPONSE_CHUNK_SIZE: Final = 65536
 _KEY_HEADER: Final = SpecialHeaders.custom_litellm_api_key.value
+
+
+class _CodeAssistMethod(str, Enum):
+    GENERATE_CONTENT = "generateContent"
+    STREAM_GENERATE_CONTENT = "streamGenerateContent"
+    COUNT_TOKENS = "countTokens"
+    FETCH_ADMIN_CONTROLS = "fetchAdminControls"
+    FETCH_AVAILABLE_MODELS = "fetchAvailableModels"
+    FETCH_USER_INFO = "fetchUserInfo"
+    LOAD_CODE_ASSIST = "loadCodeAssist"
+    ONBOARD_USER = "onboardUser"
+    LIST_EXPERIMENTS = "listExperiments"
+    RETRIEVE_USER_QUOTA = "retrieveUserQuota"
+    RETRIEVE_USER_QUOTA_SUMMARY = "retrieveUserQuotaSummary"
+    LIST_MODEL_CONFIGS = "listModelConfigs"
+
+    @property
+    def is_inference(self) -> bool:
+        return self in (_CodeAssistMethod.GENERATE_CONTENT, _CodeAssistMethod.STREAM_GENERATE_CONTENT)
 
 
 async def _authenticate(request: Request) -> UserAPIKeyAuth:
@@ -330,7 +335,7 @@ def _upstream_error(reply: httpx.Response, content: bytes, authorization: str) -
         if isinstance(message, str) and token
         else "Google Code Assist returned an error."
     )
-    retry_after: Final = dict(reply.headers.items()).get("retry-after")
+    retry_after: Final = reply.headers.get("retry-after")
     headers: Final = {"retry-after": retry_after} if retry_after is not None else None
     return JSONResponse({"error": {"code": reply.status_code, "message": safe_message}}, reply.status_code, headers)
 
@@ -378,7 +383,7 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
         reply: Final = await client.send(upstream, stream=True)
     except httpx.HTTPError:
         raise HTTPException(502, "Code Assist is unavailable.") from None
-    content_type: Final = dict(reply.headers.items()).get("content-type", "application/json")
+    content_type: Final = reply.headers.get("content-type", "application/json")
     if reply.is_success and content_type.startswith("text/event-stream"):
         return StreamingResponse(
             _stream(reply, auth, google_email, model, started, upstream_url), media_type=content_type
@@ -409,9 +414,11 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
 )
 async def code_assist_method(method: str, request: Request, auth: Annotated[UserAPIKeyAuth, _RELAY_AUTH]) -> Response:
     """Relay a supported Google Code Assist method using the user's Google subscription."""
-    if method not in _METHODS:
-        raise HTTPException(404, "Unknown Code Assist method.")
-    return await _relay(request, f"/v1internal:{method}", auth, inference=method in _INFERENCE)
+    try:
+        selected_method: Final = _CodeAssistMethod(method)
+    except ValueError:
+        raise HTTPException(404, "Unknown Code Assist method.") from None
+    return await _relay(request, f"/v1internal:{selected_method.value}", auth, inference=selected_method.is_inference)
 
 
 @router.get("/v1internal/operations/{operation}")

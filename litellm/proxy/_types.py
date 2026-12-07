@@ -1,6 +1,7 @@
 import enum
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
@@ -79,7 +80,7 @@ from litellm.types.mcp import (
     validate_mcp_protocol_transport,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPEventCallbackBase, MCPInfo, MCPServerEventsConfig
-from litellm.types.proxy.agent_identity import ManagedAgentContext
+from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
     SpecialHeaders as SpecialHeaders,  # noqa: PLC0414  # public re-export
 )
@@ -566,6 +567,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
+        "/v1/agents/identity/providers/okta",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -1511,6 +1513,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1628,6 +1631,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -2652,6 +2656,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     antigravity_subscription_use_daily_upstream: bool = Field(
         False,
         description="Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.",
+    )
+
+    return_raw_model_name: bool = Field(
+        False,
+        description=(
+            "Preserve the upstream response model instead of replacing it with the requested model alias. "
+            "Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported."
+        ),
     )
 
     ldap_sync: LDAPSyncSettings | None = Field(
@@ -3836,6 +3848,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
@@ -4109,6 +4122,7 @@ class SpendLogsMetadata(TypedDict):
     billing_agent_id: ReadOnly[NotRequired[str | None]]
     agent_execution_mode: ReadOnly[NotRequired[str | None]]
     verified_human_user_id: ReadOnly[NotRequired[str | None]]
+    agent_actor_chain: ReadOnly[NotRequired[str | None]]
     autorouter_baseline_observation: ReadOnly[str | None]
     """
     Specific metadata k,v pairs logged to spendlogs for easier cost tracking
@@ -4169,6 +4183,7 @@ class SpendLogsMetadata(TypedDict):
 
 
 class SpendLogsPayload(TypedDict):
+    ai_tool: NotRequired[ReadOnly[str | None]]
     accounting_payload: NotRequired[Mapping[str, object]]  # writable-ok: capture before buffering
     accounting_log_disabled: NotRequired[bool]  # writable-ok: capture logging mode before buffering
     accounting_delivery_id: NotRequired[str]  # writable-ok: assigned once before buffering
@@ -4901,6 +4916,8 @@ class LitellmDataForBackendLLMCall(TypedDict, total=False):
     # deliberately tiny value isn't treated as a deployment health signal (see
     # router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt).
     client_side_timeout: bool
+    # True when the request body supplied the separate first-output deadline.
+    client_side_stream_ttft_timeout: bool  # writable-ok: proxy setup assembles this trusted marker in place
     keepalive_seconds: float | None
 
 
@@ -5228,8 +5245,34 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
     )
+    agent_identity_provider: Literal["okta"] | None = Field(
+        default=None,
+        description="Set to okta to let this issuer's tokens authenticate Okta-bound agents.",
+    )
+    okta_org: str | None = Field(
+        default=None,
+        description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
+        if self.agent_identity_provider != "okta":
+            if self.okta_org is not None:
+                raise ValueError("okta_org needs agent_identity_provider: okta")
+            return self
+        if not re.fullmatch(OKTA_ISSUER_PATTERN, self.issuer):
+            raise ValueError(
+                f"agent_identity_provider: okta needs an Okta issuer (https://{{domain}} or "
+                f"https://{{domain}}/oauth2/{{id}}), got {self.issuer}"
+            )
+        audiences: Final = [self.audience] if isinstance(self.audience, str) else list(self.audience or ())
+        if self.disable_audience_validation or not any(a.strip() for a in audiences):
+            raise ValueError("agent_identity_provider: okta needs audience validation")
+        if not self.okta_org or not re.fullmatch(r"[^\s/?#]+", self.okta_org):
+            raise ValueError("agent_identity_provider: okta needs okta_org without whitespace or URL separators")
+        return self
 
     @model_validator(mode="after")
     def validate_audience_configured(self) -> "JWTIssuerConfig":
@@ -5670,6 +5713,8 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
+    user_id: NotRequired[ReadOnly[str]]
+    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

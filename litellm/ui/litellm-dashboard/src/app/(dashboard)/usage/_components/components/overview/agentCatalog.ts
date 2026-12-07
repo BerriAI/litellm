@@ -1,23 +1,18 @@
 import anthropicLogo from "../../../../../../../public/assets/logos/anthropic.svg";
-import antigravityLogo from "../../../../../../../public/assets/logos/antigravity.svg";
 import claudeLogo from "../../../../../../../public/assets/logos/claude.svg";
-import cursorLogo from "../../../../../../../public/assets/logos/cursor.svg";
-import codexLogo from "../../../../../../../public/assets/logos/codex.svg";
-import geminiLogo from "../../../../../../../public/assets/logos/gemini.svg";
-import copilotLogo from "../../../../../../../public/assets/logos/github_copilot.svg";
 import githubLogo from "../../../../../../../public/assets/logos/github.svg";
 import hermesLogo from "../../../../../../../public/assets/logos/hermes.png";
 import langchainLogo from "../../../../../../../public/assets/logos/langchain.svg";
 import litellmLogo from "../../../../../../../public/assets/logos/litellm_monogram.svg";
 import openaiLogo from "../../../../../../../public/assets/logos/openai_small.svg";
 import openaiAgentsLogo from "../../../../../../../public/assets/logos/openai-agents.svg";
-import opencodeLogo from "../../../../../../../public/assets/moyai/logos/opencode.svg";
 import pydanticAiLogo from "../../../../../../../public/assets/logos/pydantic-ai-color.svg";
 import xaiLogo from "../../../../../../../public/assets/logos/xai.svg";
 import type { ParseKeys, TFunction } from "i18next";
 import type { components } from "@/lib/http/schema";
 import i18n from "@/i18n/i18n";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
+import { AI_TOOLS, aiToolForDisplay, type AIToolId } from "@/components/shared/aiTools";
 
 /** One row of `GET /tag/summary`. */
 export type TagSummaryRow = components["schemas"]["TagSummaryMetrics"];
@@ -59,44 +54,29 @@ interface AgentFamily {
   match: RegExp;
 }
 
+const TOOL_DESCRIPTIONS: Record<AIToolId, ParseKeys> = {
+  "claude-desktop": "usage.agentCatalog.descriptions.claudeDesktop",
+  "claude-code": "usage.agentCatalog.descriptions.claudeCode",
+  cursor: "usage.agentCatalog.descriptions.cursor",
+  copilot: "usage.agentCatalog.descriptions.copilot",
+  codex: "usage.agentCatalog.descriptions.codex",
+  opencode: "usage.agentCatalog.descriptions.opencode",
+  antigravity: "usage.agentCatalog.descriptions.antigravity",
+  "gemini-cli": "usage.agentCatalog.descriptions.geminiCli",
+};
+
 /**
  * Most specific first. Coding agents beat the SDK they are built on, so `codex_sdk_ts` lands on
- * Codex and only a bare `OpenAI/...` client falls through to the OpenAI SDK. Codex wears OpenAI's
- * mark as in the Lens trace view; Claude clients use the bundled Claude brand mark.
+ * Codex and only a bare `OpenAI/...` client falls through to the OpenAI SDK.
  */
 const FAMILIES: readonly AgentFamily[] = [
-  {
-    id: "antigravity",
-    label: "Antigravity",
-    description: "usage.agentCatalog.descriptions.antigravity",
-    kind: "agent",
-    logo: antigravityLogo.src,
-    match: /^(antigravity|agy)\b/i,
-  },
-  {
-    id: "gemini-cli",
-    label: "Gemini CLI",
-    description: "usage.agentCatalog.descriptions.geminiCli",
-    kind: "agent",
-    logo: geminiLogo.src,
-    match: /^gemini[-_ ]?cli\b/i,
-  },
-  {
-    id: UsageClient.ClaudeDesktop,
-    label: "Claude Desktop",
-    description: "usage.agentCatalog.descriptions.claudeDesktop",
-    kind: "agent",
-    logo: claudeLogo.src,
-    match: /^claude[-_ ]desktop\b|^claude-cli\/[^\s]+\s+\((?:[^)]*,\s*)?claude-desktop-3p\s*[,)]/i,
-  },
-  {
-    id: UsageClient.ClaudeCode,
-    label: "Claude Code",
-    description: "usage.agentCatalog.descriptions.claudeCode",
-    kind: "agent",
-    logo: claudeLogo.src,
-    match: /^(claude-code|claude_code|claude-user)\b|^claude-cli\/[^\s]+\s+\((?:[^)]*,\s*)?cli\s*[,)]/i,
-  },
+  ...AI_TOOLS.map(
+    (tool): AgentFamily => ({
+      ...tool,
+      description: TOOL_DESCRIPTIONS[tool.id],
+      kind: "agent",
+    }),
+  ),
   {
     id: "claude-unspecified",
     label: "Claude (unspecified)",
@@ -104,38 +84,6 @@ const FAMILIES: readonly AgentFamily[] = [
     kind: "agent",
     logo: claudeLogo.src,
     match: /^claude-cli\b/i,
-  },
-  {
-    id: "codex",
-    label: "Codex",
-    description: "usage.agentCatalog.descriptions.codex",
-    kind: "agent",
-    logo: codexLogo.src,
-    match: /^(codex[ _-]|codex$)/i,
-  },
-  {
-    id: "opencode",
-    label: "OpenCode",
-    description: "usage.agentCatalog.descriptions.opencode",
-    kind: "agent",
-    logo: opencodeLogo.src,
-    match: /^opencode\b/i,
-  },
-  {
-    id: "cursor",
-    label: "Cursor",
-    description: "usage.agentCatalog.descriptions.cursor",
-    kind: "agent",
-    logo: cursorLogo.src,
-    match: /^cursor\b/i,
-  },
-  {
-    id: "copilot",
-    label: "GitHub Copilot",
-    description: "usage.agentCatalog.descriptions.copilot",
-    kind: "agent",
-    logo: copilotLogo.src,
-    match: /^(github-?copilot|copilot)\b/i,
   },
   {
     id: "hermes",
@@ -276,8 +224,10 @@ export const userAgentProduct = (tag: string): string => {
   return ua.split(/[/(;]/, 1)[0].trim();
 };
 
-const familyFor = (product: string): AgentFamily | null =>
-  FAMILIES.find((family) => family.match.test(product)) ?? null;
+const familyFor = (product: string): AgentFamily | null => {
+  const tool = aiToolForDisplay(product);
+  return FAMILIES.find((family) => (tool ? family.id === tool.id : family.match.test(product))) ?? null;
+};
 
 export const clientIdentityForProduct = (product: string) => {
   const family = familyFor(product);
