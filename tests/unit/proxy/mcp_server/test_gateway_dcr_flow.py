@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
+import time_machine
 from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.requests import Request
 from starlette.responses import Response
@@ -34,6 +35,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
     MAX_CLIENT_ID_LENGTH,
+    PROXY_INFERENCE_AUDIENCE,
     SUBJECT_TOKEN_TYPES,
     TOKEN_EXCHANGE_GRANT_TYPE,
     AssertionIdentity,
@@ -75,6 +77,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
 from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     SESSION_ISSUER,
     SESSION_REFRESH_PREFIX,
+    SESSION_REFRESH_TTL_SECONDS,
     SessionPrincipal,
     mint_session_refresh_token,
     mint_session_token,
@@ -2095,8 +2098,6 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
 
 @pytest.mark.asyncio
 async def test_local_proxy_grant_keeps_inference_scope_during_refresh(monkeypatch):
-    from litellm.proxy.mcp_server.gateway_dcr_flow import PROXY_INFERENCE_AUDIENCE
-
     monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
     resource = native_client_auth_contract(_request("/.well-known/litellm-cli-auth"), False)["inference_resource"]
     client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
@@ -2652,6 +2653,38 @@ async def test_revoke_of_an_already_rotated_token_ends_its_chain():
     assert refused.status_code == 400
     assert json.loads(refused.body)["error"] == "invalid_grant"
     assert "revoked" in json.loads(refused.body)["error_description"]
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_logout_revokes_the_rotation_family_after_the_saved_refresh_expires(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    cache, minter = DualCache(), _Minter()
+    keys = session_keys_from_master_key(MASTER_KEY)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with time_machine.travel(now, tick=False) as clock:
+        client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        other_client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        principal = SessionPrincipal(user_id="u1", client_id=client_id, audience=PROXY_INFERENCE_AUDIENCE)
+        root = mint_session_refresh_token(principal, keys, now - timedelta(seconds=SESSION_REFRESH_TTL_SECONDS - 60))
+        saved = root.token.get_secret_value()
+        refreshed = await _refresh_native(saved, client_id, minter, cache, resource=resource)
+        assert refreshed.status_code == 200
+        rotated = json.loads(refreshed.body)["refresh_token"]
+        clock.shift(timedelta(seconds=120))
+        assert (await _refresh_native(saved, client_id, minter, cache, resource=resource)).status_code == 400
+        assert await _introspect(saved, cache=cache) == (200, {"active": False})
+        foreign = await revoke_refresh_token(token=saved, client_id=other_client_id, master_key=MASTER_KEY, cache=cache)
+        assert foreign.status_code == 200
+        status, body = await _introspect(rotated, cache=cache)
+        assert (status, body["active"]) == (200, True)
+
+        revoked = await revoke_refresh_token(token=saved, client_id=client_id, master_key=MASTER_KEY, cache=cache)
+        assert revoked.status_code == 200
+        assert await _introspect(rotated, cache=cache) == (200, {"active": False})
+        refused = await _refresh_native(rotated, client_id, minter, cache, resource=resource)
+        assert refused.status_code == 400
+        assert "revoked" in json.loads(refused.body)["error_description"]
 
 
 @pytest.mark.asyncio

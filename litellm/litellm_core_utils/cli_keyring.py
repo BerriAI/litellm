@@ -119,53 +119,44 @@ def _keyring_api() -> KeyringApi | KeyringNotInstalled | KeyringDisabled:
     return KeyringNotInstalled() if api is None else api
 
 
-def _answers_a_write(api: KeyringApi, timeout_seconds: float) -> bool:
-    """Whether the keychain answers a write at all, asked with a value worth nothing.
-
-    macOS derives the login keychain from `$HOME`, and `set_password` against a HOME with no usable
-    one blocks forever with no timeout of its own. Containers, CI images, `sudo -H`, and service
-    accounts all run there, and reads answer normally, so nothing cheaper tells them apart. Asking
-    with a throwaway value keeps a keychain that never answers from taking `lite login` down with
-    it, and keeps the real credential out of a store that might accept it long after we gave up.
-    A keychain that refuses the probe outright still answered it, so only silence counts against it.
-    """
-    answered: Final = threading.Event()
-
-    def ask() -> None:
-        with suppress(Exception):
-            api.set_password(KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT, _PREFLIGHT_VALUE)
-        answered.set()
-
-    threading.Thread(target=ask, daemon=True, name="litellm-cli-keyring-preflight").start()
-    return answered.wait(timeout_seconds)
-
-
-def _forget_the_preflight(api: KeyringApi) -> None:
-    """Take the throwaway probe back out.
-
-    A backend that kept nothing has nothing to remove, and the probe is worth nothing either way,
-    so a keychain that refuses to give it up costs the caller nothing.
-    """
-    with suppress(Exception):
-        api.delete_password(KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT)
-
-
 @dataclass(frozen=True, slots=True)
 class KeyringVault:
     """The OS keychain, reached through the optional `keyring` package.
 
-    A keychain that let the pre-flight time out is not asked anything else for the rest of the
-    process. The probe that timed out is still sitting in the keychain on a thread of its own, and
-    it holds the keychain against every later call, so the read after it would block on the main
-    thread with no timeout to save it. One silence is answer enough.
+    A timed-out write probe can hold the keychain against later calls. Refuse those calls while the
+    probe is still running, then let the next operation retry once the probe has returned.
     """
 
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
-    stopped_answering: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
     account: str = KEYRING_ACCOUNT
+    _preflight: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
+
+    def _answers_a_write(self, api: KeyringApi) -> bool:
+        # On macOS a write can block indefinitely without a usable login keychain. Probe with a
+        # throwaway value so a late write cannot save a credential after the caller has given up.
+        if not self._preflight.acquire(blocking=False):
+            return False
+
+        def ask() -> None:
+            try:
+                with suppress(Exception):
+                    api.set_password(KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT, _PREFLIGHT_VALUE)
+                with suppress(Exception):
+                    api.delete_password(KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT)
+            finally:
+                self._preflight.release()
+
+        probe: Final = threading.Thread(target=ask, daemon=True, name="litellm-cli-keyring-preflight")
+        try:
+            probe.start()
+        except RuntimeError:
+            self._preflight.release()
+            return False
+        probe.join(self.preflight_timeout_seconds)
+        return not probe.is_alive()
 
     def read(self) -> SecretRead:
-        if self.stopped_answering.is_set():
+        if self._preflight.locked():
             return KeyringUnreachable()
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
@@ -187,15 +178,13 @@ class KeyringVault:
         The keychain is pre-flighted first, because one that blocks rather than answering would
         otherwise hang `lite login` outright.
         """
-        if self.stopped_answering.is_set():
+        if self._preflight.locked():
             return KeyringUnreachable()
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
-        if not _answers_a_write(api, self.preflight_timeout_seconds):
-            self.stopped_answering.set()
+        if not self._answers_a_write(api):
             return KeyringUnreachable()
-        _forget_the_preflight(api)
         try:
             api.set_password(KEYRING_SERVICE, self.account, blob)
         except Exception:  # noqa: BLE001  # a keychain that refuses the write falls back to the token file

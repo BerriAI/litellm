@@ -2228,7 +2228,9 @@ async def revoke_session_refresh_token(
     signing: Final = resolve_session_signing(master_key, "mcp_gateway revoke")
     if isinstance(signing, Response):
         return signing
-    opened: Final = open_session_refresh_bearer(token, signing.keys, signing.now, expected_client_id=client_id)
+    opened: Final = open_session_refresh_bearer(
+        token, signing.keys, signing.now, expected_client_id=client_id, for_revocation=True
+    )
     if isinstance(opened, SessionRefreshOpened):
         guard: Final = _SingleUseGuard(cache)
         ended: Final = await guard.claim(_refresh_family_key(opened.family), _REFRESH_CLAIM_TTL_SECONDS)

@@ -398,6 +398,8 @@ def open_session_refresh_token(
     candidate: str,
     keys: SessionSigningKeys,
     now: datetime,
+    *,
+    for_revocation: bool = False,
 ) -> OpenedSessionToken | SessionTokenOpenError:
     """Validate a session REFRESH ``candidate`` and recover the principal.
 
@@ -405,7 +407,14 @@ def open_session_refresh_token(
     ``kind="session_refresh"`` claim is required, so an access token re-prefixed as a
     refresh one is rejected as ``SessionMalformed``.
     """
-    return _open(candidate, prefix=SESSION_REFRESH_PREFIX, expected_kind="session_refresh", keys=keys, now=now)
+    return _open(
+        candidate,
+        prefix=SESSION_REFRESH_PREFIX,
+        expected_kind="session_refresh",
+        keys=keys,
+        now=now,
+        for_revocation=for_revocation,
+    )
 
 
 def _mint(
@@ -470,6 +479,8 @@ def _open(
     expected_kind: SessionTokenKind,
     keys: SessionSigningKeys,
     now: datetime,
+    *,
+    for_revocation: bool = False,
 ) -> OpenedSessionToken | SessionTokenOpenError:
     """Prefix-route, size-bound, signature-verify, kind-check, and expiry-check an
     attacker-controlled candidate, shared by both openers so the security gate is identical
@@ -490,7 +501,12 @@ def _open(
         return SessionMalformed()
     if claims.resource_server_id is not None and claims.resource_server_ids is not None:
         return SessionMalformed()
-    if now.timestamp() >= claims.exp:
+    clock: Final = now.timestamp()
+    # During an interrupted local-proxy rotation, the expired token in the keychain
+    # can still revoke its successor for the remainder of one refresh lifetime.
+    if clock >= claims.exp and not (
+        for_revocation and claims.audience == "proxy_inference" and clock < claims.exp + SESSION_REFRESH_TTL_SECONDS
+    ):
         return SessionExpired()
     return OpenedSessionToken(
         principal=SessionPrincipal(

@@ -113,6 +113,29 @@ def test_refresh_round_trip_recovers_principal_and_caps_ttl():
     assert opened.principal == PRINCIPAL
 
 
+def test_only_recently_expired_inference_refresh_tokens_can_still_revoke():
+    principal = PRINCIPAL.model_copy(update={"audience": "proxy_inference"})
+    minted = mint_session_refresh_token(principal, KEYS, NOW)
+    inference = minted.token.get_secret_value()
+    after_expiry = minted.expires_at + timedelta(seconds=1)
+    after_rotation_window = minted.expires_at + timedelta(seconds=SESSION_REFRESH_TTL_SECONDS)
+
+    assert isinstance(
+        open_session_refresh_token(inference, KEYS, after_expiry, for_revocation=True), OpenedSessionToken
+    )
+    assert isinstance(open_session_refresh_token(inference, KEYS, after_expiry), SessionExpired)
+    assert isinstance(
+        open_session_refresh_token(inference, KEYS, after_rotation_window, for_revocation=True), SessionExpired
+    )
+    assert isinstance(
+        open_session_refresh_token(_mint_refresh(), KEYS, after_expiry, for_revocation=True), SessionExpired
+    )
+    assert isinstance(
+        open_session_refresh_token(_corrupt_signature(inference), KEYS, after_expiry, for_revocation=True),
+        SessionBadSignature,
+    )
+
+
 def test_access_token_reprefixed_as_refresh_is_rejected_by_signed_kind():
     body = _mint_access().removeprefix(SESSION_TOKEN_PREFIX)
     swapped = SESSION_REFRESH_PREFIX + body

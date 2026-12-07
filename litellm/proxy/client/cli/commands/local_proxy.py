@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
 import socket
 import ssl
@@ -73,15 +74,18 @@ _MODEL_LIST_OPTIONS: Final = frozenset(
 )
 
 
+def _state_directory() -> Path:
+    return Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
+
+
 def _lock(name: str, timeout: float) -> FileLock:
-    # Coordinate logout even when the CLI credential directory is read-only.
-    directory: Final = Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
+    directory: Final = _state_directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     return FileLock(directory / f"{name}.lock", timeout=timeout, mode=0o600)
 
 
 def _state_marker() -> Path:
-    return Path(get_cli_token_file_path()).with_name("local-proxy-initialized")
+    return _state_directory() / "local-proxy-initialized"
 
 
 def _set_signed_out(marker: Path) -> None:
@@ -90,8 +94,15 @@ def _set_signed_out(marker: Path) -> None:
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_bytes(str(marker), _SIGNED_OUT.encode("ascii"))
     except OSError:
-        with suppress(OSError):
+        try:
             marker.unlink(missing_ok=True)
+        except OSError:
+            # A read-only directory can still contain a writable marker. Never truncate it.
+            with marker.open("r+b") as existing:
+                existing.write(_SIGNED_OUT.encode("ascii"))
+                existing.flush()
+                os.fsync(existing.fileno())
+            return
         raise
 
 

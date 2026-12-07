@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import secrets
 import ssl
+import sys
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +22,9 @@ from requests import ConnectionError as GatewayConnectionError
 from typing_extensions import ReadOnly, override
 
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
+from litellm.litellm_core_utils import private_json
 from litellm.litellm_core_utils.cli_keyring import (
+    KEYRING_PREFLIGHT_ACCOUNT,
     KeyringUnreachable,
     KeyringVault,
     SecretErased,
@@ -27,7 +32,6 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretMissing,
     SecretStored,
 )
-from litellm.litellm_core_utils import private_json
 from litellm.proxy.client.cli.commands import local_proxy
 from litellm.proxy.client.cli.commands.auth import logout
 
@@ -141,7 +145,7 @@ class _Relay:
 
 
 @pytest.fixture
-def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, requests_mock: requests_mock.Mocker) -> Iterator[_Relay]:
+def relay(monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker) -> Iterator[_Relay]:
     key: Final = secrets.token_urlsafe(32)
     gateway_key: Final = secrets.token_urlsafe(32)
     record: Final[dict[str, str | int]] = {
@@ -154,7 +158,7 @@ def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, requests_mock: reques
         "revocation_endpoint": f"{_OAUTH_BASE}/revoke",
         "resource": f"{_OAUTH_BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
     }
-    marker: Final = tmp_path / ".litellm" / "local-proxy-initialized"
+    marker: Final = local_proxy._state_marker()
     marker.parent.mkdir()
     marker.touch()
     vault: Final = _MemoryVault(json.dumps(record))
@@ -227,9 +231,7 @@ def test_local_proxy_rejects_unauthorized_requests_without_contacting_gateway(
 
 
 @pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages?beta=true"])
-def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_auth(
-    relay: _Relay, path: str
-) -> None:
+def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_auth(relay: _Relay, path: str) -> None:
     state: Final = relay.state
     body: Final = b'{"model":"sample","stream":true}'
     response: Final = relay.send(
@@ -359,6 +361,43 @@ def test_local_proxy_retries_saving_the_rotated_pair_without_refreshing_again(re
     assert json.loads(state.vault.blob)["refresh_token"] == "renewed-refresh"
 
 
+def test_relay_recovers_after_a_keychain_preflight_timeout(relay: _Relay, monkeypatch: pytest.MonkeyPatch) -> None:
+    state: Final = relay.state
+    account: Final = "local-proxy-login"
+    entries: Final = {account: json.dumps({**state.record, "expires_at": _NOW})}
+    resume: Final = threading.Event()
+    probes: Final[list[threading.Thread]] = []
+
+    class Keychain:
+        def get_password(self, service: str, name: str) -> str | None:
+            return entries.get(name)
+
+        def set_password(self, service: str, name: str, password: str) -> None:
+            if name == KEYRING_PREFLIGHT_ACCOUNT and not probes:
+                probes.append(threading.current_thread())
+                resume.wait(5)
+            entries[name] = password
+
+        def delete_password(self, service: str, name: str) -> None:
+            del entries[name]
+
+    monkeypatch.delenv("LITELLM_CLI_DISABLE_KEYRING", raising=False)
+    monkeypatch.setitem(sys.modules, "keyring", Keychain())
+    relay.server.vault = KeyringVault(preflight_timeout_seconds=0.25, account=account)
+    try:
+        assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 503 ")
+        assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 503 ")
+        assert json.loads(entries[account])["refresh_token"] == "initial-refresh"
+    finally:
+        resume.set()
+        for probe in probes:
+            probe.join(5)
+
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
+    assert len(state.oauth_requests) == 1
+    assert json.loads(entries[account])["refresh_token"] == "renewed-refresh"
+
+
 @pytest.mark.parametrize("state_file_missing", [False, True])
 def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_token(
     relay: _Relay, tmp_path: Path, launch_claude: Callable[[bool], Path], state_file_missing: bool
@@ -367,6 +406,7 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     state: Final = relay.state
     requests: Final = state.requests
     token_file: Final = tmp_path / ".litellm" / "token.json"
+    token_file.parent.mkdir(exist_ok=True)
     token_file.write_text(json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
     settings: Final = launch_claude(False)
     state.vault.write(json.dumps({**state.record, "expires_at": _NOW}))
@@ -461,6 +501,36 @@ def test_local_logout_refuses_forwarding_when_the_signed_out_marker_cannot_be_wr
     assert not state.marker.exists()
     assert state.vault.blob is not None
     assert not state.oauth_requests
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
+    assert not state.requests
+
+
+def test_logout_stops_forwarding_when_an_existing_marker_cannot_be_replaced_or_removed(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state: Final = relay.state
+    replace: Final = os.replace
+    unlink: Final = Path.unlink
+
+    def replace_unless_marker(source: str, destination: str) -> None:
+        if Path(destination) == state.marker:
+            raise PermissionError("Directory is read-only")
+        replace(source, destination)
+
+    def unlink_unless_marker(path: Path, missing_ok: bool = False) -> None:
+        if path == state.marker:
+            raise PermissionError("Directory is read-only")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", replace_unless_marker)
+    monkeypatch.setattr(Path, "unlink", unlink_unless_marker)
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=503)
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 1
+    assert "signed out, but the gateway did not confirm revocation" in result.output
+    assert state.marker.read_text() == "signed-out"
     assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
     assert not state.requests
 
