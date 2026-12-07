@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
@@ -32,6 +33,7 @@ from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_httpx_client,
 )
+from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.bedrock import GuardrailConfigBlock
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -69,6 +71,26 @@ class _LlamaInvokeResponse(TypedDict):
 
 class _InvokeServiceTierParams(TypedDict):
     serviceTier: NotRequired[ReadOnly[object]]
+
+
+class _Ai21CompletionData(TypedDict):
+    text: ReadOnly[str]
+
+
+class _Ai21Completion(TypedDict):
+    data: ReadOnly[_Ai21CompletionData]
+
+
+class _Ai21InvokeResponse(TypedDict):
+    completions: ReadOnly[Sequence[_Ai21Completion]]
+
+
+class _TitanResult(TypedDict):
+    outputText: ReadOnly[str]
+
+
+class _TitanInvokeResponse(TypedDict):
+    results: ReadOnly[Sequence[_TitanResult]]
 
 
 _COHERE_INVOKE_RESPONSE: Final = TypeAdapter(_CohereInvokeResponse)
@@ -131,8 +153,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict:
@@ -152,7 +174,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         api_key: str | None,
         model: str,
         optional_params: dict,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -178,8 +200,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
 
     def sign_request(
         self,
-        headers: dict,
-        optional_params: dict,
+        headers: dict[str, object],
+        optional_params: dict[str, object],
         request_data: dict,
         api_base: str,
         api_key: str | None = None,
@@ -199,7 +221,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             fake_stream=fake_stream,
         )
 
-    def _apply_config_to_params(self, config: dict, inference_params: dict) -> None:
+    def _apply_config_to_params(self, config: Mapping[str, object], inference_params: dict[str, object]) -> None:
         """Apply config values to inference_params if not already set."""
         for k, v in config.items():
             if k not in inference_params:
@@ -209,25 +231,35 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         ## SETUP ##
         stream: Final = optional_params.pop("stream", None)
-        custom_prompt_dict: Final[dict] = litellm_params.pop("custom_prompt_dict", None) or {}
+        custom_prompts: Final = litellm_params.pop("custom_prompt_dict", None)
+        custom_prompt_dict: Final[dict] = custom_prompts if isinstance(custom_prompts, dict) else {}
         hf_model_name: Final = litellm_params.get("hf_model_name", None)
+        prompt_model: Final = hf_model_name if isinstance(hf_model_name, str) and hf_model_name else model
 
         provider: Final = self.get_bedrock_invoke_provider(model)
 
-        prompt, chat_history = self.convert_messages_to_prompt(
-            model=hf_model_name or model,
-            messages=messages,
-            provider=provider,
-            custom_prompt_dict=custom_prompt_dict,
+        has_custom_prompt: Final = prompt_model in custom_prompt_dict
+        prompt, chat_history = (
+            ("", None)
+            if provider == "mistral" and litellm.AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt)
+            else self.convert_messages_to_prompt(
+                model=prompt_model,
+                messages=messages,
+                provider=provider,
+                custom_prompt_dict=custom_prompt_dict,
+            )
         )
-        inference_params = copy.deepcopy(optional_params)
-        inference_params = {k: v for k, v in inference_params.items() if k not in self.aws_authentication_params}
+        inference_params: Final = {
+            k: v
+            for k, v in copy.deepcopy(optional_params).items()
+            if k not in self.aws_authentication_params and k not in MCP_HANDLER_KWARG_NAMES
+        }
         request_data: dict = {}
         if provider == "cohere":
             if model.startswith("cohere.command-r"):
@@ -272,7 +304,13 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             ## LOAD CONFIG
             config = litellm.AmazonMistralConfig.get_config()
             self._apply_config_to_params(config, inference_params)
-            request_data = {"prompt": prompt, **inference_params}
+            mistral_input: Final = litellm.AmazonMistralConfig.request_input(
+                model=model,
+                messages=messages,
+                prompt=prompt,
+                has_custom_prompt=has_custom_prompt,
+            )
+            request_data = {**mistral_input, **inference_params}
         elif provider == "amazon":  # amazon titan
             ## LOAD CONFIG
             config = litellm.AmazonTitanConfig.get_config()
@@ -317,10 +355,10 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -391,13 +429,15 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
                     json_mode=json_mode,
                 )
             elif provider == "ai21":
-                outputText = completion_response.get("completions")[0].get("data").get("text")
+                ai21_response: Final[_Ai21InvokeResponse] = completion_response
+                outputText = ai21_response.get("completions")[0].get("data").get("text")
             elif provider == "meta" or provider == "llama" or provider == "deepseek_r1":
                 outputText = _LLAMA_INVOKE_RESPONSE.validate_python(completion_response)["generation"]
             elif provider == "mistral":
                 outputText = litellm.AmazonMistralConfig.get_outputText(completion_response, model_response)
             else:  # amazon titan
-                outputText = completion_response.get("results")[0].get("outputText")
+                titan_response: Final[_TitanInvokeResponse] = completion_response
+                outputText = titan_response.get("results")[0].get("outputText")
         except Exception as e:
             raise BedrockError(
                 message=f"Error processing={raw_response.text}, Received error={e}",
@@ -431,7 +471,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         bedrock_input_tokens: Final = _response_header(raw_response.headers, "x-amzn-bedrock-input-token-count")
         bedrock_output_tokens: Final = _response_header(raw_response.headers, "x-amzn-bedrock-output-token-count")
 
-        prompt_tokens: Final = int(bedrock_input_tokens or litellm.token_counter(messages=messages))
+        prompt_tokens: Final = int(
+            bedrock_input_tokens or litellm.token_counter(messages=without_input_audio(messages))
+        )
 
         completion_tokens: Final = int(
             bedrock_output_tokens
@@ -457,8 +499,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         headers: dict,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -478,7 +520,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             headers, (*guardrail_headers, *service_tier_headers), metadata_headers, owned_names
         )
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
     @track_llm_api_timing()
@@ -488,8 +532,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         messages: list,
         client: AsyncHTTPHandler | None = None,
         json_mode: bool | None = None,
@@ -529,8 +573,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         messages: list,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         json_mode: bool | None = None,
@@ -578,7 +622,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         """
         return False
 
-    def convert_messages_to_prompt(self, model: str, messages, provider, custom_prompt_dict) -> tuple[str, list | None]:
+    def convert_messages_to_prompt(
+        self, model: str, messages, provider: object, custom_prompt_dict
+    ) -> tuple[str, list | None]:
         # handle anthropic prompts and amazon titan prompts
         prompt = ""
         chat_history: list | None = None

@@ -10,10 +10,12 @@ from mcp.types import (
     ElicitRequestParams,
     ElicitResult,
     ErrorData,
+    RequestParamsMeta,
 )
 
 from litellm.constants import MCP_CLIENT_TIMEOUT
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.mcp_server.client_meta import client_meta_for_upstream
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.scope_challenge import (
@@ -22,6 +24,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     is_tool_call_request,
     scope_response_from_request,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 class SamplingCallback(Protocol):
@@ -112,6 +115,10 @@ def create_elicitation_callback(timeout: float | None = None) -> ElicitationCall
 def get_scope_response() -> OAuthScopeResponse | None:
     context: Final = get_active_mcp_request_ctx()
     return scope_response_from_request(context.request) if context is not None else None
+
+
+def get_client_meta_for_upstream(server: MCPServer) -> RequestParamsMeta | None:
+    return client_meta_for_upstream(server, get_active_mcp_request_ctx())
 
 
 def get_listing_scope_response() -> OAuthScopeResponse | None:

@@ -5,17 +5,21 @@ This module handles the transformation of requests to OpenAI's /v1/responses/inp
 """
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Literal, Protocol, TypeAlias
 
 from openai.types.responses.input_token_count_params import InputTokenCountParams
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.litellm_core_utils.core_helpers import iter_items, require_attributes
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_attributes
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    convert_custom_tool_format_to_responses_shape,
+)
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.anthropic.messages.convertible_blocks import malformed_tool_result_text_error
+from litellm.llms.anthropic.messages.convertible_blocks import malformed_text_error
 from litellm.llms.anthropic.messages.native.utils import normalize_native_messages
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
@@ -23,7 +27,8 @@ from litellm.llms.anthropic.messages.responses_adapters.transformation import (
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicOutputSchema
 from litellm.types.llms.openai import ResponsesAPIRequestParams, replayable_responses_input
-from litellm.types.utils import all_litellm_params
+from litellm.types.utils import LlmProviders, all_litellm_params, is_custom_tool_fields
+from litellm.utils import responses_input_without_foreign_thought_signatures
 
 
 class ResponsesInputTextPart(TypedDict):
@@ -82,6 +87,55 @@ def _function_fields(value: object) -> _FunctionFields:
     return require_attributes(value, _FunctionFields, "get", "__contains__", "__getitem__")
 
 
+def _is_custom_tool_call(tool_call: _FieldReader) -> bool:
+    return is_custom_tool_fields(tool_call.get("type"), tool_call.get("function"), tool_call.get("custom"))
+
+
+def _assistant_tool_calls(messages: Sequence[Mapping[str, object]]) -> Iterable[_FieldReader]:
+    for msg in messages:
+        tool_calls = msg.get("tool_calls")
+        if msg.get("role") == "assistant" and tool_calls:
+            yield from (_field_reader(tool_call) for tool_call in iter_items(tool_calls))
+
+
+def _payload_name_and_text(payload: object, text_key: str) -> tuple[object, object]:
+    if has_attributes(payload, _FieldReader, "get"):
+        return payload.get("name", ""), payload.get(text_key, "")
+    return "", "" if payload is None else str(payload)
+
+
+def _custom_tool_call_ids(messages: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    call_ids: Final = (
+        tool_call.get("id") for tool_call in _assistant_tool_calls(messages) if _is_custom_tool_call(tool_call)
+    )
+    return frozenset(call_id for call_id in call_ids if isinstance(call_id, str))
+
+
+def _responses_tool_call_item(tool_call: _FieldReader) -> Mapping[str, object]:
+    call_id: Final = tool_call.get("id", "")
+    if _is_custom_tool_call(tool_call):
+        custom_name, tool_input = _payload_name_and_text(tool_call.get("custom"), "input")
+        return {"type": "custom_tool_call", "call_id": call_id, "name": custom_name, "input": tool_input}
+    function_name, arguments = _payload_name_and_text(tool_call.get("function"), "arguments")
+    return {"type": "function_call", "call_id": call_id, "name": function_name, "arguments": arguments}
+
+
+def _responses_custom_tool_format(raw_format: object) -> object:
+    format_obj: Final = as_str_mapping(raw_format)
+    return convert_custom_tool_format_to_responses_shape(format_obj) if format_obj is not None else raw_format
+
+
+def _responses_custom_tool(custom: Mapping[str, object]) -> Mapping[str, object]:
+    description: Final = custom.get("description")
+    raw_format: Final = custom.get("format")
+    return {
+        "type": "custom",
+        "name": custom.get("name", ""),
+        **({"description": description} if description is not None else {}),
+        **({"format": _responses_custom_tool_format(raw_format)} if raw_format is not None else {}),
+    }
+
+
 _ANTHROPIC_OUTPUT_SCHEMA: Final = TypeAdapter(AnthropicOutputSchema)
 
 
@@ -93,10 +147,11 @@ def _anthropic_output_schema(output_format: JsonValue) -> AnthropicOutputSchema 
 
 
 def _chat_image_block_to_responses_part(image_url: object) -> ResponsesInputImagePart | None:
-    url: Final = image_url.get("url") if isinstance(image_url, Mapping) else image_url
+    image_mapping: Final = as_str_mapping(image_url)
+    url: Final = image_mapping.get("url") if image_mapping is not None else image_url
     if not isinstance(url, str) or not url:
         return None
-    detail: Final = image_url.get("detail") if isinstance(image_url, Mapping) else None
+    detail: Final = image_mapping.get("detail") if image_mapping is not None else None
     part: Final[ResponsesInputImagePart] = {
         "type": "input_image",
         "image_url": url,
@@ -107,10 +162,11 @@ def _chat_image_block_to_responses_part(image_url: object) -> ResponsesInputImag
 
 def _chat_file_block_to_responses_part(file_value: object) -> ResponsesInputFilePart | None:
     """Only an inline file round trips: OpenAI rejects `file_data` without the `filename` beside it."""
-    if not isinstance(file_value, Mapping):
+    file_mapping: Final = as_str_mapping(file_value)
+    if file_mapping is None:
         return None
-    filename: Final = file_value.get("filename")
-    file_data: Final = file_value.get("file_data")
+    filename: Final = file_mapping.get("filename")
+    file_data: Final = file_mapping.get("file_data")
     if not isinstance(filename, str) or not filename or not isinstance(file_data, str) or not file_data:
         return None
     part: Final[ResponsesInputFilePart] = {
@@ -125,20 +181,21 @@ def _chat_block_to_responses_part(block: object, role: ResponsesContentRole) -> 
     if isinstance(block, str):
         bare: Final[ResponsesInputTextPart] = {"type": "input_text", "text": block}
         return bare
-    if not isinstance(block, Mapping):
+    block_mapping: Final = as_str_mapping(block)
+    if block_mapping is None:
         return None
-    match block.get("type"):
+    match block_mapping.get("type"):
         case "text":
-            text_value: Final = block.get("text")
+            text_value: Final = block_mapping.get("text")
             text: Final[ResponsesInputTextPart] = {
                 "type": "input_text",
                 "text": text_value if isinstance(text_value, str) else "",
             }
             return text
         case "image_url" if role == "user":
-            return _chat_image_block_to_responses_part(block.get("image_url"))
+            return _chat_image_block_to_responses_part(block_mapping.get("image_url"))
         case "file" if role == "user":
-            return _chat_file_block_to_responses_part(block.get("file"))
+            return _chat_file_block_to_responses_part(block_mapping.get("file"))
         case _:
             return None
 
@@ -249,6 +306,8 @@ class OpenAICountTokensConfig:
                         "strict": bool(tool.get("strict")),
                     }
                 )
+            elif tool.get("type") == "custom" and (custom := as_str_mapping(tool.get("custom"))) is not None:
+                transformed.append(dict(_responses_custom_tool(custom or tool)))
             else:
                 # Pass through non-function tools (e.g., web_search, file_search)
                 transformed.append(tool)
@@ -267,6 +326,7 @@ class OpenAICountTokensConfig:
         """
         input_items: Final[list[dict[str, object]]] = []
         instructions_parts: Final[list[str]] = []
+        custom_tool_call_ids: Final = _custom_tool_call_ids(messages)
 
         for msg in messages:
             role = msg.get("role", "")
@@ -297,26 +357,20 @@ class OpenAICountTokensConfig:
                 if content:
                     input_items.append({"role": "assistant", "content": content})
                 if tool_calls:
-                    for tc in iter_items(tool_calls):
-                        tool_call = _field_reader(tc)
-                        function = tool_call.get("function", {})
-                        call_id = tool_call.get("id", "")
-                        function_fields = _field_reader(function)
-                        input_items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": call_id,
-                                "name": function_fields.get("name", ""),
-                                "arguments": function_fields.get("arguments", ""),
-                            }
-                        )
+                    input_items.extend(
+                        dict(_responses_tool_call_item(_field_reader(tool_call)))
+                        for tool_call in iter_items(tool_calls)
+                    )
                 elif not content:
                     input_items.append({"role": "assistant", "content": content})
             elif role == "tool":
+                tool_call_id = msg.get("tool_call_id", "")
                 input_items.append(
                     {
-                        "type": "function_call_output",
-                        "call_id": msg.get("tool_call_id", ""),
+                        "type": "custom_tool_call_output"
+                        if isinstance(tool_call_id, str) and tool_call_id in custom_tool_call_ids
+                        else "function_call_output",
+                        "call_id": tool_call_id,
                         "output": content if isinstance(content, str) else str(content),
                     }
                 )
@@ -334,7 +388,7 @@ class OpenAICountTokensConfig:
             return "; ".join(
                 f"messages.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in e.errors()
             )
-        return None if drop_params else malformed_tool_result_text_error(messages)
+        return None if drop_params else malformed_text_error(messages)
 
     @staticmethod
     def anthropic_messages_to_responses_input(
@@ -343,6 +397,8 @@ class OpenAICountTokensConfig:
         system: object,
         tools: Sequence[Mapping[str, object]] | None,
         output_format: JsonValue = None,
+        *,
+        preserve_system_instructions: bool = False,
     ) -> ResponsesCountRequestParts:
         """Convert with the adapter /v1/messages inference uses, so the count sees the same input it bills."""
         anthropic_request: Final = AnthropicMessagesRequest(
@@ -354,7 +410,9 @@ class OpenAICountTokensConfig:
         )
         translated: Final = _TRANSLATED_REQUEST.validate_python(
             LiteLLMAnthropicToResponsesAPIAdapter().translate_request(
-                anthropic_request, include_encrypted_reasoning=False
+                anthropic_request,
+                include_encrypted_reasoning=False,
+                preserve_system_instructions=preserve_system_instructions,
             )
         )
         return OpenAICountTokensConfig.count_request_parts(
@@ -387,11 +445,15 @@ def _forwards(field: str, policy: DropPolicy) -> bool:
     return field in _COUNT_REQUEST_FIELDS or (not policy.drop_params and field in _INFERENCE_REQUEST_FIELDS)
 
 
-def _restored(field: str, value: object, policy: DropPolicy) -> object:
+def _restored(field: str, value: object, model: str, policy: DropPolicy) -> object:
     match field, value:
         case "input", _:
             return replayable_responses_input(
-                ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(value)),
+                responses_input_without_foreign_thought_signatures(
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(value)),
+                    model,
+                    LlmProviders.OPENAI.value,
+                ),
                 drops_set_created_by=policy.drop_params,
             )
         case "previous_response_id", str():
@@ -402,6 +464,6 @@ def _restored(field: str, value: object, policy: DropPolicy) -> object:
 
 def native_count_request(request: Mapping[str, object], model: str, policy: DropPolicy) -> Mapping[str, object]:
     forwarded: Final = {
-        field: _restored(field, value, policy) for field, value in request.items() if _forwards(field, policy)
+        field: _restored(field, value, model, policy) for field, value in request.items() if _forwards(field, policy)
     }
     return {**forwarded, "model": model}

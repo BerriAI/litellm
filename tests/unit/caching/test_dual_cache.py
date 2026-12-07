@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from typing import Final
@@ -475,17 +476,35 @@ async def test_dual_cache_late_attach_redis_wires_writes_and_ttl_async():
     assert in_memory.get_cache(key_after) == val_after
 
 
+class _BreakerOpenedLog(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.seen: Final = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "circuit breaker OPENED" in record.getMessage():
+            self.seen.set()
+
+
 class _OpenBreakerRedis:
     def __init__(self) -> None:
         from litellm._service_logger import ServiceLogging
         from litellm.caching.redis_cache import RedisHealth
         from litellm.redis.store_settings import RedisBreakerSettings
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
-        breaker: Final = NativeRedisBreaker(
+        breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
         )
-        breaker.failed(False)
+        opened: Final = _BreakerOpenedLog()
+        root_logger: Final = logging.getLogger()
+        # appended after caplog's handler on the root logger, so caplog already holds the record when this fires
+        root_logger.addHandler(opened)
+        try:
+            breaker.record_failure(False)
+            assert opened.seen.wait(timeout=30), "the breaker never logged that it opened"
+        finally:
+            root_logger.removeHandler(opened)
         self._health = RedisHealth(breaker, ServiceLogging())
 
     @_redis_circuit_breaker_guard
@@ -909,3 +928,51 @@ async def test_async_batch_reads_of_missing_keys_hit_redis_once_per_expiry_windo
     dual_cache.last_redis_batch_access_time.update({key: time.time() - 61 for key in keys})
     await dual_cache.async_batch_get_cache(keys)
     assert redis_cache.async_batch_get_cache.await_count == 2
+
+
+class _FormatCountingValue:
+    def __init__(self) -> None:
+        self.format_calls = 0
+
+    def __repr__(self) -> str:
+        self.format_calls += 1
+        return "formatted-cached-value"
+
+    __str__ = __repr__
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_does_not_format_cached_values_when_verbose_is_off(monkeypatch, capsys):
+    from litellm import _logging
+
+    monkeypatch.setattr(_logging, "set_verbose", False)
+    value: Final = _FormatCountingValue()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache())
+
+    await cache.async_set_cache("k", value)
+    assert await cache.async_get_cache("k") is value
+    assert cache.get_cache("k") is value
+
+    assert value.format_calls == 0
+    assert "formatted-cached-value" not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose_is_on(monkeypatch, capsys):
+    from litellm import _logging
+
+    monkeypatch.setattr(_logging, "set_verbose", True)
+    value: Final = _FormatCountingValue()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache())
+
+    await cache.async_set_cache("k", value)
+    await cache.async_set_cache_pipeline([("k2", value)])
+    await cache.async_get_cache("k")
+    cache.get_cache("k")
+
+    out: Final = capsys.readouterr().out
+    assert "async set cache: cache key: k; local_only: False; value: formatted-cached-value" in out
+    assert "async batch set cache: cache keys: [('k2', formatted-cached-value)]; local_only: False" in out
+    assert "async get cache: cache key: k; local_only: False" in out
+    assert "in_memory_result: formatted-cached-value" in out
+    assert out.count("get cache: cache result: formatted-cached-value") == 2

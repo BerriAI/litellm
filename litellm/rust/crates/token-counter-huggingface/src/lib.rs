@@ -45,7 +45,7 @@ impl HuggingFaceTokenizer {
     }
 
     /// The parsed model, for a count-only counter to share instead of parsing it again.
-    pub fn shared(&self) -> Arc<tokenizers::Tokenizer> {
+    pub fn tokenizer(&self) -> Arc<tokenizers::Tokenizer> {
         Arc::clone(&self.tokenizer)
     }
 

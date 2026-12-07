@@ -9,6 +9,7 @@ checks for each fallback target before it is attempted. Enabled by default. Opt 
 key, team and user search tool grants instead, the same check /search runs on the requested tool.
 """
 
+import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -23,6 +24,7 @@ from litellm.proxy.auth.auth_checks import (
     check_customer_model_access,
     dashboard_model_billing_auth,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.litellm_pre_call_utils import global_then_key_alias_target
 from litellm.router_api import RegistryReader, RoutingContext
 from litellm.search import asearch
@@ -67,7 +69,8 @@ async def is_search_tool_authorized_for_token(*, search_tool_name: str, valid_to
 
 
 def _is_search_request(request_kwargs: Mapping[str, object]) -> bool:
-    return request_kwargs.get("original_generic_function") is asearch
+    handler: Final = request_kwargs.get("original_generic_function")
+    return callable(handler) and inspect.unwrap(handler, stop=lambda function: function is asearch) is asearch
 
 
 def _token_in_metadata(metadata: object) -> UserAPIKeyAuth | None:
@@ -119,12 +122,15 @@ class RouterFallbackAccessCheck:
     """
     `FallbackAccessCheck` for the proxy's router: a fallback of a search request, and while `is_enforced()`
     is true any other fallback, is attempted only when the key behind the request could have requested it
-    directly. Requests that carry no key (for example internal health checks) are not restricted.
+    directly. Requests that carry no key (for example internal health checks) are not restricted, except that
+    no request falls back to a model name holding a newline, which no key could have requested directly.
     """
 
     is_enforced: Callable[[], bool]
 
     async def __call__(self, *, model: str, request_kwargs: Mapping[str, object], ctx: RoutingContext) -> bool:
+        if model_name_holds_a_newline(model):
+            return False
         valid_token: Final = _user_api_key_auth_from_request(request_kwargs)
         if valid_token is None:
             return True

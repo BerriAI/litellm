@@ -49,6 +49,7 @@ interface MemberModalProps<T extends BaseMember> {
   initialData?: T | null;
   mode: "add" | "edit";
   config: ModalConfig;
+  perToolLimits?: React.ReactNode;
 }
 
 const isEmailish = (value: string): boolean =>
@@ -82,6 +83,7 @@ const MemberModal = <T extends BaseMember>({
   initialData,
   mode,
   config,
+  perToolLimits,
 }: MemberModalProps<T>) => {
   const { t } = useTranslation();
   const schema = useMemo(() => buildMemberSchema(config, t), [config, t]);
@@ -117,7 +119,7 @@ const MemberModal = <T extends BaseMember>({
       : config.roleOptions;
 
   const renderField = (field: MemberAdditionalField, name: string) => (
-    <FormField key={name} control={form.control} name={name} label={field.label}>
+    <FormField key={name} control={form.control} name={name} label={field.label} description={field.description}>
       {({ ref, id, value, onChange, ...rest }) => {
         switch (field.type) {
           case "input":
@@ -166,6 +168,8 @@ const MemberModal = <T extends BaseMember>({
           case "multi-select":
             return (
               <MultiSelect
+                id={id}
+                aria-describedby={rest["aria-describedby"]}
                 options={field.options ?? []}
                 value={Array.isArray(value) ? value : []}
                 onValueChange={onChange}
@@ -284,7 +288,12 @@ const MemberModal = <T extends BaseMember>({
               )}
             </FormField>
 
-            {config.additionalFields?.map((field) => renderField(field, field.name))}
+            {config.additionalFields?.map((field) => (
+              <React.Fragment key={field.name}>
+                {renderField(field, field.name)}
+                {field.name === "budget_duration" && perToolLimits}
+              </React.Fragment>
+            ))}
           </FieldGroup>
 
           <div className="mt-6 text-right">

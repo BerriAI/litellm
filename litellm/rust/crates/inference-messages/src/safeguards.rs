@@ -21,7 +21,7 @@ pub trait Safeguards: Send + Sync {
     fn flush(&self) -> BoxFuture<'_, Result<Vec<Bytes>, Error>>;
 }
 
-pub(super) async fn stamped(
+pub(super) async fn apply_safeguards(
     safeguards: Option<&Arc<dyn Safeguards>>,
     output: MessagesCallResponse,
 ) -> Result<MessagesCallResponse, Error> {
@@ -168,6 +168,8 @@ mod tests {
         MessagesCallResponse::Stream {
             head: MessagesStreamHead {
                 headers: Vec::new(),
+                detached_drain: None,
+                unobserved_tail: None,
             },
             chunks: futures_util::stream::iter(chunks).boxed(),
         }
@@ -193,7 +195,7 @@ mod tests {
         #[case] results: Option<Value>,
     ) {
         let safeguards: Arc<dyn Safeguards> = Scripted::new(results.clone(), false);
-        let MessagesCallResponse::Complete(stamped) = stamped(
+        let MessagesCallResponse::Complete(stamped) = apply_safeguards(
             Some(&safeguards),
             MessagesCallResponse::Complete(response.clone()),
         )
@@ -213,7 +215,7 @@ mod tests {
         let scripted = Scripted::new(None, true);
         let safeguards: Arc<dyn Safeguards> = scripted.clone();
         let frames = collected(
-            stamped(Some(&safeguards), stream(&[b"a;b", b";c;"]))
+            apply_safeguards(Some(&safeguards), stream(&[b"a;b", b";c;"]))
                 .await
                 .unwrap(),
         )
@@ -235,7 +237,7 @@ mod tests {
         #[case] safeguards: Option<Arc<dyn Safeguards>>,
     ) {
         let frames = collected(
-            stamped(safeguards.as_ref(), stream(&[b"a;b", b";c;"]))
+            apply_safeguards(safeguards.as_ref(), stream(&[b"a;b", b";c;"]))
                 .await
                 .unwrap(),
         )
