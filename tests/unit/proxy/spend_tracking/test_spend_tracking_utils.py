@@ -8283,6 +8283,8 @@ def test_spend_logs_payload(model_id: str | None):
         "is_silent_experiment",
         "upstream_provider",
         "route_call_type",
+        "authenticated_with_virtual_key",
+        "subscription_price_unknown",
         "user_api_key_customer_org_id",
         "user_api_key_customer_org_alias",
         "user_api_key_customer_team_id",
