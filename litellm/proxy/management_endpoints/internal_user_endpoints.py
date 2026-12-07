@@ -1643,6 +1643,14 @@ async def _schedule_user_update_audit_log(
 _BLOCK_REQUIRES_PROXY_ADMIN: Final = "Only proxy admins can block or unblock users."
 
 
+def _validate_user_status(user: UpdateUserRequest) -> None:
+    if user.blocked is None or user.metadata is None:
+        return
+    metadata: Final[Mapping[str, object]] = user.metadata
+    if metadata.get("scim_active") is user.blocked:
+        raise HTTPException(status_code=400, detail="blocked and metadata.scim_active must have opposite values.")
+
+
 def _scim_active_after(blocked: bool | None, was_deactivated: bool) -> bool | None:
     if blocked is None or (not blocked and not was_deactivated):
         return None
@@ -1831,6 +1839,7 @@ async def _update_single_user_helper(
     }
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
+    _validate_user_status(user_request)
 
     if existing_user_row is not None:
         existing_user_row = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))
@@ -2509,6 +2518,9 @@ async def bulk_user_update(
                 "error": f"Maximum {MAX_BATCH_SIZE} users can be updated at once. Found {len(users_to_update)} users."
             },
         )
+
+    for user in data.users or ():
+        _validate_user_status(user)
 
     return await bulk_update_processed_users(
         users_to_update=cast(list[UpdateUserRequest], users_to_update),

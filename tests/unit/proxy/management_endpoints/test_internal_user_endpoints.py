@@ -2755,6 +2755,50 @@ def _blocked_update_rig(
     return prisma_client
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_conflicting_account_status_retries_reject_before_any_write(
+    mocker: MockerFixture, blocked: bool, bulk: bool
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update, user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    prisma: Final = _blocked_update_rig(mocker, {"scim_active": blocked})
+    admin: Final = UserAPIKeyAuth(user_id="admin-fir", user_role=LitellmUserRoles.PROXY_ADMIN)
+    conflict: Final = UpdateUserRequest(user_id="user-fir", blocked=blocked, metadata={"scim_active": blocked})
+    batch: Final = BulkUpdateUserRequest(users=[UpdateUserRequest(user_id="user-spruce", blocked=True), conflict])
+    for _ in range(2):
+        if bulk:
+            with pytest.raises(HTTPException) as rejected_batch:
+                await bulk_user_update(data=batch, user_api_key_dict=admin, litellm_changed_by=None)
+            assert rejected_batch.value.status_code == 400
+        else:
+            with pytest.raises(ProxyException) as rejected_user:
+                await user_update(data=conflict, user_api_key_dict=admin)
+            assert str(rejected_user.value.code) == "400"
+        prisma.update_data.assert_not_awaited()
+        prisma.db.litellm_verificationtoken.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_bulk_update_accepts_consistent_account_status(mocker: MockerFixture, blocked: bool) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    prisma: Final = _blocked_update_rig(mocker, {"scim_active": blocked})
+    change: Final = UpdateUserRequest(user_id="user-fir", blocked=blocked, metadata={"scim_active": not blocked})
+    result: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(users=[change]),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-fir", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+
+    assert result.successful_updates == 1
+    assert prisma.update_data.call_args.kwargs["data"]["metadata"]["scim_active"] is (not blocked)
+
+
 def _license_with_seats(mocker: MockerFixture, max_users: int | None) -> None:
     from litellm.proxy.auth.litellm_license import LicenseCheck
 
