@@ -30,6 +30,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
+from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
@@ -14722,7 +14723,7 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
 
     assert raised.value.status_code == 500
     assert raised.value.code is None
-    assert raised.value.body == {
+    assert getattr(raised.value, PROVIDER_ERROR_BODY_ATTRIBUTE) == {
         "message": f"Gemini finished with {finish_reason} and returned no output",
         "native_finish_reason": finish_reason,
         "response_id": "response-1",

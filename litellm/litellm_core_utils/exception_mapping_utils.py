@@ -1705,7 +1705,6 @@ def _map_vertex_exception(
                     content=str(original_exception),
                     request=httpx.Request(method="completion", url="https://github.com/BerriAI/litellm"),
                 ),
-                body=getattr(original_exception, "body", None),
             )
         if original_exception.status_code == 502:
             raise APIConnectionError(
