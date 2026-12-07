@@ -13,8 +13,8 @@ from typing import Final, Literal, Optional, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from litellm.models.budget import BudgetLimit
+from litellm.models.budget_scope import ScopePolicy
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
-from litellm.proxy.spend_tracking.budget_scopes import ScopePolicy
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
 
