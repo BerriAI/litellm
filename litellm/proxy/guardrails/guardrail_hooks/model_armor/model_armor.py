@@ -794,20 +794,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages: Final = data.get("messages")
-        if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-            return data
-
-        # Extract content from messages using helper from common_utils
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
         )
 
-        await self._scan_request_files(messages=messages, data=data)
+        messages: Final = data.get("messages")
+        if messages:
+            await self._scan_request_files(messages=messages, data=data)
 
-        content: Final = get_last_user_message(messages)
+        prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
+        content: Final = get_last_user_message(messages) if messages else prompt
         if not content:
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No user message or text prompt in data")
             return data
 
         # Make Model Armor request
@@ -854,12 +852,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             if self.mask_request_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
-                    # Use the helper to set the last user message with sanitized content
                     from litellm.litellm_core_utils.prompt_templates.common_utils import (
                         set_last_user_message,
                     )
 
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
+                    data["messages" if messages else "prompt"] = (
+                        set_last_user_message(messages, sanitized_content) if messages else sanitized_content
+                    )
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -893,20 +892,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
-        messages: Final = data.get("messages")
-        if not messages:
-            verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
-            return data
-
-        # Extract content from messages
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
         )
 
-        await self._scan_request_files(messages=messages, data=data)
+        messages: Final = data.get("messages")
+        if messages:
+            await self._scan_request_files(messages=messages, data=data)
 
-        content: Final = get_last_user_message(messages)
+        prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
+        content: Final = get_last_user_message(messages) if messages else prompt
         if not content:
+            verbose_proxy_logger.warning("Model Armor: not running guardrail. No user message or text prompt in data")
             return data
 
         # Make Model Armor request
@@ -950,7 +947,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                         set_last_user_message,
                     )
 
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
+                    data["messages" if messages else "prompt"] = (
+                        set_last_user_message(messages, sanitized_content) if messages else sanitized_content
+                    )
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)

@@ -6768,3 +6768,66 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+async def _run_request_hook(guardrail: ModelArmorGuardrail, hook: str, data: dict, call_type: str) -> object:
+    if hook == "pre_call":
+        return await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=MagicMock(spec=DualCache), data=data, call_type=call_type
+        )
+    return await guardrail.async_moderation_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), call_type=call_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call"])
+@pytest.mark.parametrize("call_type", ["aimage_generation", "aimage_edit", "avideo_generation", "avideo_remix"])
+async def test_model_armor_blocks_flagged_prompt_on_request_without_messages(hook: str, call_type: str):
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=hook,
+    )
+    guardrail._ensure_access_token_async = AsyncMock(return_value=("test-token", "test-project"))
+    post = AsyncMock(return_value=_armor_http_response(_armor_block()))
+    request_data = {
+        "model": "media-model",
+        "prompt": "a flagged media prompt",
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(guardrail.async_handler, "post", post), pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, hook, request_data, call_type)
+
+    assert exc_info.value.status_code == 400
+    assert "Content blocked by Model Armor" in str(exc_info.value.detail)
+    assert post.call_args.kwargs["json"] == {"userPromptData": {"text": "a flagged media prompt"}}
+    assert request_data["metadata"]["applied_guardrails"] == ["model-armor-test"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call"])
+async def test_model_armor_masks_prompt_on_request_without_messages(hook: str):
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=hook,
+        mask_request_content=True,
+    )
+    guardrail._ensure_access_token_async = AsyncMock(return_value=("test-token", "test-project"))
+    request_data = {
+        "model": "media-model",
+        "prompt": "a poster for jane@example.com",
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    post = AsyncMock(return_value=_armor_http_response(_armor_redaction("a poster for [REDACTED]")))
+    with patch.object(guardrail.async_handler, "post", post):
+        result = await _run_request_hook(guardrail, hook, request_data, "aimage_generation")
+
+    assert result is request_data
+    assert request_data["prompt"] == "a poster for [REDACTED]"
+    assert "messages" not in request_data
