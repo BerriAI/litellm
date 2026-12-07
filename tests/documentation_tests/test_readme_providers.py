@@ -182,8 +182,9 @@ def get_readme_provider_docs_pages() -> list[str]:
 
 def provider_docs_page_exists(page: str) -> bool:
     base: Final = os.path.join(provider_docs_dir, page)
-    candidates: Final = [base, os.path.join(base, "index"), os.path.join(base, os.path.basename(page))]
-    return any(os.path.isfile(candidate + suffix) for candidate in candidates for suffix in (".md", ".mdx"))
+    stems: Final = [base, os.path.join(base, "index"), os.path.join(base, os.path.basename(page))]
+    candidates: Final = [stem + ".md" for stem in stems] + [stem + ".mdx" for stem in stems]
+    return any(os.path.isfile(candidate) for candidate in candidates)
 
 
 def test_provider_docs_links_point_to_existing_pages() -> None:
