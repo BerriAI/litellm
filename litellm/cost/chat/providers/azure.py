@@ -3,6 +3,7 @@ Helper util for handling azure openai-specific cost calculation
 - e.g.: prompt caching, audio tokens
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.cost.shared.model_resolution import is_azure_model_router
@@ -49,7 +50,7 @@ def azure_routing_fees(
     request_model: str | None,
     prompt_tokens: int,
     completion_tokens: int,
-) -> dict[str, float] | None:
+) -> Mapping[str, float] | None:
     """Fees Azure adds on top of token prices, such as the Model Router fee, keyed by fee name.
 
     The fee is looked up under the model the caller asked for, or under the model the response names when that

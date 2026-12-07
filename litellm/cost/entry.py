@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -37,7 +37,7 @@ from litellm.cost.shared.candidates import cost_candidates, first_priced_candida
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
 )
-from litellm.cost.shared.cost_request import CostRequest
+from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
     LOGGED_LITELLM_PARAMS,
     base_model_for_pricing,
@@ -400,6 +400,37 @@ def completion_cost(
             vertex_location=vertex_location,
             response_api_base=response_api_base,
         )
+
+        def candidate_cost(price: Callable[[CostRequest, ResolvedCandidate], float]) -> float:
+            rust_priced: Final = (
+                rust_priced_cost(
+                    completion_response=completion_response,
+                    model=model,
+                    call_type=call_type,
+                    custom_llm_provider=custom_llm_provider,
+                    usage=cost_per_token_usage_object,
+                    region_name=region_name,
+                    base_model=base_model,
+                    custom_pricing=custom_pricing,
+                    router_model_id=router_model_id,
+                    invoked_model_id=invoked_model_id,
+                    service_tier=service_tier,
+                    data_residency=data_residency,
+                    vertex_location=vertex_location,
+                    standard_built_in_tools_params=standard_built_in_tools_params,
+                    litellm_logging_obj=litellm_logging_obj,
+                    reported_cost_applies=not caller_set_prices,
+                )
+                if pricing_provider_override is None
+                and custom_cost_per_token is None
+                and custom_cost_per_second is None
+                and model_info_override is None
+                else None
+            )
+            if rust_priced is not None:
+                return rust_priced
+            return first_priced_candidate_cost(request, price)
+
         match cost_route(call_type):
             case A2ARoute():
                 if not has_model_candidate and not request.response_carries_usage:
@@ -425,50 +456,22 @@ def completion_cost(
                     litellm_logging_obj=litellm_logging_obj,
                 )
             case RerankRoute():
-                price_candidate = rerank_cost
+                return candidate_cost(rerank_cost)
             case SpeechRoute():
-                price_candidate = speech_cost
+                return candidate_cost(speech_cost)
             case TranscriptionRoute():
-                price_candidate = transcription_cost
+                return candidate_cost(transcription_cost)
             case ImageRoute():
-                price_candidate = image_cost
+                return candidate_cost(image_cost)
             case VideoRoute():
-                price_candidate = video_cost
+                return candidate_cost(video_cost)
             case RealtimeRoute():
-                price_candidate = realtime_cost
+                return candidate_cost(realtime_cost)
             case TokenRoute():
-                price_candidate = token_cost
+                return candidate_cost(token_cost)
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
 
-        rust_priced: Final = (
-            rust_priced_cost(
-                completion_response=completion_response,
-                model=model,
-                call_type=call_type,
-                custom_llm_provider=custom_llm_provider,
-                usage=cost_per_token_usage_object,
-                region_name=region_name,
-                base_model=base_model,
-                custom_pricing=custom_pricing,
-                router_model_id=router_model_id,
-                invoked_model_id=invoked_model_id,
-                service_tier=service_tier,
-                data_residency=data_residency,
-                vertex_location=vertex_location,
-                standard_built_in_tools_params=standard_built_in_tools_params,
-                litellm_logging_obj=litellm_logging_obj,
-                reported_cost_applies=not caller_set_prices,
-            )
-            if pricing_provider_override is None
-            and custom_cost_per_token is None
-            and custom_cost_per_second is None
-            and model_info_override is None
-            else None
-        )
-        if rust_priced is not None:
-            return rust_priced
-        return first_priced_candidate_cost(request, price_candidate)
     except Exception as e:
         raise e
 

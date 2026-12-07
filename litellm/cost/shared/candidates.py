@@ -99,8 +99,8 @@ def first_priced_candidate_cost(
 
     The provider and region a candidate settles on carry over to the next candidate, as they always have.
     """
-    custom_llm_provider = request.custom_llm_provider
-    region_name = request.region_name
+    custom_llm_provider = request.custom_llm_provider  # rebind-ok: carries over to the next candidate
+    region_name = request.region_name  # rebind-ok: carries over to the next candidate
     for candidate in request.candidates:
         try:
             verbose_logger.debug("selected model name for cost calculation: %s", candidate.model)

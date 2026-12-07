@@ -38,7 +38,7 @@ class CostRequest:
     usage: Usage | None
     messages: Sequence[object]
     prompt: str
-    completion: str | list[str] | None
+    completion: str | Sequence[str] | None
     total_time: float | None
     size: str | None
     quality: str | None
