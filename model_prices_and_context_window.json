@@ -27020,6 +27020,78 @@
             "/v1/audio/speech"
         ]
     },
+    "free-elevenlabs/tts-1": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/tts-1-hd": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/auto": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/google": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/azure": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/edge": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/kokoro": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "free-elevenlabs/piper": {
+        "input_cost_per_character": 0.0,
+        "litellm_provider": "free-elevenlabs",
+        "mode": "audio_speech",
+        "source": "https://github.com/free-elevenlabs/free-elevenlabs",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "elevenlabs/scribe_v1": {
         "input_cost_per_second": 6.11e-05,
         "litellm_provider": "elevenlabs",

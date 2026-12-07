@@ -1,0 +1,338 @@
+from typing import Final
+
+import httpx
+import pytest
+import respx
+from pydantic import TypeAdapter
+
+import litellm
+
+_URL: Final = "http://127.0.0.1:8790/v1/audio/speech"
+_API_KEY: Final = "free-elevenlabs-test-key"
+_AUDIO: Final = b"ID3free-elevenlabs-audio"
+_JSON_BODY: Final = TypeAdapter(dict[str, object])
+
+
+@pytest.fixture(autouse=True)
+def free_elevenlabs_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("FREE_ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("FREE_ELEVENLABS_API_BASE", raising=False)
+
+
+def _sent_body(route: respx.Route) -> dict[str, object]:
+    return _JSON_BODY.validate_json(route.calls[-1].request.content)
+
+
+def _speak(**kwargs: object) -> litellm.types.llms.openai.HttpxBinaryResponseContent:
+    return litellm.speech(
+        **{"model": "free-elevenlabs/tts-1", "input": "Hello from LiteLLM", "voice": "alloy", **kwargs}
+    )
+
+
+def _audio_route(url: str = _URL, content_type: str = "audio/mpeg", content: bytes = _AUDIO) -> respx.Route:
+    return respx.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            content=content,
+            headers={
+                "content-type": content_type,
+                "X-FreeElevenLabs-Provider": "edge",
+                "X-FreeElevenLabs-Voice": "en-US-AriaNeural",
+                "X-FreeElevenLabs-Commercial-Rights": "free_tier",
+            },
+        )
+    )
+
+
+@respx.mock
+def test_speech_posts_an_openai_request_to_the_local_default_endpoint_without_a_key():
+    route: Final = _audio_route()
+
+    response: Final = _speak()
+
+    assert response.content == _AUDIO
+    assert response.response.headers["x-freeelevenlabs-provider"] == "edge"
+    assert route.calls[-1].request.headers.get("authorization") is None
+    assert route.calls[-1].request.headers["content-type"] == "application/json"
+    assert _sent_body(route) == {
+        "model": "tts-1",
+        "input": "Hello from LiteLLM",
+        "voice": "alloy",
+        "response_format": "mp3",
+    }
+
+
+@respx.mock
+def test_speech_treats_a_voice_name_in_the_model_route_as_the_voice():
+    route: Final = _audio_route()
+
+    _speak(model="free-elevenlabs/nova", voice=None)
+
+    assert _sent_body(route) == {
+        "model": "tts-1",
+        "input": "Hello from LiteLLM",
+        "voice": "nova",
+        "response_format": "mp3",
+    }
+
+
+@respx.mock
+def test_speech_sends_provider_pinned_models_and_dict_voices():
+    route: Final = _audio_route(content_type="audio/wav")
+
+    _speak(model="free-elevenlabs/kokoro", voice={"voice_id": "af_heart"}, response_format="wav", speed=1.25)
+
+    assert _sent_body(route) == {
+        "model": "kokoro",
+        "input": "Hello from LiteLLM",
+        "voice": "af_heart",
+        "response_format": "wav",
+        "speed": 1.25,
+    }
+
+
+@respx.mock
+def test_speech_defaults_an_empty_voice_to_alloy():
+    route: Final = _audio_route()
+
+    _speak(voice="  ")
+
+    assert _sent_body(route)["voice"] == "alloy"
+
+
+def test_speech_rejects_a_voice_object_without_a_voice_name():
+    with pytest.raises(litellm.BadRequestError, match="voice_id, id, or name"):
+        _speak(voice={"language": "en"})
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "http://127.0.0.1:8790",
+        "http://127.0.0.1:8790/v1",
+        "http://127.0.0.1:8790/v1/",
+        "http://127.0.0.1:8790/v1/audio",
+        "http://127.0.0.1:8790/v1/audio/speech",
+        "http://127.0.0.1:8790/v1/audio/speech/",
+    ],
+)
+@respx.mock
+def test_speech_normalizes_api_base_to_the_speech_endpoint(api_base: str):
+    route: Final = _audio_route()
+
+    _speak(api_base=api_base)
+
+    assert route.called
+    assert _sent_body(route)["model"] == "tts-1"
+
+
+@respx.mock
+def test_speech_reads_the_key_and_host_from_free_elevenlabs_environment_variables(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "http://localhost:9999")
+    route: Final = _audio_route("http://localhost:9999/v1/audio/speech")
+
+    _speak()
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer env-key"
+
+
+@respx.mock
+def test_speech_prefers_explicit_key_and_base_over_environment_variables(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "http://localhost:9999/v1")
+    route: Final = _audio_route("http://localhost:8888/v1/audio/speech")
+
+    _speak(api_key=_API_KEY, api_base="http://localhost:8888/v1")
+
+    assert route.calls[-1].request.headers["authorization"] == f"Bearer {_API_KEY}"
+
+
+@pytest.mark.parametrize(
+    ("response_format", "content_type", "content"),
+    [
+        ("mp3", "audio/mpeg", _AUDIO),
+        ("wav", "audio/wav", _AUDIO),
+        ("opus", "audio/ogg", _AUDIO),
+        ("flac", "audio/flac", _AUDIO),
+        ("pcm", "application/octet-stream", _AUDIO),
+        ("srt", "application/x-subrip", b"1\n00:00:00,000 --> 00:00:01,000\nHello\n"),
+        ("vtt", "text/vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n"),
+    ],
+)
+@respx.mock
+def test_speech_forwards_audio_and_subtitle_response_formats(response_format: str, content_type: str, content: bytes):
+    route: Final = _audio_route(content_type=content_type, content=content)
+
+    response: Final = _speak(response_format=response_format)
+
+    assert response.content == content
+    assert _sent_body(route)["response_format"] == response_format
+
+
+@respx.mock
+def test_speech_normalizes_response_format_case():
+    route: Final = _audio_route()
+
+    _speak(response_format="MP3")
+
+    assert _sent_body(route)["response_format"] == "mp3"
+
+
+@pytest.mark.parametrize("speed", [0.25, 1.5, 4.0, 10.0])
+@respx.mock
+def test_speech_forwards_numeric_speed_for_the_server_to_clamp(speed: float):
+    route: Final = _audio_route()
+
+    _speak(speed=speed)
+
+    assert _sent_body(route)["speed"] == speed
+
+
+@pytest.mark.parametrize("speed", ["fast", True])
+def test_speech_rejects_a_non_numeric_speed(speed: object):
+    with pytest.raises(litellm.UnsupportedParamsError, match="speed"):
+        _speak(speed=speed)
+
+
+@respx.mock
+def test_speech_drops_a_non_numeric_speed_when_drop_params_is_set():
+    route: Final = _audio_route()
+
+    _speak(speed="fast", drop_params=True)
+
+    assert "speed" not in _sent_body(route)
+
+
+def test_speech_rejects_response_formats_free_elevenlabs_cannot_encode():
+    with pytest.raises(litellm.UnsupportedParamsError, match="aac.*flac, mp3, opus, pcm, srt, vtt, wav"):
+        _speak(response_format="aac")
+
+
+def test_speech_rejects_instructions_free_elevenlabs_cannot_honor():
+    with pytest.raises(litellm.UnsupportedParamsError, match="instructions") as raised:
+        _speak(instructions="Speak warmly")
+
+    assert "response_format" not in str(raised.value)
+
+
+@pytest.mark.parametrize("timestamps_kwargs", [{"timestamps": True}, {"extra_body": {"timestamps": True}}])
+def test_speech_rejects_timestamps_that_would_change_the_response_shape(timestamps_kwargs: dict[str, object]):
+    with pytest.raises(litellm.UnsupportedParamsError, match="timestamps.*srt or vtt"):
+        _speak(**timestamps_kwargs)
+
+
+@respx.mock
+def test_speech_drops_unsupported_params_when_drop_params_is_set():
+    route: Final = _audio_route()
+
+    _speak(response_format="aac", instructions="Speak warmly", timestamps=True, drop_params=True)
+
+    assert _sent_body(route) == {
+        "model": "tts-1",
+        "input": "Hello from LiteLLM",
+        "voice": "alloy",
+        "response_format": "mp3",
+    }
+
+
+@respx.mock
+def test_speech_uses_a_registered_cost_map_model_as_a_server_model(local_model_cost_map: None):
+    litellm.register_model(
+        {
+            "free-elevenlabs/custom-tts": {
+                "litellm_provider": "free-elevenlabs",
+                "mode": "audio_speech",
+                "input_cost_per_character": 0.0,
+                "supported_endpoints": ["/v1/audio/speech"],
+            }
+        }
+    )
+    litellm.get_model_info.cache_clear()
+    route: Final = _audio_route()
+
+    _speak(model="free-elevenlabs/custom-tts", voice=None)
+
+    assert _sent_body(route)["model"] == "custom-tts"
+    assert _sent_body(route)["voice"] == "alloy"
+
+
+@respx.mock
+def test_speech_rejects_a_success_status_without_audio_or_subtitles():
+    respx.post(_URL).mock(return_value=httpx.Response(200, json={"audio_base64": "AAAA", "segments": []}))
+
+    with pytest.raises(litellm.BadGatewayError, match="instead of audio") as error:
+        _speak()
+
+    assert error.value.status_code == 502
+
+
+_REJECTIONS: Final = (
+    (400, {"detail": "unknown voice: Nobody"}, litellm.BadRequestError, "unknown voice: Nobody"),
+    (400, {"detail": "unknown model: nope"}, litellm.BadRequestError, "unknown model: nope"),
+    (401, {"detail": "invalid or missing API key"}, litellm.AuthenticationError, "invalid or missing API key"),
+    (413, {"detail": "input exceeds 4096 characters"}, litellm.BadRequestError, "input exceeds 4096 characters"),
+    (
+        422,
+        {"detail": [{"loc": ["body", "speed"], "msg": "Input should be a valid number", "type": "float_parsing"}]},
+        litellm.BadRequestError,
+        "Input should be a valid number",
+    ),
+    (
+        502,
+        {
+            "detail": {
+                "message": "all providers failed",
+                "failures": ["edge: not configured (set EDGE_TTS_ENABLED)", "kokoro: free quota exhausted"],
+            }
+        },
+        litellm.BadGatewayError,
+        "all providers failed: edge: not configured",
+    ),
+)
+
+
+@pytest.mark.parametrize(("status", "payload", "error_type", "message"), _REJECTIONS)
+@respx.mock
+def test_speech_surfaces_free_elevenlabs_rejections_as_litellm_errors(
+    status: int, payload: dict[str, object], error_type: type[Exception], message: str
+):
+    respx.post(_URL).mock(return_value=httpx.Response(status, json=payload))
+
+    with pytest.raises(error_type, match=message):
+        _speak(model="free-elevenlabs/nope" if status == 400 and "model" in message else "free-elevenlabs/tts-1")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_aspeech_posts_to_the_same_endpoint_and_returns_audio():
+    route: Final = _audio_route()
+
+    response: Final = await litellm.aspeech(
+        model="free-elevenlabs/tts-1", input="Hello from LiteLLM", voice="alloy", response_format="opus"
+    )
+
+    assert response.content == _AUDIO
+    assert _sent_body(route)["response_format"] == "opus"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_aspeech_surfaces_free_elevenlabs_rejections_as_litellm_errors():
+    respx.post(_URL).mock(return_value=httpx.Response(401, json={"detail": "invalid or missing API key"}))
+
+    with pytest.raises(litellm.AuthenticationError, match="invalid or missing API key"):
+        await litellm.aspeech(model="free-elevenlabs/tts-1", input="Hello from LiteLLM", voice="alloy")
+
+
+def test_free_elevenlabs_models_are_listed_as_free_audio_speech_models():
+    info: Final = litellm.get_model_info(model="free-elevenlabs/tts-1")
+
+    assert (info["litellm_provider"], info["mode"], info["input_cost_per_character"]) == (
+        "free-elevenlabs",
+        "audio_speech",
+        0.0,
+    )
+    assert "free-elevenlabs/tts-1" in litellm.free_elevenlabs_models
+    assert "free-elevenlabs/tts-1" in litellm.models_by_provider["free-elevenlabs"]

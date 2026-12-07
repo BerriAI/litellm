@@ -12705,6 +12705,12 @@ class ProviderConfigManager:
             from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
 
             return GnaniTextToSpeechConfig()
+        elif litellm.LlmProviders.FREE_ELEVENLABS == provider:
+            from litellm.llms.free_elevenlabs.text_to_speech.transformation import (
+                FreeElevenLabsTextToSpeechConfig,
+            )
+
+            return FreeElevenLabsTextToSpeechConfig()
         elif litellm.LlmProviders.GRADIUM == provider:
             from litellm.llms.gradium.text_to_speech.transformation import (
                 GradiumTextToSpeechConfig,

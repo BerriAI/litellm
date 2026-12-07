@@ -706,6 +706,7 @@ galadriel_models: Set[str] = set()
 nvidia_nim_models: Set[str] = set()
 nvidia_riva_models: Set[str] = set()
 gnani_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
+free_elevenlabs_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 soniox_models: Set[str] = set()
 zoom_ai_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 sambanova_models: Set[str] = set()
@@ -889,6 +890,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "nvidia_nim": nvidia_nim_models,
             "nvidia_riva": nvidia_riva_models,
             "gnani": gnani_models,
+            "free-elevenlabs": free_elevenlabs_models,
             "soniox": soniox_models,
             "zoom_ai": zoom_ai_models,
             "sambanova": sambanova_models,
@@ -1203,6 +1205,7 @@ def _known_models() -> frozenset[str]:
         | nvidia_nim_models
         | nvidia_riva_models
         | gnani_models
+        | free_elevenlabs_models
         | soniox_models
         | zoom_ai_models
         | sambanova_models
@@ -1343,6 +1346,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "nvidia_nim": nvidia_nim_models,
         "nvidia_riva": nvidia_riva_models,
         "gnani": gnani_models,
+        "free-elevenlabs": free_elevenlabs_models,
         "soniox": soniox_models,
         "zoom_ai": zoom_ai_models,
         "sambanova": sambanova_models | sambanova_embedding_models,
