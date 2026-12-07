@@ -16,7 +16,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
 from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
 from litellm.proxy.mcp_server.utils import collect_env_var_references
-from litellm.types.mcp import MCPTransport
+from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import (
     RESERVED_PROFILE_ID,
     ClientCredentialsAuthProfile,
@@ -123,6 +123,12 @@ class ServerResolutions:
     def left_out(self) -> tuple[tuple[MCPServer, UnusableProfile], ...]:
         return tuple((r.server, r.outcome) for r in self.outcomes if isinstance(r.outcome, _UNUSABLE))
 
+    def usable_or_refuse(self) -> tuple[MCPServer, ...]:
+        usable: Final = self.usable
+        if not usable and self.left_out:
+            raise_unusable_profile(self.left_out[0][1])
+        return usable
+
 
 def _plain(secret: SecretStr | None) -> str | None:
     return secret.get_secret_value() if secret else None
@@ -184,7 +190,18 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
             assert_never(profile)  # pragma: no cover
 
 
-_AUTH_HEADER_NAMES: Final = frozenset({"authorization", "proxy-authorization", "x-api-key", "api-key", "apikey"})
+_AUTH_HEADER_NAMES: Final = frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "api-key", "apikey", "cookie"}
+)
+
+
+def strip_auth_headers(
+    headers: Mapping[str, str], server: MCPServer, *, extra_stripped: str | None = None
+) -> Mapping[str, str]:
+    stripped: Final[frozenset[str]] = _AUTH_HEADER_NAMES | frozenset(
+        name.lower() for name in (server.upstream_token_header, extra_stripped) if name
+    )
+    return {name: value for name, value in headers.items() if name.lower() not in stripped}
 
 
 def _referenced_env_vars(
@@ -206,11 +223,7 @@ def _non_auth_headers(server: MCPServer) -> Mapping[str, object]:
         if server.upstream_token_header
         else _AUTH_HEADER_NAMES
     )
-    static: Final = (
-        {name: value for name, value in server.static_headers.items() if name.lower() not in stripped} or None
-        if server.static_headers
-        else None
-    )
+    static: Final = (strip_auth_headers(server.static_headers, server) or None) if server.static_headers else None
     extra: Final = (
         [name for name in server.extra_headers if name.lower() not in stripped] or None
         if server.extra_headers
@@ -335,8 +348,23 @@ async def _read_grants(caller: UserAPIKeyAuth | None, source: GrantSource) -> Gr
     return await memo.read(caller, source) if memo is not None else await source(caller)
 
 
+async def verify_profile_token(server: MCPServer, caller: UserAPIKeyAuth | None) -> MCPServer:
+    if not server.uses_auth_profile or server.auth_type != MCPAuth.oauth2 or server.auth_profile_id is None:
+        return server
+    token_failure: Final = await _token_failure(server, caller)
+    if token_failure is not None:
+        raise_unusable_profile(
+            RejectedToken(server.server_id, server.auth_profile_id, is_outage=token_failure == "upstream_unavailable")
+        )
+    return server
+
+
 async def resolve_effective_server(
-    server: MCPServer, caller: UserAPIKeyAuth | None, source: GrantSource = caller_auth_profile_grants
+    server: MCPServer,
+    caller: UserAPIKeyAuth | None,
+    source: GrantSource = caller_auth_profile_grants,
+    *,
+    preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
     if server.uses_auth_profile:
         return server
@@ -347,7 +375,7 @@ async def resolve_effective_server(
     if isinstance(selection, _REFUSALS):
         return selection
     effective: Final = with_auth_profile(server, selection)
-    if not isinstance(selection, ClientCredentialsAuthProfile):
+    if not preflight_token or not isinstance(selection, ClientCredentialsAuthProfile):
         return effective
     token_failure: Final = await _token_failure(effective, caller)
     if token_failure is None:
@@ -364,20 +392,28 @@ async def _token_failure(server: MCPServer, caller: UserAPIKeyAuth | None) -> st
 
 
 async def resolve_usable_server(
-    server: MCPServer, caller: UserAPIKeyAuth | None, source: GrantSource = caller_auth_profile_grants
+    server: MCPServer,
+    caller: UserAPIKeyAuth | None,
+    source: GrantSource = caller_auth_profile_grants,
+    *,
+    preflight_token: bool = True,
 ) -> MCPServer:
-    resolved: Final = await resolve_effective_server(server, caller, source)
+    resolved: Final = await resolve_effective_server(server, caller, source, preflight_token=preflight_token)
     if isinstance(resolved, _UNUSABLE):
         raise_unusable_profile(resolved)
     return resolved
 
 
 async def resolve_effective_servers(
-    servers: Sequence[MCPServer], caller: UserAPIKeyAuth | None, source: GrantSource = caller_auth_profile_grants
+    servers: Sequence[MCPServer],
+    caller: UserAPIKeyAuth | None,
+    source: GrantSource = caller_auth_profile_grants,
+    *,
+    preflight_token: bool = True,
 ) -> ServerResolutions:
     with shared_grant_memo():
         outcomes: Final = await asyncio.gather(
-            *(resolve_effective_server(server, caller, source) for server in servers)
+            *(resolve_effective_server(server, caller, source, preflight_token=preflight_token) for server in servers)
         )
     resolutions: Final = ServerResolutions(
         tuple(Resolution(server, outcome) for server, outcome in zip(servers, outcomes, strict=True))

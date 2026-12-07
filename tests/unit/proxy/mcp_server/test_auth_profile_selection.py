@@ -817,3 +817,19 @@ async def test_an_unusable_server_raises_its_status_and_detail(source: _Source, 
         unusable_profile_status(expected),
         unusable_profile_detail(expected),
     )
+
+
+def test_selecting_a_profile_strips_default_cookie_headers_and_keeps_non_auth_headers() -> None:
+    server: Final = _server().model_copy(
+        update={
+            "static_headers": {"Cookie": "session=default-cookie", "X-Tenant": "acme"},
+            "extra_headers": ["Cookie", "X-Tenant"],
+        }
+    )
+    selected: Final = select_auth_profile(server, (_grants({"tickets": "Build"}),))
+    assert isinstance(selected, StaticAuthProfile)
+
+    effective: Final = with_auth_profile(server, selected)
+
+    assert effective.static_headers == {"X-Tenant": "acme"}
+    assert effective.extra_headers == ["X-Tenant"]
