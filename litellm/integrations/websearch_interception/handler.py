@@ -161,10 +161,14 @@ def _caller_model(model: str, logging_obj: "LiteLLMLoggingObj | None", kwargs: M
     }
     recorded_model: Final = agentic_view["agentic_loop_params"].get("model")
     custom_llm_provider: Final = kwargs.get("custom_llm_provider")
-    return qualify_provider_stripped_model(
-        recorded_model if isinstance(recorded_model, str) and recorded_model else model,
+    requested_model: Final = recorded_model if isinstance(recorded_model, str) and recorded_model else model
+    qualified_model: Final = qualify_provider_stripped_model(
+        requested_model,
         custom_llm_provider if isinstance(custom_llm_provider, str) else "",
     )
+    if requested_model == f"cohere/{model}" and qualified_model == f"cohere_chat/{requested_model}":
+        return f"cohere_chat/{model}"
+    return qualified_model
 
 
 class _SearchToolLitellmParams(TypedDict, total=False):
