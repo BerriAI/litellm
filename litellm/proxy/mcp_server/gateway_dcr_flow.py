@@ -179,12 +179,14 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
-HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes", "skill_hub_routes")
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
-a server rather than the user's machine, so it gets the inference routes, never the management ones,
-and expires in minutes. The rotating refresh token, which a revocation ends, renews it. Both are bound
-to the key the client proved at the token endpoint (RFC 9449), so neither is usable without it."""
+a server rather than the user's machine, so it gets the routes a user works with (models, MCP tools,
+A2A agents, the Skills Hub), each under that user's and team's current grants, never the key, team or
+user management ones, and expires in minutes. The rotating refresh token, which a revocation ends,
+renews it. Both are bound to the key the client proved at the token endpoint (RFC 9449), so neither is
+usable without it."""
 _DPOP_REPLAY_CACHE_PREFIX: Final = "mcp_gateway_dcr_dpop_used:"
 _DPOP_REQUIRED_DESCRIPTION: Final = (
     f"a grant for a hosted callback needs a DPoP proof ({DPOP_ALGORITHM}) for POST on the token endpoint"

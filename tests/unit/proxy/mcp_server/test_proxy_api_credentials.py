@@ -15,7 +15,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
-from litellm.proxy.mcp_server.gateway_dcr_flow import ConsentTeam, MintedProxyCredential
+from litellm.proxy.mcp_server.gateway_dcr_flow import HOSTED_CLIENT_ROUTES, ConsentTeam, MintedProxyCredential
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
     lookup_consent_teams_from_database,
@@ -290,6 +290,33 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
     assert _route_status(minted, "/v1/chat/completions") == chat_status
     assert _route_status(minted, "/mcp") == mcp_status
     assert _route_status(minted, "/mcp/tools/call") == mcp_status
+
+
+@pytest.mark.parametrize(
+    "method, route, status",
+    [
+        ("POST", "/v1/chat/completions", 200),
+        ("GET", "/mcp-rest/tools/list", 200),
+        ("POST", "/mcp-rest/tools/call", 200),
+        ("GET", "/v1/agents", 200),
+        ("POST", "/a2a/agent-1/message/send", 200),
+        ("GET", "/skill-hub/skills", 200),
+        ("GET", "/skill-hub/skills/release-notes/archive", 200),
+        ("POST", "/skill-hub/skills/upload", 200),
+        ("POST", "/key/generate", 403),
+        ("POST", "/team/new", 403),
+        ("POST", "/user/new", 403),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_hosted_sign_in_reaches_what_a_user_works_with_and_no_management_route(
+    load_user, fetch_teams, method, route, status
+):
+    """Someone who signs in to a hosted app through the gateway uses their models, MCP tools, A2A agents
+    and Skills Hub from it, while the credential that app's server holds cannot manage keys, teams or users."""
+    minted = await mint_proxy_credential("u1", "team-a", allowed_routes=HOSTED_CLIENT_ROUTES)
+    assert isinstance(minted, MintedProxyCredential)
+    assert _route_status(minted, route, method) == status
 
 
 @pytest.mark.asyncio
