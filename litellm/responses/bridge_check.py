@@ -148,6 +148,22 @@ def _targets_openai_api(api_base: str | None) -> bool:
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
 
 
+def openai_compatible_backend_is_pinned_to_chat(
+    model: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    shared_model_info: Mapping[str, object],
+) -> bool:
+    """True when an ``openai/`` deployment on a host other than OpenAI's pins ``model_info.mode: chat`` and
+    its backend serves chat completions, so a route that only OpenAI's own API needs must leave it on chat."""
+    return (
+        "responses/" not in model
+        and not _targets_openai_api(api_base)
+        and deployment_routing_mode(deployment_model_info, "openai") == "chat"
+        and backend_serves_chat_completions(shared_model_info)
+    )
+
+
 def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
 

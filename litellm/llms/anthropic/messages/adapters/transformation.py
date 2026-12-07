@@ -308,8 +308,9 @@ def openai_thinking_routes_to_responses(
     custom_llm_provider: str | None,
     thinking: Mapping[str, object] | None,
     deployment_model_info: Mapping[str, object] | None = None,
+    api_base: str | None = None,
 ) -> bool:
-    from litellm.responses.bridge_check import backend_serves_chat_completions, deployment_routing_mode
+    from litellm.responses.bridge_check import openai_compatible_backend_is_pinned_to_chat
 
     if not model or thinking is None or thinking.get("type") != "enabled":
         return False
@@ -317,12 +318,7 @@ def openai_thinking_routes_to_responses(
     if provider != "openai":
         return False
     model_info: Final = _registered_model_info(model, provider)
-    pinned_to_chat: Final = (
-        "responses/" not in model
-        and deployment_routing_mode(deployment_model_info, provider) == "chat"
-        and backend_serves_chat_completions(model_info or {})
-    )
-    if pinned_to_chat:
+    if openai_compatible_backend_is_pinned_to_chat(model, api_base, deployment_model_info, model_info or {}):
         return False
     return model_info is None or model_info.get("supports_reasoning") is not False
 
@@ -336,7 +332,7 @@ def _keeps_encrypted_reasoning_for_responses(
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
     return openai_thinking_routes_to_responses(
-        model, custom_llm_provider, route.thinking, deployment_model_info
+        model, custom_llm_provider, route.thinking, deployment_model_info, route.api_base
     ) or chat_completion_ends_in_responses_api(
         model,
         custom_llm_provider,
