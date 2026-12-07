@@ -11,6 +11,7 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
+use strum::VariantArray;
 
 use crate::{
     families::{Declared, FamiliesError, register},
@@ -69,8 +70,7 @@ struct Families {
 /// The service families registered in a store, and what each call records in them.
 pub struct Services {
     store: Arc<Store>,
-    redis: Families,
-    postgres: Families,
+    families: Box<[Families]>,
 }
 
 impl Services {
@@ -92,20 +92,17 @@ impl Services {
                 failed: id("failed_requests")?,
             })
         };
-        Ok(Self {
-            redis: families(Service::Redis)?,
-            postgres: families(Service::Postgres)?,
-            store,
-        })
+        let families = Service::VARIANTS
+            .iter()
+            .map(|service| families(*service))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { store, families })
     }
 
     /// Records `call` in its service's families.
     pub fn record(&self, call: &ServiceCall<'_>) -> Result<(), StoreError> {
         let service: &'static str = call.service.into();
-        let families = match call.service {
-            Service::Redis => &self.redis,
-            Service::Postgres => &self.postgres,
-        };
+        let families = &self.families[call.service as usize];
         let labels = [service.to_owned()];
         self.store.record(families.total, &labels, Op::Inc(1.0))?;
         match call.outcome {
@@ -133,7 +130,6 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
-    use strum::VariantArray;
 
     use super::*;
     use crate::{
