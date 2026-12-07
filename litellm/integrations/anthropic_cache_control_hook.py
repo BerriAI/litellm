@@ -812,15 +812,17 @@ def _block_has_one_hour_cache_control(block: object) -> bool:
 def _message_has_one_hour_cache_control(message: AllMessageValues, answered_tool_ids: Container[str]) -> bool:
     if _message_mark_reaches_provider(message) and _block_has_one_hour_cache_control(message):
         return True
-    if any(map(_block_has_one_hour_cache_control, _as_object_list(message.get("content")) or ())):
+    if any(map(_block_has_one_hour_cache_control, _as_object_list(_attribute_or_key(message, "content")) or ())):
         return True
     return any(
         _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
-        for call in _as_object_list(message.get("tool_calls")) or ()
+        for call in _as_object_list(_attribute_or_key(message, "tool_calls")) or ()
     )
 
 
-def _last_one_hour_cache_control_index(messages: Sequence[AllMessageValues], answered_tool_ids: Container[str]) -> int:
+def _last_one_hour_cache_control_index(
+    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset()
+) -> int:
     return next(
         (
             index
@@ -1174,9 +1176,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
-        short_injections: Final[
-            dict[int, ChatCompletionCachedContent]
-        ] = {}  # mutable-ok: track only successful injections in config order
+        short_injections: tuple[tuple[int, ChatCompletionCachedContent], ...] = ()  # rebind-ok: at most four placements
 
         limit_reached = False
         for point in points:
@@ -1203,7 +1203,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
                     if not openai_dialect and control.get("ttl") != "1h":
-                        short_injections[target_index] = control
+                        short_injections = (*short_injections, (target_index, control))
 
             if limit_reached:
                 break
@@ -1218,7 +1218,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             last_one_hour: Final = (
                 len(messages) if trailing_one_hour else _last_one_hour_cache_control_index(messages, client_answers)
             )
-            for target_index, injected_control in short_injections.items():
+            for target_index, injected_control in short_injections:
                 if target_index < last_one_hour:
                     AnthropicCacheControlHook._safe_insert_cache_control_in_message(
                         messages[target_index], _control_with_minimum_ttl(injected_control, True)
@@ -1531,10 +1531,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         )
         later_one_hour: Final = not openai_dialect and (
             trailing_one_hour
-            or (
-                bool(system_points or remaining_points)
-                and _last_one_hour_cache_control_index(injected_messages, frozenset()) >= 0
-            )
+            or (bool(system_points or remaining_points) and _last_one_hour_cache_control_index(injected_messages) >= 0)
         )
         if inject_system:
             control: Final = _control_with_minimum_ttl(
@@ -1551,12 +1548,13 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 processed_system[-1] = AnthropicCacheControlHook._system_block_with_breakpoint(
                     processed_system[-1], control, openai_dialect
                 )
+        system_blocks_for_ttl: Final[object] = processed_system
         forwarded_points: Final = AnthropicCacheControlHook._points_with_a_slot_left(
             remaining_points,
             AnthropicCacheControlHook.count_request_cache_breakpoints(injected_messages, processed_system)
             + external_breakpoints,
             openai_dialect,
-            later_one_hour or any(map(_block_has_one_hour_cache_control, _as_object_list(processed_system) or ())),
+            later_one_hour or any(map(_block_has_one_hour_cache_control, _as_object_list(system_blocks_for_ttl) or ())),
         )
 
         return processed_messages, processed_system, list(forwarded_points)
