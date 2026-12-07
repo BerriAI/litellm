@@ -346,12 +346,17 @@ def test_custom_openapi_filters_to_openai_routes(monkeypatch):
 
     fresh = FastAPI(title="pinned-custom", version="0.0.1")
 
+    @fresh.post("/engines/{model:path}/embeddings")
+    def embed(model: str) -> str:
+        return model
+
     @fresh.get("/ping")
     def _ping():
         return {"ok": True}
 
     monkeypatch.setattr(ps, "app", fresh, raising=True)
     schema = custom_openapi()
+    assert "post" in schema["paths"]["/engines/{model}/embeddings"]
     observed = {
         "openapi_present": "openapi" in schema,
         "paths_is_dict": isinstance(schema.get("paths"), dict),

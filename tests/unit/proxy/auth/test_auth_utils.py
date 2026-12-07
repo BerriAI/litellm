@@ -1745,6 +1745,9 @@ def test_get_model_from_request_supports_google_model_names_with_slashes():
 
 
 _URL_SELECTED_MODEL_ROUTES: Final = (
+    ("/engines/provider/embedding-model/embeddings", "provider/embedding-model"),
+    ("/openai/deployments/provider/chat-model/chat/completions", "provider/chat-model"),
+    ("/engines/provider/text-model/completions", "provider/text-model"),
     ("/v1beta/models/premium-model:generateContent", "premium-model"),
     ("/models/premium-model:generateContent", "premium-model"),
     ("/v1beta/models/premium-model:streamGenerateContent", "premium-model"),

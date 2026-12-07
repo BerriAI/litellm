@@ -2571,8 +2571,9 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
     openapi_schema = _build_openapi_schema(inputs)
 
     all_paths: Final = openapi_schema.get("paths")
+    openai_paths: Final = {route.replace(":path}", "}") for route in LiteLLMRoutes.openai_routes.value}
     openapi_schema["paths"] = (
-        {route: all_paths[route] for route in LiteLLMRoutes.openai_routes.value if route in all_paths}
+        {route: operations for route, operations in all_paths.items() if route in openai_paths}
         if isinstance(all_paths, dict)
         else {}
     )

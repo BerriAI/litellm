@@ -5241,8 +5241,8 @@ def test_query_text_naming_a_denied_route_still_passes() -> None:
 @pytest.mark.parametrize("prefix", ["engines", "openai/deployments"])
 @pytest.mark.parametrize("operation", ["embeddings", "completions", "chat/completions"])
 def test_llm_route_group_authorizes_deployment_names_with_slashes(prefix: str, operation: str) -> None:
-    route = f"/{prefix}/provider/region/deployment/{operation}"
-    member = UserAPIKeyAuth(user_id="member", allowed_routes=["llm_api_routes"])
+    route: Final = f"/{prefix}/provider/region/deployment/{operation}"
+    member: Final = UserAPIKeyAuth(user_id="member", allowed_routes=["llm_api_routes"])
     assert RouteChecks.key_allowed_routes_grant(route, member)
     assert RouteChecks.is_llm_api_route(route)
 
