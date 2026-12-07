@@ -1221,13 +1221,6 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                     choices=translated_choices,
                     usage=chunk.get("usage"),
                 )
-            if response.choices:
-                self._held_chunk = (
-                    (response.id, response.created, response.model, response.choices[-1].index)
-                    if self._held_text
-                    else None
-                )
-            return response
         except KeyError as e:
             raise DatabricksException(
                 message=f"KeyError: {e}, Got unexpected response from Databricks: {chunk}",
@@ -1235,3 +1228,8 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
             )
         except Exception as e:
             raise e
+        if response.choices:
+            self._held_chunk = (
+                (response.id, response.created, response.model, response.choices[-1].index) if self._held_text else None
+            )
+        return response
