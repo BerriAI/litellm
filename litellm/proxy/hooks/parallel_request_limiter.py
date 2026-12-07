@@ -479,6 +479,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self.print_verbose("Inside Max Parallel Request Pre-Call Hook")
         if data is None:
             data = {}
+        if call_type == CallTypes.call_mcp_tool.value and "proxy_server_request" in data:
+            return  # the HTTP request carrying an MCP tool call, which the tool's own pre_call limits
         global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
 
         values_to_update_in_cache: list[
