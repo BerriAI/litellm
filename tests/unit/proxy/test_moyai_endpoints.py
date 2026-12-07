@@ -232,21 +232,16 @@ async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(mo
     from litellm.proxy import proxy_server
     from litellm.proxy.moyai_endpoints import _sign_connect_code
 
-    _, mint_calls, _ = await _exchange_env(monkeypatch)
-    real_digest: Final = hmac_mod.digest
-    digests: list[str] = []
-
-    def recording_digest(key: bytes, msg: bytes, digest: str) -> bytes:
-        digests.append(digest)
-        return real_digest(key, msg, digest)
-
-    monkeypatch.setattr(hmac_mod, "digest", recording_digest)
-    code = _sign_connect_code(proxy_server.master_key, "https://moyai.example.com", "admin-user")
+    env: Final = await _exchange_env(monkeypatch)
+    digest_spy: Final = MagicMock(wraps=hmac_mod.digest)
+    monkeypatch.setattr(hmac_mod, "digest", digest_spy)
+    code: Final = _sign_connect_code(proxy_server.master_key, "https://moyai.example.com", "admin-user")
 
     await _exchange_call(code, "https://moyai.example.com")
 
+    mint_calls: Final = env[1]
     assert len(mint_calls) == 1
-    assert digests == ["sha256", "sha256"]
+    assert [call.args[2] for call in digest_spy.call_args_list] == ["sha256", "sha256"]
 
 
 @pytest.mark.asyncio
