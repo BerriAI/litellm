@@ -11517,7 +11517,7 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
     assert _resolve("vertex_ai", None, None, "gemini-3.5-flash") == "us-central1"
 
 
-def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch):
+def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retrieve of a raw Vertex batch id carries no model, and still prices in its configured location."""
     monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
     monkeypatch.delenv("VERTEX_LOCATION", raising=False)
