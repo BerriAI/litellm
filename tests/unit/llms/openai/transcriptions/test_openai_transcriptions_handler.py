@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator
 from typing import Final
 from unittest.mock import Mock
@@ -211,3 +212,27 @@ async def test_groq_transcription_looks_up_the_catalog_rate(use_async: bool, mon
     assert litellm.completion_cost(
         completion_response=response, model=model, call_type="transcription"
     ) == pytest.approx(0.12)
+
+
+def test_groq_transcription_forwards_timestamp_granularities() -> None:
+    sent_bodies: Final[list[bytes]] = []
+
+    def groq(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(request.read())
+        return httpx.Response(
+            200, json={"text": "four score", "duration": 1.12, "words": [{"word": "four", "start": 0.0, "end": 0.64}]}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(groq)) as http_client:
+        response = litellm.transcription(
+            model="groq/whisper-large-v3",
+            file=("audio.wav", b"riff-bytes", "audio/wav"),
+            response_format="verbose_json",
+            timestamp_granularities=["word", "segment"],
+            client=OpenAI(api_key="transport-only", http_client=http_client),
+            api_key="transport-only",
+        )
+
+    (body,) = sent_bodies
+    assert re.findall(rb'name="timestamp_granularities\[\]"\r\n\r\n(\w+)', body) == [b"word", b"segment"], body
+    assert response.model_dump()["words"] == [{"word": "four", "start": 0.0, "end": 0.64}]
