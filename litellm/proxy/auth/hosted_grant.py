@@ -11,11 +11,20 @@ from starlette.routing import compile_path
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.llms.litellm_proxy.skills.constants import LITELLM_SKILL_ID_PREFIX
-from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
+from litellm.proxy.auth.dpop import is_dpop_session
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
+from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
+
+MOYAI_CALLBACK_PATH: Final = "/auth/litellm/callback"
+HOSTED_DEPLOYMENT_ID: Final = "hosted_deployment_id"
+
+
+def is_connected_deployment(binding: object, connected_url: str | None) -> bool:
+    return connected_url is not None and binding == hash_token(connected_url.rstrip("/") + MOYAI_CALLBACK_PATH)
+
 
 _RESOURCE_OPERATIONS: Final = tuple(
     (method, compile_path(path)[0])
@@ -42,10 +51,7 @@ class HostedGrant(str, Enum):
 
     @classmethod
     def from_credential(cls, credential: UserAPIKeyAuth) -> HostedGrant | None:
-        if attribute_or_none(credential, "is_session_token") is not True:
-            return None
-        metadata: Final = as_str_mapping(attribute_or_none(credential, "metadata")) or {}
-        if not isinstance(metadata.get(DPOP_JKT_METADATA_KEY), str):
+        if not is_dpop_session(credential):
             return None
         groups: Final = as_object_list(attribute_or_none(credential, "allowed_routes")) or ()
         if cls.RESOURCES.value in groups:

@@ -237,11 +237,7 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
-BACKGROUND_RESPONSE_FOLLOWUP_ROUTES: Final = (
-    ("GET", "/responses/{response_id}"),
-    ("GET", "/responses/{response_id}/input_items"),
-    ("POST", "/responses/{response_id}/cancel"),
-)
+
 OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES: Final = (
     "/openai",
     "/openai_passthrough",
@@ -253,7 +249,7 @@ OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES: Final = (
     "/gigachat",
 )
 
-ANTHROPIC_MODEL_ROUTES: Final = (
+ANTHROPIC_MESSAGE_ROUTES: Final = (
     "/v1/messages",
     "/v1/messages/count_tokens",
     "/claude_code_gateway/v1/messages",
@@ -273,12 +269,6 @@ GOOGLE_MODEL_ROUTES: Final = (
     "/v1beta/interactions/{interaction_id}",
     "/interactions/{interaction_id}/cancel",
     "/v1beta/interactions/{interaction_id}/cancel",
-)
-RAG_ROUTES: Final = (
-    "/rag/ingest",
-    "/v1/rag/ingest",
-    "/rag/query",
-    "/v1/rag/query",
 )
 
 
@@ -411,7 +401,15 @@ class LiteLLMRoutes(enum.Enum):
         "/responses",
         "/v1/responses",
         "/openai/v1/responses",
-        *(prefix + path for _, path in BACKGROUND_RESPONSE_FOLLOWUP_ROUTES for prefix in ("", "/v1", "/openai/v1")),
+        "/responses/{response_id}",
+        "/v1/responses/{response_id}",
+        "/openai/v1/responses/{response_id}",
+        "/responses/{response_id}/input_items",
+        "/v1/responses/{response_id}/input_items",
+        "/openai/v1/responses/{response_id}/input_items",
+        "/responses/{response_id}/cancel",
+        "/v1/responses/{response_id}/cancel",
+        "/openai/v1/responses/{response_id}/cancel",
         "/responses/input_tokens",
         "/v1/responses/input_tokens",
         "/openai/v1/responses/input_tokens",
@@ -523,12 +521,15 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
-        *RAG_ROUTES,
+        "/rag/ingest",
+        "/v1/rag/ingest",
+        "/rag/query",
+        "/v1/rag/query",
         *trace_telemetry_routes,
     ]
 
     anthropic_routes = [
-        *ANTHROPIC_MODEL_ROUTES,
+        *ANTHROPIC_MESSAGE_ROUTES,
         "/v1/skills",
         "/v1/skills/{skill_id}",
         "/claude-code/marketplace.json",

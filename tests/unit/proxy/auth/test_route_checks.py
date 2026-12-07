@@ -20,7 +20,6 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
-from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
@@ -219,9 +218,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(
-    role,
-):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -248,9 +245,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(
-    role: str,
-) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -5426,109 +5421,88 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         pytest.fail(f"History visibility could not run: {exc.detail}")
 
 
-@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
-@pytest.mark.parametrize("resource_consent", [False, True], ids=["models", "models-and-resources"])
 @pytest.mark.parametrize(
-    "method,path,operation",
+    "method,path,allowed",
     [
-        ("GET", "/v1/models", "model"),
-        ("POST", "/v1/chat/completions", "model"),
-        ("POST", "/v1/messages/count_tokens", "model"),
-        ("POST", "/claude_code_gateway/v1/messages/count_tokens", "model"),
-        ("POST", "/v1/embeddings", "model"),
-        ("POST", "/engines/deployment/embeddings", "model"),
-        ("POST", "/engines/provider/deployment/embeddings", "model"),
-        ("POST", "/openai/deployments/group/provider/deployment/chat/completions", "model"),
-        ("POST", "/openai/deployments/deployment/images/generations", "model"),
-        ("POST", "/openai/deployments/provider/deployment/images/edits", "model"),
-        ("GET", "/openai/deployments/provider/deployment/images/edits", "denied"),
-        ("POST", "/v1/audio/transcriptions", "model"),
-        ("POST", "/v1/images/generations", "model"),
-        ("POST", "/v2/rerank", "model"),
-        ("GET", "/v1/responses/previous/input_items", "model"),
-        ("POST", "/v1beta/models/publishers/google/models/example:countTokens", "model"),
-        ("POST", "/anthropic/v1/messages/count_tokens", "model"),
-        ("POST", "/nvidia_nim/nim-page-elements/v1/infer", "model"),
-        ("POST", "/eu_jev/v1/systemone", "model"),
-        ("POST", "/deepgram/v1/listen", "model"),
-        ("POST", "/bedrock/model/selected/converse", "model"),
-        ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", "model"),
-        ("POST", "/cohere/v2/embed", "model"),
-        ("POST", "/cohere/v2/rerank", "model"),
-        ("POST", "/mistral/v1/chat/completions", "model"),
-        ("POST", "/vllm/v1/completions", "model"),
-        ("POST", "/openrouter/v1/chat/completions", "model"),
-        ("POST", "/gigachat/chat/completions", "model"),
-        ("GET", "/openai_passthrough/v1/responses/previous/input_items", "model"),
-        ("POST", "/azure/openai/deployments/deployment/images/generations", "model"),
-        ("POST", "/azure_ai/openai/v1/chat/completions", "model"),
-        ("POST", "/gemini/v1beta/models/example:generateContent", "model"),
-        ("POST", "/laya/v1/systemone", "model"),
-        ("POST", "/bespoke/v1/systemone", "model"),
-        ("POST", "/backend-api/codex/responses", "model"),
-        ("GET", "/backend-api/codex/models", "model"),
-        ("GET", "/opensearch/v1/models", "denied"),
-        ("POST", "/milvus/v1/chat/completions", "denied"),
-        ("GET", "/opensearch/v1/files", "denied"),
-        ("POST", "/bedrock/v1/chat/completions", "denied"),
-        ("POST", "/deepgram/v1/embeddings", "denied"),
-        ("GET", "/openai/v1/organization/projects", "denied"),
-        ("GET", "/v1/embeddings", "denied"),
-        ("GET", "/v1beta/agents", "denied"),
-        ("GET", "/model_group/info", "model"),
-        ("GET", "/auto_router/session", "model"),
-        ("POST", "/auto_router/session", "denied"),
-        ("GET", "/claude-code/plugins", "denied"),
-        ("POST", "/v1/skills", "denied"),
-        ("GET", "/v1/mcp/server", "denied"),
-        ("GET", "/v1/traces", "denied"),
-        ("POST", "/v1/messages", "model"),
-        ("GET", "/v1/messages", "denied"),
-        ("POST", "/messages", "denied"),
-        ("POST", "/responses", "model"),
-        ("POST", "/v1/responses/compact", "model"),
-        ("GET", "/mcp-rest/tools/list", "resource"),
-        ("POST", "/mcp-rest/tools/call", "resource"),
-        ("GET", "/skill-hub/skills", "resource"),
-        ("GET", "/skill-hub/skills/example", "resource"),
-        ("GET", "/skill-hub/skills/example/archive", "resource"),
-        ("POST", "/skill-hub/skills/upload", "resource"),
-        ("GET", "/agents", "resource"),
-        ("POST", "/a2a/example/message/send", "resource"),
-        ("DELETE", "/skill-hub/skills/example", "denied"),
-        ("POST", "/skill-hub/skills/example/publish", "denied"),
-        ("GET", "/skill-hub/submissions", "denied"),
-        ("GET", "/v1/agents", "denied"),
-        ("POST", "/v1/agents", "denied"),
-        ("POST", "/mcp", "denied"),
-        ("POST", "/mcp-rest/tools/list", "denied"),
-        ("GET", "/spend/logs", "denied"),
+        ("GET", "/v1/models", True),
+        ("POST", "/v1/chat/completions", True),
+        ("POST", "/v1/messages/count_tokens", True),
+        ("POST", "/claude_code_gateway/v1/messages/count_tokens", True),
+        ("POST", "/v1/embeddings", True),
+        ("POST", "/engines/deployment/embeddings", True),
+        ("POST", "/engines/provider/deployment/embeddings", True),
+        ("POST", "/openai/deployments/group/provider/deployment/chat/completions", True),
+        ("POST", "/openai/deployments/deployment/images/generations", True),
+        ("POST", "/openai/deployments/provider/deployment/images/edits", True),
+        ("GET", "/openai/deployments/provider/deployment/images/edits", False),
+        ("POST", "/v1/audio/transcriptions", True),
+        ("POST", "/v1/images/generations", True),
+        ("POST", "/v2/rerank", True),
+        ("GET", "/v1/responses/previous/input_items", True),
+        ("POST", "/v1beta/models/publishers/google/models/example:countTokens", True),
+        ("POST", "/anthropic/v1/messages/count_tokens", True),
+        ("POST", "/nvidia_nim/nim-page-elements/v1/infer", True),
+        ("POST", "/eu_jev/v1/systemone", True),
+        ("POST", "/deepgram/v1/listen", True),
+        ("POST", "/bedrock/model/selected/converse", True),
+        ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", True),
+        ("POST", "/cohere/v2/embed", True),
+        ("POST", "/cohere/v2/rerank", True),
+        ("POST", "/mistral/v1/chat/completions", True),
+        ("POST", "/vllm/v1/completions", True),
+        ("POST", "/openrouter/v1/chat/completions", True),
+        ("POST", "/gigachat/chat/completions", True),
+        ("GET", "/openai_passthrough/v1/responses/previous/input_items", True),
+        ("POST", "/azure/openai/deployments/deployment/images/generations", True),
+        ("POST", "/azure_ai/openai/v1/chat/completions", True),
+        ("POST", "/gemini/v1beta/models/example:generateContent", True),
+        ("POST", "/laya/v1/systemone", True),
+        ("POST", "/bespoke/v1/systemone", True),
+        ("POST", "/backend-api/codex/responses", True),
+        ("GET", "/backend-api/codex/models", True),
+        ("GET", "/opensearch/v1/models", False),
+        ("POST", "/milvus/v1/chat/completions", False),
+        ("GET", "/opensearch/v1/files", False),
+        ("POST", "/bedrock/v1/chat/completions", False),
+        ("POST", "/deepgram/v1/embeddings", False),
+        ("GET", "/openai/v1/organization/projects", False),
+        ("GET", "/v1/embeddings", False),
+        ("GET", "/v1beta/agents", False),
+        ("GET", "/model_group/info", True),
+        ("GET", "/auto_router/session", True),
+        ("POST", "/auto_router/session", False),
+        ("GET", "/claude-code/plugins", False),
+        ("POST", "/v1/skills", False),
+        ("GET", "/v1/mcp/server", False),
+        ("GET", "/v1/traces", False),
+        ("POST", "/v1/messages", True),
+        ("GET", "/v1/messages", False),
+        ("POST", "/messages", False),
+        ("POST", "/responses", True),
+        ("POST", "/v1/responses/compact", True),
+        ("DELETE", "/skill-hub/skills/example", False),
+        ("POST", "/skill-hub/skills/example/publish", False),
+        ("GET", "/skill-hub/submissions", False),
+        ("GET", "/v1/agents", False),
+        ("POST", "/v1/agents", False),
+        ("POST", "/mcp", False),
+        ("POST", "/mcp-rest/tools/list", False),
+        ("GET", "/spend/logs", False),
     ],
 )
-def test_hosted_login_only_permits_the_consented_operations(role, resource_consent, method, path, operation):
-    scopes = ["moyai.resources"] if resource_consent else ["hosted_model_routes"]
-    token = UserAPIKeyAuth(
-        user_role=role, allowed_routes=scopes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
-    )
-    request = Request({"type": "http", "method": method, "path": path, "headers": []})
-    if operation == "model" or (operation == "resource" and resource_consent):
-        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
-    else:
-        with pytest.raises(HTTPException) as denied:
-            RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
-        assert denied.value.status_code == 403
+def test_hosted_model_routes(method: str, path: str, allowed: bool) -> None:
+    assert RouteChecks.is_model_operation(path, method) is allowed
 
 
-@pytest.mark.parametrize("scope", ["hosted_model_routes", "moyai.resources"])
-def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant(scope: str) -> None:
+def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant() -> None:
     path: Final = "/watsonx/ml/v1/text/generation"
     request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
-    caller: Final = UserAPIKeyAuth(allowed_routes=[scope], is_session_token=True, metadata={"dpop_jkt": "thumbprint"})
+    caller: Final = UserAPIKeyAuth()
     with pytest.raises(HTTPException) as denied:
-        RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request)
+        RouteChecks.require_model_operation(path, caller, request)
     assert denied.value.status_code == 403
     allowed: Final = caller.model_copy(update={"team_metadata": {"allowed_passthrough_routes": ["/watsonx"]}})
-    assert RouteChecks.is_virtual_key_allowed_to_call_route(path, allowed, request)
+    RouteChecks.require_model_operation(path, allowed, request)
 
 
 @pytest.fixture
@@ -5606,10 +5580,10 @@ def test_hosted_configured_passthrough_uses_the_registered_target(
     caller: Final = UserAPIKeyAuth(team_metadata={"allowed_passthrough_routes": ["/policy-test"]})
     request: Final = _matched_request(configured_model_app, method, path)
     if operation == "model":
-        assert RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request) == operation
+        RouteChecks.require_model_operation(path, caller, request)
     else:
         with pytest.raises(HTTPException, match="outside the scope") as denied:
-            RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+            RouteChecks.require_model_operation(path, caller, request)
         assert denied.value.status_code == 403
 
 
@@ -5636,10 +5610,10 @@ def test_hosted_configured_inference_requires_passthrough_access(
     request: Final = _matched_request(configured_model_app, method, path)
     caller: Final = UserAPIKeyAuth(metadata=key_rules, team_metadata=team_rules)
     if denial is None:
-        assert RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request) == "model"
+        RouteChecks.require_model_operation(path, caller, request)
     else:
         with pytest.raises(HTTPException, match=denial) as denied:
-            RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+            RouteChecks.require_model_operation(path, caller, request)
         assert denied.value.status_code == 403
 
 
@@ -5648,8 +5622,46 @@ def test_hosted_non_model_service_stays_outside_scope_with_a_passthrough_grant()
     caller: Final = UserAPIKeyAuth(metadata={"allowed_passthrough_routes": ["/langfuse"]})
     request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
     with pytest.raises(HTTPException, match="outside the scope") as denied:
-        RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+        RouteChecks.require_model_operation(path, caller, request)
     assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize("resource_consent", [False, True], ids=["models", "models-and-resources"])
+@pytest.mark.parametrize(
+    "method,path,operation",
+    [
+        ("POST", "/v1/chat/completions", "model"),
+        ("POST", "/v1/messages/count_tokens", "model"),
+        ("POST", "/v1/embeddings", "model"),
+        ("GET", "/v1/embeddings", "denied"),
+        ("GET", "/mcp-rest/tools/list", "resource"),
+        ("POST", "/mcp-rest/tools/call", "resource"),
+        ("GET", "/skill-hub/skills", "resource"),
+        ("GET", "/skill-hub/skills/example", "resource"),
+        ("GET", "/skill-hub/skills/example/archive", "resource"),
+        ("POST", "/skill-hub/skills/upload", "resource"),
+        ("GET", "/agents", "resource"),
+        ("POST", "/a2a/example/message/send", "resource"),
+        ("GET", "/skill-hub/submissions", "denied"),
+        ("GET", "/v1/agents", "denied"),
+        ("POST", "/v1/agents", "denied"),
+        ("POST", "/mcp", "denied"),
+        ("GET", "/spend/logs", "denied"),
+    ],
+)
+def test_hosted_login_only_permits_the_consented_operations(role, resource_consent, method, path, operation):
+    scopes = ["moyai.resources"] if resource_consent else ["hosted_model_routes"]
+    token = UserAPIKeyAuth(
+        user_role=role, allowed_routes=scopes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
+    )
+    request = Request({"type": "http", "method": method, "path": path, "headers": []})
+    if operation == "model" or (operation == "resource" and resource_consent):
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
+        assert denied.value.status_code == 403
 
 
 @pytest.mark.parametrize("session", [False, True])

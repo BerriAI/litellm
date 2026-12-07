@@ -95,7 +95,6 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     revoke_refresh_token,
     supported_grant_types,
 )
-from litellm.proxy.mcp_server.hosted_deployment import connected_moyai_url
 from litellm.proxy.mcp_server.id_jag_grant import (
     basic_client_id,
     jwt_bearer_available,
@@ -2464,6 +2463,8 @@ async def authorize(
     # Redirect to real OAuth provider with PKCE support
     if mcp_server_name is None and client_id and is_gateway_dcr_client_id(client_id):
         if is_proxy_api_resource(request, resource):
+            from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_connected_moyai_url
+
             return await native_client_authorize(
                 request=request,
                 client_id=client_id,
@@ -2474,7 +2475,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
-                lookup_hosted_redirect_origin=connected_moyai_url,
+                lookup_hosted_redirect_origin=get_connected_moyai_url,
                 scope=scope,
             )
         return aggregate_authorize(
@@ -2567,6 +2568,7 @@ async def token_endpoint(
             master_key,
             mcp_state_cache,
         )
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_connected_moyai_url
 
         return await aggregate_token(
             request=request,
@@ -2588,7 +2590,7 @@ async def token_endpoint(
             assertion=assertion,
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
-            lookup_hosted_redirect_origin=connected_moyai_url,
+            lookup_hosted_redirect_origin=get_connected_moyai_url,
             scope=scope,
         )
 

@@ -59,7 +59,11 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
-from litellm.proxy.auth.hosted_grant import HostedGrant
+from litellm.proxy.auth.hosted_grant import (
+    MOYAI_CALLBACK_PATH,
+    HostedGrant,
+    is_connected_deployment,
+)
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -68,11 +72,6 @@ from litellm.proxy.common_utils.html_forms.native_client_consent import (
     render_native_client_consent_page,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
-from litellm.proxy.mcp_server.hosted_deployment import (
-    MOYAI_CALLBACK_PATH,
-    deployment_id_for_callback,
-    is_connected_deployment,
-)
 from litellm.proxy.mcp_server.oauth_utils import (
     TOKEN_NO_CACHE_HEADERS,
     UPSTREAM_SCOPE_PREFIX,
@@ -108,6 +107,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.agent_identity import AgentStamp
+from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
 _DCR_CLAIMS_TARGET: Final = "mcp_dcr_claims"
 
@@ -2078,7 +2078,7 @@ async def _authorization_code_grant(
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
             hosted_grant=parsed.hosted_grant,
-            hosted_deployment_id=deployment_id_for_callback(parsed.redirect_uri)
+            hosted_deployment_id=hash_token(parsed.redirect_uri)
             if parsed.hosted_grant is HostedGrant.RESOURCES
             else None,
         ),

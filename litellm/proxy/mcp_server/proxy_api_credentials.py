@@ -11,11 +11,15 @@ from typing import Final
 from fastapi import HTTPException, Request
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
 from litellm.proxy.auth.auth_utils import get_request_route
-from litellm.proxy.auth.hosted_grant import HostedGrant, require_hosted_model_request
+from litellm.proxy.auth.hosted_grant import (
+    HOSTED_DEPLOYMENT_ID,
+    HostedGrant,
+    is_connected_deployment,
+    require_hosted_model_request,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
@@ -28,11 +32,6 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     MintedProxyCredential,
     ProxyCredentialMintFailure,
     ReloadUserFailure,
-)
-from litellm.proxy.mcp_server.hosted_deployment import (
-    HOSTED_DEPLOYMENT_ID,
-    connected_moyai_url,
-    is_connected_deployment,
 )
 from litellm.types.proxy.agent_identity import AgentStamp
 
@@ -134,11 +133,8 @@ async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserT
 
 
 async def authorize_hosted_request(
-    caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
+    grant: HostedGrant, caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
 ) -> UserAPIKeyAuth:
-    grant: Final = HostedGrant.from_credential(caller)
-    if grant is None:
-        return caller
     if RouteChecks.require_hosted_operation(grant, get_request_route(request), caller, request) == "model":
         require_hosted_model_request(
             body,
@@ -147,8 +143,10 @@ async def authorize_hosted_request(
             or request.query_params.get("model"),
         )
         return caller
-    metadata: Final = as_str_mapping(attribute_or_none(caller, "metadata")) or {}
-    if not is_connected_deployment(metadata.get(HOSTED_DEPLOYMENT_ID), await connected_moyai_url()):
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_connected_moyai_url
+
+    metadata: Final = caller.metadata or {}
+    if not is_connected_deployment(metadata.get(HOSTED_DEPLOYMENT_ID), await get_connected_moyai_url()):
         raise HTTPException(403, "This Moyai deployment is no longer connected")
     return await _current_resource_caller(caller)
 
