@@ -1,7 +1,8 @@
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
 from litellm.types.llms.openai import ResponseAPIUsage
@@ -9,6 +10,8 @@ from litellm.types.utils import ModelResponse, Usage
 
 
 class _ProviderUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
@@ -72,7 +75,7 @@ class _ProviderUsage(BaseModel):
     ],
 )
 def test_response_token_counts_reads_each_usage_shape(response: object, expected: ResponseTokenCounts) -> None:
-    counts = response_token_counts(response)
+    counts: Final = response_token_counts(response)
 
     assert (counts.prompt_tokens, counts.completion_tokens) == (expected.prompt_tokens, expected.completion_tokens)
     assert (counts.cache_creation_input_tokens or 0, counts.cache_read_input_tokens or 0) == (
@@ -82,9 +85,9 @@ def test_response_token_counts_reads_each_usage_shape(response: object, expected
 
 
 def test_response_token_counts_replaces_an_unknown_usage_model_with_litellm_usage() -> None:
-    response = SimpleNamespace(usage=_ProviderUsage(prompt_tokens=6, completion_tokens=2, total_tokens=8))
+    response: Final = SimpleNamespace(usage=_ProviderUsage(prompt_tokens=6, completion_tokens=2, total_tokens=8))
 
-    counts = response_token_counts(response)
+    counts: Final = response_token_counts(response)
 
     assert (counts.prompt_tokens, counts.completion_tokens) == (6, 2)
     assert isinstance(response.usage, Usage)
