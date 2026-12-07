@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
 @pytest.fixture
 def restore_request_timeout():
     original_value = litellm.request_timeout
-    original_flag = litellm.request_timeout_explicitly_set
+    original_flag = bool(litellm.request_timeout)
     try:
         yield
     finally:
