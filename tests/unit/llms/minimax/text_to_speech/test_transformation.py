@@ -64,6 +64,31 @@ def test_transform_text_to_speech_response_reports_api_status_errors(payload: di
     assert exc_info.value.status_code == 401
 
 
+@pytest.mark.parametrize(
+    ("base_resp", "status_code", "message"),
+    [
+        ({"status_code": 1004, "status_msg": "login fail"}, 401, "MiniMax TTS error 1004: login fail"),
+        ({"status_code": 2049, "status_msg": "invalid api key"}, 401, "MiniMax TTS error 2049: invalid api key"),
+        ({"status_code": 1002, "status_msg": "rate limit"}, 429, "MiniMax TTS error 1002: rate limit"),
+        ({"status_code": 1039, "status_msg": "token limit"}, 429, "MiniMax TTS error 1039: token limit"),
+        ({"status_code": 1001, "status_msg": "timeout"}, 408, "MiniMax TTS error 1001: timeout"),
+        ({"status_code": 2013, "status_msg": "invalid params"}, 400, "MiniMax TTS error 2013: invalid params"),
+        ({"status_code": 2054, "status_msg": "voice id not exist"}, 400, "MiniMax TTS error 2054: voice id not exist"),
+        ({"status_code": 1000, "status_msg": "unknown error"}, 500, "MiniMax TTS error 1000: unknown error"),
+        ({"status_code": 1008}, 500, "MiniMax TTS error 1008: Unknown error"),
+        ({"status_code": "1004", "status_msg": ""}, 500, "MiniMax TTS error 1004: Unknown error"),
+    ],
+)
+def test_transform_text_to_speech_response_reports_base_resp_errors_sent_with_http_200(
+    base_resp: dict[str, object], status_code: int, message: str
+):
+    with pytest.raises(MinimaxException) as exc_info:
+        _transform({"base_resp": base_resp, "data": {"audio": _AUDIO.hex()}})
+
+    assert exc_info.value.message == message
+    assert exc_info.value.status_code == status_code
+
+
 def test_transform_text_to_speech_response_refuses_url_output():
     with pytest.raises(MinimaxException) as exc_info:
         _transform({"data": {"audio_url": "https://cdn.example/a.mp3", "audio": _AUDIO.hex()}})
