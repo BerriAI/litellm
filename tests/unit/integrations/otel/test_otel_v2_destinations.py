@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode
 
 import litellm
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel import GenAIOperation
 from litellm.integrations.otel import logger as otel_logger
@@ -35,8 +36,12 @@ from litellm.integrations.otel.logger import (
     fan_out_provider,
     publish_global_otel_v2_provider,
 )
-from litellm.integrations.otel.mappers import resolve_mappers
-from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
+from litellm.integrations.otel.mappers import OpenInferenceMapper, resolve_mappers
+from litellm.integrations.otel.mappers.langfuse import (
+    LANGFUSE_OBSERVATION_TYPE,
+    LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
+    LangfuseMapper,
+)
 from litellm.integrations.otel.model.config import (
     CaptureMessageContent,
     ExporterOwner,
@@ -698,6 +703,42 @@ class TestFanOut:
         assert dict(exported.attributes or {}) == {"litellm.metadata.correlation_id": "corr-1"}
         assert exported.dropped_attributes == 0
 
+    def test_langfuse_types_no_span_whose_count_limit_dropped_the_operation_name(self):
+        team: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider(span_limits=SpanLimits(max_span_attributes=2))
+        provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _: SimpleSpanProcessor(team)))
+
+        def run():
+            set_request_destinations((LANGFUSE_DEST,))
+            with get_tracer(provider, "litellm").start_as_current_span("chat gpt-4") as span:
+                span.set_attributes(
+                    {"gen_ai.operation.name": "chat", "gen_ai.response.model": "gpt-4", "gen_ai.usage.input_tokens": 3}
+                )
+
+        in_fresh_context(run)
+
+        assert (team.get_finished_spans()[0].attributes or {}).get(LANGFUSE_OBSERVATION_TYPE) is None
+
+    def test_langfuse_type_never_takes_the_room_of_a_destination_metadata_key(self):
+        team: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider(span_limits=SpanLimits(max_span_attributes=2))
+        provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _: SimpleSpanProcessor(team)))
+        metadata: Final = {"requester_metadata.tenant_id": "tenant-a"}
+
+        def run():
+            set_request_destinations((LANGFUSE_DEST.model_copy(update={"metadata_keys": tuple(metadata)}),))
+            set_request_metadata(MappingProxyType(metadata))
+            with get_tracer(provider, "litellm").start_as_current_span("route gpt-4") as span:
+                span.set_attribute("gen_ai.request.model", "gpt-4")
+
+        in_fresh_context(run)
+
+        assert dict(team.get_finished_spans()[0].attributes or {}) == {
+            "gen_ai.request.model": "gpt-4",
+            "litellm.metadata.tenant_id": "tenant-a",
+            LANGFUSE_OBSERVATION_TYPE: "span",
+        }
+
     def test_sampled_destination_keeps_the_metadata_of_the_request_that_ended_its_spans(self):
         team: Final = InMemorySpanExporter()
         provider: Final = TracerProvider()
@@ -910,6 +951,7 @@ class TestFanOut:
             "db.system": "postgresql",
             "db.operation.name": "get_data",
             "error.type": "PrismaError",
+            LANGFUSE_OBSERVATION_TYPE: "span",
         }
         assert list(tenant_db.events) == []
         assert tenant_db.status.status_code is StatusCode.ERROR, "the tenant still sees that the call failed"
@@ -966,6 +1008,7 @@ class TestFanOut:
         assert dict(tenant["execute_guardrail pii"].attributes) == {
             "litellm.guardrail.name": "pii",
             "litellm.guardrail.status": failure_status,
+            LANGFUSE_OBSERVATION_TYPE: "guardrail",
         }
         assert "guardrail.internal.example" not in tenant["execute_guardrail pii"].to_json()
         assert tenant["execute_guardrail toxicity"].attributes["litellm.guardrail.response"] == verdict
@@ -1018,6 +1061,7 @@ class TestFanOut:
             "http.url": f"http://proxy.example:4000{path}",
             "url.path": path,
             "http.status_code": 200,
+            LANGFUSE_OBSERVATION_TYPE: "span",
         }
         assert "sk-another-members-virtual-key" not in tenant[f"POST {path}"].to_json()
         assert tenant["generate_content gemini-2.5-flash"].attributes["url.full"] == (
@@ -1059,7 +1103,11 @@ class TestFanOut:
         in_fresh_context(run)
 
         tenant = dest_exporter.get_finished_spans()[0]
-        assert dict(tenant.attributes) == {"http.request.method": "POST", "http.route": "/v1/chat/completions"}
+        assert dict(tenant.attributes) == {
+            "http.request.method": "POST",
+            "http.route": "/v1/chat/completions",
+            LANGFUSE_OBSERVATION_TYPE: "span",
+        }
         assert bearer not in tenant.to_json()
         assert tenant.status.status_code is StatusCode.ERROR
         operator = operator_exporter.get_finished_spans()[0]
@@ -1117,7 +1165,11 @@ class TestFanOut:
         assert set(tenant) == {"POST /v1/chat/completions", "auth /v1/chat/completions", "chat claude-haiku"}
         for name in ("POST /v1/chat/completions", "auth /v1/chat/completions"):
             proxy_span = tenant[name]
-            assert dict(proxy_span.attributes) == {"error.type": "ProxyException", "litellm.provider.error.code": "500"}
+            assert dict(proxy_span.attributes) == {
+                "error.type": "ProxyException",
+                "litellm.provider.error.code": "500",
+                LANGFUSE_OBSERVATION_TYPE: "span",
+            }
             assert list(proxy_span.events) == []
             assert proxy_span.status.status_code is StatusCode.ERROR
             assert proxy_span.status.description is None
@@ -4028,6 +4080,71 @@ class TestLangfuseDestinationFields:
         assert len(squeezed) == len(whole) - 1
         assert whole.keys() - squeezed.keys() <= LANGFUSE_REQUEST_METADATA_ATTRIBUTES
         assert squeezed["langfuse.observation.type"] == "generation"
+
+    def test_a_masked_call_at_its_attribute_limit_keeps_every_generic_attribute(self) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        generic: Final = self._attributes((), None, call)
+
+        assert self._attributes((LANGFUSE_DEST,), len(generic), call) == generic
+
+    def test_a_masked_call_at_its_attribute_limit_reaches_the_langfuse_destination_masked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(len(self._attributes((), None, call))))
+        credential_less_proxy(monkeypatch)
+        capture: Final = _ExporterCapture()
+        for kind in ("otlp_grpc", "otlp_http", "console"):
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+        config: Final = OpenTelemetryV2Config()
+        provider: Final = build_tracer_provider(config, tenant_overrides=True, console_default=True)
+        attach_tenant_fan_out(provider, config)
+        destination: Final = destination_for(
+            "langfuse_otel",
+            StandardCallbackDynamicParams(langfuse_public_key="pk", langfuse_secret_key="sk"),
+            capture_message_content="span_only",
+        )
+        assert destination is not None
+
+        def with_destination() -> None:
+            set_request_destinations(deliverable_destinations((destination,), provider))
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+
+        in_fresh_context(with_destination)
+        provider.force_flush()
+        received: Final = {
+            headers: dict(exporter.get_finished_spans()[0].attributes or {}) for headers, exporter in capture.built
+        }[destination.header_string()]
+
+        assert received["langfuse.observation.input"] == REDACTED_BY_LITELLM
+        assert received["langfuse.observation.output"] == REDACTED_BY_LITELLM
+        assert not [key for key, value in received.items() if _SECRET in str(value)]
+
+    def test_a_masked_call_reaches_the_operators_langfuse_masked_at_every_attribute_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-operator")
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-operator")
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        config: Final = langfuse_preset(
+            config_overrides=OpenTelemetryV2Config(mapper_names=["langfuse", "openinference"])
+        )
+        emitted: Final = len(self._attributes((), None, call)) + len(OpenInferenceMapper().map(call))
+
+        def exported(limit: int) -> dict[str, object]:
+            monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(limit))
+            capture: Final = _ExporterCapture()
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+            provider: Final = build_tracer_provider(config)
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+            provider.force_flush()
+            return dict(capture.built[0][1].get_finished_spans()[0].attributes or {})
+
+        assert [
+            limit
+            for limit in range(1, emitted + 1)
+            if any(_SECRET in str(value) for value in exported(limit).values())
+        ] == []
 
 
 class TestContextIsolation:

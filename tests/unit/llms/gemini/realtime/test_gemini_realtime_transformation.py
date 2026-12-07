@@ -1995,12 +1995,17 @@ def _initial_audio_state() -> RealtimeResponseTransformInput:
 
 def _events_per_frame(
     config: GeminiRealtimeConfig,
-    frames: Sequence[Mapping[str, object]],
+    frames: Sequence[Mapping[str, object] | str],
     state: RealtimeResponseTransformInput | None = None,
 ) -> tuple[list[OpenAIRealtimeEvents], ...]:
     if not frames:
         return ()
     current_state: Final = state if state is not None else _initial_audio_state()
+    if isinstance(frames[0], str):
+        config.transform_realtime_request(
+            frames[0], "gemini-2.5-flash-native-audio", current_state["session_configuration_request"]
+        )
+        return ([], *_events_per_frame(config, frames[1:], current_state))
     result: Final = config.transform_realtime_response(
         json.dumps(frames[0]),
         "gemini-2.5-flash-native-audio",
@@ -2503,6 +2508,18 @@ def test_gemini_provider_realtime_config_carries_drop_params(drop_params):
     assert (rejection is None) is drop_params
 
 
+def test_gemini_eager_setup_ignores_a_text_only_row_that_only_vertex_ai_lists(monkeypatch):
+    monkeypatch.setattr(
+        litellm, "model_cost", {"vertex_ai/gemini-synthetic-transcribe-live": {"mode": "audio_transcription"}}
+    )
+
+    setup = json.loads(GeminiRealtimeConfig().session_configuration_request("gemini-synthetic-transcribe-live"))[
+        "setup"
+    ]
+
+    assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+
+
 def test_gemini_chat_model_with_text_output_modalities_keeps_audio_eager_setup(
     patch_gemini_transcribe_live_cost_map_entry,
 ):
@@ -2998,3 +3015,556 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert "response.output_audio.done" in types and "response.output_item.done" in types, types
     item_done: Final = next(e for e in done["response"] if e["type"] == "response.output_item.done")
     assert item_done["item"]["id"] == first["current_output_item_id"]
+
+
+_THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
+
+
+def _register_live_model(model: str, extra: Mapping[str, object]) -> None:
+    litellm.register_model({f"gemini/{model}": {"litellm_provider": "gemini", "mode": "realtime", **extra}})
+
+
+@pytest.fixture
+def thinking_live_cost_map_entry() -> None:
+    _register_live_model(_THINKING_LIVE_MODEL, {"reasoning_effort_levels": ["minimal", "low", "high"]})
+
+
+def _setup_generation_config(config: GeminiRealtimeConfig, model: str, session: dict[str, object]) -> Mapping[str, object]:
+    messages: Final = config.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
+    )
+    return json.loads(messages[0])["setup"]["generationConfig"]
+
+
+@pytest.mark.parametrize(("effort", "thinking_level"), [("minimal", "MINIMAL"), ("low", "LOW"), ("high", "HIGH")])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_gemini_live_sends_a_declared_reasoning_effort_as_the_thinking_level(
+    effort: str, thinking_level: str, drop_params: bool, thinking_live_cost_map_entry: None
+) -> None:
+    config: Final = GeminiRealtimeConfig(drop_params=drop_params)
+    session: Final[dict[str, object]] = {"type": "realtime", "reasoning": {"effort": effort}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    generation_config: Final = _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
+    assert generation_config["thinkingConfig"] == {"thinkingLevel": thinking_level}
+
+
+def test_gemini_live_levels_on_one_router_deployment_do_not_gate_its_siblings(
+    thinking_live_cost_map_entry: None,
+) -> None:
+    litellm.Router(
+        model_list=[
+            {"model_name": "live-a", "litellm_params": {"model": f"gemini/{_THINKING_LIVE_MODEL}", "api_key": "k"}},
+            {
+                "model_name": "live-b",
+                "litellm_params": {"model": f"gemini/{_THINKING_LIVE_MODEL}", "api_key": "k"},
+                "model_info": {"reasoning_effort_levels": ["low"]},
+            },
+        ]
+    )
+    config: Final = GeminiRealtimeConfig()
+    session: Final[dict[str, object]] = {"reasoning": {"effort": "high"}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    assert _setup_generation_config(config, _THINKING_LIVE_MODEL, session)["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_gemini_live_rejects_a_reasoning_effort_the_model_does_not_declare(
+    effort: str, thinking_live_cost_map_entry: None
+) -> None:
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _THINKING_LIVE_MODEL, {"reasoning": {"effort": effort}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.reasoning.effort")
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_gemini_live_drops_an_undeclared_reasoning_effort_with_drop_params(
+    effort: str, thinking_live_cost_map_entry: None
+) -> None:
+    config: Final = GeminiRealtimeConfig(drop_params=True)
+    session: Final[dict[str, object]] = {"reasoning": {"effort": effort}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    assert "thinkingConfig" not in _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
+
+
+def test_gemini_live_rejects_every_reasoning_effort_when_the_model_declares_none() -> None:
+    _register_live_model(_THINKING_LIVE_MODEL, {"reasoning_effort_levels": []})
+
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _THINKING_LIVE_MODEL, {"reasoning": {"effort": "low"}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert rejection.param == "session.reasoning.effort"
+
+
+def test_gemini_live_rejects_a_reasoning_effort_when_the_cost_map_lists_no_levels() -> None:
+    _register_live_model(_THINKING_LIVE_MODEL, {})
+    config: Final = GeminiRealtimeConfig()
+
+    rejection: Final = config.setup_session_update_rejection(
+        _THINKING_LIVE_MODEL, {"reasoning": {"effort": "high"}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.reasoning.effort")
+
+
+def test_gemini_live_drops_a_reasoning_effort_with_drop_params_when_the_cost_map_lists_no_levels() -> None:
+    _register_live_model(_THINKING_LIVE_MODEL, {})
+    config: Final = GeminiRealtimeConfig(drop_params=True)
+    session: Final[dict[str, object]] = {"reasoning": {"effort": "high"}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    assert "thinkingConfig" not in _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
+
+
+def _spoken_turn(transcript: str) -> Mapping[str, object]:
+    return {
+        "serverContent": {
+            "outputTranscription": {"text": transcript},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]},
+        }
+    }
+
+
+_GENERATION_COMPLETE: Final = {"serverContent": {"generationComplete": True}}
+_HOLDING_TURN_USAGE: Final = {
+    "promptTokenCount": 143,
+    "responseTokenCount": 53,
+    "totalTokenCount": 503,
+    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}],
+    "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 53}],
+    "thoughtsTokenCount": 391,
+}
+_ANSWER_TURN_USAGE: Final = {
+    "promptTokenCount": 290,
+    "responseTokenCount": 54,
+    "totalTokenCount": 376,
+    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 147}, {"modality": "AUDIO", "tokenCount": 53}],
+    "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 54}],
+    "thoughtsTokenCount": 32,
+}
+_HOLDING_TURN_END: Final = {
+    "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+    "usageMetadata": _HOLDING_TURN_USAGE,
+}
+_ANSWER_TURN_END: Final = {
+    "serverContent": {"turnComplete": True, "interactionStatus": "IDLE"},
+    "usageMetadata": _ANSWER_TURN_USAGE,
+}
+
+
+def _of_type(events: Sequence[OpenAIRealtimeEvents], event_type: str) -> list[OpenAIRealtimeEvents]:
+    return [event for event in events if event["type"] == event_type]
+
+
+def _output_items(events: Sequence[OpenAIRealtimeEvents], event_type: str) -> list[tuple[str, str, int]]:
+    return [
+        (event["item"]["id"], event["item"]["type"], event["output_index"]) for event in _of_type(events, event_type)
+    ]
+
+
+def _billed_tokens(response_done: OpenAIRealtimeEvents) -> tuple[object, ...]:
+    usage: Final = response_done["response"]["usage"]
+    return (
+        usage["input_tokens"],
+        usage["input_tokens_details"]["text_tokens"],
+        usage["input_tokens_details"]["audio_tokens"],
+        usage["output_tokens_details"]["audio_tokens"],
+        usage["output_tokens_details"]["reasoning_tokens"],
+    )
+
+
+def test_gemini_thinking_turn_left_in_progress_and_its_answer_are_one_response_billed_for_both() -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    (created,) = _of_type(events, "response.created")
+    (done,) = _of_type(events, "response.done")
+    response_id: Final = created["response"]["id"]
+    assert {event["response_id"] for event in events if "response_id" in event} == {response_id}
+    assert done["response"]["id"] == response_id
+    added: Final = _output_items(events, "response.output_item.added")
+    assert [(item_type, index) for _, item_type, index in added] == [("message", 0), ("message", 1)]
+    assert _output_items(events, "response.output_item.done") == added
+    assert _billed_tokens(done) == (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32)
+
+
+@pytest.mark.parametrize(
+    ("holding_usage", "answer_usage", "billed"),
+    [
+        (
+            {**_HOLDING_TURN_USAGE, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}, {"modality": "AUDIO"}]},
+            _ANSWER_TURN_USAGE,
+            (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
+        ),
+        (
+            _HOLDING_TURN_USAGE,
+            {**_ANSWER_TURN_USAGE, "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 54}, {"modality": "TEXT"}]},
+            (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
+        ),
+    ],
+)
+def test_gemini_thinking_turns_whose_usage_omits_a_modality_count_are_both_billed(
+    holding_usage: Mapping[str, object], answer_usage: Mapping[str, object], billed: tuple[int, ...]
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                {**_HOLDING_TURN_END, "usageMetadata": holding_usage},
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                {**_ANSWER_TURN_END, "usageMetadata": answer_usage},
+            ],
+        )
+        for event in frame_events
+    ]
+
+    (done,) = _of_type(events, "response.done")
+    assert _billed_tokens(done) == billed
+
+
+def test_gemini_session_closed_while_a_thinking_turn_is_in_progress_bills_that_turn_once() -> None:
+    config: Final = GeminiRealtimeConfig()
+    frames: Final = _events_per_frame(config, [_spoken_turn("Let me think."), _GENERATION_COMPLETE, _HOLDING_TURN_END])
+
+    assert _of_type(frames[-1], "response.done") == []
+    flushed: Final = config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio")
+    assert flushed is not None
+    assert flushed["response"]["id"] == frames[0][0]["response"]["id"]
+    assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
+    assert (flushed["response"]["status"], flushed["response"]["status_details"]) == (
+        "cancelled",
+        {"type": "cancelled", "reason": "client_cancelled"},
+    )
+    assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+_TYPED_QUESTION: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is two plus two?"}]},
+    }
+)
+_SPEECH_STARTS: Final = {"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "0.320s"}}
+_SPEECH_ENDS: Final = {"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "6.760s"}}
+_MANUAL_VAD_AUDIO_STATE: Final[RealtimeResponseTransformInput] = {
+    **_initial_audio_state(),
+    "session_configuration_request": json.dumps(
+        {
+            "setup": {
+                "model": "gemini-2.5-flash-native-audio",
+                "generationConfig": {"responseModalities": ["AUDIO"]},
+                "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
+            }
+        }
+    ),
+}
+_QUESTION_TURN_USAGE: Final = {
+    "promptTokenCount": 316,
+    "responseTokenCount": 29,
+    "totalTokenCount": 458,
+    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 160}, {"modality": "AUDIO", "tokenCount": 56}],
+    "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 29}],
+    "thoughtsTokenCount": 113,
+}
+
+
+def _transcript_of(events: Sequence[OpenAIRealtimeEvents], item_id: str) -> str:
+    return "".join(
+        delta["delta"]
+        for delta in _of_type(events, "response.output_audio_transcript.delta")
+        if delta["item_id"] == item_id
+    )
+
+
+def _transcripts_per_response(events: Sequence[OpenAIRealtimeEvents]) -> list[list[str]]:
+    return [
+        [
+            _transcript_of(events, item_done["item"]["id"])
+            for item_done in _of_type(events, "response.output_item.done")
+            if item_done["response_id"] == created["response"]["id"]
+        ]
+        for created in _of_type(events, "response.created")
+    ]
+
+
+@pytest.mark.parametrize("barge_in", [_TYPED_QUESTION, _SPEECH_STARTS], ids=["typed", "spoken"])
+def test_gemini_barge_in_during_a_thinking_answer_cancels_one_response_billed_for_both_turns(
+    barge_in: Mapping[str, object] | str,
+) -> None:
+    next_turn_usage: Final = {
+        **_ANSWER_TURN_USAGE,
+        "promptTokenCount": 326,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 178}, {"modality": "AUDIO", "tokenCount": 43}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 27}],
+        "thoughtsTokenCount": 217,
+    }
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs"),
+                barge_in,
+                {"serverContent": {"interrupted": True}},
+                _ANSWER_TURN_END,
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                {**_ANSWER_TURN_END, "usageMetadata": next_turn_usage},
+            ],
+        )
+        for event in frame_events
+    ]
+
+    first_created, next_created = _of_type(events, "response.created")
+    cancelled, next_done = _of_type(events, "response.done")
+    assert cancelled["response"]["id"] == first_created["response"]["id"]
+    assert (cancelled["response"]["status"], cancelled["response"]["status_details"]) == (
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+    )
+    first_items: Final = [
+        event["item"]["status"]
+        for event in _of_type(events, "response.output_item.done")
+        if event["response_id"] == first_created["response"]["id"]
+    ]
+    assert first_items == ["completed", "incomplete"]
+    assert _billed_tokens(cancelled) == (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32)
+    assert next_done["response"]["id"] == next_created["response"]["id"] != first_created["response"]["id"]
+    assert next_done["response"]["status"] == "completed"
+    assert _billed_tokens(next_done) == (326, 178, 43, 27, 217)
+
+
+@pytest.mark.parametrize("barge_in", [_TYPED_QUESTION, _SPEECH_STARTS], ids=["typed", "spoken"])
+def test_gemini_barge_in_during_a_holding_line_cancels_it_and_the_next_answer_completes(
+    barge_in: Mapping[str, object] | str,
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think"),
+                barge_in,
+                {"serverContent": {"interrupted": True}},
+                _HOLDING_TURN_END,
+                _spoken_turn("Let me check."),
+                _GENERATION_COMPLETE,
+                {
+                    "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+                    "usageMetadata": _QUESTION_TURN_USAGE,
+                },
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    cancelled, answer_done = _of_type(events, "response.done")
+    assert (cancelled["response"]["status"], cancelled["response"]["status_details"]) == (
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+    )
+    assert answer_done["response"]["status"] == "completed"
+    assert _transcripts_per_response(events) == [["Let me think"], ["Let me check.", "Four."]]
+    assert _billed_tokens(cancelled) == (143, 75, None, 53, 391)
+    assert _billed_tokens(answer_done) == (316 + 290, 160 + 147, 56 + 53, 29 + 54, 113 + 32)
+
+
+@pytest.mark.parametrize(
+    ("user_turn", "state"),
+    [
+        pytest.param([_TYPED_QUESTION], None, id="typed"),
+        pytest.param([_SPEECH_STARTS, _SPEECH_ENDS], None, id="spoken"),
+        pytest.param([_APPEND, json.dumps({"type": "response.create"})], _MANUAL_VAD_AUDIO_STATE, id="manual-vad"),
+    ],
+)
+def test_gemini_question_in_the_thinking_pause_gets_its_own_response(
+    user_turn: list[Mapping[str, object] | str], state: RealtimeResponseTransformInput | None
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me calculate that for you."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                *user_turn,
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+            state,
+        )
+        for event in frame_events
+    ]
+
+    assert [event["type"] for event in events if event["type"] in ("response.created", "response.done")] == [
+        "response.created",
+        "response.done",
+        "response.created",
+        "response.done",
+    ]
+    holding_done, answer_done = _of_type(events, "response.done")
+    assert [done["response"]["id"] for done in (holding_done, answer_done)] == [
+        created["response"]["id"] for created in _of_type(events, "response.created")
+    ]
+    assert _transcripts_per_response(events) == [["Let me calculate that for you."], ["Four."]]
+    assert _billed_tokens(holding_done) == (143, 75, None, 53, 391)
+    assert _billed_tokens(answer_done) == (290, 147, 53, 54, 32)
+
+
+def test_gemini_answers_after_a_question_in_the_thinking_pause_each_get_a_response_until_gemini_is_idle() -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a second."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _TYPED_QUESTION,
+                _spoken_turn("It is four."),
+                _GENERATION_COMPLETE,
+                {
+                    "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+                    "usageMetadata": _QUESTION_TURN_USAGE,
+                },
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+                _spoken_turn("Let me work that out."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("Seventeen times three is fifty-one."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    assert _transcripts_per_response(events) == [
+        ["Let me think about that for a second."],
+        ["It is four."],
+        ["The ball costs five cents."],
+        ["Let me work that out.", "Seventeen times three is fifty-one."],
+    ]
+    assert [_billed_tokens(done) for done in _of_type(events, "response.done")] == [
+        (143, 75, None, 53, 391),
+        (316, 160, 56, 29, 113),
+        (290, 147, 53, 54, 32),
+        (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
+    ]
+
+
+_WEATHER_TOOL_CALL: Final = {
+    "toolCall": {"functionCalls": [{"name": "get_weather", "args": {"city": "Paris"}, "id": "call_weather"}]}
+}
+
+
+@pytest.mark.parametrize("holding_line_audio_after_tool_call", [True, False])
+def test_gemini_tool_call_during_a_spoken_holding_line_closes_that_line_and_bills_the_answer_once(
+    holding_line_audio_after_tool_call: bool,
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me check the current weather"),
+                _WEATHER_TOOL_CALL,
+                *([_AUDIO_MODEL_TURN] if holding_line_audio_after_tool_call else []),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("It is cloudy and 12 degrees in Paris."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    tool_done, answer_done = _of_type(events, "response.done")
+    assert [item["type"] for item in tool_done["response"]["output"]] == ["function_call"]
+    tool_response_events: Final = [event for event in events if event.get("response_id") == tool_done["response"]["id"]]
+    tool_response_items: Final = _output_items(tool_response_events, "response.output_item.done")
+    assert [(item_type, index) for _, item_type, index in tool_response_items] == [("message", 0), ("function_call", 1)]
+    added_ids: Final = {item_id for item_id, _, _ in _output_items(events, "response.output_item.added")}
+    assert {item_id for item_id, _, _ in _output_items(events, "response.output_item.done")} == added_ids
+    assert len(_of_type(events, "response.created")) == 2
+    assert answer_done["response"]["id"] != tool_done["response"]["id"]
+    assert _billed_tokens(answer_done) == (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32)
+
+
+@pytest.mark.parametrize("holding_line", [[_spoken_turn("Let me check the current weather")], []])
+def test_gemini_tool_call_turn_ended_without_in_progress_is_billed_with_the_answer(
+    holding_line: list[Mapping[str, object]],
+) -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                *holding_line,
+                _WEATHER_TOOL_CALL,
+                _GENERATION_COMPLETE,
+                {"serverContent": {"turnComplete": True}, "usageMetadata": _HOLDING_TURN_USAGE},
+                _spoken_turn("It is cloudy and 12 degrees in Paris."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+        for event in frame_events
+    ]
+
+    _, answer_done = _of_type(events, "response.done")
+    assert _billed_tokens(answer_done) == (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32)
+
+
+def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> None:
+    config: Final = GeminiRealtimeConfig()
+    _events_per_frame(
+        config,
+        [
+            _spoken_turn("Let me check the current weather"),
+            _WEATHER_TOOL_CALL,
+            _GENERATION_COMPLETE,
+            {"serverContent": {"turnComplete": True}, "usageMetadata": _HOLDING_TURN_USAGE},
+        ],
+    )
+
+    flushed: Final = config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio")
+    assert flushed is not None
+    assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
+    assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None

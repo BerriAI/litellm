@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::{http::StatusCode, response::Response};
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_host::interceptors::Cost;
@@ -21,20 +21,14 @@ use tokio::sync::oneshot;
 use crate::{
     Ended, Error, Gateway, Host,
     headers::Routing,
+    observed_stream::BlockWatcher,
     record::{self, AttemptRecord, CallFailure, ServedDeployment},
     routing::RouteChunks,
     serve::Endpoint,
     stream_event::{Counts, Read},
+    stream_hold::Chunks,
     stream_outcome::{self, Outcome, StreamFailure},
 };
-
-/// The route a call came in on, each named as Python's `call_type` for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum CallType {
-    AnthropicMessages,
-    Aocr,
-}
 
 /// A call a callback refused, as the proxy's `ProxyException` carries it to a route's handler.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,29 +83,29 @@ impl Charge {
     pub(crate) fn complete(usage: Option<ChatCompletionsUsage>, cost: Option<Cost>) -> Self {
         Self {
             usage,
-            cost: cost.and_then(settled),
+            cost: cost.and_then(into_settled),
         }
     }
 
     /// The charge of a stream that counted `counts`, its output the tokens its meter priced in
     /// place of the placeholder of a stream that ended before its final usage.
-    pub(crate) fn streamed(
+    pub(crate) fn for_stream(
         counts: Counts,
         cost: Option<Cost>,
         usage: fn(Counts) -> Option<ChatCompletionsUsage>,
     ) -> Self {
-        let cost = cost.and_then(settled);
+        let cost = cost.and_then(into_settled);
         Self {
-            usage: usage(counts.recounted(cost.as_ref())),
+            usage: usage(counts.with_priced_output(cost.as_ref())),
             cost,
         }
     }
 }
 
-fn settled(cost: Cost) -> Option<Cost> {
+fn into_settled(cost: Cost) -> Option<Cost> {
     match cost {
         Cost::Metered(meter) => meter
-            .settled()
+            .settled_cost()
             .map(|priced| Cost::Priced(Box::new(priced.clone()))),
         settled => Some(settled),
     }
@@ -153,27 +147,27 @@ pub(crate) async fn end<K: CallHooks>(hooks: &K, ending: Ending) {
     match ending {
         Ending::Served(served) => {
             record::write(|entries| entries.serve(served));
-            hooks.succeeded().await;
+            hooks.log_success().await;
         }
         Ending::Disconnected(served) => {
             record::write(|entries| {
                 entries.failure = Some(CallFailure::ClientDisconnected);
                 entries.serve(served);
             });
-            hooks.succeeded().await;
+            hooks.log_success().await;
         }
         Ending::Raised(failure) => {
             record::write(|entries| entries.fail(failure, None));
-            hooks.failed().await;
+            hooks.log_failure().await;
         }
         Ending::StreamBroke { charge, cause } => {
             record::write(|entries| entries.fail(cause, Some(charge)));
-            hooks.failed().await;
+            hooks.log_failure().await;
         }
         Ending::RefusedBeforeBody(refusal) => {
-            let failure = CallFailure::raised(&Error::Refused(refusal), None, None);
+            let failure = CallFailure::from_error(&Error::Refused(refusal), None, None);
             record::write(|entries| entries.fail(failure, None));
-            hooks.failed().await;
+            hooks.log_failure().await;
         }
         Ending::Abandoned => {}
     }
@@ -228,9 +222,9 @@ pub trait CallHooks: Send + Sync + 'static {
     /// The callbacks add headers to the response, which they write to the call's record.
     fn response_headers(&self) -> impl Future<Output = ()> + Send;
 
-    fn succeeded(&self) -> impl Future<Output = ()> + Send;
+    fn log_success(&self) -> impl Future<Output = ()> + Send;
 
-    fn failed(&self) -> impl Future<Output = ()> + Send;
+    fn log_failure(&self) -> impl Future<Output = ()> + Send;
 }
 
 /// A served call's response with the success log to send once it goes out, `None` for a
@@ -248,7 +242,7 @@ pub(crate) struct PostCall {
 }
 
 impl PostCall {
-    pub(crate) fn answer(self, response: Response) -> HookResponse {
+    pub(crate) fn respond(self, response: Response) -> HookResponse {
         HookResponse {
             response,
             success_log: self.success_log,
@@ -352,7 +346,7 @@ impl HeldStream {
     ) -> (oneshot::Sender<()>, Self) {
         let (alive, dropped) = oneshot::channel::<()>();
         let held = Self {
-            routing: Routing::served(routed),
+            routing: Routing::from_routed(routed),
             model_group: routed.model_group.clone(),
             attempt: routed.output.response.1.clone(),
             counted: None,
@@ -363,7 +357,10 @@ impl HeldStream {
     }
 
     /// `chunks` carrying `alive` until they are dropped.
-    pub(crate) fn kept_alive(chunks: RouteChunks, alive: oneshot::Sender<()>) -> RouteChunks {
+    pub(crate) fn kept_alive<E: Send + 'static>(
+        chunks: Chunks<E>,
+        alive: oneshot::Sender<()>,
+    ) -> Chunks<E> {
         chunks
             .map(move |block| {
                 let _alive = &alive;
@@ -415,10 +412,10 @@ impl HeldStream {
             ..
         } = self;
         let _ = dropped.await;
-        let charge = Charge::streamed(counted.unwrap_or_default(), attempt.cost.clone(), usage);
+        let charge = Charge::for_stream(counted.unwrap_or_default(), attempt.cost.clone(), usage);
         let deployment = attempt.deployment.clone();
         record::write(|entries| {
-            entries.routed(routing, Some(served_deployment), attempt);
+            entries.record_routing(routing, Some(served_deployment), attempt);
             entries.stream_response = true;
         });
         let served = ServedCall {
@@ -433,18 +430,18 @@ impl HeldStream {
 }
 
 /// Runs the post-call hooks on the `outcome` that served a call of route `E`, which `served` says
-/// served it. A complete answer tells what it counted, and a stream tells how it went once it
-/// ends, through the same `stream_outcome::watched` the router hears it from, as an [`Ending`].
+/// served it. A complete answer tells what it counted now, and a stream is watched by
+/// [`watch_stream`], which tells how it went once it ends.
 pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     hooks: &Arc<K>,
     outcome: &mut E::Output,
     served: ServedBy,
 ) -> Result<PostCall, Ended> {
-    let ServedBy {
-        model_group,
-        deployment,
-    } = served;
-    let Some((chunks, read)) = E::held(outcome) else {
+    let Some(chunks) = E::stream_chunks(outcome) else {
+        let ServedBy {
+            model_group,
+            deployment,
+        } = served;
         E::keep_output(outcome);
         hooks.post_call_success().await?;
         hooks.response_headers().await;
@@ -460,26 +457,33 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     };
     hooks.response_headers().await;
     record::write(|entries| entries.held = None);
-    let post_call = PostCall { success_log: None };
-    let hooks = hooks.clone();
+    watch_stream::<E, K>(chunks, hooks.clone(), served);
+    // The stream's success log is written by its stage when it ends, not here.
+    Ok(PostCall { success_log: None })
+}
+
+/// Adds the stages that run the post-call hooks to the stream `chunks` holds, so the output that
+/// holds it is served through them. They tell how the stream went once
+/// it ends, as an [`Ending`], through the same `stream_outcome::stream_reporter` stage the router
+/// hears it from.
+fn watch_stream<E: Endpoint, K: CallHooks>(
+    chunks: &mut RouteChunks,
+    hooks: Arc<K>,
+    served: ServedBy,
+) {
+    let ServedBy {
+        model_group,
+        deployment,
+    } = served;
     let usage: fn(Counts) -> Option<ChatCompletionsUsage> = E::usage;
     let response_id: fn(&str) -> Option<String> = E::stream_response_id;
     let seen = Arc::new(StreamSeen::default());
     let seeing = seen.clone();
-    let unwatched = std::mem::replace(chunks, stream::empty().boxed())
-        .inspect(move |block| {
-            if let Ok(block) = block {
-                seeing.see(block, response_id);
-            }
-        })
-        .boxed();
     let provider = deployment.provider().to_owned();
-    *chunks = stream_outcome::watched(
-        unwatched,
-        read,
+    let reporter = stream_outcome::stream_reporter(
         stream_outcome::broke,
         move |failure: StreamFailure<'_, _>| match failure {
-            StreamFailure::Event { status, answer } => CallFailure::error_event(status, answer),
+            StreamFailure::Event { status, data } => CallFailure::error_event(status, data),
             StreamFailure::Broke(error) => {
                 let timeout = record::read(|entries| {
                     entries
@@ -499,7 +503,7 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
                 seen.clone(),
             );
             async move {
-                let charged = |counts| Charge::streamed(counts, served_cost(), usage);
+                let charged = |counts| Charge::for_stream(counts, served_cost(), usage);
                 let served = |charge| ServedCall {
                     model_group,
                     deployment,
@@ -522,7 +526,10 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             }
         },
     );
-    Ok(post_call)
+    chunks.push_stage(BlockWatcher::new(move |block| {
+        seeing.see(block, response_id)
+    }));
+    chunks.push_stage(reporter);
 }
 
 #[cfg(test)]
@@ -586,7 +593,7 @@ mod tests {
         #[case] cost: Option<Cost>,
         #[case] expected: (Option<f64>, Option<u64>),
     ) {
-        let charge = Charge::streamed(counted(1), cost, usage);
+        let charge = Charge::for_stream(counted(1), cost, usage);
 
         assert_eq!(charged(&charge), expected);
     }
@@ -595,7 +602,7 @@ mod tests {
     fn a_charge_keeps_the_price_it_read_when_the_meter_settles_later() {
         let unsettled = StreamMeter::default();
 
-        let charge = Charge::streamed(counted(1), Some(Cost::Metered(unsettled.clone())), usage);
+        let charge = Charge::for_stream(counted(1), Some(Cost::Metered(unsettled.clone())), usage);
         unsettled.settle(priced(0.5, Some(9)));
 
         assert_eq!(charged(&charge), (None, Some(1)));

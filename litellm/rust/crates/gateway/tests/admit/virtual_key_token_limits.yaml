@@ -1,4 +1,4 @@
-# A key with a token limit reserves what the body asks for before the call. The native app estimates
+# A key with a token limit reserves what the body asks for before the call. The Rust app estimates
 # text as the proxy does, and a body that carries media goes to Python, whose estimator prices it.
 config:
   model_list:

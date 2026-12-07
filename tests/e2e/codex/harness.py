@@ -127,11 +127,18 @@ class CodexHarness:
 
     @step('Resume Codex thread {thread_id} on {model} through the proxy with the prompt "{prompt}"')
     def resume(
-        self, thread_id: str, prompt: str, *, model: str, cwd: Path, compact_after_tokens: int | None = None
+        self,
+        thread_id: str,
+        prompt: str,
+        *,
+        model: str,
+        cwd: Path,
+        compact_after_tokens: int | None = None,
+        flags: tuple[str, ...] = (),
     ) -> CodexRun:
         return self._run(
             ("exec", "resume"),
-            (*_compaction_flags(compact_after_tokens), "--model", model, "--", thread_id, prompt),
+            (*_compaction_flags(compact_after_tokens), *flags, "--model", model, "--", thread_id, prompt),
             cwd,
         )
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{BudgetRepository, Side};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The budget repository. Each lookup answers the budget row as JSON text, or `None`.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustBudgetRepository(Arc<BudgetRepository>);
 #[pymethods]
 impl RustBudgetRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(BudgetRepository::new(
             database.repository_database()?,
         ))))

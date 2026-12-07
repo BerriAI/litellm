@@ -124,7 +124,7 @@ impl SseBlock {
             return self;
         };
         let (bom, fields) = self.bytes.split_at(fields_start(&self.bytes, &event));
-        let lines: Vec<(&[u8], &[u8])> = terminated(fields).collect();
+        let lines: Vec<(&[u8], &[u8])> = lines_with_terminators(fields).collect();
         let last_data = lines.iter().rposition(|(line, _)| is_data(line));
         let mut bytes = BytesMut::with_capacity(self.bytes.len() + data.len());
         bytes.put_slice(bom);
@@ -244,7 +244,7 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
 }
 
 /// Each line of `bytes` and the terminator that ends it.
-fn terminated(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+fn lines_with_terminators(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     lines(bytes).scan(0, move |start, (line, end)| {
         let terminator = &bytes[*start + line.len()..end];
         *start = end;

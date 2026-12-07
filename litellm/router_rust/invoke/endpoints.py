@@ -48,6 +48,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
 )
+from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
     Surface,
     compact_to_fit,
@@ -64,7 +65,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
     from litellm.router_rust.steps.selection import StrategySelectors
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.router import Deployment
 
 
@@ -282,7 +283,7 @@ class Plan:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
 
-    def pick_input(self, request: Mapping[str, object]) -> tuple[object, object]:
+    def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""
         match self.kind:
@@ -291,7 +292,8 @@ class Plan:
             case "text":
                 return _user_message(request.get("prompt")), None
             case "embedding":
-                return None, request.get("input")
+                value: Final = request.get("input")
+                return None, EmbeddingText(value) if for_context_window and isinstance(value, str) else value
             case "rerank" | "moderation" | "search":
                 return None, None
             case "generic" | "generic_sync":
@@ -879,6 +881,17 @@ def clean_realtime_session_deployment(call: AttemptCall) -> str | None:
     return None if deployment_id is None else str(deployment_id)
 
 
+def realtime_session_refusal(call: AttemptCall) -> BaseException | None:
+    from litellm.constants import REALTIME_SESSION_REFUSAL_KEY
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    session_logging: Final = call.kwargs.get("litellm_logging_obj")
+    if not reports_own_success(call) or not isinstance(session_logging, LiteLLMLogging):
+        return None
+    refusal: Final = session_logging.model_call_details.get(REALTIME_SESSION_REFUSAL_KEY)
+    return refusal if isinstance(refusal, BaseException) else None
+
+
 # `_scheduler` once `del router.scheduler` ran (None is a scheduler not built yet).
 _NO_SCHEDULER: Final = object()
 
@@ -1221,7 +1234,7 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, final, kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
 
 
 def _search_attempt(
@@ -1251,6 +1264,7 @@ def _search_attempt(
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
+        "search_tool_name": params.get("search_tool_name"),
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -1717,6 +1731,7 @@ class RustEndpoints:
             request_timeout=self._request_timeout,
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
+            host=self._core.host,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
@@ -2841,6 +2856,7 @@ __all__ = [
     "pinned_video_deployment",
     "plan_for",
     "prepare_request",
+    "realtime_session_refusal",
     "reports_own_success",
     "selection_endpoint",
     "stamp_error",

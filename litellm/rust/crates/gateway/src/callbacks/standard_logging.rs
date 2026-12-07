@@ -39,7 +39,7 @@ use litellm_standard_logging::{
 };
 use serde_json::{Map, Value};
 
-use super::fields::route;
+use super::{fields::route, logged_fields::LIMITER_HEADER_PREFIX};
 
 /// What the payload reads besides the call's record.
 pub struct Context<'a> {
@@ -71,25 +71,10 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
     entries.routing().map(|routing| routing.deployment_id())
 }
 
-/// The provider `deployment` is called through, as Python's `custom_llm_provider` names it.
-pub(super) fn deployment_provider(deployment: &Deployment) -> Option<String> {
-    deployment
-        .resolved_provider
-        .clone()
-        .or_else(|| deployment.params.custom_llm_provider.clone())
-        .or_else(|| {
-            deployment
-                .params
-                .model
-                .split_once('/')
-                .map(|(provider, _)| provider.to_owned())
-        })
-}
-
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
 /// stamps it: the key, its owner, the team, organization and project labels it names and the
 /// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
-/// with a team or owner row to Python, and no customer or app is served natively.
+/// with a team or owner row to Python, and no customer or app is served in Rust.
 fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
     let Charged {
         key_hash,
@@ -124,15 +109,15 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
             alias: team.as_ref().and_then(|team| team.alias.clone()),
             ..Team::default()
         },
-        organization: named(org.as_ref()),
-        project: named(project.as_ref()),
+        organization: named_from_label(org.as_ref()),
+        project: named_from_label(project.as_ref()),
         end_user_id: end_user_id.clone(),
         request_route: request_route.map(str::to_owned),
         ..Caller::default()
     }
 }
 
-fn named(label: Option<&Label>) -> Named {
+fn named_from_label(label: Option<&Label>) -> Named {
     Named {
         id: label.map(|label| label.id.clone()),
         alias: label.and_then(|label| label.alias.clone()),
@@ -175,7 +160,7 @@ fn error(
 /// provider's own figure is taken as `response_cost_calculator` takes `_provider_reported_cost`,
 /// with no breakdown.
 fn settled_cost(entries: &CallState) -> Option<(f64, Option<Value>)> {
-    let priced = match entries.served()?.charge.cost.as_ref()? {
+    let priced = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => return Some((amount.as_f64()?, None)),
         Settled::Priced(priced) => &**priced,
         Settled::CacheHit => return Some((0.0, None)),
@@ -275,6 +260,26 @@ fn logged_headers(
     }
 }
 
+/// `logged`, with the `x-ratelimit-*` counts the rate limiter added to a successful call's
+/// response merged over it, as `_mirror_ratelimit_response_into_logging_payload` in
+/// `parallel_request_limiter_v3.py` merges its statuses into the logged `additional_headers`
+/// before the success callbacks read them. A call the limiter counted nothing on keeps `logged`.
+fn with_limiter_headers(
+    logged: Option<Map<String, Value>>,
+    added: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let mut limiter = added
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIMITER_HEADER_PREFIX))
+        .peekable();
+    if limiter.peek().is_none() {
+        return logged;
+    }
+    let mut merged = logged.unwrap_or_default();
+    merged.extend(limiter.map(|(name, value)| (name.clone(), value.clone())));
+    Some(merged)
+}
+
 /// The call's `StandardLoggingPayload`, as `get_standard_logging_object_payload` builds it for a
 /// `/v1/messages` call that ended: with `status="success"` and the served answer, or
 /// `status="failure"` and the exception the call raised.
@@ -283,12 +288,15 @@ pub fn standard_logging_payload(
     context: &Context<'_>,
 ) -> Result<StandardLoggingPayload, Unbuilt> {
     let end = entries.end().ok_or(Unbuilt::NotEnded)?;
-    let served = entries.served();
+    let served = entries.served_call();
     let deployment = match served {
         Some(served) => Some(served.deployment.as_ref()),
         None => context.failed_on,
     };
-    let provider = deployment.and_then(deployment_provider);
+    let served_model = deployment.map(Deployment::served_model);
+    let provider = served_model
+        .and_then(|served| served.provider)
+        .map(str::to_owned);
     let raised = matches!(entries.failure, Some(CallFailure::Raised { .. }))
         || entries.ended() == Some(Ended::Failed);
     let call_id = entries.call_id.clone().unwrap_or_default();
@@ -296,11 +304,7 @@ pub fn standard_logging_payload(
     // `model_call_details["model"]`: the deployment's model without its provider once routed,
     // else the model the request named.
     let requested = entries.model().unwrap_or_default();
-    let routed_model = deployment.map(|deployment| {
-        let model = deployment.params.model.as_str();
-        model.split_once('/').map_or(model, |(_, model)| model)
-    });
-    let kwargs_model = routed_model.unwrap_or(requested);
+    let kwargs_model = served_model.map_or(requested, |served| served.model);
     let model = reconstruct_model_name(
         kwargs_model,
         provider.as_deref(),
@@ -336,11 +340,11 @@ pub fn standard_logging_payload(
         .as_ref()
         .and_then(AttemptRecord::cache_key)
         .is_some();
-    let answered_id = response
+    let provider_id = response
         .as_ref()
         .map(|response| response.id.as_str())
         .filter(|id| !id.is_empty());
-    let id = answered_id.unwrap_or(&call_id);
+    let id = provider_id.unwrap_or(&call_id);
     let id = match cache_hit {
         true => cache_hit_id(id, unix(context.now)),
         false => id.to_owned(),
@@ -391,11 +395,7 @@ pub fn standard_logging_payload(
         litellm_call_id: entries.call_id.clone(),
         trace_id: entries.trace_id.clone(),
         session_id: String::new(),
-        call_type: entries
-            .call_type
-            .map(<&str>::from)
-            .unwrap_or_default()
-            .to_owned(),
+        call_type: entries.call_type,
         cache_hit: Some(cache_hit),
         cache_key: None,
         stream: (entries.stream() && response.is_some()).then_some(true),
@@ -459,11 +459,17 @@ pub fn standard_logging_payload(
         model_parameters: logged.model_parameters.clone(),
         hidden_params: HiddenParams {
             response_cost: hidden_response_cost,
-            additional_headers: logged_headers(
-                entries.failure.as_ref(),
-                served_message,
-                entries.attempt.as_ref(),
-            ),
+            additional_headers: {
+                let logged = logged_headers(
+                    entries.failure.as_ref(),
+                    served_message,
+                    entries.attempt.as_ref(),
+                );
+                match raised {
+                    true => logged,
+                    false => with_limiter_headers(logged, entries.response_headers()),
+                }
+            },
             litellm_model_name: deployment.map(|deployment| deployment.params.model.clone()),
             ..HiddenParams::default()
         },
@@ -566,7 +572,7 @@ mod tests {
             ..Charged::default()
         };
         let body = request_body(stream);
-        entries.logged_request.sent(
+        entries.logged_request.record_request_body(
             &body,
             litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
         );
@@ -642,7 +648,7 @@ mod tests {
     }
 
     /// The answer `record.py` serves, which it logs for a stream too, as its assembled response.
-    fn answer() -> ServedMessage {
+    fn complete_message() -> ServedMessage {
         ServedMessage::Complete(object(json!({
             "id": "msg_01",
             "type": "message",
@@ -662,7 +668,7 @@ mod tests {
 
     fn unary_success(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, false);
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     /// `record.py`'s `TEAM_KEY`: the key names a team, organization and project and the call an
@@ -677,12 +683,12 @@ mod tests {
         entries.charged.org = Some(label("org-1", "ci-org"));
         entries.charged.project = Some(label("project-1", "ci-project"));
         entries.charged.end_user_id = Some("end-user-1".to_owned());
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     fn stream_success(entries: &mut CallState, deployment: &Arc<Deployment>) {
         requested(entries, true);
-        served(entries, deployment, answer());
+        served(entries, deployment, complete_message());
     }
 
     fn failed(
@@ -758,7 +764,14 @@ mod tests {
     /// `failed_on` hands the builder the deployment the router registry names for a call that
     /// ended on a failed attempt.
     fn built(scenario: Scenario, failed_on: bool) -> Result<Value, Unbuilt> {
-        let deployment = deployment();
+        built_on(deployment(), scenario, failed_on)
+    }
+
+    fn built_on(
+        deployment: Arc<Deployment>,
+        scenario: Scenario,
+        failed_on: bool,
+    ) -> Result<Value, Unbuilt> {
         let redactor = SecretRedactor::new(16);
         let count_tokens = |_: Option<&str>, _: &str| 0;
         let scoped = || {
@@ -919,6 +932,70 @@ mod tests {
         );
     }
 
+    const INFERENCE_PROFILE: &str =
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+
+    #[rstest]
+    #[case::its_own_provider_prefix_is_dropped(
+        "anthropic/claude-sonnet-4-5-20250929",
+        Some("anthropic"),
+        "claude-sonnet-4-5-20250929",
+        "anthropic"
+    )]
+    #[case::a_bare_bedrock_arn_keeps_its_profile(
+        INFERENCE_PROFILE,
+        Some("bedrock"),
+        INFERENCE_PROFILE,
+        "bedrock"
+    )]
+    #[case::a_model_id_with_a_slash_is_kept_under_a_declared_provider(
+        "anthropic/claude-haiku-4.5",
+        Some("openrouter"),
+        "anthropic/claude-haiku-4.5",
+        "openrouter"
+    )]
+    #[case::an_undeclared_provider_is_the_models_prefix(
+        "bedrock/anthropic.claude-x",
+        None,
+        "anthropic.claude-x",
+        "bedrock"
+    )]
+    #[case::a_declared_mantle_provider_drops_the_region_it_routes_by(
+        "us-east-1/anthropic.claude-x",
+        Some("bedrock_mantle"),
+        "anthropic.claude-x",
+        "bedrock_mantle"
+    )]
+    fn a_stream_is_logged_under_the_model_its_deployment_sends(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] sent: &str,
+        #[case] provider: &str,
+    ) {
+        let params = [
+            ("model", Some(model)),
+            ("custom_llm_provider", custom_llm_provider),
+        ];
+        let spec = DeploymentSpec {
+            model_name: MODEL_GROUP.to_owned(),
+            litellm_params: params
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), json!(value?))))
+                .collect(),
+            model_info: Map::from_iter([("id".to_owned(), json!("deployment-1"))]),
+            ..DeploymentSpec::default()
+        };
+        let deployment = Arc::new(Deployment::from_spec(spec).unwrap());
+        let document = built_on(deployment, streamed, false).unwrap();
+        assert_eq!(
+            (
+                &document["response"]["model"],
+                &document["custom_llm_provider"]
+            ),
+            (&json!(sent), &json!(provider))
+        );
+    }
+
     #[rstest]
     fn a_stream_logs_the_response_its_events_add_up_to_without_headers() {
         let document = built(streamed, false).unwrap();
@@ -940,7 +1017,7 @@ mod tests {
         );
     }
 
-    fn answered_with_headers(entries: &mut CallState, deployment: &Arc<Deployment>) {
+    fn served_with_headers(entries: &mut CallState, deployment: &Arc<Deployment>) {
         unary_success(entries, deployment);
         if let Some(attempt) = entries.attempt.as_mut() {
             attempt.provider_headers = pairs(&[
@@ -953,12 +1030,63 @@ mod tests {
     #[rstest]
     fn a_complete_answer_logs_the_provider_headers_as_the_anthropic_transform_keeps_them() {
         assert_eq!(
-            built(answered_with_headers, false).unwrap()["hidden_params"]["additional_headers"],
+            built(served_with_headers, false).unwrap()["hidden_params"]["additional_headers"],
             json!({
                 "x_ratelimit_remaining_requests": 99,
                 "llm_provider-request-id": "req_1",
                 "llm_provider-anthropic-ratelimit-requests-remaining": "99",
             })
+        );
+    }
+
+    /// The headers callbacks add to a limited call's response: the rate limiter's counts, and two
+    /// it did not write, which the logged headers leave out.
+    fn limited(entries: &mut CallState) {
+        for (name, value) in [
+            ("x-ratelimit-api_key-remaining-requests", json!(9)),
+            ("x-ratelimit-api_key-limit-requests", json!(10)),
+            ("x_ratelimit_remaining_requests", json!(4)),
+            ("x-litellm-priority", json!("default")),
+        ] {
+            entries.add_header(name.to_owned(), value).unwrap();
+        }
+    }
+
+    fn limited_response(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        served_with_headers(entries, deployment);
+        limited(entries);
+    }
+
+    fn limited_stream(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        streamed(entries, deployment);
+        limited(entries);
+    }
+
+    #[rstest]
+    #[case::complete_answer(
+        limited_response as Scenario,
+        json!({
+            "x_ratelimit_remaining_requests": 99,
+            "llm_provider-request-id": "req_1",
+            "llm_provider-anthropic-ratelimit-requests-remaining": "99",
+            "x-ratelimit-api_key-remaining-requests": 9,
+            "x-ratelimit-api_key-limit-requests": 10,
+        })
+    )]
+    #[case::stream(
+        limited_stream as Scenario,
+        json!({
+            "x-ratelimit-api_key-remaining-requests": 9,
+            "x-ratelimit-api_key-limit-requests": 10,
+        })
+    )]
+    fn a_limited_call_logs_the_limiters_counts_beside_the_provider_headers(
+        #[case] scenario: Scenario,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            built(scenario, false).unwrap()["hidden_params"]["additional_headers"],
+            expected
         );
     }
 
@@ -1006,7 +1134,7 @@ mod tests {
     }
 
     fn costed_as(entries: &mut CallState, cost: Option<Settled>) {
-        if let Some(served) = entries.served().cloned() {
+        if let Some(served) = entries.served_call().cloned() {
             entries.serve(ServedCall {
                 charge: Charge {
                     cost,
