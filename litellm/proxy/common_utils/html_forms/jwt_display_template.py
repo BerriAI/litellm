@@ -238,9 +238,9 @@ jwt_display_template: Final = """
                     <line x1="12" y1="16" x2="12" y2="12"></line>
                     <line x1="12" y1="8" x2="12.01" y2="8"></line>
                 </svg>
-                Raw Claims (userinfo)
+                <span id="rawHeading">Raw Claims (userinfo)</span>
             </div>
-            <p class="empty-note">Complete set of claims returned by the IdP's userinfo endpoint.</p>
+            <p id="rawDescription" class="empty-note">Complete set of claims returned by the IdP's userinfo endpoint.</p>
             <div class="jwt-container">
                 <pre class="jwt-text" id="rawClaims">Loading...</pre>
             </div>
@@ -335,7 +335,14 @@ jwt_display_template: Final = """
         function renderUserData() {
             renderParsed(document.getElementById('parsedByProxy'), ssoData.parsed_by_proxy);
             renderJson('rawClaims', ssoData.raw_claims);
-            renderJson('accessTokenClaims', ssoData.access_token_claims);
+            if ('access_token_claims' in ssoData) {
+                renderJson('accessTokenClaims', ssoData.access_token_claims);
+            } else {
+                document.title = 'LiteLLM SSO Debug - SAML attributes';
+                document.getElementById('rawHeading').textContent = 'SAML attributes';
+                document.getElementById('rawDescription').textContent = 'Identity attributes from the verified SAML assertion.';
+                document.getElementById('accessTokenClaims').closest('.info-box').hidden = true;
+            }
         }
 
         function copyToClipboard(elementId) {
