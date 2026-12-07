@@ -2028,11 +2028,18 @@ async def _moyai_code(cache):
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
     assert consent.status_code == 200
-    assert "https://moyai.example" in consent.body.decode()
-    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    approved = await _complete_consent(consent, cache=cache, team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+    return (
+        client_id,
+        _code_from(approved),
+        {
+            "redirect_uri": callback,
+            "resource": PROXY_API_RESOURCE,
+            "lookup_hosted_redirect_origin": _connected("https://moyai.example/"),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -2091,6 +2098,111 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+MOYAI_CALLBACK = "https://moyai.example/auth/litellm/callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "teams, team_id",
+    [((), None), ((ConsentTeam(team_id="team-b"),), "team-b")],
+    ids=["no team", "one team"],
+)
+async def test_a_user_returns_to_the_connected_moyai_without_an_approval_page(teams, team_id):
+    """The admin approved Moyai's sign-in callback by connecting it, so someone with nothing to choose
+    goes straight back with a code for their team, and that code buys the same key-bound credential."""
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup=_ConsentTeams(teams),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+    assert "state=client-state-123" in returned.headers["location"]
+    assert "set-cookie" not in returned.headers
+    minter = _Minter()
+    redeemed = await _redeem(
+        _code_from(returned),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+    )
+    assert (redeemed.status_code, json.loads(redeemed.body)["token_type"]) == (200, "DPoP")
+    assert minter.calls == [("u1", team_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moyai():
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    chooser = await _native_authorize(
+        client_id, redirect_uri=MOYAI_CALLBACK, lookup_hosted_redirect_origin=_connected("https://moyai.example")
+    )
+    page = chooser.body.decode()
+    assert chooser.status_code == 200
+    assert "Choose a team for Moyai" in page
+    assert '<select id="team_id" name="team_id" required>' in page
+    assert '<button type="submit" class="approve">Continue</button>' in page
+    assert 'name="decision"' not in page
+    continued = await _complete_consent(chooser, team_id="team-a")
+    assert continued.status_code == 303
+    assert continued.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_uri, connected",
+    [
+        ("https://moyai.example/other/page", "https://moyai.example"),
+        ("https://moyai.example/auth/litellm/callback?next=1", "https://moyai.example"),
+        ("https://moyai.example/auth/litellm/callback", "https://moyai.example/workspace"),
+        (LOOPBACK_REDIRECT_URI, "https://moyai.example"),
+    ],
+    ids=["another page on the origin", "callback with a query", "deployment mounted elsewhere", "loopback client"],
+)
+async def test_only_the_connected_sign_in_callback_skips_approval(redirect_uri, connected):
+    """The admin approved one callback. Any other address, even on the same origin, still needs the
+    user's own Approve before a code is sent there."""
+    client_id = (await _register([redirect_uri]))["client_id"]
+    consent = await _native_authorize(
+        client_id,
+        redirect_uri=redirect_uri,
+        lookup=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        lookup_hosted_redirect_origin=_connected(connected),
+    )
+    assert consent.status_code == 200
+    assert '<button type="submit" name="decision" value="approve"' in consent.body.decode()
+    assert '<button type="submit" name="decision" value="deny"' in consent.body.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
+    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
+    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
+    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+
+    disconnected = {**renewal, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(None, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == [("u1", "team-b")]
+
+    reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
 
 
 @pytest.mark.asyncio
