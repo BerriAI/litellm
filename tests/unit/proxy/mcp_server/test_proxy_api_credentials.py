@@ -369,7 +369,7 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
         members_with_roles=[{"user_id": "u1", "role": "user"}],
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", agents=["agent-a"]),
     )
-    load_user.return_value = _user(object_permission_id="own")
+    load_user.return_value = _user(object_permission_id="own", organization_id="home-org")
     get_team, get_own = AsyncMock(return_value=team), AsyncMock(return_value=own)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", get_team)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_object_permission", get_own)
@@ -391,6 +391,7 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
     )
     fresh = await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
     assert fresh.user_role == LitellmUserRoles.INTERNAL_USER
+    assert fresh.org_id == "home-org"
     assert fresh.object_permission == own and fresh.team_object_permission == team.object_permission
     assert fresh.is_delegated_user and fresh.requires_fresh_policy and fresh.team_id == "team-a"
     assert get_team.await_args.kwargs["check_db_only"] and get_own.await_args.kwargs["check_db_only"]
@@ -400,6 +401,9 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
         await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
     assert disconnected.value.status_code == 403
     current_deployment.return_value = deployment
+    get_team.return_value = None
+    with pytest.raises(HTTPException, match="selected team is unavailable"):
+        await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
     load_user.return_value = _user(teams=["team-b"])
     with pytest.raises(HTTPException) as denied:
         await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
@@ -425,7 +429,7 @@ async def test_hosted_model_requests_allow_local_function_tools_and_require_sepa
         assert denied.value.status_code == 403
     if "moyai.resources" not in routes:
         with pytest.raises(HTTPException) as denied:
-            await authorize_hosted_request(grant, caller, _request("GET", "/agents"), {})
+            RouteChecks.should_call_route("/agents", caller, _request("GET", "/agents"))
         assert denied.value.status_code == 403
 
 

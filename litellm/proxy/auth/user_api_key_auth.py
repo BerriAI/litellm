@@ -3496,11 +3496,7 @@ async def _authorize_authenticated_request(
     """
     key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
     dpop_jkt: Final = key_metadata.get(DPOP_JKT_METADATA_KEY) if key_metadata is not None else None
-    grant: Final = HostedGrant.from_credential(user_api_key_auth_obj) if isinstance(dpop_jkt, str) else None
-    if grant is not None:
-        RouteChecks.check_route_enabled(route)
-    else:
-        RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
     if dpop_jkt is not None:
         from litellm.proxy.mcp_server.gateway_dcr_flow import require_dpop_proof
         from litellm.proxy.proxy_server import mcp_state_cache
@@ -3509,6 +3505,7 @@ async def _authorize_authenticated_request(
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
     from litellm.proxy.mcp_server.proxy_api_credentials import authorize_hosted_request
 
+    grant: Final = HostedGrant.from_credential(user_api_key_auth_obj) if isinstance(dpop_jkt, str) else None
     resource_caller: Final = (
         await authorize_hosted_request(grant, user_api_key_auth_obj, request, request_data)
         if grant is not None

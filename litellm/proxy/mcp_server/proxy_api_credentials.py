@@ -14,14 +14,13 @@ from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, request_dispatched_to_pass_through_endpoint
 from litellm.proxy.auth.hosted_grant import (
     HOSTED_DEPLOYMENT_ID,
     HostedGrant,
     is_connected_deployment,
     require_hosted_model_request,
 )
-from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
     fetch_cli_sso_team_details,
@@ -136,7 +135,9 @@ async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserT
 async def authorize_hosted_request(
     grant: HostedGrant, caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
 ) -> UserAPIKeyAuth:
-    if RouteChecks.require_hosted_operation(grant, get_request_route(request), caller, request) == "model":
+    if request_dispatched_to_pass_through_endpoint(request) or not grant.allows_resource(
+        request.method, get_request_route(request)
+    ):
         require_hosted_model_request(
             body,
             request.path_params.get("model")
@@ -176,7 +177,7 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         if caller.team_id
         else None
     )
-    if team is not None and (team.blocked or not is_team_member(caller, team)):
+    if caller.team_id is not None and (team is None or team.blocked or not is_team_member(caller, team)):
         raise HTTPException(403, "The selected team is unavailable")
     if team is not None and team.object_permission_id and team.object_permission is None:
         raise HTTPException(503, "Team permissions are unavailable")
@@ -200,7 +201,7 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
                 "object_permission": own,
                 "team_object_permission": team.object_permission if team else None,
                 "team_object_permission_id": team.object_permission_id if team else None,
-                "org_id": team.organization_id if team else user.organization_id,
+                "org_id": user.organization_id,
             }
         )
     )
