@@ -14,6 +14,7 @@ mod mcp_servers;
 pub mod middleware;
 mod periodic;
 mod prompt_estimate;
+mod provider_calls;
 mod redis;
 mod reload;
 mod resources;
@@ -68,6 +69,8 @@ use litellm_model_catalog::{BUNDLED_REGISTRY, Catalog};
 use litellm_redis_store::{Remote, active_teams::ActiveTeams, rate_limits::RateLimits};
 use litellm_router_core::registry::DeploymentFilter;
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
+
+use crate::provider_calls::ProviderCalls;
 
 /// The config at `path`, its `os.environ/` references read from the process environment, with
 /// the config the proxy stores in its database layered in when `store_model_in_db` is on.
@@ -210,7 +213,7 @@ pub(crate) async fn inference_over(
             .collect(),
     )?
     .logging_over(router.clone())
-    .recording_into(services);
+    .recording_into(services.clone());
     let gateway = Gateway::new(
         resources.core.clone(),
         resources.http.clone(),
@@ -234,6 +237,10 @@ pub(crate) async fn inference_over(
     });
     let gateway = match redis::response_caching(config, redis) {
         Some(caching) => gateway.with_cache(caching),
+        None => gateway,
+    };
+    let gateway = match services {
+        Some(services) => gateway.with_exchange_observer(Arc::new(ProviderCalls::new(services))),
         None => gateway,
     };
     Ok(Inference {
