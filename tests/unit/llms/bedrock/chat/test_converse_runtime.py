@@ -426,6 +426,29 @@ async def test_caller_cannot_forge_the_request_metadata_header_when_forwarding_i
 
 @pytest.mark.asyncio
 @SYNC_AND_ASYNC
+async def test_caller_cannot_forge_the_request_metadata_through_extra_body_when_forwarding_is_on(
+    monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    monkeypatch.setattr(litellm, "bedrock_request_metadata_fields", ["user_api_key_alias"])
+    upstream: Final = RecordingUpstream()
+
+    await complete(
+        upstream,
+        sync=sync,
+        model=HAIKU,
+        messages=list(HI),
+        metadata={"user_api_key_alias": "real-alias"},
+        extra_body={"requestMetadata": {"user_api_key_alias": "forged"}},
+        aws_region_name="us-east-1",
+        **STATIC_AWS_CREDENTIALS,
+    )
+
+    body: Final = json.loads(upstream.only_request.content)
+    assert body["requestMetadata"] == {"user_api_key_alias": "real-alias"}, body
+
+
+@pytest.mark.asyncio
+@SYNC_AND_ASYNC
 async def test_converse_like_endpoint_gets_the_request_as_is_and_unsigned(sync: bool) -> None:
     upstream: Final = RecordingUpstream()
 

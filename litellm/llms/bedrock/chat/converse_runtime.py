@@ -14,12 +14,14 @@ import httpx
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options, with_aws_signing_fallbacks
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
+    BedrockError,
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
 )
@@ -87,6 +89,10 @@ def _signed_body_text(data: Mapping[str, object], signed_json_body: bytes | None
 
 
 class AmazonConverseRuntimeConfig(AmazonConverseConfig, SignsRequestsWithAWS):
+    def __init__(self) -> None:
+        super().__init__()
+        self._request_url: str | None = None
+
     def get_complete_url(
         self,
         api_base: str | None,
@@ -105,9 +111,20 @@ class AmazonConverseRuntimeConfig(AmazonConverseConfig, SignsRequestsWithAWS):
         )
         model_id: Final = BaseAWSLLM.encode_model_id(_explicit_model_id(params) or _model_path(model).model_id)
         action: Final = "converse-stream" if stream is True else "converse"
-        return join_api_base(
+        self._request_url = join_api_base(
             strip_bedrock_runtime_route_suffix(runtime_url, _OPENAI_RUNTIME_ROUTE_SUFFIXES),
             f"model/{model_id}/{action}",
+        )
+        return self._request_url
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        return BedrockError(
+            message=error_message,
+            status_code=status_code,
+            headers=headers if isinstance(headers, httpx.Headers) else dict(headers),
+            request=None if self._request_url is None else httpx.Request("POST", self._request_url),
         )
 
     def sign_request(
@@ -170,6 +187,10 @@ class AmazonConverseRuntimeConfig(AmazonConverseConfig, SignsRequestsWithAWS):
     @property
     def uses_async_transform_request(self) -> bool:
         return True
+
+    @property
+    def params_read_by_transform_request(self) -> frozenset[str]:
+        return frozenset({"extra_body", "json_mode"})
 
     def transform_response(
         self,

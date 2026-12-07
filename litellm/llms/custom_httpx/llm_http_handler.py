@@ -1243,14 +1243,20 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig | None = None,
         shared_session: Optional["ClientSession"] = None,
     ):
-        json_mode: Final[bool] = optional_params.pop("json_mode", False)
-
         provider_config = provider_config or ProviderConfigManager.get_provider_chat_config(
             model=model, provider=litellm.LlmProviders(custom_llm_provider)
         )
         if provider_config is None:
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
-        extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
+        read_by_transform: Final = provider_config.params_read_by_transform_request
+        json_mode: Final[bool] = (
+            optional_params.get("json_mode")
+            if "json_mode" in read_by_transform
+            else optional_params.pop("json_mode", False)
+        ) is True
+        extra_body: Final[Mapping[str, object] | None] = (
+            None if "extra_body" in read_by_transform else optional_params.pop("extra_body", None)
+        )
 
         fake_stream = (
             fake_stream

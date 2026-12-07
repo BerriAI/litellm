@@ -538,6 +538,13 @@ class BaseConfig(ABC):
     def accepts_reasoning_summary_in_reasoning_effort(self) -> bool:
         return False
 
+    @property
+    def params_read_by_transform_request(self) -> frozenset[str]:
+        """Of ``extra_body`` and ``json_mode``, the ones ``transform_request`` reads from ``optional_params`` itself,
+        so the shared HTTP handler leaves them there instead of taking them out first. An ``extra_body`` left there is
+        not merged over the finished, already-validated body afterwards."""
+        return frozenset()
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "forwards"
 
