@@ -18,6 +18,10 @@ _LABELS_HEADER: Final = "x-vertex-ai-labels"
 _REPLY_TEXT: Final = "labels control"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _LABELS: Final[dict[str, JsonValue]] = {"team": "triage", "env": "prod"}
+_BUG: Final = (
+    "BUG: Vertex Claude sends no X-Vertex-AI-Labels header for the caller's metadata, which Gemini on Vertex "
+    "sends as labels https://github.com/BerriAI/litellm/issues/57007"
+)
 
 _REPLY: Final[dict[str, JsonValue]] = {
     "id": "msg_vertex_labels",
@@ -118,3 +122,21 @@ def test_regression_vertex_claude_caller_labels_header_wins_over_labels_param(ga
 
     assert "labels" not in _JSON_OBJECT.validate_json(sent.body), sent.body
     assert sent.headers[_LABELS_HEADER] == own_header, sent.headers
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+def test_regression_vertex_claude_caller_metadata_becomes_labels_header(gateway: Gateway, stream: bool) -> None:
+    with gateway.scenario() as scenario, wire_server(_peer) as wire:
+        sent: Final = _chat(gateway, wire, scenario, stream, metadata=_LABELS)
+
+    assert "labels" not in _JSON_OBJECT.validate_json(sent.body), sent.body
+    assert _LABELS_HEADER in sent.headers, sent.headers
+    assert _decoded_labels(sent) == _LABELS, sent.headers
+
+
+def test_guard_vertex_claude_labels_param_wins_over_caller_metadata(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario, wire_server(_peer) as wire:
+        sent: Final = _chat(gateway, wire, scenario, False, labels=_LABELS, metadata={"team": "from-metadata"})
+
+    assert _decoded_labels(sent) == _LABELS, sent.headers
