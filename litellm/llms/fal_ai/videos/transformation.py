@@ -2,7 +2,7 @@ import math
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -44,7 +44,7 @@ _ALLOWED_ASPECT_RATIOS: Final[frozenset[str]] = frozenset({"auto", "16:9", "9:16
 class _ModelProfile:
     resolutions: frozenset[str]
     resolution_tiers: tuple[tuple[int, str], ...]
-    default_resolution: str
+    default_resolution: str | None
     integer_duration: bool
     reference_key: str
     reference_as_list: bool
@@ -58,6 +58,8 @@ _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="image_url",
     reference_as_list=False,
 )
+_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(_SEEDANCE_PROFILE, default_resolution=None)
+_HAPPY_WAN_MODELS: Final = frozenset({"alibaba/happy-wan/text-to-video", "alibaba/happy-wan/image-to-video"})
 _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480P", "768P", "2K", "4K"}),
     resolution_tiers=((480, "480P"), (768, "768P"), (1440, "2K"), (sys.maxsize, "4K")),
@@ -100,6 +102,8 @@ def _duration_value(value: object) -> str | None:
 
 
 def _profile_for_model(model: str) -> _ModelProfile:
+    if model in _HAPPY_WAN_MODELS:
+        return _HAPPY_WAN_PROFILE
     return _H3_PROFILE if model.startswith("minimax/h3/") else _SEEDANCE_PROFILE
 
 
