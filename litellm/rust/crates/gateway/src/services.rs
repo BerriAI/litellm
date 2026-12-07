@@ -4,7 +4,7 @@
 //! its SQLx pools report. The decision is read once at boot, like the clients and pools it reports
 //! for, which a reload keeps.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use litellm_callbacks_prometheus::services::{Service, ServiceCall, ServiceOutcome, Services};
 use litellm_circuit_breaker::{State, Transition};
@@ -27,6 +27,34 @@ pub(crate) fn is_prometheus_system(config: &Config) -> bool {
         config.litellm_settings.service_callback.as_deref(),
         Some([Value::String(name)]) if name == PROMETHEUS_SYSTEM
     )
+}
+
+/// Python records a pre-call callback's turn only when it took longer than this.
+const SLOW_PRE_CALL: Duration = Duration::from_millis(10);
+
+/// The request's preparation before its pre-call callbacks, which Python records on every
+/// request as `add_litellm_data_to_request`.
+pub(crate) fn request_prepared(services: &Services, took: Duration) {
+    pre_call(services, took);
+}
+
+/// One pre-call callback's turn that neither refused nor failed the call, recorded only when it
+/// was slow, as Python records it.
+pub(crate) fn pre_call_ran(services: &Services, took: Duration) {
+    if took > SLOW_PRE_CALL {
+        pre_call(services, took);
+    }
+}
+
+fn pre_call(services: &Services, took: Duration) {
+    record(
+        services,
+        &ServiceCall {
+            service: Service::ProxyPreCall,
+            duration: took,
+            outcome: ServiceOutcome::Succeeded,
+        },
+    );
 }
 
 fn record(services: &Services, call: &ServiceCall<'_>) {

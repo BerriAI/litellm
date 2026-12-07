@@ -34,6 +34,15 @@ pub enum Service {
     /// `ServiceTypes.DB`.
     #[strum(serialize = "postgres")]
     Postgres,
+    /// `ServiceTypes.PROXY_PRE_CALL`.
+    #[strum(serialize = "proxy_pre_call")]
+    ProxyPreCall,
+    /// `ServiceTypes.AUTH`.
+    #[strum(serialize = "auth")]
+    Auth,
+    /// `ServiceTypes.LITELLM`, the call to the provider.
+    #[strum(serialize = "self")]
+    Provider,
 }
 
 /// How one call to a service ended.
@@ -175,7 +184,7 @@ mod tests {
     }
 
     #[rstest]
-    fn each_service_is_one_python_declares(#[values(0, 1)] index: usize) {
+    fn each_service_is_one_python_declares(#[values(0, 1, 2, 3, 4)] index: usize) {
         let name: &'static str = Service::VARIANTS[index].into();
         let table: Table =
             serde_json::from_str(SERVICE_FAMILIES).unwrap_or_else(|error| panic!("{error}"));

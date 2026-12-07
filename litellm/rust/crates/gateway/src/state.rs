@@ -2,6 +2,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use axum::extract::FromRef;
 use futures_util::StreamExt;
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -70,6 +71,9 @@ pub struct AppState {
     /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
     /// series.
     pub metrics: Arc<Metrics>,
+    /// Where `prometheus_system` records the calls to services, when the config read at boot
+    /// names it. A reload keeps it, as it keeps the clients and pools that report to it.
+    pub services: Option<Arc<Services>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -99,7 +103,7 @@ impl AppState {
         let redis = crate::redis::connect(config, resources, services.clone()).await?;
         let routing = crate::redis::routing(&redis, environment);
         let counters = parallel_request_limiter::counters(redis.coordination.clone());
-        let connected = db::connect(config, &resources.secrets, services).await?;
+        let connected = db::connect(config, &resources.secrets, services.clone()).await?;
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
@@ -138,6 +142,7 @@ impl AppState {
             spend_logs.as_deref(),
             &flushes,
             Some(&metrics),
+            services.clone(),
         )
         .await?;
         let (database, connected) = connected
@@ -181,6 +186,7 @@ impl AppState {
             flushes,
             mcp_servers,
             metrics,
+            services,
         })
     }
 
@@ -210,6 +216,7 @@ impl AppState {
             self.spend_logs.as_deref(),
             &self.flushes,
             Some(&self.metrics),
+            self.services.clone(),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {

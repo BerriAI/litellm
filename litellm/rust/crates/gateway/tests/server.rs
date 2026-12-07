@@ -89,6 +89,7 @@ fn without_stores(inference: Inference) -> AppState {
             &Config::default(),
         )
         .unwrap(),
+        services: None,
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
