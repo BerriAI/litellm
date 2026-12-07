@@ -1,9 +1,11 @@
 use futures_util::TryStreamExt;
+use litellm_cost::candidates::{Named, TokenCall, TokenPricing};
 use litellm_cost::receipt::Receipt;
 use litellm_host::interceptors::{
     Cost, ExecutionFacts, Interceptors, RawResponse, RequestContext, WireRequest,
 };
-use litellm_inference_messages::{MessagesCallResponse, PricedCall, Pricing, PricingIdentity};
+use litellm_inference::pricing::PricingIdentity;
+use litellm_inference_messages::{MessagesCallResponse, Pricing};
 use litellm_inference_testing::no_secrets;
 use rstest::rstest;
 
@@ -11,13 +13,23 @@ use super::*;
 
 /// Prices a call at its prompt tokens, and keeps what it was asked
 #[derive(Default)]
-struct PromptPricing(Mutex<Vec<PricedCall>>);
+struct PromptPricing(Mutex<Vec<TokenCall>>);
 
-impl Pricing for PromptPricing {
-    fn price(&self, call: &PricedCall) -> Option<Receipt> {
-        self.0.lock().unwrap().push(call.clone());
-        Some(Receipt::of_total(call.usage.prompt_tokens as f64))
+impl TokenPricing for PromptPricing {
+    fn price(&self, call: TokenCall) -> Option<Receipt> {
+        let total = call.usage.prompt_tokens as f64;
+        self.0.lock().unwrap().push(call);
+        Some(Receipt::of_total(total))
     }
+}
+
+impl Pricing for PromptPricing {}
+
+fn named(call: &TokenCall) -> &litellm_cost::candidates::CallIdentity {
+    let Named::Call(identity) = &call.named else {
+        panic!("a route call is named by its identity")
+    };
+    identity
 }
 
 #[derive(Default)]
@@ -103,11 +115,14 @@ async fn a_message_is_priced_before_the_host_sees_the_result(
                 panic!("a message the route read is priced, got {:?}", ready.cost);
             };
             assert_eq!(priced.receipt.total, 1.0);
-            let [call]: [PricedCall; 1] = priced_calls.try_into().unwrap();
-            assert_eq!(call.identity, identity);
+            let [call]: [TokenCall; 1] = priced_calls.try_into().unwrap();
+            assert_eq!(named(&call).deployment_id, identity.deployment_id);
             assert_eq!(
-                (call.provider.as_str(), call.request_model.as_str()),
-                ("anthropic", MODEL)
+                (
+                    named(&call).provider.as_str(),
+                    named(&call).request_model.as_deref()
+                ),
+                ("anthropic", Some(MODEL))
             );
             assert_eq!(call.usage.output.text, 2);
         }
@@ -146,7 +161,7 @@ async fn a_stream_meter_settles_once_the_caller_read_the_stream(call: MessagesCa
     let delivered: Vec<bytes::Bytes> = chunks.try_collect().await.unwrap();
     assert_eq!(delivered.concat(), STREAM.as_bytes());
     assert_eq!(meter.settled_cost().unwrap().receipt.total, 42.0);
-    let [call]: [PricedCall; 1] = pricing.0.lock().unwrap().clone().try_into().unwrap();
+    let [call]: [TokenCall; 1] = pricing.0.lock().unwrap().clone().try_into().unwrap();
     assert_eq!(call.usage.output.text, 9);
-    assert_eq!(call.response_model.as_deref(), Some(MODEL));
+    assert_eq!(named(&call).response_model.as_deref(), Some(MODEL));
 }
