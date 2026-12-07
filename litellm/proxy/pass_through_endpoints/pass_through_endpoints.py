@@ -43,7 +43,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
@@ -284,7 +284,7 @@ class _RegisteredPassThroughRoute(TypedDict):
 _registered_pass_through_routes: Final[dict[str, _RegisteredPassThroughRoute]] = {}
 
 
-def get_response_body(response: httpx.Response) -> dict | None:
+def get_response_body(response: httpx.Response) -> dict[str, JsonValue] | None:
     try:
         return response.json()
     except Exception:
@@ -2391,9 +2391,9 @@ async def pass_through_request(
         # responses; response_body itself is parsed unconditionally so the
         # failure-hook log payload below still reflects upstream error bodies.
         _content_modified = False
-        response_body: dict | None = get_response_body(response)
-
-        await HostedResponseOwner.observe_body(hosted_response, response, response_body)
+        upstream_body: Final = get_response_body(response)
+        await HostedResponseOwner.observe_body(hosted_response, response, upstream_body)
+        response_body: dict | None = upstream_body
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
