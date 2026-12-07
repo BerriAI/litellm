@@ -2063,6 +2063,7 @@ def test_logprobs_are_sent_for_a_model_that_returns_them(logprobs_capabilities: 
     [
         ("without-logprobs", _LOGPROBS),
         ("without-logprobs", {"logprobs": True}),
+        ("not-in-the-cost-map", {"logprobs": True}),
         ("with-logprobs", {"top_logprobs": 2}),
         ("with-logprobs", {"logprobs": False, "top_logprobs": 2}),
     ],

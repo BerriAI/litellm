@@ -129,7 +129,7 @@ _UNUSABLE_TOOL_CHOICE_REASON: Final = (
 def _returns_logprobs(model: str) -> bool:
     catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
     row: Final = as_str_mapping(catalog.get(f"mistral/{model.removeprefix('mistral/')}"))
-    return row is None or row.get("supports_logprobs") is True
+    return row is not None and row.get("supports_logprobs") is True
 
 
 def _reasoning_level_and_summary(reasoning_effort: object) -> tuple[object, object]:
