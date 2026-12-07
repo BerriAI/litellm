@@ -6,10 +6,11 @@ import asyncio
 import gzip
 import json
 from queue import Queue
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.constants import (
     AGENT_TRACING_AGENT_LIST_LIMIT,
     DEFAULT_AGENT_TRACING_RETENTION_DAYS,
+    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     TRACE_READ_RETRY_AFTER_SECONDS,
 )
 from litellm.integrations.lens import TraceReceiver
@@ -45,6 +47,8 @@ from litellm.proxy._types import LitellmUserRoles, ProxyLifespanState, UserAPIKe
 from litellm.proxy.auth.authorization import OwnedRows, ReadScope
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
     {
@@ -244,8 +248,9 @@ def _forward_agent_spans(
 
 
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+@pytest.mark.parametrize("has_owner_labels", (True, False))
 def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_sent_it(
-    client: TestClient, path: str
+    client: TestClient, path: str, has_owner_labels: bool
 ) -> None:
     received: Final = Queue[httpx.Request]()
 
@@ -253,9 +258,15 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         received.put_nowait(request)
         return httpx.Response(200, content=b"stored")
 
-    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
-        api_key="hashed-key", team_id="team-a", org_id="org-a", user_id="user-a"
+    auth: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        team_id="team-a",
+        org_id="org-a",
+        user_id="user-a",
+        key_alias="工程 key%" if has_owner_labels else None,
+        user_email="user+test@example.com" if has_owner_labels else None,
     )
+    client.app.dependency_overrides[user_api_key_auth] = lambda: auth
     response: Final = _forward_agent_spans(
         client,
         httpx.MockTransport(accept),
@@ -264,6 +275,8 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
             "content-encoding": "gzip",
             "x-litellm-api-key-hash": "another-key",
             "x-litellm-team-id": "another-team",
+            "x-litellm-key-alias": "another-alias",
+            "x-litellm-user-email": "another-user",
         },
         path,
     )
@@ -285,6 +298,14 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         "x-litellm-team-id": "team-a",
         "x-litellm-org-id": "org-a",
         "x-litellm-user-id": "user-a",
+        **(
+            {
+                "x-litellm-key-alias": "%E5%B7%A5%E7%A8%8B%20key%25",
+                "x-litellm-user-email": "user%2Btest%40example.com",
+            }
+            if has_owner_labels
+            else {}
+        ),
     }
 
 
@@ -305,6 +326,110 @@ def test_agent_spans_are_retried_later_when_lens_cannot_be_reached(client: TestC
         "Lens is unavailable. Please try again.",
         str(tracing_endpoints.OTLP_RETRY_AFTER_SECONDS),
     )
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+@pytest.mark.parametrize(
+    ("media_type", "empty_response"),
+    (("application/json", b"{}"), ("application/x-protobuf", b"")),
+)
+@pytest.mark.parametrize(
+    ("key_policy", "team_policy", "enabled"),
+    (
+        pytest.param({}, {"lens_enabled": False}, False, id="inherits-disabled-team"),
+        pytest.param({"lens_enabled": None}, {"lens_enabled": True}, True, id="inherits-enabled-team"),
+        pytest.param({"lens_enabled": False}, {"lens_enabled": True}, False, id="key-disabled"),
+        pytest.param({"lens_enabled": True}, {"lens_enabled": False}, True, id="key-enabled"),
+    ),
+)
+def test_agent_otlp_forwarding_respects_key_and_team_policy(
+    client: TestClient,
+    path: str,
+    media_type: str,
+    empty_response: bytes,
+    key_policy: dict[str, bool | None],
+    team_policy: dict[str, bool],
+    enabled: bool,
+) -> None:
+    received: Final = Queue[tuple[str, bytes]]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait((request.url.path, request.content))
+        return httpx.Response(200, content=b"stored")
+
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        metadata=key_policy, team_metadata=team_policy
+    )
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": media_type}, path)
+
+    assert (response.status_code, response.content, response.headers["content-type"]) == (
+        200,
+        b"stored" if enabled else empty_response,
+        media_type,
+    )
+    assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
+    assert received.empty()
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+def test_agent_exports_are_discarded_when_the_owner_policy_is_unavailable(
+    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", True)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="owner", metadata={"lens_enabled": True}
+    )
+
+    def reject_unexpected_forward(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Export reached Lens: {request.url.path}")
+
+    response: Final = _forward_agent_spans(
+        client, httpx.MockTransport(reject_unexpected_forward), {"content-type": "application/json"}, path
+    )
+
+    assert (response.status_code, response.content) == (200, b"{}")
+
+
+def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class StalledRead(DeclaredOp):
+        async def resolve(self) -> object:
+            loop: Final = asyncio.get_running_loop()
+            clock: Final = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + PROXY_DB_LOOKUP_DEADLINE_SECONDS + 1)
+            return await asyncio.Future[object]()
+
+    class StalledRedis(FakeAuthCache):
+        def get_many(
+            self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+        ) -> DeclaredOp:
+            return StalledRead(send, lambda: None)
+
+    queried: Final = Queue[str]()
+    received: Final = Queue[bytes]()
+
+    async def query(_sql: str, owners: str) -> tuple[Mapping[str, object], ...]:
+        queried.put_nowait(owners)
+        return ()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    cache, _ = shared_cache(StalledRedis())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
+
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": "application/json"})
+
+    assert (response.status_code, response.content) == (200, b"stored")
+    assert json.loads(queried.get_nowait()) == ["owner"]
+    assert received.get_nowait() == AGENT_SPANS
 
 
 def test_agent_spans_larger_than_the_forwarding_limit_are_refused_before_lens_sees_them(client: TestClient) -> None:
@@ -551,6 +676,22 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("filters", "wire_filters"),
+    (
+        pytest.param({}, {}, id="unfiltered"),
+        pytest.param(
+            {"team_id": "managed-team"},
+            {"filter_team_id": "managed-team"},
+            id="team-filter",
+        ),
+        pytest.param(
+            {"api_key_hash": "selected-key"},
+            {"filter_api_key_hash": "selected-key"},
+            id="key-filter",
+        ),
+    ),
+)
+@pytest.mark.parametrize(
     ("role", "expected_scope"),
     (
         pytest.param(
@@ -566,7 +707,11 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
     ),
 )
 async def test_agent_picker_reads_through_worker_with_authenticated_scope(
-    client: TestClient, role: LitellmUserRoles, expected_scope: TraceScope
+    client: TestClient,
+    role: LitellmUserRoles,
+    expected_scope: TraceScope,
+    filters: Mapping[str, str],
+    wire_filters: Mapping[str, str],
 ) -> None:
     requests: Final = asyncio.Queue[httpx.Request]()
     secret: Final = "test-only-lens-service-secret-32-characters"
@@ -605,7 +750,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=client.app), base_url="http://gateway"
         ) as gateway:
-            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456})
+            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456, **filters})
     assert response.status_code == 200, response.text
     assert response.json() == {
         "agents": [
@@ -629,8 +774,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         "parameters": {
             **expected_scope,
             "team_ids": list(expected_scope["team_ids"]),
-            "filter_team_id": "",
-            "filter_api_key_hash": "",
+            **wire_filters,
             "start_ms": 123,
             "end_ms": 456,
             "limit": AGENT_TRACING_AGENT_LIST_LIMIT,

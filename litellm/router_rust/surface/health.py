@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _FailureReportSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes
@@ -94,7 +94,14 @@ def logged_call(op: str, kwargs: Mapping[str, object], started: datetime | None 
     call_type: Final = op.rsplit(".", 1)[-1]
     if details is not None:
         return {"call_type": call_type, **details, "end_time": ended}
-    fields: Final = ("metadata", "litellm_metadata", "client_side_timeout", "timeout")
+    fields: Final = (
+        "metadata",
+        "litellm_metadata",
+        "client_side_timeout",
+        "client_side_stream_ttft_timeout",
+        "stream_ttft_timeout",
+        "timeout",
+    )
     return {
         "call_type": call_type,
         "litellm_params": {name: kwargs.get(name) for name in fields},
@@ -313,7 +320,11 @@ class RustHealthCallbacks:
             or is_video_lookup_not_found(exception, logged)
             or is_response_lookup_not_found(exception, logged)
             or is_message_thread_not_found(exception)
-            or is_caller_timeout_408(logged, status)  # pyright: ignore[reportArgumentType]  # the status as raised
+            or is_caller_timeout_408(
+                logged,
+                status,  # pyright: ignore[reportArgumentType]  # the status as raised
+                exception=exception if isinstance(exception, BaseException) else None,
+            )
             or is_caller_scoped_auth_failure(self._deployment_of(deployment_id), status)  # pyright: ignore[reportArgumentType]  # see above
             or self._caller_credential_failure(exception, sent, deployment_id)
         )
@@ -346,7 +357,12 @@ class RustHealthCallbacks:
             (isinstance(exception, Exception) and is_advisor_orchestration_failure(exception))
             or is_stream_stall(exception)
             or (generic and cast_exception_status_to_int(exception_status) in _REQUEST_SCOPED_STATUS_CODES)  # pyright: ignore[reportArgumentType]  # the status as raised
-            or is_caller_timeout_408(details, exception_status, ended=datetime.now())  # pyright: ignore[reportArgumentType]  # noqa: DTZ005  # see logged_call
+            or is_caller_timeout_408(
+                details,
+                exception_status,  # pyright: ignore[reportArgumentType]  # the status as raised
+                ended=datetime.now(),  # noqa: DTZ005  # see logged_call
+                exception=exception,
+            )
         )
 
     def trigger_fallback_cooldown(
@@ -414,7 +430,12 @@ class RustHealthCallbacks:
             or is_answer_without_an_image(exception)
             or is_stream_stall(exception)
             or (generic and cast_exception_status_to_int(exception_status) in _REQUEST_SCOPED_STATUS_CODES)  # pyright: ignore[reportArgumentType]  # the status as raised
-            or is_caller_timeout_408(model_call_details, exception_status, ended=datetime.now())  # pyright: ignore[reportArgumentType]  # noqa: DTZ005  # see logged_call
+            or is_caller_timeout_408(
+                model_call_details,
+                exception_status,  # pyright: ignore[reportArgumentType]  # the status as raised
+                ended=datetime.now(),  # noqa: DTZ005  # see logged_call
+                exception=exception,
+            )
         ):
             return None
         deployment_id: Final[object] = getattr(exception, "failed_deployment_id", None)
@@ -630,6 +651,25 @@ class RustHealthCallbacks:
             await self._drive_cache_steps(self._handle.count_success(deployment_id))
         except Exception as e:  # noqa: BLE001  # as the Rust call loop treats a success it could not record
             verbose_router_logger.debug("count_realtime_session_success: not recorded. Got - %s", e)
+
+    async def count_realtime_session_refusal(
+        self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool], *, sent: Mapping[str, object]
+    ) -> None:
+        from litellm._logging import verbose_router_logger
+
+        try:
+            call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            refusal: Final = kwargs.get("exception")
+            _ = call is not None and self.cooled_down(
+                await self._drive_cache_steps(call),
+                _logged_deployment_id(kwargs),
+                getattr(refusal, "status_code", ""),
+                configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
+                error=refusal,
+            )
+        except Exception as e:  # noqa: BLE001  # the refused session already ended, as count_realtime_session_success
+            verbose_router_logger.debug("count_realtime_session_refusal: not recorded. Got - %s", e)
 
 
 __all__ = [

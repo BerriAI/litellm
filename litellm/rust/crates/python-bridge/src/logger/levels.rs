@@ -25,7 +25,7 @@ impl Floors {
             .for_each(|(slot, floor)| slot.store(floor, Ordering::Relaxed));
     }
 
-    pub(super) fn enabled(&self, logger: PythonLogger, level: u8) -> bool {
+    pub(super) fn is_enabled(&self, logger: PythonLogger, level: u8) -> bool {
         level >= self.0[logger as usize].load(Ordering::Relaxed)
     }
 }
@@ -37,8 +37,8 @@ mod tests {
     #[rstest::rstest]
     fn a_logger_takes_warnings_until_a_call_reads_its_level() {
         let floors = Floors::new();
-        assert!(floors.enabled(PythonLogger::Sdk, 30));
-        assert!(!floors.enabled(PythonLogger::Sdk, 20));
+        assert!(floors.is_enabled(PythonLogger::Sdk, 30));
+        assert!(!floors.is_enabled(PythonLogger::Sdk, 20));
     }
 
     #[rstest::rstest]
@@ -52,8 +52,8 @@ mod tests {
         #[case] enabled: bool,
     ) {
         let floors = Floors::new();
-        floors.refresh([30, floor]);
-        assert_eq!(floors.enabled(PythonLogger::Proxy, level), enabled);
-        assert_eq!(floors.enabled(PythonLogger::Sdk, level), level >= 30);
+        floors.refresh([30, floor, 30]);
+        assert_eq!(floors.is_enabled(PythonLogger::Proxy, level), enabled);
+        assert_eq!(floors.is_enabled(PythonLogger::Sdk, level), level >= 30);
     }
 }
