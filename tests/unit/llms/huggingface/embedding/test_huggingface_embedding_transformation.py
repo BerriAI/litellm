@@ -6,6 +6,7 @@ import pytest
 
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.huggingface.embedding.transformation import HuggingFaceEmbeddingConfig
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -104,3 +105,47 @@ def test_tgi_response_with_malformed_fields_raises_the_python_error_for_that_fie
 ) -> None:
     with pytest.raises(error):
         _transform(body)
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_tgi_estimated_usage_leaves_out_the_audio_it_never_sends() -> None:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            HuggingFaceEmbeddingConfig()
+            .transform_response(
+                model="tgi-endpoint",
+                raw_response=httpx.Response(200, json=[{"generated_text": "Silence"}]),
+                model_response=ModelResponse(),
+                logging_obj=Logging(
+                    model="tgi-endpoint",
+                    messages=messages,
+                    stream=False,
+                    call_type="completion",
+                    start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    litellm_call_id="huggingface-transform",
+                    function_id="huggingface-transform",
+                ),
+                request_data={"inputs": "What does the audio say?"},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

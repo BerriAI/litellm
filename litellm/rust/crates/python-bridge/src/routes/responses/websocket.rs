@@ -104,7 +104,7 @@ mod tests {
         Python::attach(|py| {
             let locals = PyDict::new(py);
             locals
-                .set_item("native", crate::native_module(py))
+                .set_item("rust", crate::rust_module(py))
                 .expect("module should enter Python locals");
             locals
                 .set_item("url", format!("ws://{address}"))
@@ -114,8 +114,8 @@ mod tests {
 import asyncio
 
 async def exercise():
-    connection = await native.ResponsesWebSocketConnection.connect(url)
-    assert type(connection) is native.ResponsesWebSocketConnection
+    connection = await rust.ResponsesWebSocketConnection.connect(url)
+    assert type(connection) is rust.ResponsesWebSocketConnection
     await connection.send_text("from-python")
     assert await connection.recv_text() == "from-server"
     await connection.close()

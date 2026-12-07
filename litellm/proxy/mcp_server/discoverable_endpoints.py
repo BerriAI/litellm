@@ -320,6 +320,7 @@ def decode_state_hash(encrypted_state: str) -> dict:
 
 
 _MANAGED_AUTH_CODE_PREFIX: Final = "llm_scope_"
+_REFRESH_SCOPE: Final = "offline_access"
 _DECODED_JSON: Final = TypeAdapter(object)
 _DECODED_STATE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 
@@ -497,6 +498,16 @@ async def _session_cookie_user_id(request: Request) -> str | None:
     )
 
     return await get_authenticated_browser_user_id(request)
+
+
+async def _connected_moyai_url() -> str | None:
+    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to."""
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
+        get_ui_settings_cached,
+    )
+
+    moyai_url: Final = (await get_ui_settings_cached()).get("moyai_url")
+    return moyai_url if isinstance(moyai_url, str) and moyai_url else None
 
 
 def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
@@ -1068,7 +1079,7 @@ async def _managed_authorization_scope(
         else None
     )
     prior_grant: Final = (
-        await get_user_oauth_credential(prisma_client, scope_user_id, server.server_id)
+        await get_user_oauth_credential(prisma_client, scope_user_id, server.server_id, include_invalidated=True)
         if scope_user_id and prisma_client is not None
         else None
     )
@@ -1089,7 +1100,17 @@ async def _managed_authorization_scope(
         if merged_scope is not None
         else None
     )
-    return selected_scope, scope_user_id
+    return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
+
+
+def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
+    """Gateway resource metadata hides ``offline_access``, so a client echoing it never asks for refresh.
+    Restore it when the server's effective scopes (configured, else discovered) carry it, since the SDK
+    only adds it from authorization server metadata."""
+    requested: Final = (selected_scope or "").split()
+    if not requested or _REFRESH_SCOPE in requested or _REFRESH_SCOPE not in (server_scopes or ()):
+        return selected_scope
+    return f"{selected_scope} {_REFRESH_SCOPE}"
 
 
 async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request) -> None:
@@ -2462,6 +2483,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(
             request=request,

@@ -58,7 +58,7 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
 )
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_logging_enabled
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -3072,7 +3072,7 @@ async def log_mcp_sdk_rejection(
     logging_obj.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # untyped legacy signature
         litellm_params={
             "metadata": metadata,
-            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=lens_logging_enabled(user_api_key_auth)),
+            LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_auth),
         },
         optional_params={},
         user=user_api_key_auth.user_id,
@@ -3351,24 +3351,29 @@ async def mcp_read_resource(
     candidates: Final = tuple(server for server in allowed_mcp_servers if not is_mcp_stdio_blocked(server.transport))
 
     async def list_candidate(candidate: MCPServer) -> tuple[MCPServer, tuple[Resource, ...] | ResourceListingFailed]:
-        candidate_auth, candidate_headers = _prepare_mcp_server_headers(
-            server=candidate,
-            mcp_server_auth_headers=mcp_server_auth_headers,
-            mcp_auth_header=mcp_auth_header,
-            oauth2_headers=oauth2_headers,
-            raw_headers=raw_headers,
-            user_api_key_auth=user_api_key_auth,
-            scope_servers=candidates,
-        )
-        listing: Final = await global_mcp_server_manager.list_resources_from_server(
-            server=candidate,
-            user_api_key_auth=user_api_key_auth,
-            mcp_auth_header=candidate_auth,
-            extra_headers=_withhold_fanned_out_caller_authorization(candidate, candidate_headers, candidates),
-            add_prefix=False,
-            raw_headers=raw_headers,
-            client_ip=client_ip,
-        )
+        try:
+            with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+                candidate_auth, candidate_headers = _prepare_mcp_server_headers(
+                    server=candidate,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    mcp_auth_header=mcp_auth_header,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    user_api_key_auth=user_api_key_auth,
+                    scope_servers=candidates,
+                )
+                listing: Final = await global_mcp_server_manager.list_resources_from_server(
+                    server=candidate,
+                    user_api_key_auth=user_api_key_auth,
+                    mcp_auth_header=candidate_auth,
+                    extra_headers=_withhold_fanned_out_caller_authorization(candidate, candidate_headers, candidates),
+                    add_prefix=False,
+                    raw_headers=raw_headers,
+                    client_ip=client_ip,
+                    for_owner_lookup=True,
+                )
+        except TimeoutError as error:
+            return candidate, ResourceListingFailed(server_name=candidate.name, error=error)
         return candidate, listing
 
     async def resolve_owner() -> MCPServer | _ResourceOwnerFailure:

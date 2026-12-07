@@ -11,7 +11,7 @@ use std::sync::Arc;
 use google_cloud_auth::credentials::subject_token::{self, SubjectToken, SubjectTokenProvider};
 
 use super::{
-    builders::{exchanged, programmatic},
+    builders::{build_sts_exchange, programmatic},
     credentials::{BoundedRead, ExternalAccountInfo, SourceFormat, read_bounded_off_runtime},
     environment::GoogleEnvironment,
     failure::{GoogleLoginFailure, PythonException, UNLOADABLE_CREDENTIALS},
@@ -87,7 +87,7 @@ pub(crate) fn load(
             unusable,
         )?,
     };
-    exchanged(
+    build_sts_exchange(
         info,
         programmatic(info, subject, unusable)?,
         environment,

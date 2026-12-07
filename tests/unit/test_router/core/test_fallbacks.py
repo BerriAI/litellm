@@ -8,8 +8,15 @@ import httpx
 import pytest
 
 import litellm
-from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, UnresolvablePreviousResponseError
-from litellm.responses.litellm_completion_transformation.transformation import previous_response_not_found
+from litellm.exceptions import (
+    BlockedPiiEntityError,
+    GuardrailRaisedException,
+    UnresolvablePreviousResponseError,
+)
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
@@ -317,6 +324,38 @@ async def test_a_fallback_that_cannot_find_the_previous_response_ends_the_walk_w
 
     assert raised.value.message == refusal.message
     assert host.deployments_called("acompletion") == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_cannot_replay_turns_stored_redacted_ends_the_walk_with_its_own_400(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = build(make_core, fallbacks=[{"a": ["b", "c"]}])
+    bridged_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "b-1", "chatcmpl-abc")
+    refusal: Final = _redacted_history_error((bridged_id,), "b", "openai")
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", refusal)
+
+    with pytest.raises(UnresolvablePreviousResponseError) as raised:
+        await complete(core)
+
+    assert raised.value.message == refusal.message
+    assert host.deployments_called("acompletion") == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_cannot_replay_turns_stored_redacted_hands_a_response_a_provider_holds_to_the_next_fallback(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = build(make_core, fallbacks=[{"a": ["b", "c"]}])
+    held_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "a-1", "resp_abc")
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", _redacted_history_error((held_id,), "b", "openai"))
+
+    response: Final = await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a", "b", "c"]
+    assert headers(response)["x-litellm-model-group"] == "c"
 
 
 @pytest.mark.asyncio

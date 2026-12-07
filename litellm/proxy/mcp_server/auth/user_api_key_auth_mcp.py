@@ -60,8 +60,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
     USER_NO_MCP_PERMISSION_SENTINEL,
+    UserApiKeyCache,
     get_management_object_ttl,
 )
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.mcp_server.catalog import global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_resource_metadata_url,
@@ -93,7 +95,7 @@ from litellm.repositories.table_repositories import (
     AgentsRepository,
     MCPServerRepository,
 )
-from litellm.rust_bridge._native import RustAuth, RustAuthSettings
+from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
@@ -1571,8 +1573,7 @@ class MCPRequestHandler:
             refreshed.org_id = current.org_id
         elif auth.via_virtual_key and auth.api_key and auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS:
             current = await MCPRequestHandler._reload_admitted_key(auth.api_key, check_db_only=True)
-            refreshed.object_permission = current.object_permission
-            refreshed.object_permission_id = current.object_permission_id
+            refreshed.attach_catalog_key(current)
             refreshed.team_id = current.team_id
             refreshed.org_id = current.org_id
             refreshed.project_id = current.project_id
@@ -2918,12 +2919,11 @@ class MCPRequestHandler:
     async def _get_team_object_permission(
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> LiteLLM_ObjectPermissionTable | None:
-        """
-        Get team object_permission - automatically loaded by get_team_object() in main auth flow.
+        team: Final = await MCPRequestHandler.permission_team(user_api_key_auth)
+        return team.object_permission if team is not None else None
 
-        Note: object_permission is automatically populated when the team is fetched via
-        get_team_object() in litellm/proxy/auth/auth_checks.py
-        """
+    @staticmethod
+    async def permission_team(user_api_key_auth: UserAPIKeyAuth | None) -> LiteLLM_TeamTable | None:
         from litellm.proxy.auth.auth_checks import get_team_object
         from litellm.proxy.proxy_server import (
             prisma_client,
@@ -2941,7 +2941,7 @@ class MCPRequestHandler:
             return None
 
         # Get the team object (which has object_permission already loaded)
-        team_obj: Final[LiteLLM_TeamTable | None] = await get_team_object(
+        return await get_team_object(
             team_id=user_api_key_auth.team_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
@@ -2949,11 +2949,6 @@ class MCPRequestHandler:
             proxy_logging_obj=proxy_logging_obj,
             check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
         )
-
-        if not team_obj:
-            return None
-
-        return team_obj.object_permission
 
     @staticmethod
     async def _toolset_tool_permissions(
@@ -4444,7 +4439,8 @@ class MCPRequestHandler:
 
     # Sentinel stored in cache when an agent has no object_permission, so we
     # don't re-query the DB on every MCP request for that agent.
-    _AGENT_NO_PERMISSION_SENTINEL = "__agent_no_mcp_permission__"
+    AGENT_NO_PERMISSION_SENTINEL: Final = "__agent_no_mcp_permission__"
+    _AGENT_NO_PERMISSION_SENTINEL = AGENT_NO_PERMISSION_SENTINEL
 
     @staticmethod
     @with_service_target(AUTH_OBJECTS_TARGET)
@@ -4476,6 +4472,34 @@ class MCPRequestHandler:
         except Exception as e:  # noqa: BLE001  # entitlement unknown, not known-absent: no ceiling, as before this level
             verbose_logger.warning("Failed to resolve object_permission_id for agent %r: %s", agent_id, e)
             return None
+
+    @staticmethod
+    @with_service_target(AUTH_OBJECTS_TARGET)
+    async def agent_object_permission_id_strict(
+        agent_id: str, prisma_client: "PrismaClient", user_api_key_cache: UserApiKeyCache, *, fresh: bool
+    ) -> str | None:
+        """Cached agent_id -> object_permission_id lookup that propagates read errors so callers fail closed."""
+        cache_key: Final = AuthObject.agent_object_permission(agent_id)
+        if not fresh:
+            cached: Final[object] = _CACHED_VALUE.validate_python(
+                await user_api_key_cache.async_get_cache(key=cache_key)
+            )
+            if cached == MCPRequestHandler.AGENT_NO_PERMISSION_SENTINEL:
+                return None
+            if isinstance(cached, str) and cached:
+                return cached
+        agent_row: Final = await bounded_db_lookup(
+            AgentsRepository(prisma_client, use_writer=fresh).table.find_unique(where={"agent_id": agent_id}),
+            name="agent_link",
+        )
+        linked: Final[object] = getattr(agent_row, "object_permission_id", None) if agent_row is not None else None
+        object_permission_id: Final = linked if isinstance(linked, str) and linked else None
+        await user_api_key_cache.async_set_cache(
+            key=cache_key,
+            value=object_permission_id or MCPRequestHandler.AGENT_NO_PERMISSION_SENTINEL,
+            ttl=get_management_object_ttl(user_api_key_cache),
+        )
+        return object_permission_id
 
     @staticmethod
     async def _get_agent_object_permission(

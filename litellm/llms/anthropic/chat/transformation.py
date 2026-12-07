@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -30,6 +30,7 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.asyncify import is_event_loop_running
 from litellm.litellm_core_utils.core_helpers import (
@@ -44,7 +45,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -78,7 +78,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     place_mid_conversation_system,
     split_leading_system_run,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
+from litellm.litellm_core_utils.reasoning_effort_utils import warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
@@ -157,9 +157,12 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    disables_thinking,
+    drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
     process_anthropic_headers,
     refusal_params,
+    requests_thinking,
     requires_native_compaction_beta,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
@@ -493,6 +496,16 @@ def _tool_type(tool: object) -> str | None:
     match tool:
         case {"type": str() as tool_type}:
             return tool_type
+        case _:
+            return None
+
+
+def _requested_effort(reasoning_effort: object) -> str | None:
+    match reasoning_effort:
+        case str():
+            return reasoning_effort
+        case {"effort": str(effort)}:
+            return effort
         case _:
             return None
 
@@ -2020,14 +2033,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
         """Capability probes read the cost map under ``custom_llm_provider``; ``llm_provider`` only tags raised exceptions."""
         if reasoning_effort is None:
             return None
         if reasoning_effort == "none":
-            if AnthropicModelInfo.thinks_by_default(
-                model, custom_llm_provider
-            ) and not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+            if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+                return AnthropicModelInfo.always_on_thinking_off_param(
+                    model, custom_llm_provider, "reasoning_effort=none", drop_params, llm_provider
+                )
+            if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
                 return AnthropicThinkingParam(type="disabled")
             return None
         if AnthropicConfig._is_adaptive_thinking_model(model, custom_llm_provider):
@@ -2088,8 +2104,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
-        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider)
+        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider, drop_params)
 
     @staticmethod
     def cap_thinking_budget_to_max_tokens(
@@ -2301,6 +2318,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         #      via ``data = {**optional_params}`` and would 400 with
         #      ``Extra inputs are not permitted``).
 
+        requested_params: Final = cast(  # cast-ok: request_params is the untyped dict of the shared signature
+            Mapping[str, object], request_params
+        )
+
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["max_tokens"] = value if isinstance(value, int) else max(1, int(round(value)))
@@ -2416,26 +2437,26 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # send. Coerce to the effort string before mapping — same
                 # shape-tolerance the GPT-5 path already implements in
                 # `_normalize_reasoning_effort_for_chat_completion`.
-                effort_value = value
-                if isinstance(effort_value, dict):
-                    effort_value = effort_value.get("effort")
-                if not isinstance(effort_value, str):
-                    warn_non_string_reasoning_effort(OPAQUE_VALUE.validate_python(value), model)
+                effort_value = _requested_effort(requested_params[param])
+                if effort_value is None:
+                    warn_non_string_reasoning_effort(requested_params[param], model)
                     continue
                 mapped_thinking = AnthropicConfig._map_reasoning_effort(
                     reasoning_effort=effort_value,
                     model=model,
                     custom_llm_provider=self._resolved_provider,
                     llm_provider=self._resolved_provider,
+                    drop_params=drop_params,
                 )
-                if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
+                if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                     optional_params.pop("thinking", None)
                     optional_params.pop("output_config", None)
                 if mapped_thinking is not None:
                     optional_params["thinking"] = mapped_thinking
-                    if mapped_thinking.get("type") != "disabled" and AnthropicConfig._is_adaptive_thinking_model(
-                        model, self._resolved_provider
-                    ):
+                    if mapped_thinking.get("type") not in (
+                        "disabled",
+                        "between_tools",
+                    ) and AnthropicConfig._is_adaptive_thinking_model(model, self._resolved_provider):
                         mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(effort_value)
                         if mapped_effort is None:
                             AnthropicConfig._raise_invalid_reasoning_effort(
@@ -2473,6 +2494,21 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 and (anthropic_tier := AnthropicConfig._map_service_tier(value, model, drop_params)) is not None
             ):
                 optional_params["service_tier"] = anthropic_tier  # rebind-ok: in-place fill is this method's contract
+
+        mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+            MutableMapping[str, object], optional_params
+        )
+        thinking_changed: Final = mapped_params.get("thinking") != requested_params.get("thinking")
+        requested_effort: Final = _requested_effort(requested_params.get("reasoning_effort"))
+        client_keeps_edit: Final = (
+            requested_effort == "none"
+            and not requests_thinking(requested_params.get("thinking"))
+            and not drops_unsupported_params(drop_params)
+        )
+        if not client_keeps_edit and (thinking_changed or requested_effort is not None):
+            drop_clear_thinking_edits_for_model(
+                mapped_params, model, self._resolved_provider, effort_decided=requested_effort is not None
+            )
 
         ## handle thinking tokens
         self.update_optional_params_with_thinking_tokens(
@@ -2810,7 +2846,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         def drop_thinking_without_replayed_blocks(turns: Sequence[AllMessageValues]) -> None:
             thinking: Final = cast(object, optional_params.get("thinking"))  # cast-ok: optional_params is untyped
             if _thinking_param_lacks_replayed_blocks(thinking, turns):
-                optional_params.pop("thinking", None)
+                mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+                    MutableMapping[str, object], optional_params
+                )
+                mapped_params.pop("thinking", None)
+                drop_clear_thinking_edits_for_model(mapped_params, model, self._resolved_provider)
                 litellm.verbose_logger.warning(
                     "Dropping 'thinking' param because the last assistant message with tool_calls "
                     "has no thinking_blocks. The model won't use extended thinking for this turn."
@@ -2825,11 +2865,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             custom_llm_provider=self.custom_llm_provider,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        thinking_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+            MutableMapping[str, object], optional_params
+        )
+        requested_thinking: Final = thinking_params.get("thinking")
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
         )
+        if drop_params and disables_thinking(requested_thinking):
+            drop_clear_thinking_edits_for_model(thinking_params, model, self._resolved_provider)
 
         # === Tool-name sanitization (single chokepoint) ===
         # Anthropic enforces ^[a-zA-Z0-9_-]{1,128}$ on every tool name. We
@@ -2928,7 +2974,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             without_stale_tool_search_results(
                 anthropic_messages
                 if _has_advisor
-                else strip_advisor_blocks_from_messages(anthropic_messages, drop_params=drop_params),
+                else strip_advisor_blocks_from_messages(anthropic_messages, drop_params=drop_params, model=model),
                 _TOOLS_ADAPTER.validate_python(_all_tools),
             )
         )
@@ -3697,6 +3743,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         return None
 
+    def response_body_overrides(self, body: Mapping[str, object]) -> Mapping[str, object] | None:
+        return None
+
     def transform_response(
         self,
         model: str,
@@ -3741,8 +3790,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         response_format_schema: Final = (
             JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
         )
+        body: Final = response_body(completion_response)
+        overrides: Final = self.response_body_overrides(body)
         model_response = self.transform_parsed_response(
-            completion_response=response_body(completion_response),
+            completion_response={**body, **overrides} if overrides else body,
             raw_response=raw_response,
             model_response=model_response,
             json_mode=json_mode,
