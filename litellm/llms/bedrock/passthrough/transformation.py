@@ -48,6 +48,8 @@ from ..common_utils import (
     BedrockEventStreamDecoderBase,
     BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     served_service_tier,
     strip_bedrock_routing_prefix,
 )
@@ -620,6 +622,16 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
 
     def logged_request(self, endpoint: str, request_data: Mapping[str, object]) -> LoggedPassthroughRequest | None:
         return _logged_request(endpoint, request_data)
+
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return bedrock_price_region(
+            "converse" if _bedrock_endpoint_action(endpoint) in _BEDROCK_CONVERSE_ACTIONS else "invoke",
+            model,
+            api_base or bedrock_runtime_endpoint(litellm_params),
+            litellm_params,
+        )
 
     def _encode_model_id_for_endpoint(self, model_id: str) -> str:
         """

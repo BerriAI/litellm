@@ -4421,15 +4421,15 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
             id="api-gateway-host-keeps-aws-region-name",
         ),
         pytest.param(
-            {"api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com"},
-            r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/[^/]+/converse",
-            "amazon.nova-pro-v1:0",
-            id="no-aws-region-name-keeps-the-model-price",
+            {"api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com"},
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/eu-west-2/amazon.nova-pro-v1:0",
+            id="no-aws-region-name-prices-the-aws-host-region",
         ),
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
-def test_a_chat_call_is_priced_for_its_aws_host_region_only_when_it_overrides_aws_region_name(
+def test_a_chat_call_is_priced_for_its_aws_host_region(
     endpoint_params: dict[str, str],
     url_pattern: str,
     priced_model: str,
