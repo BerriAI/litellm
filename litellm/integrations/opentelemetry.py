@@ -1872,7 +1872,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         self._ensure_metric_attribute_filter()
         for name in self._metric_attr_deep_paths:
-            nested: object = get_nested_value(cast(Mapping[str, object], md), name)
+            nested: object = get_nested_value(
+                cast(Mapping[str, object], md),  # cast-ok: StandardLoggingMetadata dict, other shapes resolve to None
+                name,
+            )
             if nested is not None and not isinstance(nested, (dict, list)):
                 common_attrs[name] = str(nested)
 

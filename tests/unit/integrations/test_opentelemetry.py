@@ -6550,7 +6550,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             response_obj = json.load(f)
         return kwargs, response_obj
 
-    def _record(self, attributes, requester_metadata=None):
+    def _record(self, attributes, requester_metadata: dict[str, object] | None = None):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
         meter_provider = MeterProvider(metric_readers=[metric_reader])
