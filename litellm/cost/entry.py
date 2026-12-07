@@ -24,7 +24,7 @@ from litellm.cost.realtime.calculator import (
     split_responses_ws_logging_object_by_service_tier,
 )
 from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
-from litellm.cost.routes import A2ARoute, McpRoute, RerankRoute, SearchRoute, UnroutedCall, cost_route
+from litellm.cost.routes import A2ARoute, McpRoute, RerankRoute, SearchRoute, SpeechRoute, UnroutedCall, cost_route
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
     AREALTIME_CALL_TYPE,
@@ -32,7 +32,6 @@ from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
-    SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
     SupportsGetWithDefault,
@@ -538,7 +537,7 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case RerankRoute() | UnroutedCall():
+            case RerankRoute() | SpeechRoute() | UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -697,7 +696,7 @@ def completion_cost(
                             requested_model=requested_model,
                         )
                     )
-                elif call_type in SPEECH_CALL_TYPES:
+                elif isinstance(route, SpeechRoute):
                     prompt_characters = speech_billed_characters(
                         completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
                         prompt,
