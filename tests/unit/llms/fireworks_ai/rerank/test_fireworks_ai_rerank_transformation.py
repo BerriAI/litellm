@@ -4,6 +4,7 @@ Tests for Fireworks AI rerank transformation functionality.
 
 import json
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -420,7 +421,7 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
     ],
 )
 def test_transform_rerank_request_sends_full_resource_paths_unchanged(model: str, sent_model: str):
-    request_body = FireworksAIRerankConfig().transform_rerank_request(
+    request_body: Final = FireworksAIRerankConfig().transform_rerank_request(
         model=model,
         optional_rerank_params={"query": "capital of France", "documents": ["Berlin", "Paris"]},
         headers={},
