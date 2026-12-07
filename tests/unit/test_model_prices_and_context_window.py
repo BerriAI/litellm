@@ -35,6 +35,13 @@ def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
 
 
+@pytest.mark.parametrize("context_tier", ("", "_above_200k_tokens"))
+def test_perplexity_grok_cache_writes_cost_the_same_as_uncached_input(prices: CostMap, context_tier: str) -> None:
+    row: Final = prices["perplexity/xai/grok-4.7"]
+
+    assert row[f"cache_creation_input_token_cost{context_tier}"] == row[f"input_cost_per_token{context_tier}"]
+
+
 @pytest.mark.parametrize("retired_model", ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
 def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, retired_model: str) -> None:
     bare: Final = _ShutdownRow.model_validate(prices[retired_model])

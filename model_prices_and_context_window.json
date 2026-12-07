@@ -78297,18 +78297,18 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-sol": {
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_web_search": true,
         "supports_function_calling": true,
-        "input_cost_per_token": 4e-06,
-        "output_cost_per_token": 2e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "input_cost_per_token": 5e-06,
+        "output_cost_per_token": 3e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.6-terra": {
@@ -84308,7 +84308,9 @@
         "input_cost_per_token_above_200k_tokens": 4e-06,
         "output_cost_per_token_above_200k_tokens": 1.2e-05,
         "cache_read_input_token_cost_above_200k_tokens": 1e-06,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
+        "source": "https://docs.perplexity.ai/docs/agent-api/models",
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_200k_tokens": 4e-06
     },
     "perplexity_orchestrator/anthropic/claude-fable-5-2": {
         "cache_creation_input_token_cost": 1e-05,
@@ -84976,34 +84978,34 @@
         "supports_vision": true
     },
     "perplexity_orchestrator/openai/gpt-5.6-sol": {
-        "cache_creation_input_token_cost": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens": 1e-05,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 5e-06,
-        "cache_creation_input_token_cost_above_272k_tokens_priority": 2e-05,
-        "cache_creation_input_token_cost_flex": 2.5e-06,
-        "cache_creation_input_token_cost_priority": 1e-05,
-        "cache_read_input_token_cost": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-        "cache_read_input_token_cost_above_272k_tokens_flex": 4e-07,
-        "cache_read_input_token_cost_above_272k_tokens_priority": 1.6e-06,
-        "cache_read_input_token_cost_flex": 2e-07,
-        "cache_read_input_token_cost_priority": 8e-07,
-        "input_cost_per_token": 4e-06,
-        "input_cost_per_token_above_272k_tokens": 8e-06,
-        "input_cost_per_token_above_272k_tokens_flex": 4e-06,
-        "input_cost_per_token_above_272k_tokens_priority": 1.6e-05,
-        "input_cost_per_token_flex": 2e-06,
-        "input_cost_per_token_priority": 8e-06,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 6.25e-06,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 2.5e-05,
+        "cache_creation_input_token_cost_flex": 3.125e-06,
+        "cache_creation_input_token_cost_priority": 1.25e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+        "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 2e-06,
+        "cache_read_input_token_cost_flex": 2.5e-07,
+        "cache_read_input_token_cost_priority": 1e-06,
+        "input_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 1e-05,
+        "input_cost_per_token_above_272k_tokens_flex": 5e-06,
+        "input_cost_per_token_above_272k_tokens_priority": 2e-05,
+        "input_cost_per_token_flex": 2.5e-06,
+        "input_cost_per_token_priority": 1e-05,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "output_cost_per_token": 2e-05,
-        "output_cost_per_token_above_272k_tokens": 3e-05,
-        "output_cost_per_token_above_272k_tokens_flex": 1.5e-05,
-        "output_cost_per_token_above_272k_tokens_priority": 6e-05,
-        "output_cost_per_token_flex": 1e-05,
-        "output_cost_per_token_priority": 4e-05,
+        "output_cost_per_token": 3e-05,
+        "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "output_cost_per_token_above_272k_tokens_flex": 2.25e-05,
+        "output_cost_per_token_above_272k_tokens_priority": 9e-05,
+        "output_cost_per_token_flex": 1.5e-05,
+        "output_cost_per_token_priority": 6e-05,
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -85389,6 +85391,20 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "perplexity_orchestrator/google/gemini-4-carbon": {
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-05,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
+    },
     "perplexity_orchestrator/google/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 3e-06,
@@ -85618,14 +85634,38 @@
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
-    "perplexity_orchestrator/perplexity/glm-5.3-flash": {
+    "perplexity_orchestrator/amazon/ergo-1.0": {
+        "cache_creation_input_token_cost": 1.25e-06,
         "cache_read_input_token_cost": 3e-08,
-        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ]
+    },
+    "perplexity_orchestrator/perplexity/glm-5.3-flash": {
+        "cache_read_input_token_cost": 0.0,
+        "input_cost_per_token": 0.0,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 5e-07,
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-16T00:00:00Z",
+                "input_cost_per_token": 1.5e-07,
+                "output_cost_per_token": 5e-07,
+                "cache_read_input_token_cost": 3e-08,
+                "source": "https://docs.perplexity.ai/docs/orchestrator/models"
+            }
+        ],
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "supported_endpoints": [
             "/v1/chat/completions",
