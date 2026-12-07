@@ -12,5 +12,19 @@
             "checked": "2026-09-26",
             "source": "POST https://api.fireworks.ai/inference/v1/chat/completions read a 512x512 PNG back as digit=7, shape=circle, color=red while GET https://api.fireworks.ai/inference/v1/models still said supports_image_input false and GET https://api.fireworks.ai/v1/serverless/models?format=nested carried no supportsImageInput on the row"
         }
+    },
+    "gemini/gemini-omni-1.1-flash": {
+        "output_cost_per_video_token": {
+            "value": 1.2e-05,
+            "checked": "2026-12-03",
+            "source": "https://ai.google.dev/gemini-api/docs/pricing says that from December 3, 2026 every gemini-omni-1.1-flash request routes to gemini-omni-1.2-flash and is billed at gemini-omni-1.2-flash rates ($12.00 per 1M video output tokens), while the same page's Omni 1.1 table still lists $17.50. POST https://generativelanguage.googleapis.com/v1beta/interactions with model gemini-omni-1.1-flash still answered model gemini-omni-1.1-flash on 2026-12-03, so LiteLLM prices those calls from this row"
+        }
+    },
+    "gemini/gemini-omni-flash-preview": {
+        "output_cost_per_video_token": {
+            "value": 1.2e-05,
+            "checked": "2026-12-03",
+            "source": "POST https://generativelanguage.googleapis.com/v1beta/interactions with model gemini-omni-flash-preview answered model gemini-omni-1.1-flash on 2026-12-03, and https://ai.google.dev/gemini-api/docs/pricing says every gemini-omni-1.1-flash request from December 3, 2026 is billed at gemini-omni-1.2-flash rates ($12.00 per 1M video output tokens), so this row matches gemini/gemini-omni-1.1-flash"
+        }
     }
 }

@@ -55,7 +55,7 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn named(name: impl Into<String>) -> Self {
+    pub fn with_name(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             aliases: Vec::new(),
@@ -252,7 +252,7 @@ mod tests {
     }
 
     fn named() -> Selection {
-        Selection::named("example")
+        Selection::with_name("example")
     }
 
     #[rstest]
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::name(Selection::named("S3_v2"), "S3_v2")]
+    #[case::name(Selection::with_name("S3_v2"), "S3_v2")]
     #[case::alias(Selection { aliases: vec!["s3".into(), "S3".into()], ..named() }, "S3")]
     fn a_selector_that_is_not_lowercase_is_rejected(
         #[case] selection: Selection,

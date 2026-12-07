@@ -59,11 +59,15 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAG
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.fan_out import (
-    merge_billed_image_responses,
+    billed_answers,
+    outcomes_of,
+    partition_outcomes,
     record_partial_image_spend,
     run_concurrently,
+    settle_image_answers,
     split_outcomes,
 )
+from litellm.images.retries import async_retried, retried
 from litellm.images.streaming import (
     AsyncImageStream,
     ImageStream,
@@ -95,7 +99,9 @@ from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
+    billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
+    replay_billed_for_every_round,
     run_chat_completion_agentic_hooks,
     runs_its_own_chat_completion_loop,
     with_caller_tool_choice,
@@ -104,13 +110,19 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     callable_of,
     float_of,
+    iter_items,
     require_attributes,
     set_provider_response_headers_in_hidden_params,
+    str_param,
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    rejects_encrypted_reasoning,
+    warn_resending_without_rejected_reasoning,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.realtime_errors import (
     close_after_upstream_handshake_refusal,
@@ -188,6 +200,7 @@ from litellm.responses.streaming_iterator import (
     TokenLimitCallback,
     with_token_limit_checks,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.containers.main import (
     ContainerFileListResponse,
     ContainerListResponse,
@@ -301,8 +314,50 @@ def _stored_response_request_headers(
     return _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers)
 
 
+def _stored_response_signed_headers(
+    responses_api_provider_config: BaseResponsesAPIConfig,
+    method: str,
+    url: str,
+    headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+    litellm_params: GenericLiteLLMParams,
+    query: Mapping[str, object] | None = None,
+    json_body: Mapping[str, object] | None = None,
+) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+    query_params: Final = httpx.QueryParams(query)  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
+    return responses_api_provider_config.sign_stored_response_request(
+        method=method,
+        url=str(httpx.URL(url).copy_merge_params(query_params)) if query else url,
+        headers=headers,
+        litellm_params=litellm_params,
+        body=httpx.Request(method, url, json=json_body).content if json_body is not None else b"",
+    )
+
+
 def _requested_stream(response_api_optional_request_params: Mapping[str, object]) -> object:
     return response_api_optional_request_params.get("stream", False)
+
+
+def _input_without_rejected_reasoning(
+    request_input: str | ResponseInputParam, error: BaseLLMException, custom_llm_provider: str, model: str
+) -> ResponseInputParam | None:
+    """The input to resend once without the encrypted reasoning the backend refused, else ``None``."""
+    if isinstance(request_input, str) or error.status_code != 400:
+        return None
+    if not rejects_encrypted_reasoning(None, None, error.message):
+        return None
+    stripped: Final = list(request_input)
+    ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(stripped)
+    if stripped == list(request_input):
+        return None
+    warn_resending_without_rejected_reasoning(
+        provider=custom_llm_provider,
+        model=model,
+        status_code=error.status_code,
+        code=None,
+        body=None,
+        text=error.message,
+    )
+    return stripped
 
 
 def _rust_responses_websocket_enabled(
@@ -589,8 +644,8 @@ def _ascii_image_edit_stream_body(data: object, files: object) -> str | None:
 
 
 def _image_edit_stream_headers(
-    headers: Mapping[str, str], body: str
-) -> dict[str, str]:  # mutable-ok: HTTPHandler.post and AsyncHTTPHandler.post require dict headers
+    headers: Mapping[str, object], body: str
+) -> dict[str, object]:  # mutable-ok: HTTPHandler.post and AsyncHTTPHandler.post require dict headers
     return {
         **{key: value for key, value in headers.items() if key.lower() not in ("content-length", "transfer-encoding")},
         "Content-Length": str(len(body)),
@@ -614,7 +669,7 @@ class _MediaUploadKwargs(TypedDict, total=False):
 class _AsyncFilesEnvironmentValidator(Protocol):
     async def avalidate_environment(
         self,
-        headers: dict,  # mutable-ok: mirrors the sync validate_environment contract this overrides
+        headers: dict[str, object],  # mutable-ok: mirrors the sync validate_environment contract this overrides
         model: str,
         messages: list[AllMessageValues],  # mutable-ok: mirrors the sync validate_environment contract this overrides
         optional_params: dict[str, object],  # mutable-ok: mirrors the sync validate_environment contract this overrides
@@ -627,7 +682,7 @@ class _AsyncFilesEnvironmentValidator(Protocol):
 async def _avalidate_files_environment(
     provider_config: BaseFilesConfig | BaseBatchesConfig,
     *,
-    headers: dict,  # mutable-ok: mirrors the sync validate_environment contract this overrides
+    headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
     model: str,
     messages: list[AllMessageValues],  # mutable-ok: mirrors the sync validate_environment contract this overrides
     optional_params: dict[str, object],  # mutable-ok: mirrors the sync validate_environment contract this overrides
@@ -1112,7 +1167,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig,
         api_base: str,
         headers: dict[str, object],
-        data: dict,
+        data: dict[str, object],
         timeout: float | httpx.Timeout,
         model: str,
         model_response: ModelResponse,
@@ -1531,7 +1586,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig,
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
-        data: dict,
+        data: dict[str, object],
         litellm_params: dict[str, object],
         optional_params: dict[str, object],
         fake_stream: bool = False,
@@ -2370,8 +2425,10 @@ class BaseLLMHTTPHandler:
         api_key: str | None,
     ) -> TranscriptionResponse:
         """Shared logic for transforming audio transcription responses."""
-        transformed: Final = provider_config.transform_audio_transcription_response(
+        transformed: Final = provider_config.transform_audio_transcription_response_for_request(
+            model=model,
             raw_response=response,
+            optional_params=optional_params,
         )
         set_provider_response_headers_in_hidden_params(transformed, response.headers)
         if not provider_config.supports_subtitle_synthesis:
@@ -2451,7 +2508,7 @@ class BaseLLMHTTPHandler:
         if client is None or not isinstance(client, HTTPHandler):
             client = get_httpx_client()
 
-        json_data: Final = data if files is None and isinstance(data, dict) else None
+        json_data: Final[dict[str, object] | None] = data if files is None and isinstance(data, dict) else None
 
         try:
             response: Final = client.post(
@@ -2523,7 +2580,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        json_data: Final = data if files is None and isinstance(data, dict) else None
+        json_data: Final[dict[str, object] | None] = data if files is None and isinstance(data, dict) else None
 
         try:
             response: Final = await async_httpx_client.post(
@@ -2589,7 +2646,7 @@ class BaseLLMHTTPHandler:
         )
 
         # Transform the request
-        data: Final = provider_config.transform_search_request(
+        data: Final[dict[str, object] | list[dict[str, object]]] = provider_config.transform_search_request(
             query=query,
             optional_params=optional_params,
         )
@@ -2685,7 +2742,7 @@ class BaseLLMHTTPHandler:
         )
 
         # Transform the request first
-        data: Final = await run_off_loop_if_aws(
+        data: Final[dict[str, object] | list[dict[str, object]]] = await run_off_loop_if_aws(
             provider_config,
             provider_config.transform_search_request,
             query=query,
@@ -2859,7 +2916,8 @@ class BaseLLMHTTPHandler:
         from litellm.utils import supports_httpx_timeout
 
         stream_timeout: Final = litellm_params.get("stream_timeout") if stream else None
-        model_timeout: Final = litellm_params.get("timeout")
+        timeout_param: Final = litellm_params.get("timeout")
+        model_timeout: Final = timeout_param if isinstance(timeout_param, (int, float, str, httpx.Timeout)) else None
         request_timeout: Final = litellm_params.get("request_timeout")
         global_timeout: Final = get_configured_request_timeout()
         if stream_timeout is None and model_timeout is None and request_timeout is None and global_timeout is None:
@@ -2918,7 +2976,7 @@ class BaseLLMHTTPHandler:
         )
         request_params: Final = reduce(
             delete_nested_value,
-            litellm_params.get("additional_drop_params") or (),
+            (path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)),
             anthropic_messages_optional_request_params,
         )
         filters_beta_headers: Final = anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
@@ -3128,6 +3186,9 @@ class BaseLLMHTTPHandler:
                 hidden_params=stream_hidden_params,
             )
         else:
+            logging_obj.record_native_messages_logging_override(
+                response, anthropic_messages_provider_config.get_anthropic_messages_logging_config()
+            )
             initial_response = anthropic_messages_provider_config.transform_anthropic_messages_response(
                 model=model,
                 raw_response=response,
@@ -3349,13 +3410,51 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
             logging_obj=logging_obj,
         )
+        send: Final = partial(
+            self._sync_response_api_request,
+            model=model,
+            responses_api_provider_config=responses_api_provider_config,
+            response_api_optional_request_params=response_api_optional_request_params,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            timeout=timeout,
+            client=client,
+            fake_stream=fake_stream,
+            litellm_metadata=litellm_metadata,
+        )
+        try:
+            return send(input=input)
+        except BaseLLMException as error:
+            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            if retry_input is None:
+                raise
+            return send(input=retry_input)
 
+    def _sync_response_api_request(
+        self,
+        model: str,
+        input: str | ResponseInputParam,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        response_api_optional_request_params: dict[str, Any],  # mutable-ok: callees take this same dict
+        custom_llm_provider: str,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        extra_headers: Mapping[str, object] | None,
+        extra_body: Mapping[str, object] | None,
+        timeout: float | httpx.Timeout | None,
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        fake_stream: bool,
+        litellm_metadata: dict[str, object] | None,  # mutable-ok: callees take this same dict
+    ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         if client is None or not isinstance(client, HTTPHandler):
             sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
         else:
             sync_httpx_client = client
 
-        provider_headers: Final[dict[str, object]] = (  # mutable-ok: provider configs return a header dict
+        provider_headers: Final[dict[str, str]] = (  # mutable-ok: provider configs return a header dict
             responses_api_provider_config.validate_environment(
                 headers=(
                     _client_request_headers(response_api_optional_request_params, extra_headers)
@@ -3547,6 +3646,47 @@ class BaseLLMHTTPHandler:
         Async version of the responses API handler.
         Uses async HTTP client to make requests.
         """
+        send: Final = partial(
+            self._async_response_api_request,
+            model=model,
+            responses_api_provider_config=responses_api_provider_config,
+            response_api_optional_request_params=response_api_optional_request_params,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            timeout=timeout,
+            client=client,
+            fake_stream=fake_stream,
+            litellm_metadata=litellm_metadata,
+            shared_session=shared_session,
+        )
+        try:
+            return await send(input=input)
+        except BaseLLMException as error:
+            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            if retry_input is None:
+                raise
+            return await send(input=retry_input)
+
+    async def _async_response_api_request(
+        self,
+        model: str,
+        input: str | ResponseInputParam,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        response_api_optional_request_params: dict[str, Any],  # mutable-ok: callees take this same dict
+        custom_llm_provider: str,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        extra_headers: Mapping[str, object] | None,
+        extra_body: Mapping[str, object] | None,
+        timeout: float | httpx.Timeout | None,
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        fake_stream: bool,
+        litellm_metadata: dict[str, object] | None,  # mutable-ok: callees take this same dict
+        shared_session: Optional["ClientSession"],
+    ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         if client is None or not isinstance(client, AsyncHTTPHandler):
             verbose_logger.debug(
                 "Creating HTTP client for responses API with shared_session: %s",
@@ -3560,7 +3700,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        provider_headers: Final[dict[str, object]] = (  # mutable-ok: provider configs return a header dict
+        provider_headers: Final[dict[str, str]] = (  # mutable-ok: provider configs return a header dict
             await asyncio.to_thread(
                 responses_api_provider_config.validate_environment,
                 headers=(
@@ -3625,6 +3765,7 @@ class BaseLLMHTTPHandler:
                 fake_stream=fake_stream,
             )
 
+        headers: dict[str, object]  # mutable-ok: the callee's own dict
         headers, signed_body = await run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.sign_request,
@@ -3737,7 +3878,9 @@ class BaseLLMHTTPHandler:
             and converted_stream_requested(agentic_kwargs)
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
-            return replay_as_stream(response=self._completed_result_as_raw_response(result))
+            return replay_billed_for_every_round(
+                replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+            )
         return result
 
     async def async_delete_response_api_handler(
@@ -3802,7 +3945,16 @@ class BaseLLMHTTPHandler:
 
         delete_kwargs: Final[_DeleteRequestKwargs] = {
             "url": url,
-            "headers": headers,
+            "headers": await asyncio.to_thread(
+                _stored_response_signed_headers,
+                responses_api_provider_config,
+                "DELETE",
+                url,
+                headers,
+                litellm_params,
+                None,
+                data or None,
+            ),
             "timeout": timeout,
         }
         if data:
@@ -3889,7 +4041,9 @@ class BaseLLMHTTPHandler:
 
         delete_kwargs: Final[_DeleteRequestKwargs] = {
             "url": url,
-            "headers": headers,
+            "headers": _stored_response_signed_headers(
+                responses_api_provider_config, "DELETE", url, headers, litellm_params, json_body=data or None
+            ),
             "timeout": timeout,
         }
         if data:
@@ -3988,7 +4142,13 @@ class BaseLLMHTTPHandler:
 
         try:
             response: Final = sync_httpx_client.get(
-                url=url, headers=headers, params=query, stream=stream, timeout=timeout if stream else None
+                url=url,
+                headers=_stored_response_signed_headers(
+                    responses_api_provider_config, "GET", url, headers, litellm_params, query
+                ),
+                params=query,
+                stream=stream,
+                timeout=timeout if stream else None,
             )
             response.raise_for_status()
         except Exception as e:
@@ -4079,7 +4239,19 @@ class BaseLLMHTTPHandler:
 
         try:
             response: Final = await async_httpx_client.get(
-                url=url, headers=headers, params=query, stream=stream, timeout=timeout if stream else None
+                url=url,
+                headers=await asyncio.to_thread(
+                    _stored_response_signed_headers,
+                    responses_api_provider_config,
+                    "GET",
+                    url,
+                    headers,
+                    litellm_params,
+                    query,
+                ),
+                params=query,
+                stream=stream,
+                timeout=timeout if stream else None,
             )
             response.raise_for_status()
         except Exception as e:
@@ -4304,7 +4476,7 @@ class BaseLLMHTTPHandler:
         create_file_data: CreateFileRequest,
         litellm_params: dict[str, object],
         provider_config: BaseFilesConfig,
-        headers: dict,
+        headers: dict[str, str],  # mutable-ok: dict-typed callees take it
         api_base: str | None,
         api_key: str | None,
         logging_obj: LiteLLMLoggingObj,
@@ -4488,7 +4660,7 @@ class BaseLLMHTTPHandler:
         client: HTTPHandler | AsyncHTTPHandler | None,
         timeout: float | httpx.Timeout | None,
     ) -> OpenAIFileObject:
-        validated_headers: Final = await _avalidate_files_environment(
+        validated_headers: Final[dict[str, str]] = await _avalidate_files_environment(
             provider_config,
             headers=headers,
             model="",
@@ -4532,7 +4704,7 @@ class BaseLLMHTTPHandler:
         transformed_request: Union[bytes, str, dict, "TwoStepFileUploadConfig"],
         litellm_params: dict[str, object],
         provider_config: BaseFilesConfig,
-        headers: dict,
+        headers: dict[str, str],  # mutable-ok: dict-typed callees take it
         api_base: str,
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -4752,7 +4924,7 @@ class BaseLLMHTTPHandler:
         create_batch_data: "CreateBatchRequest",
         litellm_params: dict[str, object],
         provider_config: "BaseBatchesConfig",
-        headers: dict,
+        headers: dict[str, str],  # mutable-ok: dict-typed callees take it
         api_base: str | None,
         api_key: str | None,
         logging_obj: "LiteLLMLoggingObj",
@@ -4860,7 +5032,7 @@ class BaseLLMHTTPHandler:
         batch_id: str,
         litellm_params: dict[str, object],
         provider_config: "BaseBatchesConfig",
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         api_base: str | None,
         api_key: str | None,
         logging_obj: "LiteLLMLoggingObj",
@@ -4946,7 +5118,7 @@ class BaseLLMHTTPHandler:
         timeout: float | httpx.Timeout | None,
         model: str,
     ) -> "LiteLLMBatch":
-        validated_headers: Final = await _avalidate_files_environment(
+        validated_headers: Final[dict[str, object]] = await _avalidate_files_environment(
             provider_config,
             headers=headers,
             model=model,
@@ -4988,10 +5160,10 @@ class BaseLLMHTTPHandler:
 
     async def async_create_batch(
         self,
-        transformed_request: bytes | str | dict,
+        transformed_request: bytes | str | dict[str, object],  # mutable-ok: dict-typed callees take it
         litellm_params: Mapping[str, object],
         provider_config: "BaseBatchesConfig",
-        headers: dict,
+        headers: dict[str, object],  # mutable-ok: dict-typed callees take it
         api_base: str,
         logging_obj: "LiteLLMLoggingObj",
         client: Union["HTTPHandler", "AsyncHTTPHandler"] | None = None,
@@ -5062,10 +5234,10 @@ class BaseLLMHTTPHandler:
 
     async def async_retrieve_batch(
         self,
-        transformed_request: bytes | str | dict,
+        transformed_request: bytes | str | dict[str, object],  # mutable-ok: dict-typed callees take it
         litellm_params: dict[str, object],
         provider_config: "BaseBatchesConfig",
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         api_base: str | None,
         logging_obj: "LiteLLMLoggingObj",
         client: Union["HTTPHandler", "AsyncHTTPHandler"] | None = None,
@@ -5193,7 +5365,14 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            response: Final = sync_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
+            response: Final = sync_httpx_client.post(
+                url=url,
+                headers=_stored_response_signed_headers(
+                    responses_api_provider_config, "POST", url, headers, litellm_params, json_body=data
+                ),
+                json=data,
+                timeout=timeout,
+            )
 
         except Exception as e:
             raise self._handle_error(
@@ -5265,7 +5444,21 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            response: Final = await async_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
+            response: Final = await async_httpx_client.post(
+                url=url,
+                headers=await asyncio.to_thread(
+                    _stored_response_signed_headers,
+                    responses_api_provider_config,
+                    "POST",
+                    url,
+                    headers,
+                    litellm_params,
+                    None,
+                    data,
+                ),
+                json=data,
+                timeout=timeout,
+            )
 
         except Exception as e:
             raise self._handle_error(
@@ -5428,6 +5621,7 @@ class BaseLLMHTTPHandler:
         )
         data = BaseResponsesAPIConfig.normalize_responses_api_request_dict(data)
 
+        headers: dict[str, object]  # mutable-ok: the callee's own dict
         headers, signed_body = await run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.sign_request,
@@ -5470,7 +5664,7 @@ class BaseLLMHTTPHandler:
         file_id: str,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         _is_async: bool = False,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -5496,6 +5690,7 @@ class BaseLLMHTTPHandler:
             sync_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = provider_config.transform_retrieve_file_request(
             file_id=file_id,
             optional_params={},
@@ -5540,7 +5735,7 @@ class BaseLLMHTTPHandler:
         file_id: str,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         timeout: float | httpx.Timeout | None = None,
@@ -5554,6 +5749,7 @@ class BaseLLMHTTPHandler:
             async_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = await run_off_loop_if_aws(
             provider_config,
             provider_config.transform_retrieve_file_request,
@@ -5601,7 +5797,7 @@ class BaseLLMHTTPHandler:
         file_id: str,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         _is_async: bool = False,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -5627,6 +5823,7 @@ class BaseLLMHTTPHandler:
             sync_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = provider_config.transform_delete_file_request(
             file_id=file_id,
             optional_params={},
@@ -5669,7 +5866,7 @@ class BaseLLMHTTPHandler:
         file_id: str,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         timeout: float | httpx.Timeout | None = None,
@@ -5683,6 +5880,7 @@ class BaseLLMHTTPHandler:
             async_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = await run_off_loop_if_aws(
             provider_config,
             provider_config.transform_delete_file_request,
@@ -5728,7 +5926,7 @@ class BaseLLMHTTPHandler:
         purpose: str | None,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         _is_async: bool = False,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
@@ -5754,6 +5952,7 @@ class BaseLLMHTTPHandler:
             sync_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = provider_config.transform_list_files_request(
             purpose=purpose,
             optional_params={},
@@ -5796,7 +5995,7 @@ class BaseLLMHTTPHandler:
         purpose: str | None,
         provider_config: BaseFilesConfig,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         timeout: float | httpx.Timeout | None = None,
@@ -5810,6 +6009,7 @@ class BaseLLMHTTPHandler:
             async_httpx_client = client
 
         # Get URL and params from provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = await run_off_loop_if_aws(
             provider_config,
             provider_config.transform_list_files_request,
@@ -5856,7 +6056,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseFilesConfig,
         logging_obj: LiteLLMLoggingObj,
         litellm_params: dict[str, object],  # mutable-ok: handed to the files contract, which types it as a dict
-        headers: dict,  # mutable-ok: handed to validate_environment, which types it as a dict
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         client: HTTPHandler,
         timeout: float | httpx.Timeout | None,
     ) -> Iterator[list[OpenAIFileObject]]:  # mutable-ok: each page arrives as the list the files contract returns
@@ -5884,7 +6084,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseFilesConfig,
         logging_obj: LiteLLMLoggingObj,
         litellm_params: dict[str, object],  # mutable-ok: handed to the files contract, which types it as a dict
-        headers: dict,  # mutable-ok: handed to validate_environment, which types it as a dict
+        headers: dict[str, str] | dict[str, object],  # mutable-ok: dict-typed callees take it
         client: AsyncHTTPHandler,
         timeout: float | httpx.Timeout | None,
     ) -> AsyncIterator[list[OpenAIFileObject]]:  # mutable-ok: each page arrives as the list the files contract returns
@@ -5911,7 +6111,7 @@ class BaseLLMHTTPHandler:
     def _next_listing_page_headers(
         self,
         provider_config: BaseFilesConfig,
-        headers: dict,  # mutable-ok: handed to validate_environment, which types it as a dict
+        headers: dict[str, object],  # mutable-ok: handed to validate_environment, which types it as a dict
         litellm_params: dict,  # mutable-ok: handed to the files contract, which types it as a dict
     ) -> dict[str, object]:  # mutable-ok: validate_environment returns the header dict the files contract types
         return provider_config.validate_environment(
@@ -6398,6 +6598,7 @@ class BaseLLMHTTPHandler:
         fingerprints: Sequence[str],
         fingerprint: str,
         callback: Optional["CustomLogger"] = None,
+        first_round: object = None,
     ) -> object:
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
@@ -6443,7 +6644,7 @@ class BaseLLMHTTPHandler:
 
             if callback is not None:
                 try:
-                    return await callback.async_post_agentic_loop_response_hook(
+                    hooked: Final = await callback.async_post_agentic_loop_response_hook(
                         response=response, plan=plan, kwargs=kwargs
                     )
                 except Exception as e:
@@ -6455,8 +6656,10 @@ class BaseLLMHTTPHandler:
                         model,
                         str(e),
                     )
+                else:
+                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
 
-            return response
+            return billed_responses_follow_up(first_round, response, logging_obj, plan)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
@@ -6616,7 +6819,7 @@ class BaseLLMHTTPHandler:
                     depth=depth,
                     max_loops=max_loops,
                     model=model,
-                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider, api_surface),
                 )
             except AgenticLoopSafetyError as e:
                 if not self._can_replace_turn_with_terminal_response(stream, api_surface):
@@ -6724,6 +6927,7 @@ class BaseLLMHTTPHandler:
                         fingerprints=fingerprints,
                         fingerprint=fingerprint,
                         callback=callback,
+                        first_round=response,
                     ),
                     logging_obj=logging_obj,
                     response=response,
@@ -7744,18 +7948,20 @@ class BaseLLMHTTPHandler:
         if isinstance(streamed, ImageStream):
             return streamed
         responses, failure = split_outcomes(run_concurrently(request_count, send) if streamed is None else (streamed,))
-        served: Final = [
-            image_edit_provider_config.transform_image_edit_response(
-                model=model,
-                raw_response=response,
-                logging_obj=logging_obj,
+        served, unserved = partition_outcomes(
+            outcomes_of(
+                lambda response: image_edit_provider_config.transform_image_edit_response(
+                    model=model,
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                ),
+                responses,
             )
-            for response in responses
-        ]
+        )
         if failure is not None:
-            record_partial_image_spend(logging_obj, served)
+            record_partial_image_spend(logging_obj, billed_answers(served, unserved))
             raise self._handle_error(e=failure, provider_config=image_edit_provider_config)
-        image_edit_response: Final = merge_billed_image_responses(logging_obj, served)
+        image_edit_response: Final = settle_image_answers(logging_obj, served, unserved)
         set_provider_response_headers_in_hidden_params(image_edit_response, responses[0].headers)
         return image_edit_response
 
@@ -7886,18 +8092,20 @@ class BaseLLMHTTPHandler:
             if streamed is None
             else (streamed,)
         )
-        served: Final = [
-            image_edit_provider_config.transform_image_edit_response(
-                model=model,
-                raw_response=response,
-                logging_obj=logging_obj,
+        served, unserved = partition_outcomes(
+            outcomes_of(
+                lambda response: image_edit_provider_config.transform_image_edit_response(
+                    model=model,
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                ),
+                responses,
             )
-            for response in responses
-        ]
+        )
         if failure is not None:
-            record_partial_image_spend(logging_obj, served)
+            record_partial_image_spend(logging_obj, billed_answers(served, unserved))
             raise self._handle_error(e=failure, provider_config=image_edit_provider_config)
-        image_edit_response: Final = merge_billed_image_responses(logging_obj, served)
+        image_edit_response: Final = settle_image_answers(logging_obj, served, unserved)
         set_provider_response_headers_in_hidden_params(image_edit_response, responses[0].headers)
         return image_edit_response
 
@@ -7918,6 +8126,7 @@ class BaseLLMHTTPHandler:
         fake_stream: bool = False,
         litellm_metadata: dict[str, object] | None = None,
         api_key: str | None = None,
+        max_retries: int = 0,
     ) -> ImageResponse | Coroutine[object, object, ImageResponse]:
         """
         Handles image generation requests.
@@ -7940,6 +8149,7 @@ class BaseLLMHTTPHandler:
                 fake_stream=fake_stream,
                 litellm_metadata=litellm_metadata,
                 api_key=api_key,
+                max_retries=max_retries,
             )
 
         if client is None or not isinstance(client, HTTPHandler):
@@ -7947,7 +8157,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = image_generation_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
             api_key=api_key,
             headers=image_generation_optional_request_params.get("extra_headers", {}) or {},
             model=model,
@@ -8008,26 +8218,28 @@ class BaseLLMHTTPHandler:
                     model,
                     image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
                 ),
-                send,
+                retried(send, max_retries),
             )
         )
-        served: Final = [
-            image_generation_provider_config.transform_image_generation_response(
-                model=model,
-                raw_response=response,
-                model_response=litellm.ImageResponse(),
-                logging_obj=logging_obj,
-                request_data=data,
-                optional_params=image_generation_optional_request_params,
-                litellm_params=dict(litellm_params),
-                encoding=None,
+        served, unserved = partition_outcomes(
+            outcomes_of(
+                lambda response: image_generation_provider_config.transform_image_generation_response(
+                    model=model,
+                    raw_response=response,
+                    model_response=litellm.ImageResponse(),
+                    logging_obj=logging_obj,
+                    request_data=data,
+                    optional_params=image_generation_optional_request_params,
+                    litellm_params=dict(litellm_params),
+                    encoding=None,
+                ),
+                responses,
             )
-            for response in responses
-        ]
+        )
         if failure is not None:
-            record_partial_image_spend(logging_obj, served)
+            record_partial_image_spend(logging_obj, billed_answers(served, unserved))
             raise self._handle_error(e=failure, provider_config=image_generation_provider_config)
-        model_response: Final[ImageResponse] = merge_billed_image_responses(logging_obj, served)
+        model_response: Final[ImageResponse] = settle_image_answers(logging_obj, served, unserved)
         set_provider_response_headers_in_hidden_params(model_response, responses[0].headers)
 
         return model_response
@@ -8048,6 +8260,7 @@ class BaseLLMHTTPHandler:
         fake_stream: bool = False,
         litellm_metadata: dict[str, object] | None = None,
         api_key: str | None = None,
+        max_retries: int = 0,
     ) -> ImageResponse:
         """
         Async version of the image generation handler.
@@ -8061,7 +8274,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = image_generation_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
             api_key=api_key,
             headers=image_generation_optional_request_params.get("extra_headers", {}) or {},
             model=model,
@@ -8120,26 +8333,32 @@ class BaseLLMHTTPHandler:
             model,
             image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
         )
+        retrying_send: Final = async_retried(send, max_retries)
         responses, failure = split_outcomes(
-            await asyncio.gather(*(send() for _ in range(request_count)), return_exceptions=True)
+            await asyncio.gather(*(retrying_send() for _ in range(request_count)), return_exceptions=True)
         )
-        served: Final = [
-            await image_generation_provider_config.async_transform_image_generation_response(
-                model=model,
-                raw_response=response,
-                model_response=litellm.ImageResponse(),
-                logging_obj=logging_obj,
-                request_data=data,
-                optional_params=image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
-                litellm_params=dict(litellm_params),  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
-                encoding=None,
+        served, unserved = partition_outcomes(
+            await asyncio.gather(
+                *(
+                    image_generation_provider_config.async_transform_image_generation_response(
+                        model=model,
+                        raw_response=response,
+                        model_response=litellm.ImageResponse(),
+                        logging_obj=logging_obj,
+                        request_data=data,
+                        optional_params=image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
+                        litellm_params=dict(litellm_params),  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
+                        encoding=None,
+                    )
+                    for response in responses
+                ),
+                return_exceptions=True,
             )
-            for response in responses
-        ]
+        )
         if failure is not None:
-            record_partial_image_spend(logging_obj, served)
+            record_partial_image_spend(logging_obj, billed_answers(served, unserved))
             raise self._handle_error(e=failure, provider_config=image_generation_provider_config)
-        model_response: Final[ImageResponse] = merge_billed_image_responses(logging_obj, served)
+        model_response: Final[ImageResponse] = settle_image_answers(logging_obj, served, unserved)
         set_provider_response_headers_in_hidden_params(model_response, responses[0].headers)
 
         return model_response
@@ -8191,8 +8410,8 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = video_generation_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+        headers: Final[dict[str, object]] = video_generation_provider_config.validate_environment(
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=video_generation_optional_request_params.get("extra_headers", {}) or {},
             model=model,
             litellm_params=litellm_params,
@@ -8203,10 +8422,11 @@ class BaseLLMHTTPHandler:
 
         api_base = video_generation_provider_config.get_complete_url(
             model=model,
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         (
             data,
             files,
@@ -8298,9 +8518,9 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             video_generation_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=video_generation_optional_request_params.get("extra_headers", {}) or {},
             model=model,
             litellm_params=litellm_params,
@@ -8311,10 +8531,11 @@ class BaseLLMHTTPHandler:
 
         api_base = video_generation_provider_config.get_complete_url(
             model=model,
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         (
             data,
             files,
@@ -8426,11 +8647,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_content_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         url, data = video_content_provider_config.transform_video_content_request(
             video_id=video_id,
             api_base=api_base,
@@ -8507,11 +8729,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_content_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         url, data = video_content_provider_config.transform_video_content_request(
             video_id=video_id,
             api_base=api_base,
@@ -8593,7 +8816,7 @@ class BaseLLMHTTPHandler:
             sync_httpx_client = client
 
         headers: Final = video_remix_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8604,11 +8827,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_remix_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         url, data = video_remix_provider_config.transform_video_remix_request(
             video_id=video_id,
             prompt=prompt,
@@ -8677,7 +8901,7 @@ class BaseLLMHTTPHandler:
 
         headers: Final = await asyncio.to_thread(
             video_remix_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8688,11 +8912,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_remix_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         url, data = video_remix_provider_config.transform_video_remix_request(
             video_id=video_id,
             prompt=prompt,
@@ -8767,8 +8992,8 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = video_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+        headers: Final[dict[str, object]] = video_provider_config.validate_environment(
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8778,7 +9003,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -8839,9 +9064,9 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             video_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8851,7 +9076,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -8922,8 +9147,8 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = video_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+        headers: Final[dict[str, object]] = video_provider_config.validate_environment(
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8933,7 +9158,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -8980,9 +9205,9 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             video_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -8992,7 +9217,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9056,8 +9281,8 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = video_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+        headers: Final[dict[str, object]] = video_provider_config.validate_environment(
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -9067,7 +9292,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9079,6 +9304,7 @@ class BaseLLMHTTPHandler:
             headers=headers,
         )
         if prefetch_params is not None:
+            prefetch_body: dict[str, object]  # mutable-ok: the callee's own dict
             prefetch_url, prefetch_body = prefetch_params
             try:
                 prefetch_resp: Final = sync_httpx_client.post(
@@ -9153,9 +9379,9 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             video_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -9165,7 +9391,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9177,6 +9403,7 @@ class BaseLLMHTTPHandler:
             headers=headers,
         )
         if prefetch_params is not None:
+            prefetch_body: dict[str, object]  # mutable-ok: the callee's own dict
             prefetch_url, prefetch_body = prefetch_params
             try:
                 prefetch_resp: Final = await async_httpx_client.post(
@@ -9265,8 +9492,8 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = video_provider_config.validate_environment(
-            api_key=api_key or litellm_params.get("api_key", None),
+        headers: Final[dict[str, object]] = video_provider_config.validate_environment(
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -9276,7 +9503,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9340,9 +9567,9 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             video_provider_config.validate_environment,
-            api_key=api_key or litellm_params.get("api_key", None),
+            api_key=api_key or str_param(litellm_params, "api_key"),
             headers=extra_headers or {},
             model="",
             litellm_params=litellm_params,
@@ -9352,7 +9579,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9486,11 +9713,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_list_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = video_list_provider_config.transform_video_list_request(
             api_base=api_base,
             litellm_params=litellm_params,
@@ -9568,7 +9796,7 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_delete_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9660,11 +9888,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_status_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         (
             url,
             data,
@@ -9753,11 +9982,12 @@ class BaseLLMHTTPHandler:
 
         api_base: Final = video_status_provider_config.get_complete_url(
             model="",
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        data: dict[str, object]  # mutable-ok: the callee's own dict
         (
             url,
             data,
@@ -9843,7 +10073,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -9855,7 +10085,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -9923,7 +10153,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -9935,7 +10165,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10017,7 +10247,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10026,7 +10256,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10098,7 +10328,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10107,7 +10337,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10187,7 +10417,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10196,11 +10426,12 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = container_provider_config.transform_container_retrieve_request(
             container_id=container_id,
             api_base=api_base,
@@ -10268,7 +10499,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10277,11 +10508,12 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = container_provider_config.transform_container_retrieve_request(
             container_id=container_id,
             api_base=api_base,
@@ -10359,7 +10591,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10368,11 +10600,12 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = container_provider_config.transform_container_delete_request(
             container_id=container_id,
             api_base=api_base,
@@ -10440,7 +10673,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10449,11 +10682,12 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for the request
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
         # Transform the request using the provider config
+        params: dict[str, object]  # mutable-ok: the callee's own dict
         url, params = container_provider_config.transform_container_delete_request(
             container_id=container_id,
             api_base=api_base,
@@ -10536,7 +10770,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10545,7 +10779,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for container files
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10619,7 +10853,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10628,7 +10862,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for container files
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10708,7 +10942,7 @@ class BaseLLMHTTPHandler:
         # Validate environment and get headers
         headers: Final = container_provider_config.validate_environment(
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10717,7 +10951,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for container files
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -10788,7 +11022,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             container_provider_config.validate_environment,
             headers=extra_headers or {},
-            api_key=litellm_params.get("api_key", None),
+            api_key=str_param(litellm_params, "api_key"),
             litellm_params=litellm_params,
         )
 
@@ -10797,7 +11031,7 @@ class BaseLLMHTTPHandler:
 
         # Get the complete URL for container files
         api_base: Final = container_provider_config.get_complete_url(
-            api_base=litellm_params.get("api_base", None),
+            api_base=str_param(litellm_params, "api_base"),
             litellm_params=dict(litellm_params),
         )
 
@@ -11246,7 +11480,7 @@ class BaseLLMHTTPHandler:
 
         vector_store_provider_config.validate_create_vector_store()
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             vector_store_provider_config.validate_environment,
             headers=extra_headers or {},
             litellm_params=litellm_params,
@@ -11320,7 +11554,7 @@ class BaseLLMHTTPHandler:
 
         vector_store_provider_config.validate_create_vector_store()
 
-        headers: Final = vector_store_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = vector_store_provider_config.validate_environment(
             headers=extra_headers or {}, litellm_params=litellm_params
         )
 
@@ -11379,7 +11613,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             vector_store_provider_config.validate_environment,
             headers=extra_headers or {},
             litellm_params=litellm_params,
@@ -11446,7 +11680,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = vector_store_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = vector_store_provider_config.validate_environment(
             headers=extra_headers or {}, litellm_params=litellm_params
         )
 
@@ -11503,7 +11737,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             vector_store_provider_config.validate_environment,
             headers=extra_headers or {},
             litellm_params=litellm_params,
@@ -11584,7 +11818,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = vector_store_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = vector_store_provider_config.validate_environment(
             headers=extra_headers or {}, litellm_params=litellm_params
         )
 
@@ -11647,7 +11881,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             vector_store_provider_config.validate_environment,
             headers=extra_headers or {},
             litellm_params=litellm_params,
@@ -11728,7 +11962,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = vector_store_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = vector_store_provider_config.validate_environment(
             headers=extra_headers or {}, litellm_params=litellm_params
         )
 
@@ -11794,7 +12028,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = await asyncio.to_thread(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(  # mutable-ok: the callee's own dict
             vector_store_provider_config.validate_environment,
             headers=extra_headers or {},
             litellm_params=litellm_params,
@@ -11858,7 +12092,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = vector_store_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = vector_store_provider_config.validate_environment(
             headers=extra_headers or {}, litellm_params=litellm_params
         )
 
@@ -13052,7 +13286,7 @@ class BaseLLMHTTPHandler:
         else:
             sync_httpx_client = client
 
-        headers: Final = text_to_speech_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = text_to_speech_provider_config.validate_environment(
             api_key=litellm_params.get("api_key"),
             headers=extra_headers or {},
             model=model,
@@ -13158,7 +13392,7 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final = text_to_speech_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = text_to_speech_provider_config.validate_environment(
             api_key=litellm_params.get("api_key"),
             headers=extra_headers or {},
             model=model,

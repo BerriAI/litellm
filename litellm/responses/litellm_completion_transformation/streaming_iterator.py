@@ -3,7 +3,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
-from typing import Any, Final, Protocol, cast
+from typing import Final, Protocol, cast
 
 from pydantic import TypeAdapter
 
@@ -18,8 +18,14 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_call_fields,
+    anthropic_server_tool_calls,
+    is_signed_or_visible_thinking_block,
+)
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -163,7 +169,7 @@ def _first_delta(chunk: ModelResponseStream) -> ChatCompletionDelta | None:
     return chunk.choices[0].delta if chunk.choices else None
 
 
-def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+def _delta_fields_carry_output(delta: ChatCompletionDelta) -> bool:
     fields: Final = (
         delta.content,
         getattr(delta, "reasoning_content", None),
@@ -174,7 +180,19 @@ def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
         openai_chat_refusal_text(delta),
         anthropic_server_call_fields(delta),
     )
-    return any(fields) or _delta_has_signed_thinking_block(delta)
+    return any(fields)
+
+
+def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+    return _delta_fields_carry_output(delta) or _delta_has_signed_thinking_block(delta)
+
+
+def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
+    delta: Final = _first_delta(chunk)
+    return delta is not None and (
+        _delta_fields_carry_output(delta)
+        or any(is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+    )
 
 
 def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
@@ -200,7 +218,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         request_input: str | ResponseInputParam,
         responses_api_request: ResponsesAPIOptionalRequestParams,
         custom_llm_provider: str | None = None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
     ):
@@ -209,7 +227,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
-        self.litellm_metadata: dict[str, object] | None = litellm_metadata or {}
+        self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
         self.tool_call_provider_fields: Final = tool_call_provider_fields
         self._compaction_summary: Final = compaction_summary
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
@@ -280,6 +298,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     async def aclose(self) -> None:
         await self.litellm_custom_stream_wrapper.aclose()
+
+    def outlive_consumer_until_settled(self) -> None:
+        """A bridged stream has no provider Responses stream to read on; its cut is billed from what already arrived."""
+
+    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+        return False
 
     def _tool_search_execution(self, call_id: str, fn_name: str) -> ToolSearchExecution | None:
         known: Final = self._tool_search_executions.get(call_id)
@@ -1448,6 +1472,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         chunk = await self.litellm_custom_stream_wrapper.__anext__()
                     if chunk is not None:
                         received, chunk = self._received_and_client_chunks(cast(ModelResponseStream, chunk))
+                        if _chunk_carries_output(chunk):
+                            first_output_arrived()
                         self._reserve_the_reasoning_index_opening_the_output(chunk)
                         for src in (
                             getattr(chunk, "provider_specific_fields", None),
@@ -1672,7 +1698,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         chat_completion_delta: Final[ChatCompletionDelta] = choice.delta
         return chat_completion_delta.content or ""
 
-    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[Any, ...]:
+    def _output_with_streamed_item_ids(self, responses_api_response: ResponsesAPIResponse) -> tuple[object, ...]:
         """
         Reuse the item IDs already emitted by the incremental streaming events in the
         ``response.completed`` snapshot, so a streaming client that replays the snapshot
@@ -1712,6 +1738,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.litellm_custom_stream_wrapper.bill_failure_after_earlier_rounds(earlier)
 
     def _with_usage_of_every_streamed_chunk(self, built: ModelResponse, messages: Sequence[object]) -> ModelResponse:
+        if should_skip_partial_stream_rebuild(self.litellm_custom_stream_wrapper.chunks, self.litellm_logging_obj):
+            return built
         try:
             every_chunk: Final = stream_chunk_builder(
                 chunks=self.litellm_custom_stream_wrapper.chunks,
@@ -1792,12 +1820,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self._cached_response_id:
                 responses_api_response.id = self._cached_response_id
 
-            responses_api_response.output = list(self._output_with_streamed_item_ids(responses_api_response))
+            aligned_response: Final = responses_api_response.model_copy(
+                update={"output": list(self._output_with_streamed_item_ids(responses_api_response))}
+            )
 
             # Encode the response ID to match non-streaming behavior
-            encoded_response: Final = self._with_encoded_response_id(responses_api_response)
+            encoded_response: Final = self._with_encoded_response_id(aligned_response)
 
-            if responses_api_response.status == "incomplete":
+            if aligned_response.status == "incomplete":
                 return ResponseIncompleteEvent(
                     type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
                     response=encoded_response,
