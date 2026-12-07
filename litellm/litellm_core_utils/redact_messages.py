@@ -1285,7 +1285,8 @@ def _redact_logged_string(value: str, depth: int) -> str:
         if end is None or parsed is None:
             attempts += 1
             if attempts >= _MAX_LOGGED_SPAN_ATTEMPTS:
-                pieces.append(value[cursor:])
+                # Out of parse budget: the unscanned rest may still hold message text, so it is not logged.
+                pieces.append(REDACTED_BY_LITELLM)
                 break
             pieces.append(value[cursor : opener + 1])
             cursor = opener + 1

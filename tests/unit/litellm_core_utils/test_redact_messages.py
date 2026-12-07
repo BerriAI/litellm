@@ -2739,6 +2739,47 @@ def test_unmatched_brackets_do_not_make_message_redaction_rescan_the_line():
     assert elapsed < 1
 
 
+@pytest.mark.parametrize("prefix_count", [31, 32, 33, 64, 5000])
+def test_message_redaction_hides_content_after_a_bracket_prefix_exhausts_the_parse_budget(prefix_count: int):
+    from litellm.litellm_core_utils.redact_messages import redact_logged_message_content
+
+    line: Final = "[INFO] " * prefix_count + '{"content":"private reply"}'
+
+    redacted: Final = redact_logged_message_content(line)
+
+    assert isinstance(redacted, str)
+    assert "private reply" not in redacted
+
+
+def test_message_redaction_keeps_a_parsed_prefix_and_hides_the_unscanned_rest():
+    from litellm.litellm_core_utils.redact_messages import (
+        REDACTED_BY_LITELLM,
+        redact_logged_message_content,
+    )
+
+    line: Final = 'model=gpt {"model":"gpt","n":1} ' + "[x] " * 40 + '{"content":"private reply"}'
+
+    redacted: Final = redact_logged_message_content(line)
+
+    assert isinstance(redacted, str)
+    assert redacted.startswith('model=gpt {"model":"gpt","n":1} ')
+    assert REDACTED_BY_LITELLM in redacted
+    assert "private reply" not in redacted
+
+
+def test_message_redaction_stays_fast_when_a_closer_follows_a_bracket_flood():
+    import time
+
+    from litellm.litellm_core_utils.redact_messages import redact_logged_message_content
+
+    started: Final = time.perf_counter()
+    redacted: Final = redact_logged_message_content("[" * 20000 + "]")
+    elapsed: Final = time.perf_counter() - started
+
+    assert isinstance(redacted, str)
+    assert elapsed < 1
+
+
 def test_proxy_request_opt_in_reads_the_body_flag_and_the_enable_header():
     from litellm.litellm_core_utils.redact_messages import proxy_request_opts_into_message_redaction
 
