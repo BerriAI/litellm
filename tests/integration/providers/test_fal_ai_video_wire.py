@@ -532,8 +532,10 @@ def test_fal_happy_wan_bills_default_duration(
         model: Final = scenario.model(
             model=f"fal_ai/{upstream_model}",
             api_base=wire.url,
-            api_key="<API_KEY>",
-            model_info={"output_cost_per_second": 0.20, "output_cost_per_second_480p": 0.05},
+            api_key="synthetic-fal-key",
+            output_cost_per_second=0.20,
+            output_cost_per_second_480p=0.05,
+            output_cost_per_second_720p=0.10,
         )
         key: Final = scenario.key(models=[model])
         created: Final = gateway.post(
