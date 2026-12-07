@@ -19,7 +19,15 @@ from requests import ConnectionError as GatewayConnectionError
 from typing_extensions import ReadOnly, override
 
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
-from litellm.litellm_core_utils.cli_keyring import KeyringVault, SecretErased, SecretFound, SecretMissing, SecretStored
+from litellm.litellm_core_utils.cli_keyring import (
+    KeyringUnreachable,
+    KeyringVault,
+    SecretErased,
+    SecretFound,
+    SecretMissing,
+    SecretStored,
+)
+from litellm.litellm_core_utils import private_json
 from litellm.proxy.client.cli.commands import local_proxy
 from litellm.proxy.client.cli.commands.auth import logout
 
@@ -32,11 +40,14 @@ _CLIENT_ID: Final = "test-client"
 class _MemoryVault:
     def __init__(self, blob: str) -> None:
         self.blob: str | None = blob
+        self.writable = True
 
     def read(self) -> SecretMissing | SecretFound:
         return SecretMissing() if self.blob is None else SecretFound(self.blob)
 
-    def write(self, blob: str) -> SecretStored:
+    def write(self, blob: str) -> SecretStored | KeyringUnreachable:
+        if not self.writable:
+            return KeyringUnreachable()
         self.blob = blob
         return SecretStored()
 
@@ -201,6 +212,9 @@ def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, requests_mock: reques
         ("GET", "/v1/models?scope=expand", {}, 403),
         ("GET", "/v1/models?team_id=other", {}, 403),
         ("POST", "/v1/messages?team_id=other", {}, 403),
+        ("POST", "/v1/messages?beta=true&team_id=other", {}, 403),
+        ("POST", "/v1/messages?beta=true&beta=true", {}, 403),
+        ("POST", "/v1/chat/completions?beta=true", {}, 403),
         ("OPTIONS", "/v1/models", {}, 403),
         ("POST", "/v1/embeddings", {"headers": ["Transfer-Encoding: chunked"]}, 400),
     ],
@@ -212,12 +226,15 @@ def test_local_proxy_rejects_unauthorized_requests_without_contacting_gateway(
     assert not relay.state.requests
 
 
-def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_auth(relay: _Relay) -> None:
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages?beta=true"])
+def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_auth(
+    relay: _Relay, path: str
+) -> None:
     state: Final = relay.state
     body: Final = b'{"model":"sample","stream":true}'
     response: Final = relay.send(
         "POST",
-        "/v1/messages",
+        path,
         host="localhost:8766",
         auth="anthropic",
         body=body,
@@ -225,6 +242,7 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
             "Content-Type: application/json",
             "anthropic-version: 2023-06-01",
             "User-Agent: GitHubCopilotChat/1.0",
+            "x-litellm-session-id: copilot-session",
             "baggage: tenant=engineering",
             "baggage: region=west",
             "x-litellm-api-key: ignored",
@@ -232,13 +250,15 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
             "x-litellm-tags: cost-center:engineering",
         ),
     )
+    assert response.startswith(b"HTTP/1.1 200 "), response
     assert len(state.requests) == 1
     request: Final = state.requests[0]
-    assert request.url == "https://gateway.example/v1/messages"
+    assert request.url == f"{_BASE}{path}"
     assert request.content == body
     assert request.headers["Authorization"] == f"Bearer {state.gateway_key}"
     assert request.headers["anthropic-version"] == "2023-06-01"
     assert request.headers["user-agent"] == "GitHubCopilotChat/1.0"
+    assert request.headers["x-litellm-session-id"] == "copilot-session"
     assert request.headers.get_list("baggage") == ["tenant=engineering", "region=west"]
     assert (
         request.headers["x-litellm-tags"]
@@ -324,6 +344,21 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
     )
 
 
+def test_local_proxy_retries_saving_the_rotated_pair_without_refreshing_again(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.vault.write(json.dumps({**state.record, "expires_at": _NOW}))
+    state.vault.writable = False
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 503 ")
+    assert not state.requests
+
+    state.vault.writable = True
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
+    assert len(state.oauth_requests) == 1
+    assert state.requests[0].headers["Authorization"] == "Bearer renewed-access"
+    assert state.vault.blob is not None
+    assert json.loads(state.vault.blob)["refresh_token"] == "renewed-refresh"
+
+
 @pytest.mark.parametrize("state_file_missing", [False, True])
 def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_token(
     relay: _Relay, tmp_path: Path, launch_claude: Callable[[bool], Path], state_file_missing: bool
@@ -406,17 +441,47 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
     assert state.vault.read() == state.local_key_vault.read() == SecretMissing()
 
 
+@pytest.mark.parametrize("marker_exists", [False, True])
+def test_local_logout_refuses_forwarding_when_the_signed_out_marker_cannot_be_written(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, marker_exists: bool
+) -> None:
+    state: Final = relay.state
+    if not marker_exists:
+        state.marker.unlink()
+
+    def refuse_write(_fd: int) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as failed_filesystem:
+        failed_filesystem.setattr(private_json.os, "fsync", refuse_write)
+        result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 1
+    assert "Could not clear the local proxy login" in result.output
+    assert not state.marker.exists()
+    assert state.vault.blob is not None
+    assert not state.oauth_requests
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
+    assert not state.requests
+
+
+@pytest.mark.parametrize("saved_login", [False, True])
 def test_local_logout_reports_failure_when_the_state_lock_is_busy(
-    relay: _Relay, monkeypatch: pytest.MonkeyPatch
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, saved_login: bool
 ) -> None:
     send: Final = relay.send
     state: Final = relay.state
+    if not saved_login:
+        state.marker.unlink()
+        state.vault.erase()
+        state.local_key_vault.erase()
 
     def nonblocking_lock(path: Path, *, timeout: float, mode: int) -> FileLock:
         return FileLock(path, timeout=0, mode=mode)
 
+    lock: Final = local_proxy._lock("state", 0)
     monkeypatch.setattr(local_proxy, "FileLock", nonblocking_lock)
-    with FileLock(state.marker.with_name("local-proxy-state.lock")):
+    with lock:
         result: Final = CliRunner().invoke(logout)
         assert result.exit_code == 1
         assert "Could not clear the local proxy login. Run lite logout again." in result.output
@@ -425,5 +490,6 @@ def test_local_logout_reports_failure_when_the_state_lock_is_busy(
         assert b"Retry the request" in response
         assert not state.requests
 
-    assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
+    expected_status: Final = b"HTTP/1.1 200 " if saved_login else b"HTTP/1.1 401 "
+    assert send("GET", "/v1/models").startswith(expected_status)
     assert not state.oauth_requests

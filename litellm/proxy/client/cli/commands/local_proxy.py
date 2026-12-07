@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretVault,
 )
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, get_cli_token_file_path
+from litellm.litellm_core_utils.private_json import write_private_bytes
 
 from .auth import CliTokenData, cli_context_obj, context_secret_vault, load_token
 from .pkce_login import (
@@ -51,7 +52,15 @@ _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in aga
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
-_REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta", "user-agent")
+_REQUEST_HEADERS: Final = (
+    "accept",
+    "anthropic-beta",
+    "anthropic-version",
+    "content-type",
+    "openai-beta",
+    "user-agent",
+    "x-litellm-session-id",
+)
 _RESPONSE_HEADERS: Final = (
     "content-encoding",
     "content-type",
@@ -65,13 +74,25 @@ _MODEL_LIST_OPTIONS: Final = frozenset(
 
 
 def _lock(name: str, timeout: float) -> FileLock:
-    directory: Final = Path(get_cli_token_file_path()).parent
+    # Coordinate logout even when the CLI credential directory is read-only.
+    directory: Final = Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return FileLock(directory / f"local-proxy-{name}.lock", timeout=timeout, mode=0o600)
+    return FileLock(directory / f"{name}.lock", timeout=timeout, mode=0o600)
 
 
 def _state_marker() -> Path:
     return Path(get_cli_token_file_path()).with_name("local-proxy-initialized")
+
+
+def _set_signed_out(marker: Path) -> None:
+    # Missing and signed-out markers both block the relay. Never publish an empty marker here.
+    try:
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_bytes(str(marker), _SIGNED_OUT.encode("ascii"))
+    except OSError:
+        with suppress(OSError):
+            marker.unlink(missing_ok=True)
+        raise
 
 
 def _parse_login(result: SecretRead) -> CliTokenRecord | None:
@@ -122,7 +143,8 @@ def _route_allowed(method: str, target: str) -> bool:
     if path not in CLI_LOCAL_PROXY_ROUTES:
         return False
     if path != "/v1/models":
-        return method == "POST" and not separator
+        # The Anthropic beta SDK appends this query to Messages requests.
+        return method == "POST" and (not separator or (path == "/v1/messages" and query == "beta=true"))
     if method != "GET" or "#" in query:
         return False
     try:
@@ -136,28 +158,21 @@ def clear_local_proxy_login() -> bool:
     """Sign out of the relay. Return false when an unmarked keychain could not be checked."""
     marker: Final = _state_marker()
     try:
-        if not marker.exists():
-            saved: Final = (_GATEWAY_LOGIN.read(), _LOCAL_KEY.read())
-            if not any(isinstance(result, SecretFound) for result in saved):
-                if all(isinstance(result, SecretMissing) for result in saved):
-                    return True
-                click.echo(
-                    "Could not check for local proxy credentials in your OS keychain. "
-                    "Restore access and run 'lite logout' again.",
-                    err=True,
-                )
-                return False
         with _lock("state", 15):
             login: Final = _GATEWAY_LOGIN.read()
-            if (
-                not marker.exists()
-                and isinstance(login, SecretMissing)
-                and isinstance(_LOCAL_KEY.read(), SecretMissing)
-            ):
-                return True
+            if not marker.exists():
+                saved: Final = (login, _LOCAL_KEY.read())
+                if not any(isinstance(result, SecretFound) for result in saved):
+                    if all(isinstance(result, SecretMissing) for result in saved):
+                        return True
+                    click.echo(
+                        "Could not check for local proxy credentials in your OS keychain. "
+                        "Restore access and run 'lite logout' again.",
+                        err=True,
+                    )
+                    return False
             # Retain the latest refresh token until the gateway confirms revocation.
-            marker.touch(mode=0o600)
-            marker.write_text(_SIGNED_OUT, encoding="ascii")
+            _set_signed_out(marker)
             record: Final = _parse_login(login)
             if record is not None:
                 if _login_client_id(record) is None:
@@ -205,6 +220,7 @@ class LocalProxyServer(ThreadingHTTPServer):
         self.tls = tls
         self.now = now
         self.upstream_transport = upstream_transport
+        self._pending_login: CliTokenData | None = None
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
@@ -216,19 +232,29 @@ class LocalProxyServer(ThreadingHTTPServer):
     def handle_error(self, request: object, client_address: object) -> None:
         click.echo("Local proxy request failed.", err=True)
 
+    def _save_gateway_login(self, record: CliTokenData) -> None:
+        # The old refresh token is already spent. Keep the new pair until it can be stored.
+        self._pending_login = record
+        _write_login(self.vault, record)
+        self._pending_login = None
+
     def gateway_key(self) -> str | None:
         try:
             with _lock("state", 15), _oauth_session() as http:
                 if not _login_active():
+                    self._pending_login = None
                     return None
                 record: Final = _parse_login(self.vault.read())
                 if record is None or _login_client_id(record) != self.client_id:
                     return None
                 if not gateway_urls_match(record.base_url, self.base_url):
                     return None
+                pending: Final = self._pending_login
+                if pending is not None:
+                    self._save_gateway_login(pending)
                 key: Final = fresh_api_key(
-                    record.model_dump(),
-                    lambda updated: _write_login(self.vault, updated),
+                    record.model_dump() if pending is None else pending,
+                    self._save_gateway_login,
                     http,
                     reload=lambda: None,
                     now=self.now,
@@ -409,8 +435,9 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
                     raise click.ClickException(_RELOGIN)
                 local_key: Final = _key(_LOCAL_KEY)
                 if saved is None:
-                    _state_marker().touch(mode=0o600)
-                    _state_marker().write_text("", encoding="ascii")
+                    marker: Final = _state_marker()
+                    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_bytes(str(marker), b"")
             if (
                 saved is not None
                 and options.get("base_url_explicit")
@@ -472,8 +499,8 @@ def _login(ctx: click.Context) -> CliTokenRecord:
                 _write_login(_GATEWAY_LOGIN, token)
                 return CliTokenRecord.model_validate(token)
             if revoke_stored_credential(token, http) is not None:
-                _state_marker().write_text(_SIGNED_OUT, encoding="ascii")
                 _write_login(_GATEWAY_LOGIN, token)
+                _set_signed_out(_state_marker())
     raise click.ClickException("Local proxy sign-in was canceled by lite logout.")
 
 
