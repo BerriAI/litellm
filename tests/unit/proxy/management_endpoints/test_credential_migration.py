@@ -298,10 +298,16 @@ class _Db:
         return _NoRows()
 
 
+class _NoRawRows:
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        return []
+
+
 class _Client:
     def __init__(self, config_rows: dict[str, dict[str, str]]) -> None:
         self.config: Final = _ConfigRows(config_rows)
         self.db: Final = _Db(self.config)
+        self.writer_db: Final = _NoRawRows()
 
 
 @pytest.mark.asyncio
