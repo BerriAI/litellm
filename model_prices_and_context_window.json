@@ -131041,7 +131041,8 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "us.zai.glm-5.4": {
         "cache_creation_input_token_cost": 1.925e-06,
@@ -131073,7 +131074,8 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",
