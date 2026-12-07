@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from integration._support.client import JSON_OBJECT, Gateway, object_value, string_value
 from integration._support.wire import Reply, Request, wire_server
+from integration.providers._dashscope_video_support import settled_spend
 
 _MODEL: Final = "bytedance/seedance-2.5/text-to-video"
 _H3_MODEL: Final = "minimax/h3/text-to-video"
@@ -431,3 +432,45 @@ def test_fal_h3_oversized_size_uses_top_resolution_tier_and_queues(gateway: Gate
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "queued"
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", f"/{_H3_MODEL}")]
+
+
+@pytest.mark.parametrize("endpoint", ["text-to-video", "image-to-video"])
+@pytest.mark.parametrize(("size", "rate_per_second"), [(None, 0.20), ("480p", 0.05)])
+def test_fal_happy_wan_bills_default_duration(
+    gateway: Gateway, endpoint: str, size: str | None, rate_per_second: float
+) -> None:
+    upstream_model: Final = f"alibaba/happy-wan/{endpoint}"
+    request_id: Final = uuid.uuid4().hex
+    prompt: Final = "A kite flying above the beach"
+    source_image: Final = "https://example.com/beach.png"
+
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", f"/{upstream_model}")
+        assert json.loads(request.body) == {
+            "prompt": prompt,
+            **({"image_url": source_image} if endpoint == "image-to-video" else {}),
+            **({"resolution": size} if size is not None else {}),
+        }
+        return _h3_queue_reply(request_id)
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"fal_ai/{upstream_model}",
+            api_base=wire.url,
+            api_key="<API_KEY>",
+            model_info={"output_cost_per_second": 0.20, "output_cost_per_second_480p": 0.05},
+        )
+        key: Final = scenario.key(models=[model])
+        created: Final = gateway.post(
+            "/v1/videos",
+            {
+                "model": model,
+                "prompt": prompt,
+                **({"input_reference": source_image} if endpoint == "image-to-video" else {}),
+                **({"size": size} if size is not None else {}),
+            },
+            key=key,
+        )
+        assert created["status"] == "queued"
+        # Both Fal Happy Wan API schemas document a five-second default (2026-12-07).
+        settled_spend(key, 5 * rate_per_second)

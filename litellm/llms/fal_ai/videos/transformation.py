@@ -48,6 +48,7 @@ class _ModelProfile:
     integer_duration: bool
     reference_key: str
     reference_as_list: bool
+    billing_default_duration_seconds: float | None = None
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -58,7 +59,9 @@ _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="image_url",
     reference_as_list=False,
 )
-_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(_SEEDANCE_PROFILE, default_resolution=None)
+_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(
+    _SEEDANCE_PROFILE, default_resolution=None, billing_default_duration_seconds=5.0
+)
 _HAPPY_WAN_MODELS: Final = frozenset({"alibaba/happy-wan/text-to-video", "alibaba/happy-wan/image-to-video"})
 _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480P", "768P", "2K", "4K"}),
@@ -419,7 +422,10 @@ class FalAIVideoConfig(BaseVideoConfig):
         usage: Final[_VideoParams] = {
             key: value
             for key, value in (
-                ("duration_seconds", duration),
+                (
+                    "duration_seconds",
+                    duration if "duration" in request_params else profile.billing_default_duration_seconds,
+                ),
                 (
                     "video_resolution",
                     resolution if isinstance(resolution, str) else profile.default_resolution,
