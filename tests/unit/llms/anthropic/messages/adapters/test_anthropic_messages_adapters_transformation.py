@@ -6883,6 +6883,33 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
     assert [item["encrypted_content"] for item in _sent_reasoning_items(route.calls[0].request)] == ["gAAA_same_org"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("model", ["openai/vendor/off-map-reasoner", "openai/gpt-5.4-nano"], ids=["off-map", "catalog"])
+async def test_openai_thinking_on_a_deployment_pinned_to_chat_stays_on_chat_completions(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    chat: Final = respx_mock.post(url__regex=r".*compatible\.example\.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
+    )
+    responses: Final = respx_mock.post(url__regex=r".*compatible\.example\.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_RETRY_REPLY)
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model=model,
+        api_base="https://compatible.example.test/v1",
+        api_key="fake-key",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[{"role": "user", "content": "Which city is colder?"}],
+        model_info={"mode": "chat", "supports_reasoning": True},
+    )
+
+    assert (chat.call_count, responses.call_count) == (1, 0)
+
+
 def _responses_sse(events: Sequence[Mapping[str, object]]) -> bytes:
     return b"".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': number})}\n\n".encode()
