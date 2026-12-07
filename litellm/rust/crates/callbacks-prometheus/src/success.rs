@@ -756,7 +756,7 @@ impl Success<'_> {
             })
             .ok_or_else(|| not_comparable(">", &output_tokens))?;
         let first =
-            completion_start_time.filter(|_| facts.timing.completion_start_present == Some(true));
+            completion_start_time.filter(|_| facts.timing.completion_start_present != Some(false));
         let per_token = if facts.is_stream {
             decode_seconds_per_token(start_time, first, end_time, tokens)?
         } else {
@@ -1011,6 +1011,32 @@ mod tests {
                 .map(|(count, _)| count)
                 .collect::<Vec<_>>(),
             vec![1.0]
+        );
+    }
+
+    #[rstest]
+    #[case::unflagged_first_chunk_is_measured(None, at(12), vec![2.0])]
+    #[case::unflagged_first_chunk_at_its_end(None, at(20), vec![])]
+    #[case::first_chunk_flagged_absent(Some(false), at(12), vec![])]
+    fn a_stream_measures_a_first_chunk_unless_it_is_flagged_absent(
+        #[case] is_first_present: Option<bool>,
+        #[case] first: Option<Stamp>,
+        #[case] seconds_per_token: Vec<f64>,
+    ) {
+        let store = store();
+        let mut facts = attempt(true, first, 5);
+        facts.timing.completion_start_present = is_first_present;
+        let recorded = record(&store, &facts, Step::SuccessLatency, None);
+        assert_eq!(
+            recorded.outcome.map_err(|error| format!("{error:?}")),
+            Ok(())
+        );
+        assert_eq!(
+            observed(&store, PER_TOKEN)
+                .into_iter()
+                .map(|(_, sum)| sum)
+                .collect::<Vec<_>>(),
+            seconds_per_token
         );
     }
 }
