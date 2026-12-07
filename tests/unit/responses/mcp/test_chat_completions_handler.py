@@ -27,6 +27,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message, Send
 
 import litellm
+from litellm.constants import LITELLM_LOGGING_PROXY_REFUSED_STREAM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2019,6 +2020,7 @@ async def _ended_by_a_proxy_stream_hook(
     client_error: str,
     first_round: Mapping[str, object] = _CHAT_ROUND_ONE,
     answer: Mapping[str, object] = _CHAT_ROUND_TWO,
+    client_tools: Sequence[Mapping[str, object]] = (),
 ) -> _ChatRoundRecorder:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
@@ -2036,7 +2038,10 @@ async def _ended_by_a_proxy_stream_hook(
         stream: Final = await router.acompletion(
             model="mcp-chat-rounds",
             messages=[{"role": "user", "content": "Call echo with PING"}],
-            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            tools=[
+                {"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"},
+                *map(dict, client_tools),
+            ],
             stream=True,
             stream_options={"include_usage": True},
             litellm_logging_obj=logging_obj,
@@ -2915,6 +2920,27 @@ async def test_stream_auto_execute_refused_during_a_follow_up_it_cannot_assemble
     _assert_one_row_bills_round_one(recorder.failed)
 
 
+_FLAT_CLIENT_TOOL_WITH_ITS_SCHEMA_AS_TEXT: Final = MappingProxyType(
+    {"type": "function", "name": "lookup", "parameters": '{"type": "object"}'}
+)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_refused_during_a_follow_up_whose_tools_it_cannot_count_bills_round_one_on_the_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    recorder: Final = await _ended_by_a_proxy_stream_hook(
+        respx_mock,
+        monkeypatch,
+        _RejectsTheStreamAfter(_answers_ping),
+        "rejected by a stream hook",
+        client_tools=(_FLAT_CLIENT_TOOL_WITH_ITS_SCHEMA_AS_TEXT,),
+    )
+
+    assert recorder.logged == ()
+    _assert_one_row_bills_round_one(recorder.failed)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ends_the_answer, error", _ANSWER_ENDINGS)
 async def test_stream_auto_execute_blocked_during_the_follow_up_as_the_client_hangs_up_bills_both_rounds_on_one_failure(
@@ -3016,6 +3042,8 @@ async def test_stream_auto_execute_refused_after_its_usage_chunk_keeps_its_succe
     assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
     assert recorder.logged[0]["response_cost"] == pytest.approx(charged_once)
     assert recorder.failed[0]["response_cost"] == 0
+    assert recorder.failed[0]["error_information"].get("error_class") == type(raised).__name__
+    assert logging_obj.model_call_details.get(LITELLM_LOGGING_PROXY_REFUSED_STREAM) is True
 
 
 async def _stop_reading_once_the_proxy_sent(served: AsyncIterator[object], content: str) -> None:

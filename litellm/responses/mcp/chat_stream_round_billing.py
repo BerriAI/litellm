@@ -6,7 +6,6 @@ from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-from litellm.exceptions import APIError
 from litellm.litellm_core_utils.asyncify import asyncify, is_event_loop_running
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
@@ -103,14 +102,6 @@ def _assembled_round(parked: Parked | None) -> _AssembledRound | None:
             return None
 
 
-async def _assembled_follow_up(partial_follow_up: PartialAnswer) -> _AssembledRound | None:
-    try:
-        answered: Final = await asyncify(partial_follow_up)()
-    except APIError:
-        return None
-    return _assembled_round((answered, False))
-
-
 def _close_unassembled_dispatch(parked: Parked | None) -> None:
     match parked:
         case (BilledRoundsDispatch() as billed,):
@@ -191,9 +182,9 @@ class ChatStreamRoundBilling:
         return partial(self._bill_rounds_for_failure, first.priced, partial_follow_up)
 
     async def _bill_rounds_for_failure(self, first: _PricedRound, partial_follow_up: PartialAnswer) -> None:
-        final_round: Final = await _assembled_follow_up(partial_follow_up)
+        self._logging_obj.record_billed_rounds_for_failure(first.spend)
+        final_round: Final = _assembled_round((await asyncify(partial_follow_up)(), False))
         if final_round is None:
-            self._logging_obj.record_billed_rounds_for_failure(first.spend)
             return
         billed, cache_hit = self._billed_for_both_rounds(first, self._priced(final_round))
         self._logging_obj.record_assembled_response_for_failure(billed, cache_hit=True if cache_hit else None)
