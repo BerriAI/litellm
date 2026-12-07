@@ -1499,15 +1499,21 @@ def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respel
     assert "batch-out1" in provider_file_id_spellings(respelling)
 
 
-def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve_batch") -> MagicMock:
+def _cost_row(
+    spend: float,
+    status: str = "success",
+    call_type: str = "aretrieve_batch",
+    model: str = "gemini-2.5-flash",
+    total_tokens: int = 38,
+) -> MagicMock:
     return MagicMock(
         spend=spend,
         status=status,
         call_type=call_type,
-        model="gemini-2.5-flash",
+        model=model,
         prompt_tokens=20,
         completion_tokens=18,
-        total_tokens=38,
+        total_tokens=total_tokens,
     )
 
 
@@ -1519,6 +1525,8 @@ def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve
         (AsyncMock(return_value=_cost_row(0.0)), False),
         (AsyncMock(return_value=_cost_row(0.42, status="failure")), False),
         (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), False),
+        (AsyncMock(return_value=_cost_row(0.42, model="")), False),
+        (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), False),
         (AsyncMock(return_value=None), False),
         (AsyncMock(side_effect=RuntimeError("database unavailable")), False),
     ),
@@ -1527,6 +1535,8 @@ def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve
         "free_row_of_a_poll_that_saw_the_batch_running",
         "failed_poll",
         "row_of_another_request",
+        "charge_written_without_its_model",
+        "charge_written_without_its_usage",
         "no_cost_row",
         "unreadable_spend_logs",
     ),

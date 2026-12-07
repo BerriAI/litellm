@@ -2117,13 +2117,15 @@ async def recorded_unmanaged_batch_cost(
             "Could not read the cost row of batch %s, so its retrieve prices it: %s", batch_id, e
         )
         return None
-    is_charged: Final = (
+    is_full_charge_record: Final = (
         cost_row is not None
         and cost_row.call_type == CallTypes.aretrieve_batch.value
         and cost_row.status == "success"
         and cost_row.spend > 0
+        and cost_row.model != ""
+        and cost_row.total_tokens > 0
     )
-    if cost_row is None or not is_charged:
+    if cost_row is None or not is_full_charge_record:
         return None
     return RecordedBatchCost(
         cost=cost_row.spend,
