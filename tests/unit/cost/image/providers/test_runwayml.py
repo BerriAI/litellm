@@ -7,6 +7,7 @@ import respx
 import litellm
 from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.llms.runwayml import cost_calculator as runwayml_cost_calculator
 from litellm.types.utils import ImageObject, ImageResponse
 
 RUNWAY_API_BASE: Final = "https://api.dev.runwayml.com"
@@ -99,3 +100,36 @@ def test_a_registered_price_per_image_replaces_the_resolution_rates(optional_par
     )
 
     assert cost == 0.5, optional_params
+
+
+def test_a_price_registered_for_another_provider_leaves_the_resolution_rates() -> None:
+    litellm.register_model(
+        {"gen4_image": {"output_cost_per_image": 0.5, "litellm_provider": "openai", "mode": "image_generation"}},
+        persist_across_reloads=False,
+    )
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="gen4_image",
+        completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
+        custom_llm_provider="runwayml",
+        optional_params={},
+    )
+
+    assert cost == _resolution_rate("gen4_image", "1080p")
+
+
+def test_the_listed_gen4_image_price_is_the_rate_of_a_request_with_no_ratio(respx_mock: respx.MockRouter) -> None:
+    listed_price: Final = litellm.get_model_info("runwayml/gen4_image")["output_cost_per_image"]
+
+    assert listed_price == _billed_cost(respx_mock, "gen4_image", {})
+
+
+def test_a_price_passed_as_the_third_positional_argument_is_still_the_price_billed() -> None:
+    response: Final = ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")])
+
+    assert runwayml_cost_calculator("gen4_image", response, {"output_cost_per_image": 0.5}) == 0.5
+
+
+def test_a_response_that_is_not_an_image_response_is_rejected() -> None:
+    with pytest.raises(ValueError, match="image_response must be of type ImageResponse"):
+        runwayml_cost_calculator("gen4_image", {"data": []})
