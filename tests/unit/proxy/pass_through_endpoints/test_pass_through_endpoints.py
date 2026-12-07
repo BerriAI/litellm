@@ -12555,6 +12555,7 @@ def test_passthrough_metadata_carries_key_team_project_tags_and_key_spend_logs_m
                 "tags": ["body-tag"],
                 "spend_logs_metadata": {"request_id": "body"},
                 "user_api_key_auth_metadata": "forged",
+                "authenticated_with_virtual_key": True,
             }
         },
         litellm_call_id="lit-5359-call-id",
@@ -12571,6 +12572,7 @@ def test_passthrough_metadata_carries_key_team_project_tags_and_key_spend_logs_m
     metadata = kwargs["litellm_params"]["metadata"]
     assert metadata["tags"] == ["body-tag", "key-tag", "shared-tag", "team-tag", "project-tag", "caller-tag"]
     assert metadata["spend_logs_metadata"] == {"request_id": "body", "cost_center": "key", "team_field": "team"}
+    assert "authenticated_with_virtual_key" not in metadata
     assert metadata["user_api_key_auth_metadata"] == {
         "tags": ["key-tag", "shared-tag"],
         "spend_logs_metadata": {"cost_center": "key"},

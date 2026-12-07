@@ -3270,9 +3270,9 @@ def test_add_litellm_data_for_backend_llm_call_merges_keepalive_seconds_header()
     ("verified", "claims", "session", "expected"),
     [
         (True, None, False, True),
-        (True, {"sub": "user"}, False, False),
-        (True, None, True, False),
-        (False, None, False, False),
+        (True, {"sub": "user"}, False, "absent"),
+        (True, None, True, "absent"),
+        (False, None, False, "absent"),
     ],
 )
 def test_spend_metadata_records_only_verified_virtual_key_auth(verified, claims, session, expected):
@@ -3282,7 +3282,7 @@ def test_spend_metadata_records_only_verified_virtual_key_auth(verified, claims,
 
     result = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(data, key, "litellm_metadata")
 
-    assert result["litellm_metadata"]["authenticated_with_virtual_key"] is expected
+    assert result["litellm_metadata"].get("authenticated_with_virtual_key", "absent") == expected
     assert "subscription_price_unknown" not in result["litellm_metadata"]
 
 

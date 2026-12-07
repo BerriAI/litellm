@@ -256,6 +256,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
         not in (
             "used_client_oauth_token",
             "claude_subscription_usage",
+            "authenticated_with_virtual_key",
             "routing_decision",
             SESSION_ID_INHERITED_METADATA_KEY,
         )
