@@ -3,7 +3,7 @@ import json
 import sys
 import threading
 import types
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -11,7 +11,7 @@ from typing import Final, cast
 
 import pytest
 import respx
-from httpx import Response
+from httpx import Request, Response
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
 from prometheus_client import REGISTRY
@@ -1568,7 +1568,9 @@ _CHAT_ROUND_TWO: Final = MappingProxyType(
 
 
 def _serve_chat_rounds(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: Sequence[Response]
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    rounds: Sequence[Response | Callable[[Request], Awaitable[Response]]],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
@@ -1757,9 +1759,11 @@ class _ChatRoundRecorder(CustomLogger):
         async with self._recorded:
             self._recorded.notify_all()
 
-    async def settled(self, failed: int) -> None:
+    async def settled(self, failed: int, logged: int = 0) -> None:
         async with self._recorded:
-            await asyncio.wait_for(self._recorded.wait_for(lambda: len(self.failed) >= failed), timeout=10)
+            await asyncio.wait_for(
+                self._recorded.wait_for(lambda: (len(self.failed), len(self.logged)) >= (failed, logged)), timeout=10
+            )
         await asyncio.sleep(0)
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
 
@@ -1863,6 +1867,104 @@ async def test_stream_auto_execute_rejected_by_the_proxy_mid_first_round_bills_w
         _priced_on_gpt_5_6(failed["prompt_tokens"], failed["completion_tokens"])
     )
     assert failed["api_base"] == "https://mcp-chat-rounds.example.com/v1"
+
+
+class _StallsOnceReached:
+    def __init__(self) -> None:
+        self.reached: Final = asyncio.Event()
+
+    async def hold(self, *_args: object, **_kwargs: object) -> Response:
+        self.reached.set()
+        await asyncio.Event().wait()
+        raise AssertionError("a stalled call returned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled_on", ["mcp_tool_call", "follow_up_request"])
+async def test_stream_auto_execute_whose_client_hangs_up_before_the_follow_up_answers_bills_round_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stalled_on: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    stall: Final = _StallsOnceReached()
+    stalls_the_tool: Final = stalled_on == "mcp_tool_call"
+    _serve_chat_rounds(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO) if stalls_the_tool else stall.hold),
+    )
+    _listed_by_the_demo_mcp_server(
+        monkeypatch,
+        AsyncMock(side_effect=stall.hold)
+        if stalls_the_tool
+        else AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")])),
+        _MCP_ECHO_TOOL,
+        SimpleNamespace(operation=nullcontext),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mcp-chat-rounds",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://mcp-chat-rounds.example.com/v1",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = Logging(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="mcp-chat-stream-hung-up-as-the-follow-up-starts",
+        function_id="mcp-chat-stream-hung-up-as-the-follow-up-starts",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    stream: Final = await router.acompletion(
+        model="mcp-chat-rounds",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        stream=True,
+        stream_options={"include_usage": True},
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+
+    async def _client_reads_the_stream() -> None:
+        async for _frame in proxy_server.async_data_generator(
+            response=stream,
+            user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+            request_data={"litellm_logging_obj": logging_obj, "model": "mcp-chat-rounds", "metadata": {}},
+        ):
+            pass
+
+    client: Final = asyncio.create_task(_client_reads_the_stream())
+    await asyncio.wait_for(stall.reached.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    await recorder.settled(failed=0, logged=1)
+
+    assert (len(recorder.logged), recorder.failed) == (1, ())
+    logged: Final = recorder.logged[0]
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == (71, 19)
+    assert logged["response_cost"] == pytest.approx(
+        litellm.completion_cost(
+            completion_response=ModelResponse(**json.loads(json.dumps(_CHAT_ROUND_ONE, default=dict))),
+            model="gpt-5.6",
+            custom_llm_provider="openai",
+        )
+    )
 
 
 def _responses_round(

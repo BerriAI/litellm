@@ -363,15 +363,15 @@ async def acompletion_with_mcp(
 
                         if is_final:
                             self.stream_exhausted = True
-                            await self._process_tool_calls()
-                            chunk = self._add_mcp_tool_metadata_to_final_chunk(chunk)
-                            if self.tool_results and self.complete_response:
-                                await self._prepare_follow_up_call()
                             # Drain inner stream so CustomStreamWrapper fires its
                             # end-of-stream handler (dispatch_success_handlers →
                             # _ProxyDBLogger → LiteLLM_SpendLogs).  The CSW may
                             # yield one usage chunk before raising StopAsyncIteration.
                             await self._drain_inner_stream()
+                            await self._process_tool_calls()
+                            chunk = self._add_mcp_tool_metadata_to_final_chunk(chunk)
+                            if self.tool_results and self.complete_response:
+                                await self._prepare_follow_up_call()
 
                         return chunk
                     except StopAsyncIteration:
