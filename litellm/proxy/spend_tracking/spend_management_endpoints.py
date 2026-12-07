@@ -83,6 +83,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team,
     get_spend_by_team_and_customer,
 )
+from litellm.proxy.spend_tracking.wildcard_model_logs import resolved_model_counts, wildcard_deployment_name
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
 from litellm.redis.stores.spend_counters import key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
@@ -2676,6 +2677,7 @@ async def ui_view_spend_logs(
             "match inside start_date/end_date, which stay required"
         ),
     ),
+    count_resolved_models: Annotated[bool, fastapi.Query(include_in_schema=False)] = False,
 ):
     """
     View spend logs with pagination support.
@@ -2703,6 +2705,13 @@ async def ui_view_spend_logs(
     from litellm.proxy.auth.auth_utils import get_request_route  # noqa: PLC0415
 
     is_v2: Final = "/spend/logs/v2" in get_request_route(request)
+    if count_resolved_models and (is_v2 or not model_id or request_id is not None or search is not None):
+        raise ProxyException(
+            message="Resolved model counts require a deployment ID and date range on the Logs UI route",
+            type="bad_request",
+            param="count_resolved_models",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
 
     # Validate sort_by and sort_order
     valid_sort_fields: Final = {
@@ -2987,7 +2996,9 @@ async def ui_view_spend_logs(
             p += 1  # rebind-ok: advances the file's shared $N placeholder counter
 
         # Status filter
-        if status_filter is not None and not (group_by_session is True and not is_search_lookup):
+        if status_filter is not None and (
+            count_resolved_models or not (group_by_session is True and not is_search_lookup)
+        ):
             if status_filter == "success":
                 sql_conditions.append("(status = 'success' OR status IS NULL)")
             else:
@@ -3040,6 +3051,9 @@ async def ui_view_spend_logs(
             sql_conditions.append(f"metadata->>'used_client_oauth_token' = ${p}")
             sql_params.append(json.dumps(used_client_oauth_token))
             p += 1
+
+        if count_resolved_models:
+            return await resolved_model_counts(prisma_client, sql_conditions, sql_params)
 
         if (
             group_by_session is True
@@ -4872,9 +4886,16 @@ async def _build_ui_spend_logs_response(
             )
 
     if enrich_session_counts:
+        from litellm.proxy.proxy_server import llm_router
+
+        registry: Final = llm_router.registry() if llm_router is not None else None
         enriched: Final[list[dict[str, object]]] = []
         for row in data:
             row_dict = dict(row) if isinstance(row, dict) else row.model_dump()
+            if registry is not None:
+                wildcard_name = wildcard_deployment_name(registry, row_dict.get("model_id"), row_dict.get("team_id"))
+                if wildcard_name is not None:
+                    row_dict["wildcard_deployment"] = wildcard_name
             sid = row_dict.get("session_id")
             row_api_key = row_dict.get("api_key")
             session_stats = session_spend_map.get((sid, row_api_key)) if sid and row_api_key is not None else None

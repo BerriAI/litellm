@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { useRequestLogTimeZone } from "./RequestLogTimeZone";
+import { RequestLogModelCell } from "./RequestLogModelCell";
 import { CellTooltip, DateCell, IdCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import i18n from "@/i18n/i18n";
@@ -351,50 +352,9 @@ export const getRequestLogsTableColumns = (
     ),
     size: 200,
     enableSorting: true,
-    cell: ({ row }) => {
-      const log = row.original;
-      const sessionModels = log.session_models ?? [];
-      const latestModel = log.model || sessionModels[0] || "";
-      const otherModels = sessionModels.filter((model) => model !== latestModel);
-      const models = [latestModel, ...otherModels].filter((model) => model !== "");
-      if (models.length === 0) return <span className="text-muted-foreground">-</span>;
-      return (
-        <div className="flex min-w-0 items-center">
-          <CellTooltip
-            content={
-              <div className="flex max-w-[280px] flex-col gap-0.5">
-                {models.map((model) => (
-                  <span key={model}>{model}</span>
-                ))}
-                {log.session_models_truncated === true && (
-                  <span className="text-muted-foreground">{t("logs.request.columns.moreModelsNotShown")}</span>
-                )}
-              </div>
-            }
-            trigger={
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                {log.custom_llm_provider && (
-                  <img
-                    src={getLogoUrl(log, log.custom_llm_provider)}
-                    alt=""
-                    className="w-4 h-4 shrink-0"
-                    onError={(event) => {
-                      event.currentTarget.style.display = "none";
-                    }}
-                  />
-                )}
-                <span className="max-w-[22ch] truncate">{latestModel}</span>
-                {otherModels.length > 0 && (
-                  <Badge variant="outline" className="text-muted-foreground">
-                    +{otherModels.length}
-                  </Badge>
-                )}
-              </span>
-            }
-          />
-        </div>
-      );
-    },
+    cell: ({ row: { original: log } }) => (
+      <RequestLogModelCell log={log} logo={log.custom_llm_provider && getLogoUrl(log, log.custom_llm_provider)} />
+    ),
   },
   {
     id: "total_tokens",

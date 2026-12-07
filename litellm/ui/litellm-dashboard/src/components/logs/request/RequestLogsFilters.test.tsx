@@ -16,6 +16,10 @@ vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useInfiniteModelInfo: vi.fn(),
 }));
 
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ accessToken: "test-access", userId: "test-user" }),
+}));
+
 vi.mock("@/app/(dashboard)/hooks/spendLogs/useSpendLogUsers", () => ({
   useInfiniteSpendLogUsers: vi.fn(),
 }));
@@ -28,6 +32,7 @@ import { useInfiniteSpendLogEndUsers } from "@/app/(dashboard)/hooks/spendLogs/u
 import { useInfiniteSpendLogUsers } from "@/app/(dashboard)/hooks/spendLogs/useSpendLogUsers";
 import { useInfiniteKeyAliases } from "@/app/(dashboard)/hooks/keys/useKeyAliases";
 import { useInfiniteModelInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { apiClient } from "@/components/networking";
 
 const emptyInfiniteQuery = {
   data: { pages: [], pageParams: [] },
@@ -48,13 +53,11 @@ function renderFilters(filters: Record<string, string> = {}) {
 }
 
 function StatefulFilters() {
-  const [filters, setFilters] = useState<Record<string, string | undefined>>({});
+  const [filters, setFilters] = useState<Record<string, unknown>>({});
   return (
     <RequestLogsFilters
       get={(id: string) => filters[id]}
-      set={(id: string, value: unknown) =>
-        setFilters((previous) => ({ ...previous, [id]: typeof value === "string" ? value : undefined }))
-      }
+      set={(id: string, value: unknown) => setFilters((previous) => ({ ...previous, [id]: value }))}
       teams={[]}
       logsWindow={LOGS_WINDOW}
     />
@@ -192,6 +195,51 @@ describe("RequestLogsFilters", () => {
 
     await waitFor(() => expect(useInfiniteModelInfo).toHaveBeenCalled());
     expect(useInfiniteModelInfo).toHaveBeenCalledWith(50, undefined);
+  });
+
+  it("loads counts only when a wildcard opens and keeps the chosen model within that deployment", async () => {
+    vi.mocked(useInfiniteModelInfo).mockReturnValue({
+      ...emptyInfiniteQuery,
+      data: {
+        pages: [
+          {
+            data: [
+              { model_name: "openai/*", model_info: { id: "wildcard-id" } },
+              { model_name: "direct-model", model_info: { id: "direct-id" } },
+            ],
+          },
+        ],
+        pageParams: [1],
+      },
+    } as unknown as ReturnType<typeof useInfiniteModelInfo>);
+    const get = vi.spyOn(apiClient, "get").mockResolvedValue({
+      models: [
+        { model: "openai/gpt-4o-mini", request_count: 3 },
+        { model: "openai/gpt-4o", request_count: 1 },
+      ],
+      is_capped: false,
+      log_limit: 10_000,
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<StatefulFilters />);
+
+    await chooseSelectOption(user, screen.getByPlaceholderText("Search a model"), /^direct-model/);
+    expect(get).not.toHaveBeenCalled();
+    await chooseSelectOption(user, screen.getByPlaceholderText("Search a model"), /^openai\/\*/);
+
+    const resolved = await screen.findByRole("button", { name: "openai/gpt-4o-mini 3 requests" });
+    expect(get).toHaveBeenCalledWith(
+      "/spend/logs/ui",
+      expect.objectContaining({
+        query: { ...LOGS_WINDOW, model_id: "wildcard-id", team_id: undefined, count_resolved_models: true },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "openai/gpt-4o 1 request" })).toBeInTheDocument();
+    await user.click(resolved);
+    expect(resolved).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "All requests for this deployment" }));
+    expect(resolved).toHaveAttribute("aria-pressed", "false");
+    get.mockRestore();
   });
 
   it("asks the server for a bounded page of end users scoped to the visible time window", async () => {

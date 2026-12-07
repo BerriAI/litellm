@@ -14,6 +14,7 @@ import type { LogEntry } from "../types";
 import { CREDENTIAL_LABELS, requestSpanTypeItems } from "../constants";
 import { LOG_FILTER_IDS, LOG_FILTER_LABELS, type LogsWindow } from "./useLogFilterLogic";
 import { RequestLogsFilters } from "./RequestLogsFilters";
+import { isResolvedModelSelection } from "./modelFilterSelection";
 import { getRequestLogsTableColumns } from "./RequestLogsTableColumns";
 
 interface RequestLogsTableProps {
@@ -41,6 +42,9 @@ interface RequestLogsTableProps {
 }
 
 const formatFilterValue = (columnId: string, value: unknown, t: TFunction): string => {
+  if (columnId === LOG_FILTER_IDS.MODEL_ID && isResolvedModelSelection(value)) {
+    return `${value.deploymentName} / ${value.model}`;
+  }
   if (columnId === LOG_FILTER_IDS.SPAN_TYPE) {
     return requestSpanTypeItems(t).find((item) => item.value === String(value))?.label ?? String(value);
   }

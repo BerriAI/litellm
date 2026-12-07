@@ -25,6 +25,7 @@ export type LogEntry = {
   model: string;
   model_id: string;
   model_group?: string;
+  wildcard_deployment?: string;
   api_base?: string;
   call_type: string;
   spend: number;

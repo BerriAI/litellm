@@ -392,6 +392,20 @@ describe("Request ID column", () => {
 });
 
 describe("Model column", () => {
+  it("shows the wildcard deployment and the resolved model inline", () => {
+    renderRows([logEntry({ model_group: "openai/gpt-4o", model: "openai/gpt-4o", wildcard_deployment: "openai/*" })]);
+
+    expect(screen.getByText("openai/*")).toBeInTheDocument();
+    expect(screen.getByText("openai/gpt-4o")).toBeInTheDocument();
+  });
+
+  it("shows both the public model group and the model when an alias differs", () => {
+    renderRows([logEntry({ model_group: "public-alias", model: "openai/gpt-4o" })]);
+
+    expect(screen.getByText("public-alias")).toBeInTheDocument();
+    expect(screen.getByText("openai/gpt-4o")).toBeInTheDocument();
+  });
+
   it("keeps a long conversation's inline cell to the latest call's model", () => {
     const conversationCall: Partial<LogEntry> = {
       request_id: "req-session",
