@@ -1,3 +1,5 @@
+from typing import Final
+
 import httpx
 import pytest
 import respx
@@ -115,7 +117,7 @@ def test_transform_audio_transcription_response_keeps_a_non_json_body_out_of_the
 @pytest.mark.parametrize(("diarize", "expected_field"), [(True, "true"), (False, "false")])
 @respx.mock
 def test_transcription_sends_diarize_as_a_form_field(diarize: bool, expected_field: str):
-    route = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
+    route: Final = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
         return_value=httpx.Response(200, json={"text": "hello"})
     )
 
@@ -127,13 +129,13 @@ def test_transcription_sends_diarize_as_a_form_field(diarize: bool, expected_fie
         api_key="<API_KEY>",
     )
 
-    body = route.calls.last.request.content.decode("latin-1")
+    body: Final = route.calls.last.request.content.decode("latin-1")
     assert f'name="diarize"\r\n\r\n{expected_field}\r\n' in body
 
 
 @respx.mock
 def test_transcription_omits_diarize_when_the_caller_does_not_set_it():
-    route = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
+    route: Final = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
         return_value=httpx.Response(200, json={"text": "hello"})
     )
 
