@@ -8,10 +8,7 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_object_list, attribute_or_none
 from litellm.proxy._types import (
-    ANTHROPIC_SKILL_ROUTES,
-    GOOGLE_AGENT_ROUTES,
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
     CommonProxyErrors,
@@ -23,13 +20,10 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
-    auth_managed_agent_route_allowed,
-    auth_managed_route,
     auth_route_matches_denied,
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
@@ -90,14 +84,6 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
-_HOSTED_RESOURCE_ROUTES: Final = (
-    *LiteLLMRoutes.agent_routes.value,
-    *LiteLLMRoutes.mcp_routes.value,
-    *LiteLLMRoutes.skill_hub_routes.value,
-    *LiteLLMRoutes.trace_telemetry_routes.value,
-    *ANTHROPIC_SKILL_ROUTES,
-    *GOOGLE_AGENT_ROUTES,
-)
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
 
@@ -195,11 +181,7 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if (
-            route in LiteLLMRoutes.own_spend_log_routes.value
-            and not RouteChecks.password_reset_required(valid_token)
-            and HostedGrant.from_credential(valid_token) is None
-        ):
+        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
 
@@ -221,42 +203,24 @@ class RouteChecks:
         request: Request | None = None,
     ) -> bool:
 
-        hosted: Final = HostedGrant.from_credential(valid_token)
-        if hosted is not None:
-            from .auth_utils import request_dispatched_to_pass_through_endpoint
-
-            if request_dispatched_to_pass_through_endpoint(request) or is_proxy_credential_pass_through_route(route):
-                RouteChecks._require_auth_pass_through_access(route, valid_token)
-                return True
-            method: Final = RouteChecks.get_request_method(request)
-            if method and hosted.allows_resource(method, route):
-                return True
-            if RouteChecks.check_route_access(route, _HOSTED_RESOURCE_ROUTES):
-                raise HTTPException(403, "This operation is outside the scope of the Gateway sign-in")
-            if auth_managed_route(route) == "model":
-                if not auth_managed_agent_route_allowed(route, method):
-                    raise HTTPException(403, "This method is outside the scope of the Gateway sign-in")
-                if route.startswith(("/engines/", "/openai/deployments/")):
-                    return True
-            if RouteChecks.is_builtin_eu_jev_decision_route(route) and method == "POST":
-                return True
-            allowed_routes = ("llm_api_routes_without_mcp",)
-        else:
-            routes: Final = as_object_list(attribute_or_none(valid_token, "allowed_routes"))
-            if not routes:
-                return True
-            allowed_routes = tuple(entry for entry in routes if isinstance(entry, str))
+        # Only check if valid_token.allowed_routes is set and is a list with at least one item
+        if valid_token.allowed_routes is None:
+            return True
+        if not isinstance(valid_token.allowed_routes, list):
+            return True
+        if len(valid_token.allowed_routes) == 0:
+            return True
 
         denied_auth_enforced_pass_through_route = False
 
         # explicit check for allowed routes (exact match or prefix match)
-        for allowed_route in allowed_routes:
+        for allowed_route in valid_token.allowed_routes:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
-        if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in allowed_routes):
-            for allowed_route in allowed_routes:
+        if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
+            for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
                     if RouteChecks.check_route_access(
                         route=route,
@@ -328,7 +292,7 @@ class RouteChecks:
                             return True
 
         # check if wildcard pattern is allowed
-        for allowed_route in allowed_routes:
+        for allowed_route in valid_token.allowed_routes:
             if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
                 return True
 

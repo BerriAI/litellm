@@ -243,23 +243,6 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
 
-ANTHROPIC_SKILL_ROUTES: Final = (
-    "/v1/skills",
-    "/v1/skills/{skill_id}",
-    "/claude-code/marketplace.json",
-    "/claude-code/plugins",
-    "/claude-code/plugins/upload",
-    "/claude-code/plugins/{plugin_name}/archive/{digest}.zip",
-    "/claude-code/plugins/{plugin_name}/downloads",
-    "/claude-code/plugins/{plugin_name}",
-)
-
-GOOGLE_AGENT_ROUTES: Final = (
-    "/v1beta/agents",
-    "/v1beta/agents/{name}",
-    "/v1beta/agents/{name}/versions",
-)
-
 
 class LiteLLMRoutes(enum.Enum):
     openai_route_names = [
@@ -529,7 +512,14 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/messages/count_tokens",
         "/claude_code_gateway/v1/messages",
         "/claude_code_gateway/v1/messages/count_tokens",
-        *ANTHROPIC_SKILL_ROUTES,
+        "/v1/skills",
+        "/v1/skills/{skill_id}",
+        "/claude-code/marketplace.json",
+        "/claude-code/plugins",
+        "/claude-code/plugins/upload",
+        "/claude-code/plugins/{plugin_name}/archive/{digest}.zip",
+        "/claude-code/plugins/{plugin_name}/downloads",
+        "/claude-code/plugins/{plugin_name}",
     ]
 
     # MCP tool-call / passthrough routes — data-plane. Gated by DISABLE_LLM_API_ENDPOINTS.
@@ -603,7 +593,10 @@ class LiteLLMRoutes(enum.Enum):
         "/v1beta/interactions/{interaction_id}",
         "/interactions/{interaction_id}/cancel",
         "/v1beta/interactions/{interaction_id}/cancel",
-        *GOOGLE_AGENT_ROUTES,
+        # Google Managed Agents API
+        "/v1beta/agents",
+        "/v1beta/agents/{name}",
+        "/v1beta/agents/{name}/versions",
     ]
 
     apply_guardrail_routes = [

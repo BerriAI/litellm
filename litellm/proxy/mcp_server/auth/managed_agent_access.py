@@ -10,9 +10,7 @@ from litellm.types.proxy.agent_identity import AgentIdentityFailure
 async def _delegated_resource_subject(user_id: str) -> UserAPIKeyAuth:
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
-    human: Final = await MCPRequestHandler.reload_admitted_user(
-        user_id, requires_fresh_policy=True, include_team_rpm_limits=False
-    )
+    human: Final = await MCPRequestHandler.reload_admitted_user(user_id, requires_fresh_policy=True)
     return human.model_copy(update=MappingProxyType({"mcp_explicit_grants_only": True}))
 
 

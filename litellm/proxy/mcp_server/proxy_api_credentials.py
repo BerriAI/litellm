@@ -4,23 +4,12 @@ the browser flow is accepted on every proxy route with user and team attribution
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from types import MappingProxyType
+from collections.abc import Sequence
 from typing import Final
 
-from fastapi import HTTPException, Request
-
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
-from litellm.proxy.auth.auth_utils import get_request_route, request_dispatched_to_pass_through_endpoint
-from litellm.proxy.auth.hosted_grant import (
-    HOSTED_DEPLOYMENT_ID,
-    HostedGrant,
-    is_connected_deployment,
-    require_hosted_model_request,
-)
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
     fetch_cli_sso_team_details,
@@ -66,7 +55,6 @@ async def mint_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
-    hosted_deployment_id: str | None = None,
     agent: AgentStamp | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
@@ -86,12 +74,16 @@ async def mint_proxy_credential(
     for a grant whose scope asked for less than the full credential. ``expires_in`` shortens the
     credential's lifetime and ``dpop_jkt`` binds it to a client key every request must prove, for one
     that will live on a server instead of the user's machine."""
-    user: Final = await _active_grant_user(user_id, team_id)
+    user: Final = await load_active_user_by_id(user_id, source="database")
     if isinstance(user, str):
         return user
-    details: Final = await _team_details((team_id,)) if team_id is not None else ()
+    if team_id is not None and team_id not in user.teams:
+        return "not_a_member"
+    details: Final = await _team_details(user.teams) if user.teams else ()
     if details is None:
         return "unavailable"
+    if team_id is None and any(detail.team_id is not None for detail in details):
+        return "team_required"
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
@@ -105,7 +97,6 @@ async def mint_proxy_credential(
         allowed_routes=allowed_routes,
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
-        hosted_deployment_id=hosted_deployment_id,
         agent=agent,
     )
     return MintedProxyCredential(
@@ -115,97 +106,6 @@ async def mint_proxy_credential(
         team_id=team_id,
         user_role=role,
     )
-
-
-async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserTable | ProxyCredentialMintFailure:
-    user: Final = await load_active_user_by_id(user_id, source="database")
-    if isinstance(user, str):
-        return user
-    if team_id is not None and team_id not in user.teams:
-        return "not_a_member"
-    if team_id is None and user.teams:
-        details: Final = await _team_details(user.teams)
-        if details is None:
-            return "unavailable"
-        if any(team.team_id is not None for team in details):
-            return "team_required"
-    return user
-
-
-async def authorize_hosted_request(
-    grant: HostedGrant, caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
-) -> UserAPIKeyAuth:
-    if request_dispatched_to_pass_through_endpoint(request) or not grant.allows_resource(
-        request.method, get_request_route(request)
-    ):
-        require_hosted_model_request(
-            body,
-            request.path_params.get("model")
-            or request.path_params.get("model_name")
-            or request.query_params.get("model"),
-        )
-        return caller
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_connected_moyai_url
-
-    metadata: Final = as_str_mapping(attribute_or_none(caller, "metadata")) or {}
-    if not is_connected_deployment(metadata.get(HOSTED_DEPLOYMENT_ID), await get_connected_moyai_url()):
-        raise HTTPException(403, "This Moyai deployment is no longer connected")
-    return await _current_resource_caller(caller)
-
-
-async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
-    from litellm.proxy.auth.auth_checks import get_object_permission, get_team_object
-    from litellm.proxy.management.teams.authz import is_team_member
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
-
-    if not caller.user_id or prisma_client is None:
-        raise HTTPException(503, "Gateway identity is unavailable")
-    user: Final = await _active_grant_user(caller.user_id, caller.team_id)
-    if isinstance(user, str):
-        if user in {"not_a_member", "team_required"}:
-            raise HTTPException(403, "Sign in again to select a current team")
-        raise HTTPException(401 if user == "no_active_key" else 503, "Gateway identity is unavailable")
-    if caller.team_id is None:
-        team = None
-    else:
-        team = await get_team_object(
-            team_id=caller.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-            for_auth=True,
-            auth_user_id=caller.user_id,
-        )
-        if not team or team.blocked or not is_team_member(caller, team):
-            raise HTTPException(403, "The selected team is unavailable")
-        if team.object_permission_id and team.object_permission is None:
-            raise HTTPException(503, "Team permissions are unavailable")
-    own: Final = (
-        await get_object_permission(
-            object_permission_id=user.object_permission_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-        if user.object_permission_id
-        else user.object_permission
-    )
-    if user.object_permission_id and own is None:
-        raise HTTPException(403, "User permissions are unavailable")
-    current: Final = caller.model_copy(
-        update=MappingProxyType(
-            {
-                "user_role": effective_user_role(user.user_role),
-                "object_permission_id": user.object_permission_id,
-                "object_permission": own,
-                "team_object_permission": team.object_permission if team else None,
-                "team_object_permission_id": team.object_permission_id if team else None,
-                "org_id": user.organization_id,
-            }
-        )
-    )
-    current.bind_delegated_user(team_org_id=team.organization_id if team else None)
-    return current
 
 
 async def _team_details(teams: Sequence[str]) -> tuple[CliSsoTeamDetail, ...] | None:

@@ -75,7 +75,6 @@ from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
     AgentCard,
     AgentConfig,
-    AgentDirectoryEntry,
     AgentKeySummary,
     AgentKillSwitchConfig,
     AgentKillSwitchResult,
@@ -408,22 +407,6 @@ async def resolve_agent_daily_activity_scope(
         {agent.agent_id: {"agent_name": agent.agent_name} for agent in agent_records}
     )
     return _AgentDailyActivityScope(resolved_agent_ids, agent_metadata)
-
-
-@router.get("/agents", tags=["[beta] A2A Agents"])
-async def agent_directory(
-    caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-) -> tuple[AgentDirectoryEntry, ...]:
-    await check_feature_access_for_user(caller, "agents")
-    return tuple(
-        AgentDirectoryEntry(
-            agent_id=agent.agent_id,
-            agent_name=agent.agent_name,
-            description=str(agent.agent_card_params.get("description") or ""),
-        )
-        for agent in await accessible_agents(caller)
-        if agent.enabled
-    )
 
 
 @router.get(

@@ -4,30 +4,23 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
-from litellm.proxy.auth.hosted_grant import (
-    HOSTED_DEPLOYMENT_ID,
-    MOYAI_CALLBACK_PATH,
-    HostedGrant,
-)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
 from litellm.proxy.mcp_server.gateway_dcr_flow import ConsentTeam, MintedProxyCredential
 from litellm.proxy.mcp_server.proxy_api_credentials import (
-    authorize_hosted_request,
     lookup_consent_teams,
     lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 _LOAD_USER = "litellm.proxy.mcp_server.proxy_api_credentials.load_active_user_by_id"
@@ -37,10 +30,6 @@ TEAM_DETAILS = (
     CliSsoTeamDetail(team_id="team-a", team_alias="Team A", team_models=("gpt-5.4-mini",)),
     CliSsoTeamDetail(team_id="team-b", team_models=(), team_model_aliases={"fast": "gpt-5.4-mini"}),
 )
-
-
-def _request(method: str, path: str) -> Request:
-    return Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
 
 
 def _user(**overrides) -> LiteLLM_UserTable:
@@ -359,103 +348,3 @@ async def test_an_llm_only_credential_keeps_the_llm_api_carve_outs_except_mcp_di
     assert _route_status(minted, "/auto_router/session", "GET") == auto_router_session
     assert _route_status(minted, "/v1/mcp/server", "GET") == mcp_server_listing
     assert _route_status(minted, "/v1/agents", "GET") == agent_registry
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("team_org_id", [None, "work-org"])
-async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user, fetch_teams, monkeypatch, team_org_id):
-    own = LiteLLM_ObjectPermissionTable(object_permission_id="own", skills=["personal"])
-    team = LiteLLM_TeamTable(
-        team_id="team-a",
-        organization_id=team_org_id,
-        members_with_roles=[{"user_id": "u1", "role": "user"}],
-        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", agents=["agent-a"]),
-    )
-    load_user.return_value = _user(object_permission_id="own", organization_id="home-org")
-    get_team, get_own = AsyncMock(return_value=team), AsyncMock(return_value=own)
-    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", get_team)
-    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_object_permission", get_own)
-    deployment = "https://apps.example/moyai"
-    current_deployment = AsyncMock(return_value=deployment)
-    monkeypatch.setattr(
-        "litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints.get_connected_moyai_url", current_deployment
-    )
-    token = UserAPIKeyAuth(
-        user_id="u1",
-        team_id="team-a",
-        user_role=LitellmUserRoles.PROXY_ADMIN,
-        allowed_routes=["moyai.resources"],
-        is_session_token=True,
-        metadata={
-            HOSTED_DEPLOYMENT_ID: hash_token(deployment + MOYAI_CALLBACK_PATH),
-            "dpop_jkt": "thumbprint",
-        },
-    )
-    fresh = await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
-    assert fresh.user_role == LitellmUserRoles.INTERNAL_USER
-    assert fresh.org_id == (team_org_id or "home-org")
-    assert fresh.user_grant_org_id == "home-org"
-    assert fresh.object_permission == own and fresh.team_object_permission == team.object_permission
-    assert fresh.is_delegated_user and fresh.requires_fresh_policy and fresh.team_id == "team-a"
-    assert get_team.await_args.kwargs["check_db_only"] and get_own.await_args.kwargs["check_db_only"]
-    assert get_team.await_args.kwargs["team_id"] == "team-a"
-    current_deployment.return_value = "https://apps.example/replacement"
-    with pytest.raises(HTTPException, match="no longer connected") as disconnected:
-        await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
-    assert disconnected.value.status_code == 403
-    current_deployment.return_value = deployment
-    get_team.return_value = None
-    with pytest.raises(HTTPException, match="selected team is unavailable"):
-        await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
-    load_user.return_value = _user(teams=["team-b"])
-    with pytest.raises(HTTPException) as denied:
-        await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
-    assert denied.value.status_code == 403
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
-async def test_hosted_model_requests_allow_local_function_tools_and_require_separate_gateway_calls(routes):
-    caller = UserAPIKeyAuth(
-        user_id="member", allowed_routes=routes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
-    )
-    grant = HostedGrant.from_credential(caller)
-    assert grant is not None
-    local_function = {"type": "function", "name": "read_workspace"}
-    assert (
-        await authorize_hosted_request(grant, caller, _request("POST", "/v1/responses"), {"tools": [local_function]})
-        is caller
-    )
-    for body in ({"model": "a2a/team-agent"}, {"tools": [{"type": "mcp", "server_url": "litellm_proxy"}]}):
-        with pytest.raises(HTTPException) as denied:
-            await authorize_hosted_request(grant, caller, _request("POST", "/v1/responses"), body)
-        assert denied.value.status_code == 403
-    if "moyai.resources" not in routes:
-        with pytest.raises(HTTPException) as denied:
-            RouteChecks.should_call_route("/agents", caller, _request("GET", "/agents"))
-        assert denied.value.status_code == 403
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
-@pytest.mark.parametrize("path", ["/v1/messages", "/claude_code_gateway/v1/messages", "/anthropic/v1/messages"])
-async def test_hosted_messages_accepts_model_tools_without_delegating_gateway_resources(routes, path):
-    caller = UserAPIKeyAuth(
-        user_id="member", allowed_routes=routes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
-    )
-    grant = HostedGrant.from_credential(caller)
-    assert grant is not None
-    native_tools = {
-        "tools": [{"name": "weather", "input_schema": {"type": "object", "properties": {}}}],
-        "container": {"skills": [{"type": "anthropic", "skill_id": "pdf"}]},
-        "mcp_servers": [{"type": "url", "name": "external", "url": "https://tools.example.test/remote"}],
-    }
-    assert await authorize_hosted_request(grant, caller, _request("POST", path), native_tools) is caller
-    for resource in (
-        {"model": "a2a/team-agent"},
-        {"mcp_servers": [{"type": "url", "name": "internal", "url": "litellm_proxy/mcp/team"}]},
-        {"container": {"skills": [{"type": "custom", "skill_id": "litellm_skill_team"}]}},
-    ):
-        with pytest.raises(HTTPException) as denied:
-            await authorize_hosted_request(grant, caller, _request("POST", path), resource)
-        assert denied.value.status_code == 403

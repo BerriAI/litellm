@@ -944,23 +944,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/agents": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Agent Directory */
-        get: operations["agent_directory_agents_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/alerting/model-deprecations/state": {
         parameters: {
             query?: never;
@@ -28143,6 +28126,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**
@@ -28387,15 +28375,6 @@ export interface components {
             validation_message?: string | null;
             /** Validation Pattern */
             validation_pattern?: string | null;
-        };
-        /** AgentDirectoryEntry */
-        AgentDirectoryEntry: {
-            /** Agent Id */
-            agent_id: string;
-            /** Agent Name */
-            agent_name: string;
-            /** Description */
-            description: string;
         };
         /**
          * AgentExtension
@@ -59241,26 +59220,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    agent_directory_agents_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentDirectoryEntry"][];
                 };
             };
         };

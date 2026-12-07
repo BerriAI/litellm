@@ -415,7 +415,7 @@ class UISettings(LiteLLMBaseModel):
 
     moyai_url: str | None = Field(
         default=None,
-        description="The Moyai deployment opened from the sidebar. Connecting a hosted HTTPS deployment authorizes its sign-in callback to use each signed-in user's permitted Gateway resources.",
+        description="URL of a connected Moyai deployment. When set, the Moyai entry in the UI navigation opens this deployment instead of the Moyai landing page.",
     )
 
     @field_validator("moyai_url", mode="before")
@@ -1879,30 +1879,16 @@ UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
 UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
-async def _persisted_ui_settings(prisma_client: object, *, use_writer: bool) -> Mapping[str, JsonValue]:
-    record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=use_writer)).find_unique(
-        where={"id": "ui_settings"}
-    )
-    stored: Final = record.ui_settings if record else None
-    return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
-
-
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
-    return (await _persisted_ui_settings(prisma_client, use_writer=True)).get("allow_lens_self_opt_out") is True
-
-
-@with_service_target(CONFIG_PARAMS_TARGET)
-async def get_connected_moyai_url() -> str | None:
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        raise HTTPException(503, "Gateway connection settings are unavailable")
-    try:
-        connected: Final = (await _persisted_ui_settings(prisma_client, use_writer=True)).get("moyai_url")
-    except Exception as exc:
-        raise HTTPException(503, "Gateway connection settings are unavailable") from exc
-    return connected if isinstance(connected, str) and connected else None
+    record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
+        where={"id": "ui_settings"}
+    )
+    if record is None:
+        return False
+    stored: Final = record.ui_settings
+    parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
+    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
@@ -1924,8 +1910,16 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     if prisma_client is None:
         return {}
 
-    stored: Final = await _persisted_ui_settings(prisma_client, use_writer=False)
-    ui_settings: Final = {k: v for k, v in stored.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
+    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
+        where={"id": "ui_settings"}
+    )
+    ui_settings: dict[str, JsonValue] = {}
+    if db_record and db_record.ui_settings:
+        raw: Final = db_record.ui_settings
+        ui_settings = json.loads(raw) if isinstance(raw, str) else dict(raw)
+
+    # Sanitize
+    ui_settings = {k: v for k, v in ui_settings.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
 
     # 3. Populate cache with TTL
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)

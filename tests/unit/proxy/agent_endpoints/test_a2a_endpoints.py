@@ -33,32 +33,6 @@ from litellm.types.agents import AgentCaller, AgentResponse
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
 
 
-@pytest.mark.parametrize(
-    ("method", "normalized"),
-    [
-        ("message/send", "message/send"),
-        ("SendMessage", "message/send"),
-        ("SendStreamingMessage", "message/stream"),
-        ("tasks/get", "tasks/get"),
-        ("CancelTask", "tasks/cancel"),
-        ("unknown", "unknown"),
-        (None, None),
-    ],
-)
-def test_delegated_user_can_only_send_a_message(method: str | None, normalized: str | None) -> None:
-    from litellm.proxy.agent_endpoints.a2a_endpoints import authorized_rpc_method
-
-    caller: Final = UserAPIKeyAuth(user_id="human", is_session_token=True)
-    assert authorized_rpc_method(method, caller) == normalized
-    caller.bind_delegated_user()
-    if normalized == "message/send":
-        assert authorized_rpc_method(method, caller) == normalized
-    else:
-        with pytest.raises(HTTPException) as denied:
-            authorized_rpc_method(method, caller)
-        assert denied.value.status_code == 403
-
-
 class _SSELineStream(httpx.AsyncByteStream):
     def __init__(self, lines: tuple[str, ...], silent_until: asyncio.Event | None) -> None:
         self._lines = lines

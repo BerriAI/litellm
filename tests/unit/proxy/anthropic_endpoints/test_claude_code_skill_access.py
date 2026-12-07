@@ -39,14 +39,6 @@ def _key(key_skills: list[str] | None, team_skills: list[str] | None) -> UserAPI
     )
 
 
-def test_delegated_user_can_read_personal_skills_and_selected_team_skills():
-    caller = _key(["personal"], ["selected-team"])
-    caller.bind_delegated_user()
-    visibility = skill_visibility(caller, AccessGroupSkills(team=frozenset({"selected-group"})))
-    assert visibility.granted == {"personal", "selected-team", "selected-group"}
-    assert not visibility.sees_private
-
-
 def _plugin(name: str, enabled: bool) -> MagicMock:
     record = MagicMock()
     record.name = name

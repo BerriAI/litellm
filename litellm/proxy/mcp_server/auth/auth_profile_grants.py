@@ -86,7 +86,7 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
             return UnreadableGrants()
         team: Final = (
             await MCPRequestHandler.permission_team(caller)
-            if caller.mcp_admitted_user_subject is not True and _inherits_one_team(caller)
+            if not admitted_subject and _inherits_one_team(caller)
             else None
         )
         team_permission: Final = _team_permission(team) if team is not None else None

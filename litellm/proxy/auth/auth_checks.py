@@ -103,7 +103,6 @@ from litellm.proxy.auth.budget_throttle import (
     should_throttle_budget_exceeded,
 )
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
-from litellm.proxy.auth.hosted_grant import HOSTED_DEPLOYMENT_ID
 from litellm.proxy.auth.model_access_denied import (
     customer_model_access_denied_client_message,
     model_access_denied_client_message,
@@ -4347,7 +4346,6 @@ class ExperimentalUIJWTToken:
         expires_in_seconds: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
-        hosted_deployment_id: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4414,11 +4412,7 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
-            metadata={
-                k: v
-                for k, v in ((DPOP_JKT_METADATA_KEY, dpop_jkt), (HOSTED_DEPLOYMENT_ID, hosted_deployment_id))
-                if v is not None
-            },
+            metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
             agent_id=agent.agent_id if agent is not None else None,
             agent_binding_revision=agent.binding_revision if agent is not None else None,
         )

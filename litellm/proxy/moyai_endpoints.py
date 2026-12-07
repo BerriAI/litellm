@@ -68,7 +68,7 @@ class MoyaiConnectExchangeResponse(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class _MoyaiConnectCode:
-    moyai_url: str
+    moyai_origin: str
     nonce: str
     exp: int
     user_id: str | None
@@ -80,6 +80,11 @@ def _b64url(data: bytes) -> str:
 
 def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def _origin(url: str) -> str:
+    parsed: Final = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def _master_key_hmac_key(master_key: str) -> bytes:
@@ -98,7 +103,7 @@ _MOYAI_KEY_ALLOWED_ROUTES: Final = ["openai_routes", "anthropic_routes", "/model
 def _sign_connect_code(master_key: str, moyai_url: str, user_id: str | None) -> str:
     payload: Final = json.dumps(
         {
-            "moyai_url": moyai_url,
+            "moyai_origin": _origin(moyai_url),
             "user_id": user_id,
             "exp": int(time.time()) + _MOYAI_CODE_TTL_SECONDS,
             "nonce": secrets.token_urlsafe(16),
@@ -132,13 +137,13 @@ def _decode_connect_code(master_key: str, code: str) -> _MoyaiConnectCode:
     exp: Final = payload.get("exp")
     if not isinstance(exp, int) or exp < int(time.time()):
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
-    moyai_url: Final = payload.get("moyai_url")
+    moyai_origin: Final = payload.get("moyai_origin")
     nonce: Final = payload.get("nonce")
-    if not isinstance(moyai_url, str) or not isinstance(nonce, str):
+    if not isinstance(moyai_origin, str) or not isinstance(nonce, str):
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
     user_id: Final = payload.get("user_id")
     return _MoyaiConnectCode(
-        moyai_url=moyai_url,
+        moyai_origin=moyai_origin,
         nonce=nonce,
         exp=exp,
         user_id=user_id if isinstance(user_id, str) else None,
@@ -250,7 +255,7 @@ async def moyai_connect_exchange(request: Request, body: MoyaiConnectExchangeReq
         moyai_url: Final = normalize_moyai_url(body.moyai_url)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
-    if moyai_url is None or moyai_url != payload.moyai_url:
+    if moyai_url is None or _origin(moyai_url) != payload.moyai_origin:
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
 
     if prisma_client is None:

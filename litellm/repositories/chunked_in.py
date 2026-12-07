@@ -73,12 +73,12 @@ def _chunk_filter(field: str, chunk: tuple[Hashable, ...], where: Mapping[str, o
     return {"AND": (dict(where), membership)}
 
 
-async def map_in_chunks(
+async def _each_chunk(
     field: str,
     values: Iterable[Hashable],
     where: Mapping[str, object] | None,
     run: Callable[[Mapping[str, object]], Awaitable[ResultT]],
-    chunk_size: int = IN_LIST_CHUNK_SIZE,
+    chunk_size: int,
 ) -> tuple[ResultT, ...]:
     if not 1 <= chunk_size <= MAX_IN_LIST_CHUNK_SIZE:
         raise ValueError(f"chunk_size must be between 1 and {MAX_IN_LIST_CHUNK_SIZE:,}, got {chunk_size}")
@@ -98,7 +98,7 @@ async def find_many_in(
     chunk_size: int = IN_LIST_CHUNK_SIZE,
 ) -> tuple[RowT, ...]:
     """Rows in chunk order. No take/skip/cursor/order/distinct: none of them survive a split."""
-    pages: Final = await map_in_chunks(field, values, where, lambda chunk: table.find_many(where=chunk), chunk_size)
+    pages: Final = await _each_chunk(field, values, where, lambda chunk: table.find_many(where=chunk), chunk_size)
     return tuple(chain.from_iterable(pages))
 
 
@@ -110,7 +110,7 @@ async def count_in(
     where: Mapping[str, object] | None = None,
     chunk_size: int = IN_LIST_CHUNK_SIZE,
 ) -> int:
-    return sum(await map_in_chunks(field, values, where, lambda chunk: table.count(where=chunk), chunk_size))
+    return sum(await _each_chunk(field, values, where, lambda chunk: table.count(where=chunk), chunk_size))
 
 
 async def update_many_in(
@@ -129,9 +129,7 @@ async def update_many_in(
         )
     payload: Final = dict(data)
     return sum(
-        await map_in_chunks(
-            field, values, where, lambda chunk: table.update_many(data=payload, where=chunk), chunk_size
-        )
+        await _each_chunk(field, values, where, lambda chunk: table.update_many(data=payload, where=chunk), chunk_size)
     )
 
 
@@ -144,4 +142,4 @@ async def delete_many_in(
     where: Mapping[str, object] | None = None,
     chunk_size: int = IN_LIST_CHUNK_SIZE,
 ) -> int:
-    return sum(await map_in_chunks(field, values, where, lambda chunk: table.delete_many(where=chunk), chunk_size))
+    return sum(await _each_chunk(field, values, where, lambda chunk: table.delete_many(where=chunk), chunk_size))

@@ -59,11 +59,6 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
-from litellm.proxy.auth.hosted_grant import (
-    MOYAI_CALLBACK_PATH,
-    HostedGrant,
-    is_connected_deployment,
-)
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -107,7 +102,6 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.agent_identity import AgentStamp
-from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
 _DCR_CLAIMS_TARGET: Final = "mcp_dcr_claims"
 
@@ -185,6 +179,7 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
 a server rather than the user's machine, so it gets the inference routes, never the management ones,
@@ -224,7 +219,6 @@ class MintProxyCredential(Protocol):
         allowed_routes: Sequence[str] | None = None,
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
-        hosted_deployment_id: str | None = None,
         agent: AgentStamp | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
@@ -331,7 +325,6 @@ async def _refuse_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
-    hosted_deployment_id: str | None = None,
     agent: AgentStamp | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
@@ -440,7 +433,6 @@ class _ConnectFlow(_ServerScopedSealedModel):
     jti: str = Field(min_length=1)
     exp: int
     audience: SessionAudience | None = None
-    hosted_grant: HostedGrant | None = None
     requested_scopes: tuple[str, ...] = ()
     upstream_scopes: tuple[UpstreamScope, ...] = ()
     unresolved_resource: Literal[True] | None = None
@@ -461,7 +453,6 @@ class _GatewayAuthCode(_ServerScopedSealedModel):
     exp: int
     audience: SessionAudience | None = None
     team_id: str | None = None
-    hosted_grant: HostedGrant | None = None
 
 
 def is_gateway_dcr_client_id(client_id: str | None) -> bool:
@@ -813,41 +804,6 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
-@dataclass(frozen=True)
-class _NativeClientAuthorization:
-    hosted_grant: HostedGrant | None = None
-    preauthorized: bool = False
-
-
-async def _native_client_authorization(
-    redirect_uri: str, scope: str | None, lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
-) -> _NativeClientAuthorization | Response:
-    parsed: Final = urlparse(redirect_uri)
-    loopback: Final = is_loopback_redirect_host(parsed)
-    requested: Final = frozenset((scope or "").split())
-    resources: Final = HostedGrant.RESOURCES.value in requested
-    if loopback and not resources and not parsed.path.endswith(MOYAI_CALLBACK_PATH):
-        return _NativeClientAuthorization()
-    connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
-    callback_matches: Final = bool(connected) and redirect_uri == connected + MOYAI_CALLBACK_PATH
-    if loopback and not resources and not callback_matches:
-        return _NativeClientAuthorization()
-    if requested - {HostedGrant.RESOURCES.value}:
-        return _oauth_error(400, "invalid_scope", "unsupported scopes for a Moyai grant")
-    if callback_matches:
-        return _NativeClientAuthorization(
-            hosted_grant=HostedGrant.RESOURCES if resources else HostedGrant.MODELS,
-            preauthorized=parsed.scheme == "https" and not loopback and not parsed.query and not parsed.params,
-        )
-    if not resources and connected and _origin_only(redirect_uri) == _origin_only(connected):
-        return _NativeClientAuthorization(hosted_grant=HostedGrant.MODELS)
-    return _oauth_error(
-        400,
-        "invalid_request",
-        "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
-    )
-
-
 async def native_client_authorize(
     request: Request,
     client_id: str,
@@ -859,24 +815,35 @@ async def native_client_authorize(
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
-    scope: str | None = None,
 ) -> Response:
-    """Authorize access to the proxy API. The admin-connected hosted Moyai callback
-    needs user input only when the signed-in user has several teams to choose from."""
+    """The authorize verb for a native client that named the proxy API itself as its
+    RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
+    aggregate verb plus a redirect confined to loopback (the credential this grant mints is the
+    user's personal proxy key, which belongs on their own machine) or to the origin
+    ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
+    credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
+    connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
+    into the per-flow cookie and its handle carried only in the form, never in a URL."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    authorization: Final = await _native_client_authorization(redirect_uri, scope, lookup_hosted_redirect_origin)
-    if isinstance(authorization, Response):
-        return authorization
+    if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
+        await lookup_hosted_redirect_origin() or ""
+    ):
+        return _oauth_error(
+            400,
+            "invalid_request",
+            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+        )
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
     teams: Final = await lookup_consent_teams(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
+    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -885,20 +852,13 @@ async def native_client_authorize(
         code_challenge=code_challenge or "",
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
-        hosted_grant=authorization.hosted_grant,
     )
-    if authorization.preauthorized and len(teams) <= 1:
-        team_id: Final = teams[0].team_id if teams else None
-        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
-    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
-        hosted_grant=authorization.hosted_grant,
-        choose_team_only=authorization.preauthorized,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -932,7 +892,6 @@ class NativeClientAuthContract(TypedDict):
     token_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     revocation_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     dpop_signing_alg_values_supported: ReadOnly[tuple[str, ...]]
-    scopes_supported: ReadOnly[tuple[str, ...]]
 
 
 def native_client_auth_contract(
@@ -945,7 +904,6 @@ def native_client_auth_contract(
     base_url: Final = get_request_base_url(request)
     contract: Final[NativeClientAuthContract] = {
         "contract_version": NATIVE_CLIENT_AUTH_CONTRACT_VERSION,
-        "scopes_supported": (HostedGrant.RESOURCES.value,),
         "issuer": base_url,
         "authorization_endpoint": f"{base_url}/authorize",
         "token_endpoint": f"{base_url}/token",
@@ -1010,7 +968,6 @@ def _new_connect_flow(
     code_challenge: str,
     resource_server_ids: tuple[str, ...] | None,
     audience: SessionAudience | None,
-    hosted_grant: HostedGrant | None = None,
     requested_scopes: tuple[str, ...] = (),
     upstream_scopes: tuple[UpstreamScope, ...] = (),
     unresolved_resource: Literal[True] | None = None,
@@ -1026,7 +983,6 @@ def _new_connect_flow(
         exp=int(now.timestamp()) + CONNECT_FLOW_TTL_SECONDS,
         resource_server_ids=resource_server_ids,
         audience=audience,
-        hosted_grant=hosted_grant,
         requested_scopes=requested_scopes,
         upstream_scopes=upstream_scopes,
         unresolved_resource=unresolved_resource,
@@ -1434,13 +1390,12 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
             team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
-            hosted_grant=flow.hosted_grant,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
+    return RedirectResponse(callback_url, status_code=303)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:
@@ -1762,8 +1717,6 @@ async def aggregate_token(
     assertion: str | None = None,
     client_secret: str | None = None,
     redeem_assertion: RedeemAssertion = _refuse_assertion,
-    scope: str | None = None,
-    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The aggregate token verb: authorization_code and refresh_token grants for the
     identity-only session pair, or for the proxy-API credential when the grant was issued
@@ -1780,7 +1733,6 @@ async def aggregate_token(
         reload_user=reload_user,
         mint_proxy_credential=mint_proxy_credential,
         guard=_SingleUseGuard(cache),
-        lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
     )
     if grant_type == "authorization_code":
         return await _authorization_code_grant(
@@ -1799,7 +1751,6 @@ async def aggregate_token(
             refresh_token=refresh_token,
             client_id=client_id,
             resource=resource,
-            scope=scope,
             signing=signing,
             issue=issue,
         )
@@ -1858,10 +1809,9 @@ class _ProxyCredentialIssuer:
             self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
-                allowed_routes=((principal.hosted_grant or HostedGrant.MODELS).value,),
+                allowed_routes=HOSTED_CLIENT_ROUTES,
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
-                hosted_deployment_id=principal.hosted_deployment_id,
             )
             if principal.dpop_jkt is not None
             else self._mint_proxy_credential(principal.user_id, principal.team_id)
@@ -1874,13 +1824,7 @@ class _ProxyCredentialIssuer:
         )
         if refusal is not None:
             return refusal
-        return proxy_credential_response(
-            minted,
-            principal,
-            self._signing,
-            family=family,
-            scope=principal.hosted_grant.oauth_scope if principal.hosted_grant else None,
-        )
+        return proxy_credential_response(minted, principal, self._signing, family=family)
 
 
 class _GrantIssuer:
@@ -1897,9 +1841,7 @@ class _GrantIssuer:
         reload_user: ReloadUser,
         mint_proxy_credential: MintProxyCredential,
         guard: _SingleUseGuard,
-        lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
     ) -> None:
-        self._lookup_hosted_redirect_origin: Final = lookup_hosted_redirect_origin
         self._request: Final = request
         self._resource: Final = resource
         self._signing: Final = signing
@@ -1957,15 +1899,6 @@ class _GrantIssuer:
         target_refusal: Final = self._proxy_api_target_refusal()
         if target_refusal is not None:
             return target_refusal
-        if principal.hosted_grant is HostedGrant.RESOURCES:
-            try:
-                connected: Final = await self._lookup_hosted_redirect_origin()
-            except HTTPException as exc:
-                if exc.status_code != 503:
-                    raise
-                return _oauth_error(503, "temporarily_unavailable", "Gateway connection settings are unavailable")
-            if not is_connected_deployment(principal.hosted_deployment_id, connected):
-                return _oauth_error(400, "invalid_grant", "This Moyai deployment is no longer connected")
         return await self._proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
 
     async def exchange(
@@ -2061,9 +1994,7 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_target", "resource does not match the scope this code was issued for")
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
-    hosted: Final = parsed.hosted_grant is not None or (
-        parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
-    )
+    hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
@@ -2077,10 +2008,6 @@ async def _authorization_code_grant(
             audience=parsed.audience,
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
-            hosted_grant=parsed.hosted_grant,
-            hosted_deployment_id=hash_token(parsed.redirect_uri)
-            if parsed.hosted_grant is HostedGrant.RESOURCES
-            else None,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
@@ -2142,7 +2069,6 @@ async def _refresh_token_grant(
     refresh_token: str | None,
     client_id: str,
     resource: str | None,
-    scope: str | None,
     signing: SessionSigning,
     issue: _GrantIssuer,
 ) -> Response:
@@ -2155,10 +2081,6 @@ async def _refresh_token_grant(
     unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
     if isinstance(unproven, Response):
         return unproven
-    if bound_key is not None and scope is not None:
-        granted: Final = (opened.principal.hosted_grant or HostedGrant.MODELS).oauth_scope or ""
-        if frozenset(scope.split()) != frozenset(granted.split()):
-            return _oauth_error(400, "invalid_scope", "refresh must retain the consented scope")
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

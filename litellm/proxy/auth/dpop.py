@@ -1,22 +1,15 @@
 """RFC 9449 DPoP proof verification: a credential bound to a client's key is only usable together with
 a fresh proof signed by that key, so a credential that leaks on its own is useless."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import Final, NamedTuple
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
-
-if TYPE_CHECKING:
-    from litellm.proxy._types import UserAPIKeyAuth
-
 
 DPOP_ALGORITHM: Final = "ES256"
 DPOP_PROOF_WINDOW_SECONDS: Final = 60
@@ -24,13 +17,6 @@ DPOP_JKT_METADATA_KEY: Final = "dpop_jkt"
 """Where a key-bound credential names its key: the credential's own metadata, a field every copy and
 cache of the credential already carries, so the binding cannot be dropped along the way."""
 _JWK: Final = TypeAdapter(dict[str, object])
-
-
-def is_dpop_session(credential: UserAPIKeyAuth) -> bool:
-    metadata: Final = as_str_mapping(attribute_or_none(credential, "metadata")) or {}
-    return attribute_or_none(credential, "is_session_token") is True and isinstance(
-        metadata.get(DPOP_JKT_METADATA_KEY), str
-    )
 
 
 class DpopProof(NamedTuple):
