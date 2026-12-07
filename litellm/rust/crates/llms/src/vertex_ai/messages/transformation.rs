@@ -39,8 +39,9 @@ use crate::{
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
         },
     },
+    url_utils::join_api_base,
     vertex_ai::{
-        common_utils::{get_vertex_base_url, graft_default_vertex_path, join_api_base},
+        common_utils::{get_vertex_base_url, graft_default_vertex_path},
         request_labels::with_partner_labels_header,
     },
 };

@@ -4815,6 +4815,7 @@ dependencies = [
  "data-url",
  "fancy-regex 0.19.2",
  "futures-util",
+ "indexmap 2.14.0",
  "litellm-auth",
  "litellm-auth-aws",
  "litellm-auth-azure",
