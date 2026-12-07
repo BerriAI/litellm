@@ -424,7 +424,6 @@ class TestMCPClient:
         os.environ,
         {
             "SSL_CERT_FILE": "/path/to/custom/ca-bundle.pem",
-            "SSL_CERTIFICATE": "/path/to/client-cert.pem",
         },
     )
     async def test_mcp_client_ssl_configuration_from_env(self, mock_streamable_http_client):

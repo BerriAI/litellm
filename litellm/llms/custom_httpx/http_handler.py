@@ -21,7 +21,7 @@ from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
 from httpx._client import UseClientDefault
 from httpx._config import DEFAULT_LIMITS
-from httpx._types import CertTypes, QueryParamTypes, RequestFiles
+from httpx._types import QueryParamTypes, RequestFiles
 from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
@@ -362,7 +362,7 @@ def _prepare_request_data_and_content(
 
 
 # Cache for SSL contexts to avoid creating duplicate contexts with the same configuration
-_ssl_context_cache: Final[dict[tuple[str | None, str | None, str | None, bool], ssl.SSLContext]] = {}
+_ssl_context_cache: Final[dict[tuple[str | None, str | None, str | None, bool, str | None], ssl.SSLContext]] = {}
 _rsa_key_exchange_and_chacha20_excluded: Final = threading.Event()
 
 
@@ -407,20 +407,43 @@ def exclude_rsa_key_exchange_and_chacha20(excluded: bool) -> None:
         _rsa_key_exchange_and_chacha20_excluded.set()
     else:
         _rsa_key_exchange_and_chacha20_excluded.clear()
-    for (_, ssl_security_level, _, _), context in list(_ssl_context_cache.items()):
+    for (_, ssl_security_level, _, _, _), context in list(_ssl_context_cache.items()):
         _set_ciphers(context, ssl_security_level, excluded)
+
+
+def _client_certificate() -> str | None:
+    return os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate) or None
+
+
+def _unverified_ssl_context() -> ssl.SSLContext:
+    context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 def _create_ssl_context(
     cafile: str | None,
     ssl_security_level: str | None,
     ssl_ecdh_curve: str | None,
+    client_certificate: str | None = None,
 ) -> ssl.SSLContext:
     """
     Create an SSL context with the given configuration.
     This is separated from get_ssl_configuration to enable caching.
+    A cafile of None skips server certificate verification.
     """
-    custom_ssl_context: Final = ssl.create_default_context(cafile=cafile)
+    custom_ssl_context: Final = (
+        ssl.create_default_context(cafile=cafile) if cafile is not None else _unverified_ssl_context()
+    )
+    if client_certificate is not None:
+        try:
+            custom_ssl_context.load_cert_chain(client_certificate)
+        except (OSError, ssl.SSLError) as e:
+            raise ValueError(
+                f"ssl_certificate {client_certificate!r}: expected a readable PEM file holding the client certificate "
+                "followed by its unencrypted private key"
+            ) from e
 
     _set_ciphers(custom_ssl_context, ssl_security_level, _rsa_key_exchange_and_chacha20_excluded.is_set())
 
@@ -503,6 +526,8 @@ def get_ssl_configuration(
     5. Else will use default SSL context with certifi CA bundle
 
     If ssl_security_level is set, it will apply the security level to the SSL context.
+    If SSL_CERTIFICATE / litellm.ssl_certificate is set, the client certificate is loaded into the context,
+    so every transport built from it presents the certificate for mutual TLS, even with verification off.
 
     SSL contexts are cached to avoid creating duplicate contexts with the same configuration,
     which reduces memory allocation and improves performance.
@@ -539,25 +564,25 @@ def get_ssl_configuration(
         else:
             cafile = certifi.where()
 
-    if ssl_verify is not False:
-        # Create cache key from configuration parameters
-        cache_key: Final = (cafile, ssl_security_level, ssl_ecdh_curve, http2)
+    client_certificate: Final = _client_certificate()
+    if ssl_verify is False and client_certificate is None:
+        return False
 
-        # Check if we have a cached SSL context for this configuration
-        if cache_key not in _ssl_context_cache:
-            _ssl_context_cache[cache_key] = _create_ssl_context(
-                cafile=cafile,
-                ssl_security_level=ssl_security_level,
-                ssl_ecdh_curve=ssl_ecdh_curve,
-            )
-
-        # Return the cached SSL context
-        return _ssl_context_cache[cache_key]
-
-    return ssl_verify
+    context_cafile: Final = None if ssl_verify is False else cafile
+    cache_key: Final = (context_cafile, ssl_security_level, ssl_ecdh_curve, http2, client_certificate)
+    if cache_key not in _ssl_context_cache:
+        _ssl_context_cache[cache_key] = _create_ssl_context(
+            cafile=context_cafile,
+            ssl_security_level=ssl_security_level,
+            ssl_ecdh_curve=ssl_ecdh_curve,
+            client_certificate=client_certificate,
+        )
+    return _ssl_context_cache[cache_key]
 
 
 def _httpx_default_verify_unless_configured(verify: VerifyTypes) -> VerifyTypes:
+    if _client_certificate() is not None:
+        return verify
     litellm_defaults: Final = (get_ssl_configuration(True), get_ssl_configuration(True, http2=True))
     return True if any(verify is default for default in litellm_defaults) else verify
 
@@ -582,10 +607,7 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     shared: Final = get_shared_realtime_ssl_context()
     if shared is not False:
         return shared
-    unverified: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    unverified.check_hostname = False
-    unverified.verify_mode = ssl.CERT_NONE
-    return unverified
+    return _unverified_ssl_context()
 
 
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
@@ -884,10 +906,6 @@ class AsyncHTTPHandler:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration(ssl_verify, http2=use_http2)
 
-        # An SSL certificate used by the requested host to authenticate the client.
-        # /path/to/client.pem
-        cert: Final = os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate)
-
         if timeout is None:
             timeout = _DEFAULT_TIMEOUT
         # Create a client with a connection pool
@@ -897,7 +915,6 @@ class AsyncHTTPHandler:
             ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
             shared_session=shared_session,
             http2=use_http2,
-            cert=cert,
             limits=limits,
         )
 
@@ -908,7 +925,7 @@ class AsyncHTTPHandler:
         return httpx.AsyncClient(
             transport=transport,
             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
-                transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
+                transport, verify=ssl_config, http2=use_http2, limits=limits
             )
             if trust_env
             else None,
@@ -916,7 +933,6 @@ class AsyncHTTPHandler:
             event_hooks=event_hooks,
             timeout=timeout,
             verify=ssl_config,
-            cert=cert,
             headers=default_headers,
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
@@ -1431,7 +1447,6 @@ class AsyncHTTPHandler:
         ssl_verify: bool | None = None,
         shared_session: Optional["ClientSession"] = None,
         http2: bool = False,
-        cert: CertTypes | None = None,
         limits: httpx.Limits = DEFAULT_LIMITS,
     ) -> LiteLLMAiohttpTransport | AsyncHTTPTransport | AsyncHTTP2ConnectionSpread | None:
         """
@@ -1464,7 +1479,6 @@ class AsyncHTTPHandler:
         return AsyncHTTPHandler._create_httpx_transport(
             http2=http2,
             verify=ssl_context if ssl_context is not None else ssl_verify is not False,
-            cert=cert,
             limits=limits,
         )
 
@@ -1617,7 +1631,6 @@ class AsyncHTTPHandler:
     def _create_httpx_transport(
         http2: bool = False,
         verify: ssl.SSLContext | bool = True,
-        cert: CertTypes | None = None,
         limits: httpx.Limits = DEFAULT_LIMITS,
     ) -> AsyncHTTPTransport | AsyncHTTP2ConnectionSpread | None:
         """
@@ -1637,19 +1650,18 @@ class AsyncHTTPHandler:
             drain_http2_connections_on_graceful_goaway()
             return AsyncHTTP2ConnectionSpread(
                 lambda lane_limits: AsyncHTTPTransport(
-                    local_address=local_address, verify=transport_verify, cert=cert, http2=True, limits=lane_limits
+                    local_address=local_address, verify=transport_verify, http2=True, limits=lane_limits
                 ),
                 limits,
             )
         if litellm.force_ipv4:
-            return AsyncHTTPTransport(local_address=local_address, verify=transport_verify, cert=cert, limits=limits)
+            return AsyncHTTPTransport(local_address=local_address, verify=transport_verify, limits=limits)
         return None
 
     @staticmethod
     def create_httpx_proxy_mounts(
         transport: LiteLLMAiohttpTransport | AsyncHTTPTransport | AsyncHTTP2ConnectionSpread | None,
         verify: VerifyTypes,
-        cert: CertTypes | None,
         http2: bool = False,
         limits: httpx.Limits = DEFAULT_LIMITS,
     ) -> Mapping[str, httpx.AsyncBaseTransport | None] | None:
@@ -1659,13 +1671,13 @@ class AsyncHTTPHandler:
             return _environment_proxy_mounts(
                 lambda proxy_url: AsyncHTTP2ConnectionSpread(
                     lambda lane_limits: AsyncHTTPTransport(
-                        proxy=proxy_url, verify=verify, cert=cert, http2=True, limits=lane_limits
+                        proxy=proxy_url, verify=verify, http2=True, limits=lane_limits
                     ),
                     limits,
                 )
             )
         return _environment_proxy_mounts(
-            lambda proxy_url: AsyncHTTPTransport(proxy=proxy_url, verify=verify, cert=cert, limits=limits)
+            lambda proxy_url: AsyncHTTPTransport(proxy=proxy_url, verify=verify, limits=limits)
         )
 
     _create_httpx_proxy_mounts = create_httpx_proxy_mounts
@@ -1697,22 +1709,17 @@ class HTTPHandler:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration(self.ssl_verify, http2=use_http2)
 
-        # An SSL certificate used by the requested host to authenticate the client.
-        # /path/to/client.pem
-        cert: Final = os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate)
-
         # Get default headers (User-Agent, overridable via LITELLM_USER_AGENT)
         default_headers: Final = get_default_headers() if not self.disable_default_headers else None
 
-        transport: Final = self._create_sync_transport(verify=ssl_config, cert=cert, http2=use_http2)
+        transport: Final = self._create_sync_transport(verify=ssl_config, http2=use_http2)
 
         # Create a client with a connection pool
         return httpx.Client(
             transport=transport,
-            mounts=self._create_sync_proxy_mounts(transport, verify=ssl_config, cert=cert, http2=use_http2),
+            mounts=self._create_sync_proxy_mounts(transport, verify=ssl_config, http2=use_http2),
             timeout=self.timeout if self.timeout is not None else _DEFAULT_TIMEOUT,
             verify=ssl_config,
-            cert=cert,
             headers=default_headers,
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
@@ -2099,7 +2106,7 @@ class HTTPHandler:
             pass
 
     @staticmethod
-    def _create_sync_transport(verify: VerifyTypes, cert: CertTypes | None, http2: bool) -> HTTPTransport | None:
+    def _create_sync_transport(verify: VerifyTypes, http2: bool) -> HTTPTransport | None:
         """
         Create an HTTP transport with IPv4 only if litellm.force_ipv4 is True.
         Otherwise, return litellm.sync_transport or None.
@@ -2110,7 +2117,6 @@ class HTTPHandler:
             return HTTPTransport(
                 local_address=_IPV4_LOCAL_ADDRESS,
                 verify=_httpx_default_verify_unless_configured(verify),
-                cert=cert,
                 http2=http2,
             )
         return getattr(litellm, "sync_transport", None)
@@ -2119,13 +2125,12 @@ class HTTPHandler:
     def _create_sync_proxy_mounts(
         transport: httpx.BaseTransport | None,
         verify: VerifyTypes,
-        cert: CertTypes | None,
         http2: bool,
     ) -> Mapping[str, httpx.BaseTransport | None] | None:
         if transport is None or transport is getattr(litellm, "sync_transport", None):
             return None
         return _environment_proxy_mounts(
-            lambda proxy_url: HTTPTransport(proxy=proxy_url, verify=verify, cert=cert, http2=http2)
+            lambda proxy_url: HTTPTransport(proxy=proxy_url, verify=verify, http2=http2)
         )
 
 
