@@ -1,10 +1,10 @@
 from collections.abc import Mapping
 from typing import Final
 
+from litellm.constants import SYSTEM_TAG_PREFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.rust_bridge._rust import budget_scope_ai_tool_id
 
-SYSTEM_TAG_PREFIX: Final = "litellm:"
 AI_TOOL_TAG_PREFIX: Final = f"{SYSTEM_TAG_PREFIX}ai-tool:"
 
 

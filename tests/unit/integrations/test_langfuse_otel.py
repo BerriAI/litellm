@@ -1344,6 +1344,29 @@ class TestDerivedTraceFields:
 
         assert json.loads(str(attributes["langfuse.trace.tags"])) == expected
 
+    @pytest.mark.parametrize(
+        ("sent_tags", "expected"),
+        [
+            ("c1, c2", ["c1", "c2", "litellm:ai-tool:claude-code"]),
+            ('["j1", "j2"]', ["j1", "j2", "litellm:ai-tool:claude-code"]),
+            ("c1, litellm:ai-tool:forged", ["c1", "litellm:ai-tool:claude-code"]),
+            (["listed"], ["litellm:ai-tool:claude-code"]),
+        ],
+    )
+    def test_string_caller_tags_survive_the_proxy_replacing_metadata_tags_with_its_own_list(
+        self, sent_tags: object, expected: Sequence[str]
+    ) -> None:
+        proxy_tags: Final = ["litellm:ai-tool:claude-code"]
+        attributes: Final = _emitted(
+            {
+                "call_type": "acompletion",
+                "litellm_params": {"metadata": {"tags": proxy_tags, "requester_metadata": {"tags": sent_tags}}},
+                "standard_logging_object": {"request_tags": proxy_tags},
+            }
+        )
+
+        assert json.loads(str(attributes["langfuse.trace.tags"])) == expected
+
     def test_no_tags_anywhere_leaves_trace_tags_unset(self) -> None:
         attributes: Final = _emitted({"call_type": "acompletion", "litellm_params": {"metadata": {}}})
 
@@ -1821,7 +1844,9 @@ def _exported_calls(
 
     def log() -> None:
         for litellm_params in calls:
-            own_copy: Final = {key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()}
+            own_copy: Final = {
+                key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()
+            }
             logger.log_success_event({**CHAT_KWARGS, "litellm_params": own_copy}, _chat_response("ok"), at, at)  # pyright: ignore[reportUnknownMemberType]  # the v1 logger hooks are untyped
 
     try:
@@ -1964,6 +1989,8 @@ def test_a_call_in_a_named_trace_derives_trace_input_and_output_unless_it_only_c
 def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> None:
     named: Final = {"metadata": {"trace_id": "order-1234"}}
     not_installed: Final = {name: None for name in sys.modules if name == "langfuse" or name.startswith("langfuse.")}
-    with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
+    with patch.dict(
+        sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}
+    ):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
