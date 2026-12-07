@@ -18,6 +18,7 @@ litellm/proxy/mcp_server/
   mcp_server_manager.py      # upstream server registry, clients, tool routing  [PR7: _create_mcp_client swaps resolve_mcp_auth -> resolve_credentials]
   auth/
     user_api_key_auth_mcp.py # LiteLLM admission auth and MCP request headers
+    auth_profile_grants.py   # the caller's per-server auth profile grants (agent, key, team)
     token_exchange.py        # OAuth token exchange handling                    [unchanged, V1TokenExchangeAdapter delegates here]
     litellm_auth_handler.py  # authenticated-user adapter for MCP sessions
   client_allowlist.py        # gateway-level client application allowlist (mcp_allowed_clients), a leaf module with no litellm.proxy imports
@@ -36,6 +37,8 @@ litellm/proxy/mcp_server/
   oauth2_token_cache.py      # OAuth2 and per-user token resolution/cache        [PR7: resolve_mcp_auth removed, cache class stays, V1OAuth2CacheAdapter delegates to async_get_token]
   db.py                      # MCP server, credential, env var, submission DB access  [unchanged, V1ByokStore delegates to _get_byok_credential / get_user_credential]
   toolset_db.py              # MCP toolset DB access
+  auth_profiles.py           # parse a server's additional_auth list and check its profiles hold credentials
+  stored_auth_profiles.py    # encrypt, merge and decrypt a server's stored additional_auth profiles
   rest_endpoints.py          # proxy REST facade for listing/calling MCP tools   [PR7: 7-arm only — pass identity + inbound token down instead of mcp_auth_header]
   openapi_to_mcp_generator.py# OpenAPI spec to MCP tool generation
   sampling_handler.py        # MCP sampling to LiteLLM completion flow

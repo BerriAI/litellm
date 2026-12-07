@@ -3,11 +3,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from itertools import groupby
+from io import BytesIO
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, Protocol, TypeVar
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Response, status
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm import constants
@@ -16,6 +17,7 @@ from litellm.constants import PTU_SENTINEL_API_KEY, SUBSCRIPTION_BACKED_PROVIDER
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.spend_tracking.key_metadata_recovery import (
+    KeyMetadataDict,
     attach_user_details,
     recover_cli_session_key_metadata,
     recover_double_hashed_key_metadata,
@@ -30,7 +32,7 @@ from litellm.repositories.daily_activity_buckets import (
     model_group_bucket,
     raw_api_key_filter,
 )
-from litellm.repositories.daily_activity_repository import DailyActivityRepository
+from litellm.repositories.daily_activity_repository import DailyActivityRepository, DailyReportSnapshot
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     BreakdownMetrics,
     DailySpendData,
@@ -58,7 +60,7 @@ from litellm.types.repositories.daily_activity import (
     SpendLogsWindow,
 )
 
-_T: Final = TypeVar("_T")
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +253,12 @@ def update_metrics(existing_metrics: SpendMetrics, record: DailySpendRecord) -> 
     existing_metrics.total_tokens += prompt_tokens + completion_tokens
     existing_metrics.cache_read_input_tokens += record.cache_read_input_tokens or 0
     existing_metrics.cache_creation_input_tokens += record.cache_creation_input_tokens or 0
+    cache_cost: Final[object] = getattr(record, "cache_cost", None)
+    priced_cache_tokens: Final[object] = getattr(record, "priced_cache_tokens", None)
+    if isinstance(cache_cost, (int, float)):
+        existing_metrics.cache_cost += cache_cost  # rebind-ok: accumulates in place
+    if isinstance(priced_cache_tokens, int):
+        existing_metrics.priced_cache_tokens += priced_cache_tokens  # rebind-ok: accumulates in place
     existing_metrics.compression_saved_tokens += record.compression_saved_tokens or 0
     existing_metrics.compression_savings_spend += record.compression_savings_spend or 0
     existing_metrics.prompt_caching_savings_spend += record.prompt_caching_savings_spend or 0
@@ -535,14 +543,14 @@ class _ProxyDailyActivityReads:
             self.prisma_client, api_keys - frozenset(result)
         )
         still_missing: Final = api_keys - frozenset(result) - frozenset(from_session_keys)
-        from_reverse_hash: Final = (
+        from_reverse_hash: Final[Mapping[str, KeyMetadataDict]] = (
             await recover_double_hashed_key_metadata(self.prisma_client, still_missing)
             if still_missing
             else MappingProxyType({})
         )
         after_token_recovery: Final = MappingProxyType({**result, **from_session_keys, **from_reverse_hash})
         unresolved: Final = api_keys - frozenset(after_token_recovery)
-        from_spend_logs: Final = (
+        from_spend_logs: Final[Mapping[str, KeyMetadataDict]] = (
             await recover_key_metadata_from_spend_logs(self.prisma_client, unresolved, window)
             if unresolved and window is not None
             else MappingProxyType({})
@@ -739,6 +747,8 @@ def sum_spend_metrics(metrics: Sequence[SpendMetrics]) -> SpendMetrics:
         completion_tokens=sum(metric.completion_tokens for metric in metrics),
         cache_read_input_tokens=sum(metric.cache_read_input_tokens for metric in metrics),
         cache_creation_input_tokens=sum(metric.cache_creation_input_tokens for metric in metrics),
+        cache_cost=sum(metric.cache_cost for metric in metrics),
+        priced_cache_tokens=sum(metric.priced_cache_tokens for metric in metrics),
         compression_saved_tokens=sum(metric.compression_saved_tokens for metric in metrics),
         compression_savings_spend=sum(metric.compression_savings_spend for metric in metrics),
         prompt_caching_savings_spend=sum(metric.prompt_caching_savings_spend for metric in metrics),
@@ -771,6 +781,8 @@ def _record_to_spend_metrics(record: RollupMetricsRow) -> SpendMetrics:
         total_tokens=prompt_tokens + completion_tokens,
         cache_read_input_tokens=record.cache_read_input_tokens or 0,
         cache_creation_input_tokens=record.cache_creation_input_tokens or 0,
+        cache_cost=record.cache_cost or 0.0,
+        priced_cache_tokens=record.priced_cache_tokens or 0,
         compression_saved_tokens=record.compression_saved_tokens or 0,
         compression_savings_spend=record.compression_savings_spend or 0,
         prompt_caching_savings_spend=record.prompt_caching_savings_spend or 0,
@@ -982,6 +994,7 @@ async def get_daily_activity(
     | None = None,
     team_ids: tuple[str, ...] | None = None,
     app_id: str | None = None,
+    app_group_id: str | None = None,
 ) -> SpendAnalyticsPaginatedResponse:
     if prisma_client is None:
         raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.db_not_connected_error.value})
@@ -1008,7 +1021,7 @@ async def get_daily_activity(
             timezone_offset_minutes,
             include_current_utc_day,
         )
-        scope: Final = replace(base_scope, team_ids=team_ids, app_id=app_id)
+        scope: Final = replace(base_scope, team_ids=team_ids, app_id=app_id, app_group_id=app_group_id)
         repository: Final = daily_activity_repository(prisma_client)
         page_data: Final = await repository.daily_rows(scope, page=page, page_size=page_size)
         daily_spend_data: Final = page_data.rows
@@ -1058,6 +1071,8 @@ async def get_daily_activity(
                 total_failed_requests=metadata_metrics.failed_requests,
                 total_cache_read_input_tokens=metadata_metrics.cache_read_input_tokens,
                 total_cache_creation_input_tokens=metadata_metrics.cache_creation_input_tokens,
+                total_cache_cost=metadata_metrics.cache_cost,
+                total_priced_cache_tokens=metadata_metrics.priced_cache_tokens,
                 total_compression_saved_tokens=metadata_metrics.compression_saved_tokens,
                 total_compression_savings_spend=metadata_metrics.compression_savings_spend,
                 total_prompt_caching_savings_spend=metadata_metrics.prompt_caching_savings_spend,
@@ -1161,6 +1176,13 @@ async def _user_entity_metadata(
     repository: DailyActivityRepository, entity_rows: Sequence[EntityRollupRow]
 ) -> Mapping[str, Mapping[str, object]]:
     user_ids: Final = frozenset(row.entity_id for row in entity_rows if row.entity_id)
+    return await _user_metadata_by_ids(repository, user_ids)
+
+
+async def _user_metadata_by_ids(
+    repository: DailyActivityRepository,
+    user_ids: frozenset[str],
+) -> Mapping[str, Mapping[str, object]]:
     users: Final = await unless_database_fails(
         repository.user_metadata(user_ids), MappingProxyType({}), "its entity user metadata"
     )
@@ -1258,33 +1280,8 @@ async def get_daily_activity_aggregated(
         )
         return SpendAnalyticsPaginatedResponse(
             results=list(results),
-            metadata=DailySpendMetadata(
-                total_spend=aggregated["totals"].spend,
-                total_flat_cost=aggregated["totals"].flat_cost,
-                total_prompt_tokens=aggregated["totals"].prompt_tokens,
-                total_completion_tokens=aggregated["totals"].completion_tokens,
-                total_tokens=aggregated["totals"].total_tokens,
-                total_api_requests=aggregated["totals"].api_requests,
-                total_successful_requests=aggregated["totals"].successful_requests,
-                total_failed_requests=aggregated["totals"].failed_requests,
-                total_cache_read_input_tokens=aggregated["totals"].cache_read_input_tokens,
-                total_cache_creation_input_tokens=aggregated["totals"].cache_creation_input_tokens,
-                total_compression_saved_tokens=aggregated["totals"].compression_saved_tokens,
-                total_compression_savings_spend=aggregated["totals"].compression_savings_spend,
-                total_prompt_caching_savings_spend=aggregated["totals"].prompt_caching_savings_spend,
-                total_gateway_injected_caching_savings_spend=aggregated[
-                    "totals"
-                ].gateway_injected_caching_savings_spend,
-                total_autorouter_savings_spend=aggregated["totals"].autorouter_savings_spend,
-                total_customer_margin_spend=aggregated["totals"].customer_margin_spend,
-                total_response_time_ms=aggregated["totals"].total_response_time_ms,
-                total_timed_requests=aggregated["totals"].timed_requests,
-                page=1,
-                total_pages=1,
-                has_more=False,
-                api_key_limit=api_key_limit,
-                total_api_keys=aggregated_rows.distinct_api_keys,
-                entity_total_api_keys=entity_total_api_keys,
+            metadata=_aggregated_metadata(
+                aggregated["totals"], api_key_limit, aggregated_rows.distinct_api_keys, entity_total_api_keys
             ),
         )
     except Exception as exc:
@@ -1292,3 +1289,139 @@ async def get_daily_activity_aggregated(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail={"error": f"Failed to fetch analytics: {exc}"}
         )
+
+
+def _aggregated_metadata(
+    totals: SpendMetrics, api_key_limit: int, distinct_api_keys: int, entity_total_api_keys: Mapping[str, int] | None
+) -> DailySpendMetadata:
+    return DailySpendMetadata(
+        total_spend=totals.spend,
+        total_flat_cost=totals.flat_cost,
+        total_prompt_tokens=totals.prompt_tokens,
+        total_completion_tokens=totals.completion_tokens,
+        total_tokens=totals.total_tokens,
+        total_api_requests=totals.api_requests,
+        total_successful_requests=totals.successful_requests,
+        total_failed_requests=totals.failed_requests,
+        total_cache_read_input_tokens=totals.cache_read_input_tokens,
+        total_cache_creation_input_tokens=totals.cache_creation_input_tokens,
+        total_cache_cost=totals.cache_cost,
+        total_priced_cache_tokens=totals.priced_cache_tokens,
+        total_compression_saved_tokens=totals.compression_saved_tokens,
+        total_compression_savings_spend=totals.compression_savings_spend,
+        total_prompt_caching_savings_spend=totals.prompt_caching_savings_spend,
+        total_gateway_injected_caching_savings_spend=totals.gateway_injected_caching_savings_spend,
+        total_autorouter_savings_spend=totals.autorouter_savings_spend,
+        total_customer_margin_spend=totals.customer_margin_spend,
+        total_response_time_ms=totals.total_response_time_ms,
+        total_timed_requests=totals.timed_requests,
+        page=1,
+        total_pages=1,
+        has_more=False,
+        api_key_limit=api_key_limit,
+        total_api_keys=distinct_api_keys,
+        entity_total_api_keys=dict(entity_total_api_keys) if entity_total_api_keys is not None else None,
+    )
+
+
+class DailyActivityJSONResponse(Response):
+    media_type = "application/json"
+
+    def __init__(self, body: bytes, populated_days: int, metadata: DailySpendMetadata) -> None:
+        super().__init__(body)
+        self.trace_summary: Final = MappingProxyType(
+            {
+                "populated_days": populated_days,
+                "response_bytes": len(body),
+                "total_spend": metadata.total_spend,
+                "total_api_requests": metadata.total_api_requests,
+                "total_tokens": metadata.total_tokens,
+            }
+        )
+
+
+def _write_report_day(
+    body: BytesIO,
+    index: int,
+    day: str,
+    snapshot: DailyReportSnapshot,
+    key_metadata: Mapping[str, KeyMetadataRow] | None,
+    entity_metadata: Mapping[str, Mapping[str, object]],
+) -> tuple[int, tuple[tuple[str, int], ...]]:
+    grouping: Final = snapshot.groups.rows(day)
+    key_count: Final = next((r.distinct_api_keys for r in grouping if r.distinct_api_keys is not None), 0)
+    base: Final = _aggregate_grouping_sets_records_sync(records=grouping, api_key_metadata=key_metadata)["results"]
+    rows: Final = snapshot.entities.rows(day) if snapshot.entities is not None else ()
+    if rows:
+        _fold_entity_rollups_sync(
+            results=base, entity_rows=rows, api_key_metadata=key_metadata, entity_metadata_field=entity_metadata
+        )
+    result: Final = (
+        _day_with_guardrails(base[0], snapshot.guardrails.rows(day)) if snapshot.guardrails is not None else base[0]
+    )
+    counts: Final = tuple(
+        (r.entity_id or "Unassigned", r.distinct_api_keys)
+        for r in rows
+        if r.api_key_rolled and r.distinct_api_keys is not None
+    )
+    if index:
+        body.write(b",")
+    body.write(result.model_dump_json().encode())
+    return key_count, counts
+
+
+def _encode_daily_report(
+    snapshot: DailyReportSnapshot,
+    key_metadata: Mapping[str, KeyMetadataRow] | None,
+    entity_metadata: Mapping[str, Mapping[str, object]],
+    api_key_limit: int,
+) -> DailyActivityJSONResponse:
+    totals: Final = _record_to_spend_metrics(snapshot.groups.rows(None)[0])
+    dates: Final = sorted((day for day in snapshot.groups.pages if day is not None), reverse=True)
+    body: Final = BytesIO()
+    body.write(b'{"results":[')
+    summaries: Final = tuple(
+        _write_report_day(body, index, day, snapshot, key_metadata, entity_metadata) for index, day in enumerate(dates)
+    )
+    entity_counts: Final = (
+        dict(chain.from_iterable(counts for _, counts in summaries)) if snapshot.entities is not None else None
+    )
+    metadata: Final = _aggregated_metadata(
+        totals, api_key_limit, max((key_count for key_count, _ in summaries), default=0), entity_counts
+    )
+    body.write(b'],"metadata":')
+    body.write(metadata.model_dump_json().encode())
+    body.write(b"}")
+    return DailyActivityJSONResponse(body.getvalue(), len(dates), metadata)
+
+
+async def get_user_daily_report(
+    repository: DailyActivityRepository,
+    scope: DailyActivityScope,
+    *,
+    api_key_limit: int,
+    include_entity_breakdown: bool,
+    include_guardrail_breakdown: bool,
+    entity_metadata_field: Mapping[str, Mapping[str, object]] | None,
+) -> DailyActivityJSONResponse:
+    snapshot: Final = await repository.report_snapshot(
+        scope,
+        api_key_limit=api_key_limit,
+        include_entity_breakdown=include_entity_breakdown,
+        include_guardrails=include_guardrail_breakdown,
+    )
+    key_metadata: Final = await unless_database_fails(
+        repository.key_metadata(snapshot.groups.api_keys, spend_logs_window(frozenset(snapshot.groups.pages))),
+        None,
+        "its key metadata",
+    )
+    users: Final[Mapping[str, Mapping[str, object]]] = (
+        await _user_metadata_by_ids(repository, snapshot.entities.entity_ids) if snapshot.entities else {}
+    )
+    return await asyncio.to_thread(
+        _encode_daily_report,
+        snapshot,
+        key_metadata,
+        MappingProxyType({**users, **(entity_metadata_field or {})}),
+        api_key_limit,
+    )

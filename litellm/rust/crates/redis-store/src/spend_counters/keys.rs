@@ -14,9 +14,15 @@ pub enum CustomerScope {
     AppOrganization,
     #[strum(serialize = "app_customer_member")]
     AppMember,
+    #[strum(serialize = "app_group")]
+    AppGroup,
+    #[strum(serialize = "app_group_customer_org")]
+    AppGroupOrganization,
 }
 
-/// One budget's spend counter. `parse` and `key` round-trip `main`'s `spend:*` keys exactly.
+const FLOOR_PREFIX: &str = "spend_db_floor:";
+
+/// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpendCounter {
     /// The charges-only twin of a key, team, user, org or end user lifetime counter, which budget
@@ -49,6 +55,7 @@ pub enum SpendCounter {
     Tag(String),
     Project(String),
     ModelAccessGroup(String),
+    Scope(String),
     ShadowEval(String),
     CustomerOrg(String),
     CustomerTeam(String),
@@ -56,6 +63,8 @@ pub enum SpendCounter {
     App(String),
     AppCustomerOrg(String),
     AppCustomerMember(String),
+    AppGroup(String),
+    AppGroupCustomerOrg(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +100,7 @@ impl SpendCounter {
             Self::Tag(name) => format!("spend:tag:{name}"),
             Self::Project(id) => format!("spend:project:{id}"),
             Self::ModelAccessGroup(name) => format!("spend:model_access_group:{name}"),
+            Self::Scope(id) => format!("spend:scope:{id}"),
             Self::ShadowEval(job_id) => format!("spend:shadow_eval:{job_id}"),
             Self::CustomerOrg(id) => format!("spend:customer_org:{id}"),
             Self::CustomerTeam(id) => format!("spend:customer_team:{id}"),
@@ -98,21 +108,46 @@ impl SpendCounter {
             Self::App(id) => format!("spend:app:{id}"),
             Self::AppCustomerOrg(id) => format!("spend:app_customer_org:{id}"),
             Self::AppCustomerMember(id) => format!("spend:app_customer_member:{id}"),
+            Self::AppGroup(id) => format!("spend:app_group:{id}"),
+            Self::AppGroupCustomerOrg(id) => format!("spend:app_group_customer_org:{id}"),
         }
+    }
+
+    /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
+    /// other counter, which has no twin.
+    pub fn committed_twin(self) -> Option<Self> {
+        matches!(
+            self,
+            Self::Key { window: None, .. }
+                | Self::Team { window: None, .. }
+                | Self::User(_)
+                | Self::Org(_)
+                | Self::EndUser(_)
+        )
+        .then(|| Self::Committed(Box::new(self)))
+    }
+
+    /// `spend_db_floor:{key}`, where a process keeps the spend it last read from the counter's
+    /// row for a few seconds.
+    pub fn floor_key(&self) -> String {
+        format!("{FLOOR_PREFIX}{}", self.key())
+    }
+
+    /// The counter a `spend_db_floor:` key keeps the row's spend for.
+    pub fn parse_floor(key: &str) -> Result<Self, NotASpendCounter> {
+        key.strip_prefix(FLOOR_PREFIX)
+            .ok_or_else(|| NotASpendCounter(key.to_owned()))
+            .and_then(Self::parse)
     }
 
     pub fn parse(key: &str) -> Result<Self, NotASpendCounter> {
         let invalid = || NotASpendCounter(key.to_owned());
         let rest = key.strip_prefix("spend:").ok_or_else(invalid)?;
         if let Some(twin) = rest.strip_prefix("committed:") {
-            return match Self::parse(&format!("spend:{twin}")).map_err(|_| invalid())? {
-                counter @ (Self::Key { window: None, .. }
-                | Self::Team { window: None, .. }
-                | Self::User(_)
-                | Self::Org(_)
-                | Self::EndUser(_)) => Ok(Self::Committed(Box::new(counter))),
-                _ => Err(invalid()),
-            };
+            return Self::parse(&format!("spend:{twin}"))
+                .ok()
+                .and_then(Self::committed_twin)
+                .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
         if let Ok(scope) = scope.parse::<CustomerScope>() {
@@ -132,6 +167,8 @@ impl SpendCounter {
                     CustomerScope::App => Self::App(id.to_owned()),
                     CustomerScope::AppOrganization => Self::AppCustomerOrg(id.to_owned()),
                     CustomerScope::AppMember => Self::AppCustomerMember(id.to_owned()),
+                    CustomerScope::AppGroup => Self::AppGroup(id.to_owned()),
+                    CustomerScope::AppGroupOrganization => Self::AppGroupCustomerOrg(id.to_owned()),
                 }),
             };
         }
@@ -170,6 +207,7 @@ impl SpendCounter {
             "tag" => Self::Tag(id.to_owned()),
             "project" => Self::Project(id.to_owned()),
             "model_access_group" => Self::ModelAccessGroup(id.to_owned()),
+            "scope" if !id.is_empty() => Self::Scope(id.to_owned()),
             "shadow_eval" => Self::ShadowEval(id.to_owned()),
             _ => return Err(invalid()),
         })
@@ -181,6 +219,7 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
+    #[case::scope("spend:scope:scope-id:user%3A1:1mo@2026-12-01")]
     #[case::member("spend:customer_member:member%3A1:window:1mo@2026-11-01T05:30:00+00:00")]
     #[case::team("spend:customer_team:team:window:12mo@2026-01-01T05:30:00+00:00")]
     #[case::organization("spend:customer_org:org:window:1mo@2026-11-01T00:00:00+00:00")]
@@ -197,11 +236,38 @@ mod tests {
     #[case::app_member_window(
         "spend:app_customer_member:application%3Amember:window:12mo@2026-01-01T00:00:00+00:00"
     )]
+    #[case::app_group("spend:app_group:group:lifetime")]
+    #[case::app_group_org("spend:app_group_customer_org:group:org:lifetime")]
+    #[case::app_group_window("spend:app_group:group:window:1mo@2026-11-01T00:00:00+00:00")]
+    #[case::app_group_org_window(
+        "spend:app_group_customer_org:group%3Aorg:window:1mo@2026-11-01T00:00:00+00:00"
+    )]
     fn customer_counter_keys_round_trip(#[case] key: &str) {
         assert_eq!(
             SpendCounter::parse(key).expect("customer counter").key(),
             key
         );
+    }
+
+    #[rstest]
+    #[case::key("spend:key:k", Some("spend:committed:key:k"))]
+    #[case::team("spend:team:t", Some("spend:committed:team:t"))]
+    #[case::user("spend:user:u", Some("spend:committed:user:u"))]
+    #[case::org("spend:org:o", Some("spend:committed:org:o"))]
+    #[case::end_user("spend:end_user:e", Some("spend:committed:end_user:e"))]
+    #[case::key_window("spend:key:k:window:1d", None)]
+    #[case::user_window("spend:user_window:u:1d", None)]
+    #[case::tag("spend:tag:t", None)]
+    #[case::team_member("spend:team_member:u:t", None)]
+    fn committed_twins_exist_only_for_lifetime_entity_counters(
+        #[case] key: &str,
+        #[case] twin: Option<&str>,
+    ) {
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
+        assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
+        if let Some(twin) = twin {
+            assert_eq!(SpendCounter::parse(twin).ok(), committed);
+        }
     }
 
     #[rstest]

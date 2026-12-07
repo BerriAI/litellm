@@ -54,6 +54,21 @@ impl CacheRequest {
             identity,
         }
     }
+
+    /// The request as signed by `signer`, an identity its wire headers do not carry, so requests
+    /// signed as two identities never share an entry. An unsigned request keeps its key.
+    pub fn signed_as(self, signer: Option<&str>) -> Self {
+        let input = match (signer, self.input) {
+            (Some(signer), Value::Object(fields)) => Value::Object(
+                fields
+                    .into_iter()
+                    .chain([("signer".to_owned(), Value::from(signer))])
+                    .collect(),
+            ),
+            (_, input) => input,
+        };
+        Self { input, ..self }
+    }
 }
 
 pub trait StreamCachable: Cachable {
@@ -85,7 +100,7 @@ impl CacheSession {
         options: Option<CacheOptions>,
         request: &CacheRequest,
     ) -> Option<Self> {
-        let options = options.filter(|options| options.policy.enabled())?;
+        let options = options.filter(|options| options.policy.is_enabled())?;
         let service = service?;
         let input = request.input.clone();
         let request = options.request(&service.config().namespace, P::SURFACE, input);
@@ -160,7 +175,7 @@ where
     Fut: Future<Output = Result<P::Response, Error>>,
 {
     let identity = request.identity.clone();
-    crate::diagnostic::provider(&identity.model, &identity.provider);
+    crate::diagnostic::record_provider(&identity.model, &identity.provider);
     let session = CacheSession::prepare::<P>(cache, options, &request);
     let hit = match &session {
         Some(session) => session.lookup::<P>().await.and_then(|entry| match entry {
@@ -206,7 +221,7 @@ where
     Fut: Future<Output = Result<OutputOf<P>, Error>>,
 {
     let identity = request.identity.clone();
-    crate::diagnostic::provider(&identity.model, &identity.provider);
+    crate::diagnostic::record_provider(&identity.model, &identity.provider);
     let session = CacheSession::prepare::<P>(cache, options, &request);
     let cache = CallCache::<P> {
         session,
@@ -236,22 +251,9 @@ pub struct CallCache<P> {
 }
 
 impl<P: StreamCachable> CallCache<P> {
-    pub fn from_wire(
-        cache: Option<&ScopedCache>,
-        policy: CachePolicy,
-        identity: &ProviderIdentity,
-        wire: &WireRequest,
-    ) -> Self {
-        Self::new(
-            cache,
-            policy,
-            CacheRequest::from_wire(identity.clone(), Some(wire)),
-        )
-    }
-
     pub fn new(cache: Option<&ScopedCache>, policy: CachePolicy, request: CacheRequest) -> Self {
         let session = cache.and_then(|cache| {
-            if !policy.enabled() {
+            if !policy.is_enabled() {
                 return None;
             }
             let options = cache.options(Some(policy));
@@ -442,8 +444,8 @@ mod tests {
             source,
         };
         let error = publish(facts, &RejectResult, None).await.unwrap_err();
-        assert_eq!(error.declined().is_some(), may_decline);
-        assert_eq!(error.dispatched(), !may_decline);
+        assert_eq!(error.as_declined().is_some(), may_decline);
+        assert_eq!(error.may_have_reached_provider(), !may_decline);
         assert!(
             litellm_error::Report::new(&error)
                 .to_string()
