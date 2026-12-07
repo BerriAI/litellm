@@ -8,6 +8,7 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_object_list, attribute_or_none
 from litellm.proxy._types import (
     ANTHROPIC_SKILL_ROUTES,
     GOOGLE_AGENT_ROUTES,
@@ -89,8 +90,10 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
-_NON_MODEL_LLM_ROUTES: Final = (
-    *LiteLLMRoutes.agent_inference_routes.value,
+_HOSTED_RESOURCE_ROUTES: Final = (
+    *LiteLLMRoutes.agent_routes.value,
+    *LiteLLMRoutes.mcp_routes.value,
+    *LiteLLMRoutes.skill_hub_routes.value,
     *LiteLLMRoutes.trace_telemetry_routes.value,
     *ANTHROPIC_SKILL_ROUTES,
     *GOOGLE_AGENT_ROUTES,
@@ -218,7 +221,6 @@ class RouteChecks:
         request: Request | None = None,
     ) -> bool:
 
-        allowed_routes = valid_token.allowed_routes
         hosted: Final = HostedGrant.from_credential(valid_token)
         if hosted is not None:
             from .auth_utils import request_dispatched_to_pass_through_endpoint
@@ -229,7 +231,7 @@ class RouteChecks:
             method: Final = RouteChecks.get_request_method(request)
             if method and hosted.allows_resource(method, route):
                 return True
-            if RouteChecks.check_route_access(route, _NON_MODEL_LLM_ROUTES):
+            if RouteChecks.check_route_access(route, _HOSTED_RESOURCE_ROUTES):
                 raise HTTPException(403, "This operation is outside the scope of the Gateway sign-in")
             if auth_managed_route(route) == "model":
                 if not auth_managed_agent_route_allowed(route, method):
@@ -238,9 +240,12 @@ class RouteChecks:
                     return True
             if RouteChecks.is_builtin_eu_jev_decision_route(route) and method == "POST":
                 return True
-            allowed_routes = ["llm_api_routes_without_mcp"]
-        if not isinstance(allowed_routes, list) or not allowed_routes:
-            return True
+            allowed_routes = ("llm_api_routes_without_mcp",)
+        else:
+            routes: Final = as_object_list(attribute_or_none(valid_token, "allowed_routes"))
+            if not routes:
+                return True
+            allowed_routes = tuple(entry for entry in routes if isinstance(entry, str))
 
         denied_auth_enforced_pass_through_route = False
 
