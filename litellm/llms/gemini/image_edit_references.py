@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
@@ -12,10 +12,11 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 )
 from litellm.llms.vertex_ai.gemini.transformation import process_gemini_media, should_inline_remote_media
 from litellm.types.images.main import UnsupportedImageParam
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.vertex_ai import PartType
 
 
-class _ImageReference(BaseModel):
+class _ImageReference(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     image_url: str

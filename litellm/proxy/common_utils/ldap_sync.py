@@ -6,7 +6,7 @@ from threading import Event
 from typing import Final, Protocol
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -24,6 +24,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
@@ -220,7 +221,7 @@ class LDAPSync:
         await self._sync()
 
 
-class _EnabledFlag(BaseModel):
+class _EnabledFlag(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     enabled: bool = False

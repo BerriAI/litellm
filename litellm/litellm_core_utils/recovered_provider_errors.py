@@ -4,23 +4,24 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from litellm._logging import redact_string, verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import StandardLoggingRecoveredProviderError
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 
-class _RecoveredProviderErrorDetail(BaseModel):
+class _RecoveredProviderErrorDetail(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     type: str | None = None
     message: str | None = None
 
 
-class _RecoveredProviderErrorPayload(BaseModel):
+class _RecoveredProviderErrorPayload(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     error: _RecoveredProviderErrorDetail | None = None
     type: str | None = None

@@ -1,13 +1,14 @@
 from collections.abc import Mapping
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
 from litellm.constants import SEMANTIC_CACHE_PARAMS_KEY, SEMANTIC_CACHE_POLICY_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
-class SemanticCacheParams(BaseModel):
+class SemanticCacheParams(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     enabled: bool | None = None
@@ -18,7 +19,7 @@ class SemanticCacheParams(BaseModel):
 CachePolicyScope: TypeAlias = Literal["key", "user", "team", "global"]
 
 
-class SemanticCachePolicy(BaseModel):
+class SemanticCachePolicy(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     scope: CachePolicyScope

@@ -2,7 +2,7 @@ import json
 from typing import Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter
+from pydantic import ConfigDict, StrictBool, TypeAdapter
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.lens.collection import (
@@ -28,6 +28,7 @@ from litellm.integrations.lens.collection import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.repositories.user_repository import UserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -36,7 +37,7 @@ router: Final = APIRouter(prefix="/lens/collection", tags=["Lens collection"])
 ShownSource: TypeAlias = DecisionSource | Literal["excluded", "optedOut", "unconfigured"]
 
 
-class GatewayCollection(BaseModel):
+class GatewayCollection(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     mode: CollectionMode | None
@@ -44,25 +45,25 @@ class GatewayCollection(BaseModel):
     content_locked: bool
 
 
-class ModeChange(BaseModel):
+class ModeChange(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     mode: CollectionMode
 
 
-class ContentChange(BaseModel):
+class ContentChange(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     enabled: StrictBool
 
 
-class RuleChange(BaseModel):
+class RuleChange(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     enabled: StrictBool | None
 
 
-class EffectiveCollection(BaseModel):
+class EffectiveCollection(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     enabled: bool
@@ -74,7 +75,7 @@ class MyCollection(EffectiveCollection):
     can_change_switches: bool
 
 
-class EntityRule(BaseModel):
+class EntityRule(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     kind: Scope
@@ -84,7 +85,7 @@ class EntityRule(BaseModel):
     effective: EffectiveCollection
 
 
-class _Entity(BaseModel):
+class _Entity(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     scope: Scope

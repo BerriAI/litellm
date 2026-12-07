@@ -1,7 +1,7 @@
 from typing import Final
 from urllib.parse import quote
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 
 from litellm.constants import FLEET_MODEL_OWNERSHIP_FIELD
 from litellm.proxy.control_plane.common.fanout import Failure, parse_reply
@@ -13,18 +13,19 @@ from litellm.proxy.control_plane.dataplanes.registry import Dataplane
 from litellm.proxy.control_plane.fleet.access import SERVICE_CALLER, regional_failure
 from litellm.proxy.control_plane.fleet.kind import Inventoried
 from litellm.proxy.control_plane.store.fleet_models import ModelTarget
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison, model_public_name
 
 _COMPARISON: Final = TypeAdapter(ModelComparison)
 
 
-class _Info(BaseModel, frozen=True):
+class _Info(LiteLLMFrozenBaseModel, frozen=True):
     id: str | None = None
     team_id: str | None = None
     team_public_model_name: str | None = None
 
 
-class _Entry(BaseModel, frozen=True):
+class _Entry(LiteLLMFrozenBaseModel, frozen=True):
     model_name: str
     model_info: _Info
 
@@ -33,7 +34,7 @@ class _Entry(BaseModel, frozen=True):
         return model_public_name(self.model_name, self.model_info.team_id, self.model_info.team_public_model_name)
 
 
-class _Page(BaseModel, frozen=True):
+class _Page(LiteLLMFrozenBaseModel, frozen=True):
     data: tuple[_Entry, ...]
 
 

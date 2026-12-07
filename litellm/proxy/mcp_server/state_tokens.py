@@ -10,11 +10,12 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import ConfigDict, JsonValue, ValidationError
 
 from litellm.proxy.common_utils.encrypt_decrypt_utils import fips_open_with_derived_key, fips_seal_with_derived_key
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 _PREFIX: Final = "mcp_state_v1."
 _MAX_TOKEN_LENGTH: Final = 65536
@@ -29,7 +30,7 @@ class StateTokenError(str, Enum):
     TOO_LARGE = "Pagination state exceeds the supported size"
 
 
-class _Envelope(BaseModel):
+class _Envelope(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     expires_at: int

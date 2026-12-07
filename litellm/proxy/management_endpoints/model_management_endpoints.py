@@ -236,7 +236,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 
-class KubernetesPodsResponse(BaseModel):
+class KubernetesPodsResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model_id: str
@@ -896,7 +896,7 @@ class _StrategyRouterIdentity:
     tags: tuple[str, ...]
 
 
-class _StoredRouterIdentityRow(BaseModel):
+class _StoredRouterIdentityRow(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, protected_namespaces=())
 
     model_id: str

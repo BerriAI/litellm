@@ -6,7 +6,7 @@ from itertools import chain
 from typing import Final, Protocol, TypeAlias, TypeVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import ConfigDict, JsonValue, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -16,9 +16,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, proxy_reques
 from litellm.litellm_core_utils.internal_call_metadata import BUDGET_RESERVATION_METADATA_KEYS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.repositories.table_repositories import BackgroundResponseCreatorRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
-class BackgroundResponseCreateContext(BaseModel):
+class BackgroundResponseCreateContext(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model: str
@@ -32,7 +33,7 @@ class BackgroundResponseCreateContext(BaseModel):
     key_or_team_logging: bool = False
 
 
-class BackgroundResponseCreator(BaseModel):
+class BackgroundResponseCreator(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     response_id: str

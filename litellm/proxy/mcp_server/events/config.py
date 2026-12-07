@@ -3,8 +3,9 @@ from fnmatch import fnmatchcase
 from types import MappingProxyType
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.mcp_server.events import EVENTS_PROTOCOL_VERSION
 from litellm.types.mcp_server.mcp_server_manager import MCPEventCallbackBase, MCPServer, MCPServerEventsConfig
 
@@ -20,7 +21,7 @@ _SETTING_KEYS: Final = MappingProxyType(
 )
 
 
-class EventsSettings(BaseModel):
+class EventsSettings(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     enabled: bool = False

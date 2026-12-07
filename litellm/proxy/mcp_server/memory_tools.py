@@ -6,12 +6,13 @@ from typing import Final
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.memory import scoped
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
@@ -46,7 +47,7 @@ class _Update(scoped.EditMemory, frozen=True):
     id: str
 
 
-class _Delete(BaseModel, extra="forbid", frozen=True):
+class _Delete(LiteLLMFrozenBaseModel, extra="forbid", frozen=True):
     id: str
 
 

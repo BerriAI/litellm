@@ -88,6 +88,7 @@ from litellm.responses.utils import (
     opt_in_auto_reasoning_summary,
     responses_api_response_typed_where_valid,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
     ChatCompletionReasoningItem,
@@ -327,7 +328,7 @@ def _supports_audio_input(model: str, litellm_params: Mapping[str, object]) -> b
     )
 
 
-class _PromptCacheRequest(BaseModel):
+class _PromptCacheRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
     prompt_cache_options: object = None
 
@@ -1015,7 +1016,7 @@ def _responses_event_type(chunk: _StreamEvent) -> object:
     return event_type.value if isinstance(event_type, ResponsesAPIStreamEvents) else event_type
 
 
-class _TypedPayload(BaseModel):
+class _TypedPayload(LiteLLMBaseModel):
     """The ``type`` discriminator of a response_format dict or a Responses output item."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")

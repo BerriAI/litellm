@@ -1,7 +1,8 @@
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import ConfigDict, StrictBool
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
 class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
@@ -40,7 +41,7 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
     output_cost_per_token_above_200k_tokens_priority: Price | None = None
 
 
-class GeminiRealtimeModelCostMapConfig(BaseModel):
+class GeminiRealtimeModelCostMapConfig(LiteLLMBaseModel):
     """A cost map row's `gemini_realtime_model_config`: what a Gemini Live model does on every API that serves it."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")

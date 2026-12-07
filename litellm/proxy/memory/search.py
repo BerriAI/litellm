@@ -11,7 +11,6 @@ import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from openai import OpenAIError
-from pydantic import BaseModel
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -21,6 +20,7 @@ from litellm.llms.bedrock.web_identity_session_policy import S3_VECTORS_MEMORY_S
 from litellm.llms.s3_vectors.vector_stores.transformation import split_s3_vectors_store_id
 from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector
 from litellm.rag.ingestion.s3_vectors_ingestion import S3VectorsRAGIngestion
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 
 
 async def embed(text: str, encode: Embedder | None) -> Vector:
@@ -43,12 +43,12 @@ def space_tag(scope: str, scope_id: str) -> str:
     return hashlib.sha256(json.dumps((scope, scope_id, litellm.memory_embedding_model)).encode()).hexdigest()
 
 
-class _Hit(BaseModel, frozen=True):
+class _Hit(LiteLLMFrozenBaseModel, frozen=True):
     key: str
     distance: float
 
 
-class _Matches(BaseModel, frozen=True):
+class _Matches(LiteLLMFrozenBaseModel, frozen=True):
     vectors: tuple[_Hit, ...] = ()
 
 

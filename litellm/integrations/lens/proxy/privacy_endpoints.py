@@ -1,7 +1,7 @@
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import ConfigDict, StrictBool
 
 from litellm.integrations.lens.proxy.pages import dashboard_session, has_key_header, page_auth, same_origin
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -10,19 +10,20 @@ from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import lens_self_opt_out_allowed
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.user_repository import UserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 router: Final = APIRouter(tags=["Lens Privacy"])
 
 
-class LensPrivacyPreference(BaseModel):
+class LensPrivacyPreference(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     opted_out: StrictBool
 
 
-class LensPrivacyStatus(BaseModel):
+class LensPrivacyStatus(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     opted_out: bool
@@ -30,14 +31,14 @@ class LensPrivacyStatus(BaseModel):
     allow_lens_self_opt_out: bool
 
 
-class LensExclusionPage(BaseModel):
+class LensExclusionPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_ids: tuple[str, ...]
     next_cursor: str | None
 
 
-class LensExclusion(BaseModel):
+class LensExclusion(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_id: str

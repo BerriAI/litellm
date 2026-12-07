@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, RootModel
 
 from litellm.constants import DEFER_PYDANTIC_BUILD
 
-_SCHEMA_BUILD_LOCK: Final = threading.RLock()
+SCHEMA_BUILD_LOCK: Final = threading.RLock()
 _RootT = TypeVar("_RootT")
 
 
@@ -28,7 +28,7 @@ class LiteLLMBaseModel(BaseModel):
     ) -> bool | None:
         # Resolve names from the model's own module, never a caller frame: a deferred first-use build
         # reads f_locals 5 frames up, and on Python < 3.13 that rewrites the dict the caller's locals() returned
-        with _SCHEMA_BUILD_LOCK:
+        with SCHEMA_BUILD_LOCK:
             return super().model_rebuild(
                 force=force,
                 raise_errors=raise_errors,
@@ -62,7 +62,7 @@ class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Intera
         _parent_namespace_depth: int = 2,
         _types_namespace: Mapping[str, object] | None = None,
     ) -> bool | None:
-        with _SCHEMA_BUILD_LOCK:
+        with SCHEMA_BUILD_LOCK:
             return super().model_rebuild(
                 force=force,
                 raise_errors=raise_errors,
@@ -78,3 +78,10 @@ class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Intera
         if not type(self).__pydantic_complete__:
             type(self).model_rebuild(raise_errors=False)
         super().__setstate__({**state})
+
+
+class LiteLLMFrozenBaseModel(
+    LiteLLMBaseModel,
+    frozen=True,  # pyright: ignore[reportGeneralTypeIssues]  # Pydantic enforces frozen inheritance
+):
+    pass

@@ -5,7 +5,7 @@ Project repository for database operations on LiteLLM_ProjectTable.
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.repositories import rust_database
@@ -13,6 +13,7 @@ from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustProjectRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -39,7 +40,7 @@ GROUP BY daily.model
 """
 
 
-class _ModelSpendRow(BaseModel):
+class _ModelSpendRow(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model: str

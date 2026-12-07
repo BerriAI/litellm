@@ -2,7 +2,7 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ConfigDict, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
@@ -14,6 +14,7 @@ from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
 if TYPE_CHECKING:
     import httpx
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionRedactedThinkingBlock, ChatCompletionThinkingBlock
 from litellm.types.utils import (
     Choices,
@@ -113,12 +114,12 @@ def convert_model_response_to_streaming(
 UPSTREAM_ABORT_MESSAGE: Final = "Upstream generation aborted (finish_reason=abort)"
 
 
-class _StreamedChoice(BaseModel):
+class _StreamedChoice(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     finish_reason: object = None
 
 
-class _StreamedChunk(BaseModel):
+class _StreamedChunk(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     choices: tuple[_StreamedChoice, ...] | None = None
 

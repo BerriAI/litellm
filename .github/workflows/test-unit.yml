@@ -1373,6 +1373,7 @@ jobs:
           uv run --no-sync python .github/scripts/ci/run_parallel_checks.py --jobs 4 <<'EOF'
           python ./tests/code_coverage_tests/enforce_llms_folder_style.py
           python ./tests/code_coverage_tests/test_proxy_types_import.py
+          python ./tests/code_coverage_tests/check_deferred_models_build.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_generate_provider_endpoints_support.py
           LITELLM_MASTER_KEY="sk-$(openssl rand -hex 16)" PYTHONPATH=tests/e2e pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_e2e_metadata.py tests/code_coverage_tests/test_e2e_junit_report.py
           EOF

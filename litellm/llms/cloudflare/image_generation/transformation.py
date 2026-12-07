@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.images.fan_out import image_request_count
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -16,6 +16,7 @@ from litellm.llms.cloudflare.common_utils import (
     workers_ai_run_url,
 )
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues, OpenAIImageGenerationOptionalParams
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -29,7 +30,7 @@ _EXTRA_BODY: Final = TypeAdapter(Mapping[str, object])
 _ERROR_BODY_LIMIT: Final = 500
 
 
-class _WorkersAIImageResult(BaseModel):
+class _WorkersAIImageResult(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     image: str

@@ -2860,7 +2860,7 @@ class ImageObject(OpenAIImage):
             return self.dict()
 
 
-class ImageSVGUsage(BaseModel):
+class ImageSVGUsage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     model: str
@@ -5178,19 +5178,19 @@ class LiteLLMFineTuningJob(FineTuningJob):
         self._hidden_params = kwargs.get("_hidden_params", {})
 
 
-class _BatchInputTokensDetails(BaseModel):
+class _BatchInputTokensDetails(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     cached_tokens: int | None = None
 
 
-class _BatchOutputTokensDetails(BaseModel):
+class _BatchOutputTokensDetails(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     reasoning_tokens: int | None = None
 
 
-class _BatchTokenCounts(BaseModel):
+class _BatchTokenCounts(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     input_tokens: int
@@ -5245,7 +5245,7 @@ def _usage_with_batch_token_counts(usage: Usage, counts: _BatchTokenCounts) -> U
     )
 
 
-class _ProviderBatchUsageDetails(BaseModel):
+class _ProviderBatchUsageDetails(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     input_tokens_details: Mapping[str, JsonValue] | None = None

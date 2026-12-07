@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from typing import Final
 
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     JsonValue,
@@ -16,6 +15,7 @@ from pydantic import (
 )
 
 from litellm._logging import verbose_proxy_logger
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 _LABEL: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HTTPS_ORIGIN: Final = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/?")
@@ -43,7 +43,7 @@ def _data_origin(value: str) -> str:
     return f"https://{match[1]}" if not port or port == "443" else f"https://{match[1]}:{port}"
 
 
-class ArtifactDomains(BaseModel):
+class ArtifactDomains(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     allowed_link_domains: tuple[str, ...] = Field(default=(), max_length=100)

@@ -4,7 +4,7 @@ from itertools import chain
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self, assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
@@ -33,20 +33,21 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 
-class _GeminiUsage(BaseModel):
+class _GeminiUsage(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
     total_input_tokens: int = Field(ge=0)
     total_output_tokens: int = Field(default=0, ge=0)
 
 
-class _GeminiPromptFeedback(BaseModel):
+class _GeminiPromptFeedback(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
     block_reason: str | None = None
 
 
-class _GeminiResponse(BaseModel):
+class _GeminiResponse(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
     answers: Mapping[str, object] | None = None
     prompt_feedback: _GeminiPromptFeedback | None = None

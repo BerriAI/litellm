@@ -22,7 +22,7 @@ from typing import (
 )
 from urllib.parse import unquote, urlparse
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
@@ -51,6 +51,7 @@ from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, SpecialEnums
 
@@ -2020,14 +2021,14 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
-class _CostRowBreakdown(BaseModel):
+class _CostRowBreakdown(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     input_cost: float | None = None
     output_cost: float | None = None
 
 
-class _CostRowMetadata(BaseModel):
+class _CostRowMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     usage_object: Mapping[str, object] | None = None

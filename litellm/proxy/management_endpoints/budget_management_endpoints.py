@@ -24,7 +24,7 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
@@ -75,6 +75,7 @@ from litellm.repositories.table_repositories import (
     CustomerOrganizationRepository,
     CustomerTeamRepository,
 )
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -85,7 +86,7 @@ _UNLINK_TEAM_MEMBER_BUDGET: Final = """UPDATE "LiteLLM_TeamTable" SET metadata =
 WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id, team_alias"""
 
 
-class _UnlinkedTeam(BaseModel, frozen=True):
+class _UnlinkedTeam(LiteLLMFrozenBaseModel, frozen=True):
     team_id: str
     team_alias: str | None
 

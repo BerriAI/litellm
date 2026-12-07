@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
 import httpx
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
 from typing_extensions import assert_never
 
@@ -82,6 +82,7 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
     UnsupportedDecisionsRequest,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -387,13 +388,13 @@ def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) ->
     return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
 
 
-class _UserConfigDeployment(BaseModel):
+class _UserConfigDeployment(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     model_name: str | None = None
     litellm_params: Mapping[str, object] = Field(default_factory=dict)
 
 
-class _UserConfig(BaseModel):
+class _UserConfig(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="allow")
     model_list: tuple[Mapping[str, object], ...] = ()
     default_litellm_params: Mapping[str, object] = Field(default_factory=dict)
@@ -500,7 +501,7 @@ def _str_or_none(value: object) -> str | None:
 _DeploymentFlag: TypeAlias = Annotated[bool | None, BeforeValidator(_bool_or_none)]
 
 
-class _DeploymentCapabilities(BaseModel):
+class _DeploymentCapabilities(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     mode: Annotated[str | None, BeforeValidator(_str_or_none)] = None

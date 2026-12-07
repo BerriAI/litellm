@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, runtime_ch
 
 import httpx
 from fastapi import HTTPException
-from pydantic import ConfigDict, RootModel, TypeAdapter, with_config
+from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 if TYPE_CHECKING:
@@ -53,6 +53,7 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.file_scanning import (
     plan_file_scans,
 )
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
+from litellm.types.llms.base_model import LiteLLMRootModel
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionToolCallChunk,
@@ -154,7 +155,7 @@ class _ModelArmorResponse(TypedDict):
     text: NotRequired[ReadOnly[str | None]]
 
 
-class _ModelArmorResponseRoot(RootModel[_ModelArmorResponse]):
+class _ModelArmorResponseRoot(LiteLLMRootModel[_ModelArmorResponse]):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
 

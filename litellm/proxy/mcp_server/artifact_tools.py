@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
+from pydantic import ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from litellm._uuid import uuid
 from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerNames, UserAPIKeyAuth
@@ -22,6 +22,7 @@ from litellm.proxy.artifacts.service import (
     Refused,
     Viewer,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
@@ -292,7 +293,7 @@ def _tools() -> tuple[Tool, ...]:
     return _ARTIFACT_TOOLS if redis_usage_cache is None else (*_ARTIFACT_TOOLS, _PUBLISH_FILES)
 
 
-class _ListArguments(BaseModel):
+class _ListArguments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scope: _ListScope = "mine"
@@ -300,27 +301,27 @@ class _ListArguments(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-class _DeleteArguments(BaseModel):
+class _DeleteArguments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     artifact_id: str
 
 
-class _ListComments(BaseModel):
+class _ListComments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     artifact_id: str
     include_resolved: bool = False
 
 
-class _ResolveComments(BaseModel):
+class _ResolveComments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     artifact_id: str
     comment_ids: tuple[UUID, ...] = Field(min_length=1, max_length=50)
 
 
-class _FindArguments(BaseModel):
+class _FindArguments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     scope: _FindScope | None = None
@@ -332,7 +333,7 @@ class _FindArguments(BaseModel):
 _PersonName: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
 
-class _ShareArguments(BaseModel):
+class _ShareArguments(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     artifact_id: str
@@ -360,7 +361,7 @@ _ToolCall: TypeAlias = (
 )
 
 
-class _UploadInstructions(BaseModel):
+class _UploadInstructions(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     upload_id: str
@@ -380,7 +381,7 @@ class _ListedArtifact(Artifact):
     url: str
 
 
-class _FoundArtifact(BaseModel):
+class _FoundArtifact(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     shared_via: service.SharedVia | None
@@ -394,7 +395,7 @@ class _FoundArtifact(BaseModel):
     url: str
 
 
-class _FoundArtifacts(BaseModel):
+class _FoundArtifacts(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     artifacts: tuple[_FoundArtifact, ...]
@@ -402,7 +403,7 @@ class _FoundArtifacts(BaseModel):
     next_offset: int | None
 
 
-class _ArtifactListing(BaseModel):
+class _ArtifactListing(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     artifacts: tuple[_ListedArtifact, ...]

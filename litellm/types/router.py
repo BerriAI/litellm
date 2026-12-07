@@ -1653,7 +1653,7 @@ def _forwarded_header_digest(value: object) -> str:
     return hmac.new(_FORWARDED_HEADER_DIGEST_KEY, str(value).encode(), hashlib.sha256).hexdigest()
 
 
-class ForwardedClientHeaders(BaseModel):
+class ForwardedClientHeaders(LiteLLMBaseModel):
     """The client headers the proxy copied into a request's ``headers``, stamped on its ``proxy_server_request``
     as a keyed digest of each value under its lowercased name, so the logged stamp reveals no header value.
     ``model_group_scoped`` is true when only a model group's ``forward_client_headers_to_llm_api`` scope admitted

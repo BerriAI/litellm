@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Json, TypeAdapter
+from pydantic import ConfigDict, Json, TypeAdapter
 
 from litellm.constants import (
     BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
@@ -24,6 +24,7 @@ from litellm.proxy.hooks.batch_rate_limiter import (
     batch_pool_group_via_proxy_router,
     model_batch_enqueued_token_pools_via_proxy_router,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 AllocationOwner: TypeAlias = Literal["team", "project"]
 
@@ -32,7 +33,7 @@ class RawQueryDatabase(Protocol):
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
 
-class _AllocationRow(BaseModel):
+class _AllocationRow(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     allocations: Json[object]

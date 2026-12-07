@@ -11,7 +11,7 @@ from pathlib import PurePath
 from typing import Final, Literal, TypeAlias
 
 from httpx import Headers, Response
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -34,6 +34,7 @@ from litellm.llms.zoom_ai.common_utils import (
     zoom_ai_tracking_id,
 )
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
     OpenAIAudioTranscriptionOptionalParams,
@@ -58,7 +59,7 @@ _PHRASES: Final = TypeAdapter(tuple[str, ...])
 _DETECTION: Final = TypeAdapter(dict[str, object])
 
 
-class _ScribeWord(BaseModel):
+class _ScribeWord(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     word: str
@@ -66,7 +67,7 @@ class _ScribeWord(BaseModel):
     end: float
 
 
-class _ScribeSegment(BaseModel):
+class _ScribeSegment(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     id: str = ""
@@ -79,7 +80,7 @@ class _ScribeSegment(BaseModel):
     words: tuple[_ScribeWord, ...] = ()
 
 
-class _ScribeResult(BaseModel):
+class _ScribeResult(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     text_display: str = ""
@@ -128,26 +129,26 @@ class _DetailFields(TypedDict, total=False):
     words: ReadOnly[list[_Word]]  # mutable-ok: OpenAI response shape is a JSON list
 
 
-class _ScribeUsage(BaseModel):
+class _ScribeUsage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     input_units: float
     unit_type: str
 
 
-class _ScribePolishing(BaseModel):
+class _ScribePolishing(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     text: str = ""
 
 
-class _ScribeOutputs(BaseModel):
+class _ScribeOutputs(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     text_polishing: _ScribePolishing | None = None
 
 
-class _ScribeResponse(BaseModel):
+class _ScribeResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     result: _ScribeResult

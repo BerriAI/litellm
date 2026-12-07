@@ -6,12 +6,13 @@ from datetime import datetime
 from hashlib import sha256
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.artifacts.files import Manifest
 from litellm.proxy.artifacts.service import PublishRequest, Refused
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 TTL: Final = 300
 UNAVAILABLE: Final = Refused("File publishing needs shared Redis. Check the gateway's Redis configuration.")
@@ -44,7 +45,7 @@ return redis.call('DEL', KEYS[1])
 _PAGE: Final = TypeAdapter(tuple[str, str])
 
 
-class Reservation(BaseModel):
+class Reservation(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     manifest: Manifest
@@ -54,7 +55,7 @@ class Reservation(BaseModel):
 UPLOAD_ID: Final = "^[0-9a-f]{32}$"
 
 
-class Completion(BaseModel):
+class Completion(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     upload_id: str = Field(pattern=UPLOAD_ID)

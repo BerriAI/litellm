@@ -4,12 +4,13 @@ from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.exceptions import ContentPolicyViolationError, UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import ImageObject, ImageResponse
 
 _STREAM_FLAG: Final = TypeAdapter(bool)
@@ -21,7 +22,7 @@ class MinimaxImageError(BaseLLMException):
     pass
 
 
-class _MinimaxImage(BaseModel):
+class _MinimaxImage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     url: str | None = None
@@ -31,7 +32,7 @@ class _MinimaxImage(BaseModel):
     error: Mapping[str, object] | None = None
 
 
-class _MinimaxImages(BaseModel):
+class _MinimaxImages(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_MinimaxImage, ...] | None = None

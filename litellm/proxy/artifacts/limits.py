@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.repositories.config_repository import ConfigRepository
@@ -24,6 +24,7 @@ from litellm.repositories.table_repositories import (
     TeamRepository,
 )
 from litellm.repositories.user_repository import UserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -84,7 +85,7 @@ class Limit:
 UNLIMITED: Final = Limit("public")
 
 
-class StoredLimit(BaseModel):
+class StoredLimit(LiteLLMBaseModel):
     """One limit an admin set. ``target_id`` is None for the gateway's own."""
 
     model_config = ConfigDict(frozen=True)
@@ -121,7 +122,7 @@ TOO_MANY_LIMITS: Final = Unsaved(
 )
 
 
-class _SavedLimits(BaseModel):
+class _SavedLimits(LiteLLMBaseModel):
     """The row's value: every limit, the most recently changed first."""
 
     model_config = ConfigDict(frozen=True)

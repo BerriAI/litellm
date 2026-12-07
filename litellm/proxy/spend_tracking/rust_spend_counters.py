@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm._internal_context import with_service_target
@@ -27,6 +27,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX
 from litellm.rust_bridge.execution import Execution, drive
 from litellm.types.integrations.slack_alerting import Litellm_EntityType
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
 
 
-class _Request(BaseModel):
+class _Request(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 

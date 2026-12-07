@@ -11,7 +11,7 @@ from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
+from pydantic import ConfigDict, Json, JsonValue, TypeAdapter
 from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
@@ -22,6 +22,7 @@ from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -34,7 +35,7 @@ class _AuthLookupOptions(TypedDict, total=False):
     read_only: ReadOnly[bool]
 
 
-class LensUserPrivacy(BaseModel):
+class LensUserPrivacy(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     opted_out: bool
@@ -91,7 +92,7 @@ def free_sso_user_creation(user_id: str | None, *, enabled: bool = True) -> Gene
         _FREE_SSO_CREATION.reset(token)
 
 
-class NewUserDefaults(BaseModel):
+class NewUserDefaults(LiteLLMBaseModel):
     """The keys of ``default_internal_user_params`` stored on a user created at sign-in. Its other keys are ignored."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")

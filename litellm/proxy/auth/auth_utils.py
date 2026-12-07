@@ -22,7 +22,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import ConfigDict, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -68,6 +68,7 @@ from litellm.secret_managers.main import (
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -876,7 +877,7 @@ TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY: Final = "allowed_s3_buckets"
 _BUCKET_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
-class _ClientSideStorageAllowlist(BaseModel):
+class _ClientSideStorageAllowlist(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     allowed_client_side_s3_buckets: tuple[str, ...] | None = None

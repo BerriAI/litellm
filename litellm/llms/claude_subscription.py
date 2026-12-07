@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from litellm.exceptions import (
     AuthenticationError,
@@ -26,6 +26,7 @@ from litellm.llms.anthropic.messages.native.transformation import AnthropicMessa
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
 from litellm.types.completion import CompletionDispatchContext
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.llms.base_model import LiteLLMFrozenBaseModel
 from litellm.types.utils import ModelResponse, Usage
 
 PROVIDER: Final = "anthropic"
@@ -110,14 +111,14 @@ class ClaudeSubscriptionMessagesConfig(AnthropicMessagesConfig):
         )
 
 
-class _TokenUsage(BaseModel, frozen=True):
+class _TokenUsage(LiteLLMFrozenBaseModel, frozen=True):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
 
 
-class _PrintResult(BaseModel, frozen=True):
+class _PrintResult(LiteLLMFrozenBaseModel, frozen=True):
     is_error: bool
     api_error_status: int | None = None
     stop_reason: str | None = None

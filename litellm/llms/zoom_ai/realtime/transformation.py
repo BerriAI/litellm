@@ -16,13 +16,14 @@ from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES, REALTIME_GUARDRAIL_EVENT_ID_PREFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, without
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 ZOOM_AI_VOICE_AGENT_SUBPROTOCOL: Final = "voice-agent.zoom.v2"
 ZOOM_AI_VOICE_AGENT_MODEL: Final = "voice-agent"
@@ -64,7 +65,7 @@ _UNSET: Final = object()
 _RatecvState: TypeAlias = tuple[int, tuple[tuple[int, int], ...]]
 
 
-class ZoomAIThinkProvider(BaseModel):
+class ZoomAIThinkProvider(LiteLLMBaseModel):
     """Bring your own LLM, so Zoom runs the conversation on the deployment's OpenAI or Anthropic key."""
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)

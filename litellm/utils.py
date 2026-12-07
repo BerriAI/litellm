@@ -1176,12 +1176,12 @@ _OBJECT_SEQUENCE: Final = TypeAdapter(Sequence[object])
 _OBJECT_ITERABLE: Final = TypeAdapter(Iterable[object])
 
 
-class _ToolCallIdRef(BaseModel):
+class _ToolCallIdRef(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
     id: str | None = None
 
 
-class _MessageToolCallIds(BaseModel):
+class _MessageToolCallIds(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
     tool_call_id: str | None = None
     tool_calls: tuple[_ToolCallIdRef, ...] | None = None

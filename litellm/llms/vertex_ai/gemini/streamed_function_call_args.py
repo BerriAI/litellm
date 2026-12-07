@@ -5,9 +5,10 @@ from functools import reduce
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
 from litellm._logging import verbose_logger
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 Segment: TypeAlias = str | int
 JsonPath: TypeAlias = tuple[Segment, ...]
@@ -17,7 +18,7 @@ _SEGMENT: Final = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\
 _ESCAPE: Final = re.compile(r"\\(.)")
 
 
-class PartialArg(BaseModel):
+class PartialArg(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     json_path: str = Field(alias="jsonPath")
@@ -28,7 +29,7 @@ class PartialArg(BaseModel):
     will_continue: bool = Field(default=False, alias="willContinue")
 
 
-class StreamedFunctionCall(BaseModel):
+class StreamedFunctionCall(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     name: str | None = None
@@ -37,7 +38,7 @@ class StreamedFunctionCall(BaseModel):
     will_continue: bool = Field(default=False, alias="willContinue")
 
 
-class StreamedFunctionCallPart(BaseModel):
+class StreamedFunctionCallPart(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     function_call: StreamedFunctionCall = Field(alias="functionCall")

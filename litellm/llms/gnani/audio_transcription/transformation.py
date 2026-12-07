@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -21,6 +21,7 @@ from litellm.llms.base_llm.audio_transcription.transformation import (
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gnani.common_utils import is_prisma_v25, normalize_language
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues, OpenAIAudioTranscriptionOptionalParams
 from litellm.types.utils import FileTypes, TranscriptionResponse
 
@@ -43,7 +44,7 @@ _V25_RECOMMENDED_BIAS_SCORE: Final = 1.0
 _KEY_HEADER: Final = "X-API-Key-ID"
 
 
-class _PrismaTranscript(BaseModel):
+class _PrismaTranscript(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, strict=True, hide_input_in_errors=True)
 
     success: Literal[True]

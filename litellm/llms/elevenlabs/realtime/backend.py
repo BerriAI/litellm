@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import Self
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import (
@@ -18,6 +18,7 @@ from websockets.frames import Close
 from litellm import verbose_logger
 from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeConfigure
 
 RealtimeConnect: TypeAlias = Callable[[str, Mapping[str, str]], Awaitable[RealtimeBackend]]
@@ -26,7 +27,7 @@ OPEN_TIMEOUT_SECONDS: Final = 8.0
 KEEPALIVE_SECONDS: Final = 5.0
 
 
-class _AudioChunk(BaseModel):
+class _AudioChunk(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     message_type: Literal["input_audio_chunk"]
     audio_base_64: str
