@@ -323,6 +323,7 @@ def _request_body(model: str, optional_params: dict[str, object] | None = None) 
         ("sd3.5-medium", "sd3.5-medium"),
         ("sd3.5-large-turbo", "sd3.5-large-turbo"),
         ("sd3.5-large", "sd3.5-large"),
+        ("sd3.5-flash", "sd3.5-flash"),
         ("stability/sd3.5-medium", "sd3.5-medium"),
         ("stability/SD3.5-Medium", "sd3.5-medium"),
         ("stability/sd3-medium", "sd3-medium"),
@@ -335,7 +336,7 @@ def test_sd3_request_names_the_selected_model(model: str, sent_model: str):
 
 
 @pytest.mark.parametrize(
-    "model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3.5", "sd3.5-flash"]
+    "model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3.5", "sd3.5-unknown"]
 )
 def test_requests_without_a_specific_sd3_model_carry_no_model_field(model: str):
     assert _request_body(model) == {"prompt": "a red fox", "output_format": "png"}
