@@ -291,13 +291,14 @@ class MistralConfig(OpenAIGPTConfig):
     ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
         supported_for_model: Final = frozenset(self.get_supported_openai_params(model))
+        params: Final = cast(Mapping[str, object], non_default_params)  # cast-ok: untyped request params
+        has_orphan_top_logprobs: Final = (
+            "top_logprobs" in supported_for_model and "top_logprobs" in params and params.get("logprobs") is not True
+        )
+        if has_orphan_top_logprobs and not drops_unsupported_params(drop_params):
+            raise self._orphan_top_logprobs_error(model)
         supported_params: Final = (
-            supported_for_model - {"top_logprobs"}
-            if "top_logprobs" in supported_for_model
-            and "top_logprobs" in non_default_params
-            and non_default_params.get("logprobs") is not True
-            and self._orphan_top_logprobs_withheld(model, drop_params)
-            else supported_for_model
+            supported_for_model - {"top_logprobs"} if has_orphan_top_logprobs else supported_for_model
         )
         reasoning_level: Final = (
             _public_reasoning_level(self._reasoning_level_to_send(model, requested, drop_params))
@@ -347,10 +348,8 @@ class MistralConfig(OpenAIGPTConfig):
                 optional_params[param] = value
         return optional_params
 
-    def _orphan_top_logprobs_withheld(self, model: str, drop_params: bool) -> bool:
-        if drops_unsupported_params(drop_params):
-            return True
-        raise UnsupportedParamsError(
+    def _orphan_top_logprobs_error(self, model: str) -> UnsupportedParamsError:
+        return UnsupportedParamsError(
             message=(
                 f"{self.custom_llm_provider} does not support parameters: ['top_logprobs'], for model={model}, "
                 "since Mistral returns top_logprobs only with logprobs=true. "
