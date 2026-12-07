@@ -126,12 +126,6 @@ _UNUSABLE_TOOL_CHOICE_REASON: Final = (
 )
 
 
-def _returns_logprobs(model: str) -> bool:
-    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
-    row: Final = as_str_mapping(catalog.get(f"mistral/{model.removeprefix('mistral/')}"))
-    return row is not None and row.get("supports_logprobs") is True
-
-
 def _reasoning_level_and_summary(reasoning_effort: object) -> tuple[object, object]:
     requested: Final = as_str_mapping(reasoning_effort)
     if requested is None:
@@ -151,6 +145,13 @@ def _public_reasoning_level(result: str | UnsupportedParamsError | None) -> str 
             return result
         case _:
             assert_never(result)
+
+
+def _returns_logprobs(model: str) -> bool:
+    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
+    bare_model: Final = model.removeprefix("mistral/")
+    row: Final = as_str_mapping(catalog.get(f"mistral/{bare_model}")) or as_str_mapping(catalog.get(bare_model))
+    return row is not None and row.get("supports_logprobs") is True
 
 
 class MistralConfig(OpenAIGPTConfig):
@@ -293,7 +294,9 @@ class MistralConfig(OpenAIGPTConfig):
         supported_params: Final = (
             supported_for_model - {"top_logprobs"}
             if "top_logprobs" in supported_for_model
-            and self._top_logprobs_withheld(model, non_default_params, drop_params)
+            and "top_logprobs" in non_default_params
+            and non_default_params.get("logprobs") is not True
+            and self._orphan_top_logprobs_withheld(model, drop_params)
             else supported_for_model
         )
         reasoning_level: Final = (
@@ -344,9 +347,7 @@ class MistralConfig(OpenAIGPTConfig):
                 optional_params[param] = value
         return optional_params
 
-    def _top_logprobs_withheld(self, model: str, non_default_params: Mapping[str, object], drop_params: bool) -> bool:
-        if "top_logprobs" not in non_default_params or non_default_params.get("logprobs") is True:
-            return False
+    def _orphan_top_logprobs_withheld(self, model: str, drop_params: bool) -> bool:
         if drops_unsupported_params(drop_params):
             return True
         raise UnsupportedParamsError(

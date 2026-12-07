@@ -2050,10 +2050,18 @@ def test_prediction_is_sent_to_the_mistral_api(logprobs_capabilities: None, cust
     assert sent["prediction"] == _PREDICTION
 
 
-def test_logprobs_are_sent_for_a_model_that_returns_them(logprobs_capabilities: None) -> None:
+@pytest.mark.parametrize("registered_as", ["mistral/with-logprobs", "self-registered-with-logprobs"])
+def test_logprobs_are_sent_for_a_model_that_returns_them(
+    logprobs_capabilities: None, monkeypatch: pytest.MonkeyPatch, registered_as: str
+) -> None:
     import litellm
 
-    sent: Final = litellm.get_optional_params(model="with-logprobs", custom_llm_provider="mistral", **_LOGPROBS)
+    monkeypatch.setitem(
+        litellm.model_cost, registered_as, {"litellm_provider": "mistral", "mode": "chat", "supports_logprobs": True}
+    )
+    model: Final = registered_as.removeprefix("mistral/")
+
+    sent: Final = litellm.get_optional_params(model=model, custom_llm_provider="mistral", **_LOGPROBS)
 
     assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
 
