@@ -21376,6 +21376,7 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "maxParallelRequestsDescription": "新用户默认的最大并发请求数",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",
         "teams": "默认团队"
@@ -21622,6 +21623,7 @@
         "noChange": "不修改",
         "tpmLimit": "TPM 上限",
         "rpmLimit": "RPM 上限",
+        "maxParallelRequests": "最大并发请求数",
         "rateLimitHint": "适用于此用户拥有的所有密钥，同时仍受团队和密钥的上限约束。",
         "rateLimitPlaceholder": "无限制",
         "modelMaxBudgetHint": "为该用户的各个模型设置费用上限和独立的重置周期，适用于该用户持有的所有密钥。",

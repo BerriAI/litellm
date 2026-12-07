@@ -3537,6 +3537,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    max_parallel_requests: int | None = None
     models: list[str] = []
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
@@ -5662,6 +5663,9 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     budget_duration: str | None = Field(
         default=None,
         description="Default budget duration for new users (e.g. 'daily', 'weekly', 'monthly')",
+    )
+    max_parallel_requests: int | None = Field(
+        default=None, ge=0, description="Default maximum parallel requests for new users"
     )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 

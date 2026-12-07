@@ -674,12 +674,74 @@ describe("UserEditView", () => {
       expect(onSubmit).not.toHaveBeenCalled();
     });
 
-    it("hides both rate-limit inputs in bulk edit mode", async () => {
+    describe("max parallel requests", () => {
+      const userDataWithMaxParallelRequests = () => ({
+        ...MOCK_USER_DATA,
+        user_info: { ...MOCK_USER_DATA.user_info, max_parallel_requests: 5 },
+      });
+
+      const submitWithMaxParallelRequests = async (typed: string | undefined) => {
+        const onSubmit = vi.fn();
+        renderWithProviders(
+          <UserEditView {...defaultProps} userData={userDataWithMaxParallelRequests()} onSubmit={onSubmit} />,
+        );
+        const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+        expect(input).toHaveValue(5);
+        if (typed !== undefined) {
+          fireEvent.change(input, { target: { value: typed } });
+        }
+        await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+        await waitFor(() => {
+          expect(onSubmit).toHaveBeenCalled();
+        });
+        return onSubmit.mock.calls[0][0];
+      };
+
+      it.each([
+        { typed: "10", sent: 10 },
+        { typed: "0", sent: 0 },
+        { typed: "", sent: null },
+      ])("submits '$typed' as $sent without touching TPM or RPM", async ({ typed, sent }) => {
+        const payload = await submitWithMaxParallelRequests(typed);
+
+        expect(payload.max_parallel_requests).toBe(sent);
+        expect(payload).not.toHaveProperty("tpm_limit");
+        expect(payload).not.toHaveProperty("rpm_limit");
+      });
+
+      it.each([undefined, "5"])("omits the stored value from the payload when it is left as %s", async (typed) => {
+        expect(await submitWithMaxParallelRequests(typed)).not.toHaveProperty("max_parallel_requests");
+      });
+
+      it("rejects a fractional value", async () => {
+        const onSubmit = vi.fn();
+        renderWithProviders(
+          <UserEditView {...defaultProps} userData={userDataWithMaxParallelRequests()} onSubmit={onSubmit} />,
+        );
+
+        fireEvent.change(await screen.findByRole("spinbutton", { name: /max parallel requests/i }), {
+          target: { value: "1.5" },
+        });
+        const form = screen.getByRole<HTMLButtonElement>("button", { name: /save changes/i }).form;
+        if (!form) {
+          throw new Error("User edit form was not rendered");
+        }
+        fireEvent.submit(form);
+
+        expect(
+          await screen.findByText("Enter a non-negative whole number, or leave empty for unlimited"),
+        ).toBeInTheDocument();
+        expect(onSubmit).not.toHaveBeenCalled();
+      });
+    });
+
+    it("hides the rate-limit inputs in bulk edit mode", async () => {
       renderWithProviders(<UserEditView {...defaultProps} userData={userDataWithRateLimits()} isBulkEdit={true} />);
 
       await screen.findByRole("button", { name: /save changes/i });
       expect(screen.queryByRole("spinbutton", { name: /tpm limit/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("spinbutton", { name: /rpm limit/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("spinbutton", { name: /max parallel requests/i })).not.toBeInTheDocument();
     });
   });
 

@@ -6,6 +6,7 @@ const values = (overrides: Partial<DefaultUserSettingsFormValues> = {}): Default
   user_role: "internal_user",
   max_budget: "",
   budget_duration: "",
+  max_parallel_requests: "",
   models: [],
   teams: [],
   ...overrides,
@@ -17,6 +18,19 @@ const issuesFor = (input: DefaultUserSettingsFormValues) => {
 };
 
 describe("defaultUserSettingsSchema", () => {
+  it.each(["5", "0"])("accepts a whole-number max parallel requests of %s", (value) => {
+    expect(defaultUserSettingsSchema.safeParse(values({ max_parallel_requests: value })).success).toBe(true);
+  });
+
+  it.each(["-1", "1.5", "many"])("rejects a max parallel requests of %s", (value) => {
+    expect(issuesFor(values({ max_parallel_requests: value }))).toStrictEqual([
+      {
+        path: ["max_parallel_requests"],
+        message: "Enter a non-negative whole number, or leave empty for unlimited",
+      },
+    ]);
+  });
+
   it("accepts settings with no default teams", () => {
     expect(defaultUserSettingsSchema.safeParse(values()).success).toBe(true);
   });

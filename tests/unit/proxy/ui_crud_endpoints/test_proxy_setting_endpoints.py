@@ -3462,6 +3462,27 @@ def test_update_internal_user_settings_without_teams_skips_team_lookup(mock_prox
     assert mock_proxy_config["save_call_count"]() == 1
 
 
+def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_config, mock_auth, monkeypatch):
+    import litellm
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr(litellm, "default_internal_user_params", {})
+
+    saved = client.patch("/update/internal_user_settings", json={"max_parallel_requests": 5})
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"]["max_parallel_requests"] == 5
+    assert litellm.default_internal_user_params["max_parallel_requests"] == 5
+    assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
+
+
+def test_update_internal_user_settings_rejects_negative_max_parallel_requests(mock_proxy_config, mock_auth):
+    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": -1})
+
+    assert resp.status_code == 422, resp.text
+    assert mock_proxy_config["save_call_count"]() == 0
+
+
 @pytest.fixture
 def mock_organization_lookup(monkeypatch):
     """Back /update/default_team_settings with a fake organization table.

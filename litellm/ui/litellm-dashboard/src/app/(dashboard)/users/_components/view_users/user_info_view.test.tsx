@@ -211,6 +211,28 @@ describe("UserInfoView", () => {
     expect(await screen.findByRole("spinbutton", { name: /rpm limit/i })).toHaveValue(50);
   });
 
+  it("sends a changed max parallel requests to /user/update and shows it when the edit form reopens", async () => {
+    mockUserGetInfoV2.mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: 5 });
+
+    render(<UserInfoView {...defaultProps} userRole="proxy_admin" initialTab={1} startInEditMode />);
+
+    const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+    expect(input).toHaveValue(5);
+    fireEvent.change(input, { target: { value: "10" } });
+    await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => {
+      expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
+        "test-token",
+        expect.objectContaining({ max_parallel_requests: 10 }),
+        null,
+      );
+    });
+
+    await userEvent.click(await screen.findByRole("button", { name: /edit settings/i }));
+
+    expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(10);
+  });
+
   it("should render overview spend and budget with two decimal places", async () => {
     mockUserGetInfoV2.mockResolvedValue({
       ...MOCK_USER_DATA,

@@ -71,6 +71,7 @@ const userEditShape = (t: TFunction) => ({
   metadata: z.string().nullish(),
   tpm_limit: rateLimitField(t),
   rpm_limit: rateLimitField(t),
+  max_parallel_requests: rateLimitField(t),
   mcp_servers_and_groups: MCP_SELECTION_SHAPE.optional(),
   mcp_tool_permissions: z.record(z.string(), z.array(z.string())).optional(),
   skills: z.array(z.string()).optional(),
@@ -117,6 +118,7 @@ const toFormValues = (
           user_email: userData.user_info?.user_email,
           tpm_limit: userData.user_info?.tpm_limit ?? "",
           rpm_limit: userData.user_info?.rpm_limit ?? "",
+          max_parallel_requests: userData.user_info?.max_parallel_requests ?? "",
         }),
     user_alias: userData.user_info?.user_alias,
     user_role: userData.user_info?.user_role,
@@ -201,17 +203,25 @@ export function UserEditView({
       return;
     }
 
-    const { tpm_limit: tpmLimitInput, rpm_limit: rpmLimitInput, rollover_max_budget, ...formValues } = values;
+    const {
+      tpm_limit: tpmLimitInput,
+      rpm_limit: rpmLimitInput,
+      max_parallel_requests: maxParallelRequestsInput,
+      rollover_max_budget,
+      ...formValues
+    } = values;
     const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
+    const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
     const payload = {
       ...formValues,
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
       ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
+      ...(maxParallelRequests !== undefined && { max_parallel_requests: maxParallelRequests }),
       ...(form.getFieldState("rollover_max_budget").isDirty && { rollover_max_budget: rolloverCap }),
       max_budget:
         unlimitedBudget || values.max_budget === "" || values.max_budget === undefined ? null : values.max_budget,
@@ -384,6 +394,29 @@ export function UserEditView({
                 control={form.control}
                 name="rpm_limit"
                 label={labelWithHint(t("users.editView.fields.rpmLimit"), t("users.editView.fields.rateLimitHint"))}
+              >
+                {({ ref, value, onChange, ...control }) => (
+                  <Input
+                    {...control}
+                    ref={ref}
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={value ?? ""}
+                    onChange={(event) => onChange(event.target.value)}
+                    onWheel={(event) => event.currentTarget.blur()}
+                    placeholder={t("users.editView.fields.rateLimitPlaceholder")}
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                control={form.control}
+                name="max_parallel_requests"
+                label={labelWithHint(
+                  t("users.editView.fields.maxParallelRequests"),
+                  t("users.editView.fields.rateLimitHint"),
+                )}
               >
                 {({ ref, value, onChange, ...control }) => (
                   <Input

@@ -4303,6 +4303,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_role": "internal_user",
         "spend": 5.0,
         "max_budget": 50.0,
+        "max_parallel_requests": 5,
         "models": ["gpt-3.5-turbo"],
         "budget_duration": "7d",
         "budget_reset_at": datetime(2024, 7, 1, tzinfo=timezone.utc),
@@ -4344,6 +4345,7 @@ async def test_user_info_v2_response_shape(mocker):
         "max_budget",
         "tpm_limit",
         "rpm_limit",
+        "max_parallel_requests",
         "models",
         "budget_duration",
         "budget_reset_at",
@@ -4366,6 +4368,8 @@ async def test_user_info_v2_response_shape(mocker):
     assert response_dict["model_max_budget_usage"] == {
         "gpt-3.5-turbo": {"current_spend": 0.0, "budget_limit": 5.0, "time_period": "30d", "budget_reset_at": None}
     }
+
+    assert response_dict["max_parallel_requests"] == 5
 
     # Verify teams is a list of strings (team IDs), not team objects
     assert isinstance(response.teams, list)

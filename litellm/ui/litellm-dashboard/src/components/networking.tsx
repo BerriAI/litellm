@@ -1173,6 +1173,7 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;

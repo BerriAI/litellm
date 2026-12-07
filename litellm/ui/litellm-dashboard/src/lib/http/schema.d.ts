@@ -35634,6 +35634,11 @@ export interface components {
              */
             max_budget?: number | null;
             /**
+             * Max Parallel Requests
+             * @description Default maximum parallel requests for new users
+             */
+            max_parallel_requests?: number | null;
+            /**
              * Models
              * @description Default list of models that new users can access
              */
@@ -56579,6 +56584,8 @@ export interface components {
             effective_max_budget?: number | null;
             /** Max Budget */
             max_budget?: number | null;
+            /** Max Parallel Requests */
+            max_parallel_requests?: number | null;
             /** Metadata */
             metadata?: {
                 [key: string]: unknown;

@@ -1365,6 +1365,7 @@ async def user_info_v2(
                 else None,
                 "tpm_limit": user_data.get("tpm_limit"),
                 "rpm_limit": user_data.get("rpm_limit"),
+                "max_parallel_requests": user_data.get("max_parallel_requests"),
                 "models": user_data.get("models") or [],
                 "budget_duration": user_data.get("budget_duration"),
                 "budget_limits": user_data.get("budget_limits"),

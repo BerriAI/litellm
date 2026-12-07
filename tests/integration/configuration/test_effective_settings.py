@@ -1213,6 +1213,25 @@ def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway:
     }
 
 
+def test_default_user_settings_save_max_parallel_requests_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
+    defaults: Final = {"user_role": "internal_user", "max_parallel_requests": 5}
+    with scratch_database("default_user_max_parallel") as database_url:
+        environment: Final = {"DATABASE_URL": database_url}
+        with owned_proxy(gateway, tmp_path / "save", environment, workers=2) as proxy:
+            negative: Final = proxy.request(
+                "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "max_parallel_requests": -1}
+            )
+            assert negative.status_code == 422, negative.text
+            saved: Final = proxy.request("PATCH", "/update/internal_user_settings", defaults)
+            assert saved.status_code == 200, saved.text
+            assert object_value(saved.json()["settings"]) == defaults
+
+        with owned_proxy(gateway, tmp_path / "reload", environment, workers=2) as restarted:
+            values: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
+            user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
+            assert (values.get("max_parallel_requests"), user.get("max_parallel_requests")) == (5, 5)
+
+
 def _push_schema_with_environment_variables_revision_trigger() -> None:
     _push_schema()
     _prisma(
