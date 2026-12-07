@@ -86,6 +86,12 @@ def _default_entra_token_provider(scope: str) -> Callable[[], str]:
             "Azure Content Safety: api_key is not set and azure-identity is not installed. "
             "Set api_key, or install azure-identity to authenticate with Microsoft Entra ID"
         ) from e
+    except Exception as e:
+        raise ValueError(
+            "Azure Content Safety: api_key is not set and the Azure credential environment could not "
+            f"build a Microsoft Entra credential ({type(e).__name__}). Set api_key, or fix the AZURE_* "
+            "credential variables"
+        ) from e
 
 
 _EntraMintKey: TypeAlias = tuple[asyncio.AbstractEventLoop, Callable[[], str]]
