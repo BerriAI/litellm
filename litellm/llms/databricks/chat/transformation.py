@@ -1202,25 +1202,18 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                     choice["finish_reason"] = "stop"
                 translated_choices.append(choice)
             service_tier: Final = chunk.get("service_tier")
-            if isinstance(service_tier, str) and service_tier:
-                response = ModelResponseStream(
-                    id=chunk["id"],
-                    object="chat.completion.chunk",
-                    created=chunk["created"],
-                    model=chunk["model"],
-                    choices=translated_choices,
-                    usage=chunk.get("usage"),
-                    service_tier=service_tier,
-                )
-            else:
-                response = ModelResponseStream(
-                    id=chunk["id"],
-                    object="chat.completion.chunk",
-                    created=chunk["created"],
-                    model=chunk["model"],
-                    choices=translated_choices,
-                    usage=chunk.get("usage"),
-                )
+            service_tier_fields: Final = (
+                {"service_tier": service_tier} if isinstance(service_tier, str) and service_tier else {}
+            )
+            response: Final = ModelResponseStream(
+                id=chunk["id"],
+                object="chat.completion.chunk",
+                created=chunk["created"],
+                model=chunk["model"],
+                choices=translated_choices,
+                usage=chunk.get("usage"),
+                **service_tier_fields,
+            )
         except KeyError as e:
             raise DatabricksException(
                 message=f"KeyError: {e}, Got unexpected response from Databricks: {chunk}",

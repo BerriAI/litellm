@@ -372,6 +372,24 @@ def _cohere_v2_response(message: dict[str, object], finish_reason: str = "COMPLE
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
+async def test_cohere_v1_chat_reports_billed_token_counts(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V1_CHAT_URL).respond(
+        200,
+        json={"text": "Hello", "meta": {"billed_units": {"input_tokens": "12", "output_tokens": "3"}}},
+    )
+
+    response: Final = await litellm.acompletion(
+        model="cohere_chat/v1/command-r",
+        messages=[{"role": "user", "content": "Hi"}],
+        api_key="cohere-test-key",
+    )
+
+    assert response.choices[0].message.content == "Hello"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (12, 3, 15)
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize("stream", [True, False])
 async def test_chat_completion_cohere_citations(respx_mock: respx.MockRouter, stream: bool) -> None:
     documents: Final = [
