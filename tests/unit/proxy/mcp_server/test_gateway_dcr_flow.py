@@ -2032,7 +2032,15 @@ async def _moyai_code(cache):
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+    return (
+        client_id,
+        _code_from(approved),
+        {
+            "redirect_uri": callback,
+            "resource": PROXY_API_RESOURCE,
+            "lookup_hosted_redirect_origin": _connected("https://moyai.example/"),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -2091,6 +2099,32 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
+    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
+    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
+    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+
+    disconnected = {**renewal, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(None, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == [("u1", "team-b")]
+
+    reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
 
 
 @pytest.mark.asyncio
