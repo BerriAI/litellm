@@ -56,7 +56,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         self,
         api_base: str | None,
         model: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
     ) -> str:
         if api_base:
             # Remove trailing slashes and ensure clean base URL
@@ -69,17 +69,18 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             return api_base
         return "https://api.fireworks.ai/inference/v1/rerank"
 
-    def get_supported_cohere_rerank_params(self, model: str) -> list:
+    def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [
             "query",
             "documents",
             "top_n",
             "return_documents",
+            "instruction",
         ]
 
     def map_cohere_rerank_params(
         self,
-        non_default_params: dict | None,
+        non_default_params: Mapping[str, object] | None,
         model: str,
         drop_params: bool,
         query: str,
@@ -106,6 +107,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if return_documents is not None:
             params["return_documents"] = return_documents
 
+        if instruction is not None and instruction.strip():
+            params["task"] = instruction
+
         # Fireworks AI doesn't support these params
         if rank_fields is not None:
             # Silently ignore rank_fields as Fireworks AI doesn't support it
@@ -123,19 +127,19 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         api_key = self._get_api_key(api_key)
         if api_key is None:
             raise ValueError(
                 "FIREWORKS_API_KEY is not set. Please set 'FIREWORKS_API_KEY' or 'FIREWORKS_AI_API_KEY' in your environment"
             )
 
-        default_headers: Final = {
+        default_headers: Final[dict[str, object]] = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
@@ -150,10 +154,10 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
     def transform_rerank_request(
         self,
         model: str,
-        optional_rerank_params: dict,
-        headers: dict,
-        litellm_params: dict | None = None,
-    ) -> dict:
+        optional_rerank_params: Mapping[str, object],
+        headers: Mapping[str, object],
+        litellm_params: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         """
         Transform request to Fireworks AI rerank format
         """
@@ -172,7 +176,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if not model.startswith("fireworks/"):
             model = f"fireworks/{model}"
 
-        request_data: Final = {
+        request_data: Final[dict[str, object]] = {
             "model": model,
             "query": optional_rerank_params["query"],
             "documents": optional_rerank_params["documents"],
@@ -184,6 +188,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if "return_documents" in optional_rerank_params and optional_rerank_params["return_documents"] is not None:
             request_data["return_documents"] = optional_rerank_params["return_documents"]
 
+        if optional_rerank_params.get("task") is not None:
+            request_data["task"] = optional_rerank_params["task"]
+
         return request_data
 
     def transform_rerank_response(
@@ -193,9 +200,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         model_response: RerankResponse,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
-        request_data: dict = {},
-        optional_params: dict = {},
-        litellm_params: dict = {},
+        request_data: Mapping[str, object] = {},
+        optional_params: Mapping[str, object] = {},
+        litellm_params: Mapping[str, object] = {},
     ) -> RerankResponse:
         """
         Transform Fireworks AI rerank response to LiteLLM RerankResponse format

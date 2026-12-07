@@ -10,17 +10,24 @@ use pyo3::{
 use reqwest::header::HeaderMap;
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustBridgeDeclined,
     pyo3::exceptions::PyException,
     "The route declined before calling the provider, so the host may retry on its own path."
 );
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     RustUpstreamError,
     pyo3::exceptions::PyException,
     "The provider call was already issued and the provider answered with a failure. Args are (status, body); the headers attribute holds the provider's (name, value) response headers."
+);
+
+pyo3::create_exception!(
+    _rust,
+    RustDocumentFetchError,
+    PyValueError,
+    "The OCR route could not reach the caller's document, so the provider was never called."
 );
 
 const MESSAGES_REQUEST_ERROR: &str = "messages_request_error";
@@ -37,17 +44,22 @@ const MESSAGES_TIMEOUT: &str = "messages_timeout";
 const MESSAGES_BODY_CUT: &str = "messages_body_cut";
 /// No credential reached the provider, which Python raises as `AuthenticationError`.
 const MESSAGES_MISSING_CREDENTIAL: &str = "messages_missing_credential";
+/// What the provider config needed and did not get, when that was a named param rather than the key.
+const MESSAGES_MISSING_PARAM: &str = "messages_missing_param";
 /// Python refuses the request only once its logger knows the resolved model and provider (the
 /// provider config's request transform), so the failure logs them.
-const MESSAGES_LATE_REJECTION: &str = "messages_late_rejection";
+pub(crate) const MESSAGES_LATE_REJECTION: &str = "messages_late_rejection";
 /// Python's request transform raises a builtin exception (`TypeError`) that its handler does not
-/// map, so the caller gets the native exception as it is.
+/// map, so the caller gets the Rust exception as it is.
 const MESSAGES_PYTHON_RAISED: &str = "messages_python_raised";
 /// The text of a refusal Python's provider config raises from its request transform, which its
 /// HTTP handler maps as a provider error.
 const MESSAGES_PROVIDER_REJECTION: &str = "messages_provider_rejection";
 /// Python's provider config raises the refusal as litellm's `BadRequestError`.
 const MESSAGES_PROVIDER_BAD_REQUEST: &str = "messages_provider_bad_request";
+/// Python refuses the request before it resolves the provider, so its error names the model and
+/// provider the caller sent.
+const MESSAGES_UNRESOLVED_REJECTION: &str = "messages_unresolved_rejection";
 /// Why the STS call made for the credentials failed, as `(kind, operation, code, message)`.
 const MESSAGES_STS_FAILURE: &str = "messages_sts_failure";
 /// The `scheme://host:port` of a provider the call could not connect to.
@@ -103,6 +115,13 @@ fn innermost_aws_error<'a>(
         .last()
 }
 
+fn missing_param(error: &Error) -> Option<&litellm_auth::Error> {
+    let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
+        return None;
+    };
+    matches!(auth, litellm_auth::Error::MissingParam { .. }).then_some(auth)
+}
+
 fn missing_profile(error: &Error) -> Option<&str> {
     let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
         return None;
@@ -113,22 +132,62 @@ fn missing_profile(error: &Error) -> Option<&str> {
     }
 }
 
-fn sts_failure(error: &Error) -> Option<(&'static str, &'static str, String, String)> {
+/// An STS call that failed while acquiring AWS credentials: `invalid_web_identity_token`,
+/// `rejected` (with the operation and STS's error code) or `unreachable`.
+#[pyclass(
+    frozen,
+    get_all,
+    name = "StsFailure",
+    module = "litellm.rust_bridge._rust"
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StsFailure {
+    kind: String,
+    operation: String,
+    code: String,
+    message: String,
+}
+
+#[pymethods]
+impl StsFailure {
+    #[new]
+    fn new(kind: String, operation: String, code: String, message: String) -> Self {
+        Self {
+            kind,
+            operation,
+            code,
+            message,
+        }
+    }
+}
+
+fn sts_failure(error: &Error) -> Option<StsFailure> {
     let (Error::Auth(auth) | Error::Llm(litellm_llms::Error::Auth(auth))) = error else {
         return None;
     };
     Some(match innermost_aws_error(auth)?.sts_failure()? {
-        litellm_auth_aws::StsFailure::InvalidWebIdentityToken { message } => {
-            ("invalid_web_identity_token", "", String::new(), message)
-        }
+        litellm_auth_aws::StsFailure::InvalidWebIdentityToken { message } => StsFailure {
+            kind: "invalid_web_identity_token".to_owned(),
+            operation: String::new(),
+            code: String::new(),
+            message,
+        },
         litellm_auth_aws::StsFailure::Rejected {
             operation,
             code,
             message,
-        } => ("rejected", operation, code, message),
-        litellm_auth_aws::StsFailure::Unreachable => {
-            ("unreachable", "", String::new(), String::new())
-        }
+        } => StsFailure {
+            kind: "rejected".to_owned(),
+            operation: operation.to_owned(),
+            code,
+            message,
+        },
+        litellm_auth_aws::StsFailure::Unreachable => StsFailure {
+            kind: "unreachable".to_owned(),
+            operation: String::new(),
+            code: String::new(),
+            message: String::new(),
+        },
     })
 }
 
@@ -217,7 +276,7 @@ pub(crate) fn by_fault(is_request: bool, error: &(dyn StdError + 'static)) -> Py
 }
 
 /// How a route flags a rejected request for its Python route module, which raises the public
-/// exception for it instead of mapping the native one.
+/// exception for it instead of mapping the Rust one.
 #[derive(Clone, Copy)]
 pub(crate) enum RequestMarker {
     Unmarked,
@@ -233,7 +292,7 @@ pub(crate) fn route_failure(
     marker: RequestMarker,
     public: impl FnOnce(PyErr) -> PyResult<PyErr>,
 ) -> PyResult<PyErr> {
-    if let Some(decline) = error.declined() {
+    if let Some(decline) = error.as_declined() {
         return Ok(RustBridgeDeclined::new_err(decline.reason));
     }
     if let Some(raised) = crate::secrets::python_error(py, &error) {
@@ -255,24 +314,25 @@ pub(crate) fn route_failure(
             .collect::<HeaderMap>();
         return public(upstream_error(py, status, body, &headers)?);
     }
-    let native = match (marker, error.rejected_request()) {
+    let rust = match (marker, error.rejected_request()) {
         (RequestMarker::Messages, Some(rejection))
             if matches!(
                 rejection.downcast_ref::<litellm_llms::ErrorDetail>(),
                 Some(litellm_llms::ErrorDetail::UnorderableTypes { .. })
             ) =>
         {
-            let native = PyTypeError::new_err(rejection.to_string());
-            let value = native.value(py);
+            let rust = PyTypeError::new_err(rejection.to_string());
+            let value = rust.value(py);
             value.setattr(MESSAGES_LATE_REJECTION, true)?;
             value.setattr(MESSAGES_PYTHON_RAISED, true)?;
-            native
+            rust
         }
         (RequestMarker::Messages, Some(rejection))
             if matches!(
                 rejection.downcast_ref::<litellm_llms::ErrorDetail>(),
                 Some(
                     litellm_llms::ErrorDetail::MissingAzureApiBase
+                        | litellm_llms::ErrorDetail::InvalidAwsRegion { .. }
                         | litellm_llms::ErrorDetail::InvalidMantleRegion {
                             check: litellm_llms::MantleRegionCheck::Request,
                             ..
@@ -281,15 +341,15 @@ pub(crate) fn route_failure(
             ) =>
         {
             // Python raises these from building or signing the call, after the provider resolved.
-            let native = PyValueError::new_err(rejection.to_string());
-            let value = native.value(py);
+            let rust = PyValueError::new_err(rejection.to_string());
+            let value = rust.value(py);
             value.setattr(MESSAGES_LATE_REJECTION, true)?;
             value.setattr(MESSAGES_PYTHON_RAISED, true)?;
-            native
+            rust
         }
         (RequestMarker::Messages, Some(rejection)) => {
-            let native = PyValueError::new_err(Report::new(rejection).to_string());
-            let value = native.value(py);
+            let rust = PyValueError::new_err(Report::new(rejection).to_string());
+            let value = rust.value(py);
             value.setattr(MESSAGES_REQUEST_ERROR, true)?;
             let detail = rejection.downcast_ref::<litellm_llms::ErrorDetail>();
             if matches!(
@@ -313,6 +373,15 @@ pub(crate) fn route_failure(
             ) {
                 value.setattr(MESSAGES_LATE_REJECTION, true)?;
             }
+            if matches!(
+                detail,
+                Some(
+                    litellm_llms::ErrorDetail::EmptiedMessages
+                        | litellm_llms::ErrorDetail::NonStringText { .. }
+                )
+            ) {
+                value.setattr(MESSAGES_UNRESOLVED_REJECTION, true)?;
+            }
             if let Some(litellm_llms::ErrorDetail::UnsupportedVertexAnthropicVersion {
                 model,
                 ..
@@ -326,11 +395,11 @@ pub(crate) fn route_failure(
                     value.setattr(MESSAGES_PROVIDER_BAD_REQUEST, true)?;
                 }
             }
-            native
+            rust
         }
         (RequestMarker::Messages, None) => {
-            let native = by_fault(error.is_request(), &error);
-            let value = native.value(py);
+            let rust = by_fault(error.is_request(), &error);
+            let value = rust.value(py);
             if let Some(connect) = error.timeout() {
                 let phase = match (connect, error.body_read_timeout()) {
                     (true, _) => "Connection",
@@ -347,6 +416,9 @@ pub(crate) fn route_failure(
             }
             if error.is_missing_credential() {
                 value.setattr(MESSAGES_MISSING_CREDENTIAL, true)?;
+            }
+            if let Some(missing) = missing_param(&error) {
+                value.setattr(MESSAGES_MISSING_PARAM, missing.to_string())?;
             }
             if matches!(
                 error.refused_response(),
@@ -366,11 +438,11 @@ pub(crate) fn route_failure(
             if let Some(profile) = missing_profile(&error) {
                 value.setattr(MESSAGES_MISSING_PROFILE, profile)?;
             }
-            native
+            rust
         }
         (RequestMarker::Unmarked, _) => by_fault(error.is_request(), &error),
     };
-    public(native)
+    public(rust)
 }
 
 pub(crate) fn route_error_to_pyerr(error: Error) -> PyErr {
@@ -592,8 +664,8 @@ mod tests {
         );
         Python::initialize();
         Python::attach(|py| {
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
-            let value = native.value(py);
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            let value = rust.value(py);
             let text = value
                 .getattr_opt(MESSAGES_PROVIDER_REJECTION)
                 .unwrap()
@@ -604,6 +676,43 @@ mod tests {
                 .is_some_and(|value| value.extract::<bool>().unwrap());
             assert_eq!(text.as_deref().map(|text| (text, bad_request)), expected);
             assert!(text.is_some() || !bad_request);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::emptied_messages(litellm_llms::ErrorDetail::EmptiedMessages, true)]
+    #[case::non_string_text(
+        litellm_llms::ErrorDetail::NonStringText {
+            path: "messages.0.content.1.text".into(),
+        },
+        true
+    )]
+    #[case::other_request_error(
+        litellm_llms::ErrorDetail::Expected {
+            subject: "messages",
+            expected: "non-empty",
+        },
+        false
+    )]
+    fn only_a_rejection_python_raises_before_resolving_the_provider_is_unresolved(
+        #[case] detail: litellm_llms::ErrorDetail,
+        #[case] unresolved: bool,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let rust = route_failure(
+                py,
+                Error::invalid_request(detail),
+                RequestMarker::Messages,
+                Ok,
+            )
+            .unwrap();
+            let marked = rust
+                .value(py)
+                .getattr_opt(MESSAGES_UNRESOLVED_REJECTION)
+                .unwrap()
+                .is_some_and(|value| value.extract::<bool>().unwrap());
+            assert_eq!(marked, unresolved);
         });
     }
 
@@ -679,16 +788,16 @@ mod tests {
         };
         Python::initialize();
         Python::attach(|py| {
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
-            assert!(native.is_instance_of::<PyRuntimeError>(py));
-            let marked = native
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            assert!(rust.is_instance_of::<PyRuntimeError>(py));
+            let marked = rust
                 .value(py)
                 .getattr(MESSAGES_CREDENTIAL_FAILURE)
                 .unwrap()
                 .extract::<String>()
                 .unwrap();
             assert_eq!(marked, expected);
-            let profile = native
+            let profile = rust
                 .value(py)
                 .getattr_opt(MESSAGES_MISSING_PROFILE)
                 .unwrap()
@@ -739,8 +848,8 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let native = route_failure(py, Error::Auth(auth), RequestMarker::Messages, Ok).unwrap();
-            let marked = native
+            let rust = route_failure(py, Error::Auth(auth), RequestMarker::Messages, Ok).unwrap();
+            let marked = rust
                 .value(py)
                 .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)
                 .unwrap()
@@ -783,16 +892,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_credential_failure_keeps_the_native_mapping() {
+    fn a_wrapped_credential_failure_keeps_the_rust_mapping() {
         let error = Error::post_call(Error::Auth(litellm_auth::Error::from(
             litellm_auth_aws::Error::WebIdentityTokenReference,
         )));
         Python::initialize();
         Python::attach(|py| {
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
             assert!(
-                native
-                    .value(py)
+                rust.value(py)
                     .getattr_opt(MESSAGES_CREDENTIAL_FAILURE)
                     .unwrap()
                     .is_none()
@@ -809,9 +917,9 @@ mod tests {
                 left: "str",
                 right: "int",
             });
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
-            assert!(native.is_instance_of::<PyTypeError>(py));
-            let value = native.value(py);
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            assert!(rust.is_instance_of::<PyTypeError>(py));
+            let value = rust.value(py);
             assert_eq!(
                 value.str().unwrap().to_string(),
                 "'<=' not supported between instances of 'str' and 'int'"
@@ -847,8 +955,8 @@ mod tests {
     fn only_an_unbillable_reply_is_marked_refused(#[case] error: Error, #[case] refused: bool) {
         Python::initialize();
         Python::attach(|py| {
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
-            let marked = native
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            let marked = rust
                 .value(py)
                 .getattr_opt(MESSAGES_REFUSED_REPLY)
                 .unwrap()
@@ -865,7 +973,7 @@ mod tests {
             value: "5".into(),
             hint: String::new(),
         }),
-        Some("claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`.")
+        Some("claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config.")
     )]
     #[case::missing_field(
         litellm_llms::Error::MissingField("max_tokens").into(),
@@ -893,16 +1001,16 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let native = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
-            let marked = native
+            let rust = route_failure(py, error, RequestMarker::Messages, Ok).unwrap();
+            let marked = rust
                 .value(py)
                 .getattr_opt(MESSAGES_REQUEST_ERROR)
                 .unwrap()
                 .map(|value| value.extract::<bool>().unwrap());
             assert_eq!(marked.unwrap_or(false), rejection.is_some());
             if let Some(rejection) = rejection {
-                assert!(native.is_instance_of::<PyValueError>(py));
-                assert_eq!(native.value(py).to_string(), rejection);
+                assert!(rust.is_instance_of::<PyValueError>(py));
+                assert_eq!(rust.value(py).to_string(), rejection);
             }
         });
     }

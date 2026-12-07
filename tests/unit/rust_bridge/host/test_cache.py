@@ -6,7 +6,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.caching.caching import Cache
+from litellm.caching.caching import Cache, SerializedResponse
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
@@ -176,3 +176,22 @@ async def test_a_hit_without_stream_events_is_not_replayed_as_a_stream(monkeypat
 
     assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) is not None
     assert stream_hit(logging_obj) is None
+
+
+@pytest.mark.asyncio
+async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_without_the_stored_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    message: Final = {
+        "id": "msg_6",
+        "type": "message",
+        "model": "databricks/meta-llama-3.3-70b-instruct",
+        "content": [{"type": "text", "text": "OK"}],
+    }
+    await cache.async_add_cache(SerializedResponse(response=message, model_prefix="databricks/"), **_REQUEST)
+    logging_obj: Final = _logging()
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) == message
+    assert logging_obj.cached_model_prefix == "databricks/"
