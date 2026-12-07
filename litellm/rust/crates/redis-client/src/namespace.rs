@@ -22,7 +22,7 @@ impl Namespace {
 
     /// A second key in the cluster slot of `key`, so one script may touch both. `None` when no hash
     /// tag can name that slot: `key` is hashed whole and holds a `}`.
-    pub(crate) fn sibling(&self, key: &str, label: &str) -> Option<String> {
+    pub fn sibling(&self, key: &str, label: &str) -> Option<String> {
         let stored = self.apply(key);
         let tag = hash_tag(&stored);
         (!tag.contains('}')).then(|| format!("{{{tag}}}:{label}:{key}"))

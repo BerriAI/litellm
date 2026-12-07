@@ -17,6 +17,7 @@ pub mod parallel_request_limiter;
 pub mod payloads;
 pub mod prometheus;
 pub mod registration;
+pub mod request_errors;
 pub mod s3_log;
 pub mod spend_log;
 mod spend_log_input;

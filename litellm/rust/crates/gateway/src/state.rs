@@ -16,6 +16,7 @@ use litellm_redis_store::{
     rate_limits::RateLimits,
     spend_counters::SpendCounters,
     system_clock,
+    transaction_buffer::TransactionBuffer,
 };
 use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
@@ -23,7 +24,7 @@ use tokio::runtime::Handle;
 use crate::{
     Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, Metrics, RedisClients,
     Resources, SpendLog,
-    callbacks::parallel_request_limiter,
+    callbacks::{parallel_request_limiter, request_errors::RequestErrors},
     db,
     gateway_requests::GatewayRequests,
     host::{
@@ -115,6 +116,7 @@ impl AppState {
                 &variables,
                 batch_write_at,
                 auth_cache.clone(),
+                config.general_settings.spend().unwrap_or_default(),
             ))
         });
         let flushes = FlushSupervisor::default();
@@ -151,6 +153,7 @@ impl AppState {
                 let requests = Arc::new(GatewayRequests::new());
                 let flush = gateway_requests_flush(
                     requests.clone(),
+                    spend_logs.buffered(),
                     GatewayRequestRepository::new(repositories.clone()),
                     batch_write_at,
                 );
@@ -267,17 +270,28 @@ impl AppState {
     }
 }
 
-/// `update_gateway_requests_job`: flushes `requests` through `repository` every batch write
-/// interval and once more on shutdown.
+/// `update_gateway_requests_job`: flushes `requests` every batch write interval and once more on
+/// shutdown, through `repository` or to the Redis lists of `buffered`, which take its failed call
+/// counts with them as `update_request_errors_job` flushes them.
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
+    buffered: Option<(TransactionBuffer, Arc<RequestErrors>)>,
     repository: GatewayRequestRepository,
     batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
     PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
-        async move { requests.flush(&repository).await }
+        let buffered = buffered.clone();
+        async move {
+            match buffered {
+                Some((buffer, errors)) => {
+                    requests.flush_buffer(&buffer).await;
+                    errors.flush(&buffer).await;
+                }
+                None => requests.flush(&repository).await,
+            }
+        }
     })
 }
 

@@ -8,7 +8,6 @@ import pytest
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.proxy._types import DBSpendUpdateTransactions, Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, debitable_model_access_groups
-from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
@@ -406,40 +405,6 @@ def test_access_group_transactions_survive_the_redis_buffer_merge():
     )
 
     assert merged["model_access_group_list_transactions"] == {"pool-a": 0.5, "pool-b": 1.0}
-
-
-@pytest.mark.asyncio
-async def test_redis_buffer_requeues_access_group_transactions_as_queue_items():
-    queue = SpendUpdateQueue()
-    daily_queue = DailySpendUpdateQueue()
-
-    await RedisUpdateBuffer._restore_spend_updates_to_in_memory_queues(
-        db_spend_update_transactions=_empty_transactions(model_access_group_list_transactions={"pool-a": 0.75}),
-        daily_spend_update_transactions=None,
-        daily_team_spend_update_transactions=None,
-        daily_org_spend_update_transactions=None,
-        daily_end_user_spend_update_transactions=None,
-        daily_agent_spend_update_transactions=None,
-        daily_customer_member_spend_update_transactions=None,
-        window_spend_update_transactions=None,
-        spend_update_queue=queue,
-        daily_spend_update_queue=daily_queue,
-        daily_team_spend_update_queue=daily_queue,
-        daily_org_spend_update_queue=daily_queue,
-        daily_end_user_spend_update_queue=daily_queue,
-        daily_agent_spend_update_queue=daily_queue,
-        daily_customer_member_spend_update_queue=daily_queue,
-        window_spend_update_queue=None,
-    )
-
-    updates = await _drain(queue)
-    assert updates == [
-        SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.MODEL_ACCESS_GROUP,
-            entity_id="pool-a",
-            response_cost=0.75,
-        )
-    ]
 
 
 # --- flush to postgres -----------------------------------------------------

@@ -30,6 +30,7 @@ mod charge;
 mod customer_margin;
 pub mod hook_input;
 pub mod host;
+mod legacy;
 mod policy;
 mod search_free_tier;
 
@@ -95,6 +96,15 @@ pub struct SpendLogParts<S> {
     pub tokens: Arc<TokenRedactor>,
 }
 
+/// What a queued row carries for the writer that delivers it: the ledger charge alone, or also
+/// the request as the legacy writer's balance and daily queues hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChargeForm {
+    #[default]
+    Ledger,
+    Legacy,
+}
+
 /// The typed contract fields a hook reads besides the input.
 pub(crate) struct Typed {
     pub spend_log_id: Option<SpendLogId>,
@@ -109,6 +119,7 @@ pub struct SpendLogCallback<S> {
     writer: Arc<SpendLogWriter<S>>,
     budgets: Arc<Budgets>,
     tokens: Arc<TokenRedactor>,
+    form: ChargeForm,
 }
 
 impl<S: LedgerStore + 'static> SpendLogCallback<S> {
@@ -118,7 +129,23 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             writer: parts.writer,
             budgets: parts.budgets,
             tokens: parts.tokens,
+            form: ChargeForm::Ledger,
         }
+    }
+
+    /// The callback queueing each row in `form`, for the writer that delivers it.
+    #[must_use]
+    pub fn charging(self, form: ChargeForm) -> Self {
+        Self { form, ..self }
+    }
+
+    /// The callback without its failed-call hook, for a host that logs no row for a failed call.
+    #[must_use]
+    pub fn skipping_failed_calls(mut self) -> Self {
+        self.manifest
+            .subscriptions
+            .retain(|subscription| subscription.hook != Hook::PostCallFailure);
+        self
     }
 
     pub fn writer(&self) -> &Arc<SpendLogWriter<S>> {

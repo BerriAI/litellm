@@ -16,11 +16,14 @@ use litellm_spend_log_row::{
     LedgerColumns, LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder,
     SpendLogStatus, hash_token, is_sha256_hex, strip_bearer,
 };
-use litellm_spend_log_writer::{LedgerStore, QueuedSpendLog, Retention};
+use litellm_spend_log_writer::{
+    LedgerStore, QueuedSpendLog, Retention,
+    legacy::{BalanceTargets, LegacyCharge},
+};
 use serde_json::{Value as Json, json};
 
 use crate::{
-    SpendLogCallback, Typed, customer_margin,
+    ChargeForm, SpendLogCallback, Typed, customer_margin,
     hook_input::{Failure, Identity, RowRequest, Settings, Success},
     host::{
         AccountingContext, AccountingRow, AfterCharge, AfterWrite, BatchAccounting,
@@ -714,6 +717,22 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             "proxy_budget_name".to_owned(),
             settings.proxy_budget_name.clone(),
         ));
+        let targets = match self.form {
+            ChargeForm::Ledger => None,
+            ChargeForm::Legacy => Some(BalanceTargets {
+                api_key: persistable_api_key(token.as_deref(), &row.api_key),
+                user: identity.user_id.clone(),
+                proxy_budget_name: settings.proxy_budget_name.clone(),
+                end_user: identity.end_user_id.clone(),
+                team_id: identity.team_id.clone(),
+                organization_id: identity.org_id.clone(),
+                member_user: identity.user_id.clone(),
+                project_id: identity.project_id.clone(),
+                agent_id: row.agent_id.clone(),
+                tags: serde_json::from_str(&row.request_tags)?,
+                model_access_groups: accounting.model_access_groups.clone(),
+            }),
+        };
         let charges = billable.is_some_and(|cost| cost != 0.0);
         let columns = row.ledger_columns(&LedgerInput {
             billable_cost: billable,
@@ -744,10 +763,12 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         {
             row.request_id.clone_from(delivery_id);
         }
+        let legacy = targets.map(|targets| crate::legacy::charge(&row, columns.spend, targets));
         let recorded = self
             .record(
                 row,
                 columns,
+                legacy,
                 keep,
                 accounting.chains_through_db,
                 settings.retention().as_ref(),
@@ -782,6 +803,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         &self,
         row: SpendLogRow,
         columns: LedgerColumns,
+        legacy: Option<LegacyCharge>,
         keep: bool,
         chains_through_db: bool,
         retention: Option<&Retention>,
@@ -790,6 +812,10 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             return self.claim(row, columns, keep, retention).await;
         }
         let entry = QueuedSpendLog::new(row, Some(columns), keep)?;
+        let entry = match legacy {
+            Some(charge) => entry.with_legacy(charge),
+            None => entry,
+        };
         self.writer.enqueue(vec![entry], false);
         if chains_through_db {
             self.writer.request_flush();

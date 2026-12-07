@@ -7,6 +7,8 @@ use litellm_python_compat::{
 };
 use litellm_spend_log_row::{LedgerColumns, SpendLogRow};
 use serde::Serialize;
+
+use crate::legacy::LegacyCharge;
 use serde_json::{Map, Value};
 
 const ACCOUNTING_PAYLOAD: &str = "accounting_payload";
@@ -50,7 +52,8 @@ pub struct RejectedRow {
 }
 
 /// One queued request. `row` is `None` when only the charge is kept (`accounting_log_disabled`),
-/// and `charge` is `None` off the ledger.
+/// and `charge` is `None` off the ledger. `legacy` is the same request as the legacy writer's
+/// queues hold it, set by a producer that delivers there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedSpendLog {
     pub(crate) failed_pass: Option<u64>,
@@ -58,6 +61,7 @@ pub struct QueuedSpendLog {
     call_type: String,
     row: Option<SpendLogRow>,
     charge: Option<Charge>,
+    legacy: Option<Box<LegacyCharge>>,
     bytes: usize,
 }
 
@@ -139,6 +143,7 @@ impl QueuedSpendLog {
             call_type: row.call_type.clone(),
             row: logged.then_some(row),
             charge,
+            legacy: None,
             bytes: 0,
         }
         .with_measured_size())
@@ -178,6 +183,7 @@ impl QueuedSpendLog {
             call_type,
             row: None,
             charge,
+            legacy: None,
             bytes: text.len(),
         };
         if log_disabled {
@@ -235,6 +241,15 @@ impl QueuedSpendLog {
         self.charge.as_ref()
     }
 
+    pub fn with_legacy(mut self, charge: LegacyCharge) -> Self {
+        self.legacy = Some(Box::new(charge));
+        self
+    }
+
+    pub fn legacy(&self) -> Option<&LegacyCharge> {
+        self.legacy.as_deref()
+    }
+
     /// The bytes `json.dumps` writes for the row, which the queue and statement budgets count.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -250,6 +265,7 @@ impl QueuedSpendLog {
                 call_type: self.call_type.clone(),
                 row: None,
                 charge: Some(charge),
+                legacy: self.legacy.clone(),
                 bytes: 0,
             }
             .with_measured_size(),

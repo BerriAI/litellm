@@ -220,6 +220,54 @@ pub struct DailyRow {
 }
 
 impl DailyRow {
+    /// Adds the counts of `other`, a row of the same key, as the proxy's daily spend queue sums
+    /// two updates of one key.
+    fn absorb(&mut self, other: &Self) {
+        let Self {
+            date: _,
+            api_key: _,
+            model: _,
+            model_group: _,
+            mcp_namespaced_tool_name: _,
+            custom_llm_provider: _,
+            endpoint: _,
+            prompt_tokens,
+            completion_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            compression_saved_tokens,
+            compression_savings_spend,
+            prompt_caching_savings_spend,
+            gateway_injected_caching_savings_spend,
+            autorouter_savings_spend,
+            guardrail_spend,
+            customer_margin_spend,
+            spend,
+            api_requests,
+            successful_requests,
+            failed_requests,
+            total_response_time_ms,
+            timed_requests,
+        } = other;
+        self.prompt_tokens += prompt_tokens;
+        self.completion_tokens += completion_tokens;
+        self.cache_read_input_tokens += cache_read_input_tokens;
+        self.cache_creation_input_tokens += cache_creation_input_tokens;
+        self.compression_saved_tokens += compression_saved_tokens;
+        self.compression_savings_spend += compression_savings_spend;
+        self.prompt_caching_savings_spend += prompt_caching_savings_spend;
+        self.gateway_injected_caching_savings_spend += gateway_injected_caching_savings_spend;
+        self.autorouter_savings_spend += autorouter_savings_spend;
+        self.guardrail_spend += guardrail_spend;
+        self.customer_margin_spend += customer_margin_spend;
+        self.spend += spend;
+        self.api_requests += api_requests;
+        self.successful_requests += successful_requests;
+        self.failed_requests += failed_requests;
+        self.total_response_time_ms += total_response_time_ms;
+        self.timed_requests += timed_requests;
+    }
+
     fn key(&self, attribution: &DailyAttribution) -> Result<String, litellm_python_compat::Error> {
         use litellm_python_compat::json::{dumps, from_json};
         let endpoint = self.endpoint.as_deref().unwrap_or_default();
@@ -318,6 +366,13 @@ pub struct AttributedRow {
     row: DailyRow,
     #[serde(flatten)]
     columns: BTreeMap<&'static str, Option<String>>,
+}
+
+impl AttributedRow {
+    /// Adds the counts of `other`, a row of the same table and key.
+    pub fn absorb(&mut self, other: &Self) {
+        self.row.absorb(&other.row);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -565,6 +620,60 @@ mod tests {
                     request_id: None
                 }],
             }
+        );
+    }
+
+    #[rstest]
+    fn rows_of_one_key_sum_their_counts_and_keep_the_first_identity(row: DailyRow) {
+        let attributed = |row: DailyRow| AttributedRow {
+            row,
+            columns: DailyAttribution::User { id: None }.columns(),
+        };
+        let other = DailyRow {
+            model_group: Some("other".to_owned()),
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: 4,
+            compression_saved_tokens: 5,
+            compression_savings_spend: 0.5,
+            prompt_caching_savings_spend: 1.5,
+            gateway_injected_caching_savings_spend: 2.5,
+            autorouter_savings_spend: 3.5,
+            guardrail_spend: 4.5,
+            customer_margin_spend: 5.5,
+            spend: 0.5,
+            api_requests: 1,
+            successful_requests: 0,
+            failed_requests: 1,
+            total_response_time_ms: 0,
+            timed_requests: 0,
+            ..row.clone()
+        };
+        let mut held = attributed(row.clone());
+        held.absorb(&attributed(other));
+        assert_eq!(
+            held,
+            attributed(DailyRow {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                cache_read_input_tokens: 3,
+                cache_creation_input_tokens: 4,
+                compression_saved_tokens: 5,
+                compression_savings_spend: 0.5,
+                prompt_caching_savings_spend: 1.5,
+                gateway_injected_caching_savings_spend: 2.5,
+                autorouter_savings_spend: 3.5,
+                guardrail_spend: 4.5,
+                customer_margin_spend: 5.5,
+                spend: 0.75,
+                api_requests: 2,
+                successful_requests: 1,
+                failed_requests: 1,
+                total_response_time_ms: 120,
+                timed_requests: 1,
+                ..row
+            })
         );
     }
 

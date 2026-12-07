@@ -3,7 +3,7 @@ mod support;
 use std::time::Duration;
 
 use litellm_redis_client::{Operation, RedisClient, Ttl, commands};
-use litellm_redis_store::transaction_buffer::{Queue, TransactionBuffer};
+use litellm_redis_store::transaction_buffer::{LegacySpendBatch, Queue, TransactionBuffer};
 use litellm_redis_testing::{RedisCluster, RedisDeployment, RedisServer, Topology};
 use rstest::rstest;
 use support::{connect, connect_observed};
@@ -241,4 +241,99 @@ async fn a_redis_that_is_down_fails_every_push_and_pop() {
             && popped_all.is_err(),
         "{pushed:?} {pushed_all:?} {trimmed:?} {popped:?} {popped_all:?}"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn retrying_a_partial_legacy_batch_only_publishes_the_missing_family(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let ttl = Duration::from_secs(90);
+    let writer = TransactionBuffer::new(connect(&deployment)).with_limits(1, ttl);
+    let balances = r#"{"key_list_transactions":{"test-key":1.25}}"#;
+    let daily = r#"{"test-day":{"user_id":"test-user","api_requests":1}}"#;
+    let logs = [r#"{"request_id":"first"}"#, r#"{"request_id":"second"}"#];
+    let entries = [
+        (Queue::Balances, balances.to_owned()),
+        (Queue::SpendLogs, logs[0].to_owned()),
+        (Queue::DailyUser, daily.to_owned()),
+        (Queue::SpendLogs, logs[1].to_owned()),
+    ];
+    let first = LegacySpendBatch::fresh(entries.clone());
+    let second = LegacySpendBatch::delivered("a-second-delivery".to_owned(), entries);
+    let daily_key = "litellm_daily_spend_update_buffer";
+    let balance_key = "litellm_spend_update_buffer";
+    raw.send(commands::set(
+        daily_key,
+        "wrong type",
+        Duration::from_secs(90),
+    ))
+    .await
+    .unwrap();
+
+    let refused = writer.publish_legacy(&first).await;
+    raw.send(commands::del(&[daily_key])).await.unwrap();
+    let retried = writer.publish_legacy(&first).await;
+    let next = writer.publish_legacy(&second).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        (
+            retried.unwrap(),
+            next.unwrap(),
+            listed(&raw, balance_key).await,
+            listed(&raw, daily_key).await,
+            listed(&raw, "litellm_spend_logs_buffer").await,
+        ),
+        (
+            vec![1, 2, 1],
+            vec![2, 4, 2],
+            values(&[balances]),
+            values(&[daily]),
+            values(&[logs[0], logs[1], logs[0], logs[1]]),
+        )
+    );
+    assert!(
+        matches!(raw.send(commands::ttl(balance_key)).await.unwrap(), Ttl::Expires(left) if !left.is_zero() && left <= ttl)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_drain_keeps_what_its_working_queues_gave_up_when_another_queue_fails(
+    #[values(Redis::Standalone, Redis::BeforeSeven)] redis: Redis,
+) {
+    let deployment = start(redis).await;
+    let raw = connect(&deployment);
+    let buffer = TransactionBuffer::new(connect(&deployment));
+    let takes = [
+        (Queue::Balances, 2),
+        (Queue::DailyUser, 2),
+        (Queue::DailyTeam, 2),
+    ];
+    raw.send(commands::set(
+        "litellm_daily_spend_update_buffer",
+        "wrong type",
+        Duration::from_secs(90),
+    ))
+    .await
+    .unwrap();
+    buffer
+        .push_all(&[
+            (Queue::Balances, values(&["charge"])),
+            (Queue::DailyTeam, values(&["request"])),
+        ])
+        .await
+        .unwrap();
+
+    let kept = buffer.pop_all(&takes).await;
+    let nothing_left = buffer.pop_all(&takes).await;
+
+    assert_eq!(
+        kept.unwrap(),
+        vec![values(&["charge"]), values(&[]), values(&["request"])]
+    );
+    assert!(nothing_left.is_err(), "{nothing_left:?}");
 }
