@@ -77,7 +77,9 @@ async def worker_redis_recovery(sentinel: str) -> JSONResponse:
     value: Final = await user_api_key_cache.async_get_cache(key=AuthObject.user(sentinel + ":input"))
     if value != sentinel:
         return JSONResponse(content={"native": False})
-    await user_api_key_cache.store.set(AuthObject.user(sentinel + ":native"), value, 30)
+    batched: Final = user_api_key_cache.store.declare_set(AuthObject.user(sentinel + ":native"), value, 30)
+    assert batched is not None
+    await batched
     await litellm.cache.async_add_cache(result=value, cache_key=sentinel + ":response", ttl=30)
     return JSONResponse(content={"native": True})
 
