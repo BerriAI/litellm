@@ -1369,6 +1369,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
+        self._stream_ended_by_refusal: bool = False
         self._stream_success_claimed: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
@@ -3748,12 +3749,22 @@ class Logging(LiteLLMLoggingBaseClass):
     def refuse_stream_success(self) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
         stream bills later, at teardown, is dropped."""
+        self.end_stream_with_refusal()
         self._stream_success_refused = True
         self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
 
     @property
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
+
+    def end_stream_with_refusal(self) -> None:
+        """A post-call hook refused this stream, so the refusal is the error its failure log reports, even when a
+        client disconnect follows. Unlike ``refuse_stream_success``, a success log the stream already billed stays."""
+        self._stream_ended_by_refusal = True
+
+    @property
+    def stream_ended_by_refusal(self) -> bool:
+        return self._stream_ended_by_refusal
 
     @property
     def failure_dispatched_for_current_attempt(self) -> bool:

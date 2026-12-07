@@ -237,11 +237,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import (
-    RecordsPartialStreamUsage,
-    partial_usage_recorder,
-    stream_served_from_cache,
-)
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -6137,7 +6133,6 @@ class ProxyLogging:
         if not isinstance(error, _STREAM_REFUSAL_ERRORS):
             await log_served_stream()
             return
-        ProxyLogging._refuse_chat_stream(request_data, upstream, with_usage_to_record=False)
         await ProxyLogging._bill_refused_stream(request_data, log_served_stream, fail_request)
 
     @staticmethod
@@ -6293,24 +6288,17 @@ class ProxyLogging:
     def _refuse_cut_off_stream(
         request_data: Mapping[str, object], provider_stream: object
     ) -> "Callable[[], Awaitable[object]] | None":
-        recorder: Final = ProxyLogging._refuse_chat_stream(request_data, provider_stream, with_usage_to_record=True)
-        return None if recorder is None else offload_token_count(recorder.record_streamed_usage_for_failure)
-
-    @staticmethod
-    def _refuse_chat_stream(
-        request_data: Mapping[str, object], provider_stream: object, *, with_usage_to_record: bool
-    ) -> RecordsPartialStreamUsage | None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         recorder: Final = partial_usage_recorder(provider_stream)
         if not isinstance(logging_obj, Logging) or recorder is None or logging_obj.stream_success_claimed:
             return None
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return None
-        if with_usage_to_record and not recorder.has_streamed_usage_to_record:
+        if not recorder.has_streamed_usage_to_record:
             return None
         logging_obj.refuse_stream_success()
         logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
-        return recorder
+        return offload_token_count(recorder.record_streamed_usage_for_failure)
 
     @staticmethod
     def _refuse_messages_stream(request_data: Mapping[str, object], error: Exception) -> bool:
@@ -6345,11 +6333,13 @@ class ProxyLogging:
         """Bill a refused stream on its failure row. A client disconnect meanwhile leaves no caller to log the
         refusal, so its failure log runs detached once the billing ends. A billing failure is logged and never
         replaces the refusal."""
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            logging_obj.end_stream_with_refusal()
         billing: Final = asyncio.ensure_future(bill())
         try:
             await asyncio.wait((billing,))
         except asyncio.CancelledError:
-            logging_obj: Final = request_data.get("litellm_logging_obj")
             if not isinstance(logging_obj, Logging) or not logging_obj.claim_stream_failure_report():
                 raise
             ProxyLogging._detach_failure_report(
@@ -6412,8 +6402,8 @@ class ProxyLogging:
         reporting: Awaitable[HTTPException | None], logging_obj: object
     ) -> HTTPException | None:
         """Await the ``post_call_failure_hook`` of an error that ended a stream. A refused stream's failure log is its
-        only spend row, so a client disconnect does not cancel it."""
-        if not isinstance(logging_obj, Logging) or not logging_obj.stream_success_refused:
+        only record of the refusal, so a client disconnect does not cancel it."""
+        if not isinstance(logging_obj, Logging) or not logging_obj.stream_ended_by_refusal:
             return await reporting
         reported: Final = asyncio.ensure_future(reporting)
         try:
