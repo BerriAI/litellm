@@ -1,5 +1,3 @@
-import subprocess
-import sys
 from collections.abc import Mapping
 from typing import Final
 
@@ -11,6 +9,7 @@ from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.runwayml import cost_calculator as runwayml_cost_calculator
 from litellm.types.utils import ImageObject, ImageResponse
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 RUNWAY_API_BASE: Final = "https://api.dev.runwayml.com"
 TASK: Final[Mapping[str, object]] = {
@@ -200,6 +199,6 @@ def test_a_fresh_process_costs_a_saved_response_before_any_runway_call() -> None
         "assert cost > 0, cost\n"
     )
 
-    result: Final = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    result: Final = run_child_interpreter(script, timeout=120)
 
     assert result.returncode == 0, result.stderr
