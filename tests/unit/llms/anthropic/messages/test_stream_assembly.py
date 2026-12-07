@@ -3,18 +3,21 @@ from typing import Final
 
 import pytest
 
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.messages.stream_assembly import (
     anthropic_message_delta_fields,
     anthropic_sse_error_events,
     anthropic_sse_reads_alike,
     assemble_anthropic_sse_stream,
+    build_complete_streaming_response,
+    build_usage_only_response_from_chunks,
     collapse_pure_text_chunks,
     has_unreadable_json_event,
     is_anthropic_sse_stream,
     is_raw_sse_stream,
     is_sse_error_stream,
 )
-from litellm.types.utils import Choices
+from litellm.types.utils import Choices, ModelResponse
 
 
 def _frame(event: str, data: dict[str, object]) -> bytes:
@@ -731,3 +734,47 @@ def test_copies_of_a_delta_only_httpx_dispatches_do_not_read_alike(line_break: b
     assert not anthropic_sse_reads_alike(
         _message(_block_start(0, _TEXT_BLOCK), _text(0, "4111 "), repeated, hidden, hidden, _stop(0))
     )
+
+
+def _stream_served_at(tier: str) -> tuple[bytes, ...]:
+    start: Final = json.loads(ANTHROPIC_STREAM[0].decode().split("data: ", 1)[1])
+    served_start: Final = {
+        **start,
+        "message": {**start["message"], "usage": {**start["message"]["usage"], "service_tier": tier}},
+    }
+    return (_frame("message_start", served_start), *ANTHROPIC_STREAM[1:])
+
+
+def _assembled(chunks: tuple[bytes, ...]) -> ModelResponse:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=MODEL,
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=None,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    response: Final = build_complete_streaming_response(all_chunks=chunks, litellm_logging_obj=logging_obj, model=MODEL)
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+def _usage_only(chunks: tuple[bytes, ...]) -> ModelResponse:
+    response: Final = build_usage_only_response_from_chunks(all_chunks=chunks, model=MODEL)
+    assert response is not None
+    return response
+
+
+@pytest.mark.parametrize("assemble", [_assembled, _usage_only], ids=["full_assembly", "usage_only_fallback"])
+@pytest.mark.parametrize("tier", ["standard", "priority"])
+def test_streamed_usage_keeps_the_service_tier_the_stream_reported(assemble, tier: str):
+    usage: Final = assemble(_stream_served_at(tier)).usage
+
+    assert getattr(usage, "service_tier", None) == tier
+    assert usage.completion_tokens == 2
+
+
+@pytest.mark.parametrize("assemble", [_assembled, _usage_only], ids=["full_assembly", "usage_only_fallback"])
+def test_streamed_usage_has_no_service_tier_when_the_stream_reports_none(assemble):
+    assert getattr(assemble(ANTHROPIC_STREAM).usage, "service_tier", None) is None

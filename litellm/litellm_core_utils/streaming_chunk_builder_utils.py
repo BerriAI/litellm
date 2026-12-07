@@ -1222,6 +1222,7 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            service_tier=self._last_provider_pricing_field(usage_chunks, "service_tier"),
             iterations=next(
                 (
                     attempts
@@ -1237,7 +1238,7 @@ class ChunkProcessor:
         """
         Last value of a provider-specific usage field that changes pricing but is not a
         declared ``Usage`` field, e.g. Anthropic's ``speed`` (fast mode multiplies
-        non-cache token cost) and ``inference_geo``.
+        non-cache token cost), ``inference_geo``, and the served ``service_tier``.
         """
         values: Final = [
             value
@@ -1431,6 +1432,7 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("service_tier", calculated_usage_per_chunk["service_tier"]),
                 ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None

@@ -305,6 +305,28 @@ def extract_sse_data(event_str: str) -> dict | None:
     return decoded if isinstance(decoded, dict) else None
 
 
+def _sse_event_usage(event_str: str) -> Mapping[str, object] | None:
+    payload: Final = _sse_data_payload(event_str)
+    data: Final = None if payload is None else loads_json_object(payload)
+    if data is None:
+        return None
+    match data.get("type"):
+        case "message_start":
+            message: Final = as_str_mapping(data.get("message"))
+            return None if message is None else as_str_mapping(message.get("usage"))
+        case "message_delta":
+            return as_str_mapping(data.get("usage"))
+        case _:
+            return None
+
+
+def _served_service_tier(all_chunks: Sequence[str | bytes]) -> str | None:
+    events: Final = chain.from_iterable(split_sse_chunk_into_events(chunk) for chunk in all_chunks)
+    usages: Final = (_sse_event_usage(event) for event in events)
+    tiers: Final = tuple(usage.get("service_tier") for usage in usages if usage is not None)
+    return next((tier for tier in reversed(tiers) if isinstance(tier, str)), None)
+
+
 def build_usage_only_response_from_chunks(
     all_chunks: Sequence[str | bytes],
     model: str,
@@ -409,6 +431,9 @@ def build_usage_only_response_from_chunks(
         usage_object["inference_geo"] = inference_geo
     if speed_from_stream is not None:
         usage_object["speed"] = speed_from_stream
+    service_tier: Final = _served_service_tier(all_chunks)
+    if service_tier is not None:
+        usage_object["service_tier"] = service_tier
     usage_obj: Final = AnthropicConfig().calculate_usage(usage_object=usage_object, reasoning_content=None, speed=speed)
     return ModelResponse(
         model=resolved_model,
