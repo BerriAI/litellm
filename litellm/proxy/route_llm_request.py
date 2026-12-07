@@ -186,7 +186,7 @@ def _proxy_wide_wildcard_winner(
         return ()
     serving_ids: Final = {_model_info_field(deployment, "id") for deployment in serving}
     winner: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "id") in serving_ids)
-    if len(winner) != len(serving_ids):
+    if not winner or len(winner) != len(serving_ids):
         return ()
     metadata: Final = as_str_mapping(data.get("metadata")) or {}
     request: Final = {**data, "metadata": {**metadata, "user_api_key_team_id": team_id}}
