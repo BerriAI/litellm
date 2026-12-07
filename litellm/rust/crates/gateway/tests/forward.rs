@@ -354,12 +354,28 @@ fn serving(provider: &wiremock::MockServer, settings: &str) -> String {
     )
 }
 
+const REGISTERED_ROUTES: &str = "  pass_through_endpoints: [{path: /external, target: https://upstream.invalid, include_subpath: true}]\nsearch_tools: [{search_tool_name: docs, litellm_params: {search_provider: tavily}}]";
+
 #[rstest]
+#[case::no_registrations("")]
+#[case::beside_registered_routes(REGISTERED_ROUTES)]
+#[case::general_search_tools(
+    "  search_tools: [{search_tool_name: docs, litellm_params: {search_provider: tavily}}]"
+)]
+#[case::another_segment(
+    "  pass_through_endpoints: [{path: /v, target: https://upstream.invalid, include_subpath: true}]"
+)]
+#[case::parent_without_subpaths(
+    "  pass_through_endpoints: [{path: /v1, target: https://upstream.invalid}]"
+)]
+#[case::integer_parameter(
+    "  pass_through_endpoints: [{path: '/v1/{id:int}', target: https://upstream.invalid}]"
+)]
 #[tokio::test]
-async fn a_master_key_callers_messages_request_is_answered_in_rust() {
+async fn a_master_key_callers_messages_request_is_answered_in_rust(#[case] settings: &str) {
     let (python, mut received) = python().await;
     let provider = provider().await;
-    let gateway = configured_gateway(python, &serving(&provider, "")).await;
+    let gateway = configured_gateway(python, &serving(&provider, settings)).await;
 
     let response = post_as(gateway, "/v1/messages", MASTER_KEY).await;
 
@@ -405,6 +421,77 @@ const GPT: &str = r#"{"model":"gpt","max_tokens":8,"messages":[{"role":"user","c
 const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
 
 #[rstest]
+#[case::pass_through_under_the_server_root(
+    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1}",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=route"
+)]
+#[case::pass_through_auth_under_a_root_with_a_trailing_slash(
+    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1/}",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=route"
+)]
+#[case::registered_search(
+    REGISTERED_ROUTES,
+    "/v1/search/docs",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::registered_pass_through(
+    REGISTERED_ROUTES,
+    "/external",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::registered_child(
+    REGISTERED_ROUTES,
+    "/external/nested",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::exact_overlap(
+    "  pass_through_endpoints: [{path: /v1/messages, target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::matching_auth_without_a_target(
+    "  pass_through_endpoints: [{path: /v1/messages, methods: [GET]}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::parameter_overlap(
+    "  pass_through_endpoints: [{path: '/v1/{action}', target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::catch_all(
+    "  pass_through_endpoints: [{path: '/{rest:path}', target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::templated_subtree(
+    "  pass_through_endpoints: [{path: '/{version}', target: https://upstream.invalid, include_subpath: true}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::search_interception("search_tools: [{search_tool_name: docs}]\nlitellm_settings: {callbacks: [websearch_interception]}", "/v1/messages", MASTER_KEY, r#"{"model":"claude","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#, "python; reason=settings")]
 #[case::another_route("", "/v1/chat/completions", MASTER_KEY, CLAUDE, "python; reason=route")]
 #[case::another_caller(
     "",

@@ -25,6 +25,11 @@ impl Settings {
         route_path(path, self.root_path(path))
     }
 
+    /// `get_request_route` strips trailing slashes from the selected root before checking auth.
+    pub(crate) fn auth_route<'a>(&self, path: &'a str) -> &'a str {
+        route_path(path, self.root_path(path).trim_end_matches('/'))
+    }
+
     /// `PerRequestRootPathMiddleware`: the longest `SERVER_ROOT_PATHS` entry the path sits under
     /// replaces `SERVER_ROOT_PATH` for that request.
     fn root_path(&self, path: &str) -> &str {

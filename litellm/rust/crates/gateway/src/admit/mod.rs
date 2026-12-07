@@ -304,6 +304,7 @@ impl Admit {
             .then(|| Reason::new(Refused::Credential, "model_access_group_budget"))
     }
 
+    /// A supervised web search needs a price even without a budget so the spend log can record it.
     /// A caller with a budget is charged what the Rust route prices its call at, so a call the
     /// route leaves unpriced would charge it nothing and never bring it nearer its budget. Such a
     /// call goes to Python, which prices it: a body asking for what the route leaves unpriced, or a
@@ -314,8 +315,11 @@ impl Admit {
     /// names a `base_model` sends every caller's call there when the route does not price it, since
     /// Python prices such a call from rows the route does not find and writes its spend log row.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        let budgeted = !budgets::counters(caller, budgets::Settings::default()).is_empty();
-        if budgeted && let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
+        let supervised_search =
+            self.companion == Companion::Python && litellm_inference_messages::searches(fields);
+        let priced = supervised_search
+            || !budgets::counters(caller, budgets::Settings::default()).is_empty();
+        if priced && let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -332,7 +336,7 @@ impl Admit {
                 })
             })
             .filter(|deployment| {
-                budgeted || litellm_gateway_inference::base_model(deployment).is_some()
+                priced || litellm_gateway_inference::base_model(deployment).is_some()
             })
             .find(|deployment| !inference.prices(deployment, fields))
             .map(|deployment| {
