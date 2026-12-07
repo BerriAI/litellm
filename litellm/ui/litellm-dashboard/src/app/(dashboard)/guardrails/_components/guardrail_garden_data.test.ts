@@ -47,6 +47,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   wingback: "wingback.png",
   airia: "airia.svg",
   collieai: "collieai.svg",
+  tensorust: "tensorust.svg",
   reco: "reco.png",
 };
 

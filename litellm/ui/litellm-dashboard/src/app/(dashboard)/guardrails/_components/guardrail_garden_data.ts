@@ -728,6 +728,16 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "Collieai",
   },
   {
+    id: "tensorust",
+    name: "Tensorust",
+    description:
+      "Tensorust grounding check. After the model call, compares the answer with the prompt it was given, such as RAG context, documents, or tool results, and blocks answers that state numbers, names, or claims the prompt does not contain.",
+    category: "partner",
+    logo: guardrailLogoMap["Tensorust"],
+    tags: ["Hallucination", "Grounding", "RAG", "Output"],
+    providerKey: "Tensorust",
+  },
+  {
     id: "reco",
     name: "Reco",
     description:
