@@ -11,7 +11,7 @@ export const AI_TOOLS = [
     id: "claude-desktop",
     label: "Claude Desktop",
     logo: claude.src,
-    match: /^claude[-_ ]desktop\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?claude-desktop-3p\s*[,)]/i,
+    match: /^claude[-_ ]desktop\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?claude-desktop(?:-3p)?\s*[,)]/i,
   },
   {
     id: "claude-code",
