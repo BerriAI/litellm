@@ -29372,6 +29372,78 @@
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
     },
+    "fal_ai/fal-ai/hunyuan3d-v3/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/text-to-3d"
+    },
+    "fal_ai/fal-ai/hunyuan3d-v3/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.02 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.02,
+        "source": "https://fal.ai/models/fal-ai/hunyuan3d-v3/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/text-to-3d"
+    },
+    "fal_ai/meshy/v7.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/image-to-3d"
+    },
+    "fal_ai/meshy/v7.1/multi-image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multi-image-to-3D, returns a mesh; fal bills $0.8 per generation and reports the generation count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.8,
+        "source": "https://fal.ai/models/meshy/v7.1/multi-image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/text-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.1/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
+    },
     "fal_ai/fal-ai/flux-lora-depth": {
         "litellm_provider": "fal_ai",
         "metadata": {"notes":"fal bills fal-ai/flux-lora-depth at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},

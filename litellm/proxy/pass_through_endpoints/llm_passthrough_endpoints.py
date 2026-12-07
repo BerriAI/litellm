@@ -95,7 +95,11 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
 )
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import (
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_queue_base,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
@@ -843,6 +847,7 @@ async def fal_ai_proxy_route(
     upstream_endpoint: Final = _fal_upstream_endpoint(updated_url)
     if (
         "/requests/" not in upstream_endpoint
+        and not fal_ai_passthrough_bills_from_result(upstream_endpoint)
         and fal_ai_passthrough_cost(upstream_endpoint, await read_request_body(request)) is None
     ):
         raise HTTPException(
@@ -4015,6 +4020,11 @@ def openai_api_key_headers(api_key: str | None) -> Mapping[str, str]:
 async def openai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
     api_key: Final = await openai_passthrough_credential(base_target_url)
     return None if api_key is None else openai_api_key_headers(api_key)
+
+
+async def fal_ai_passthrough_poll_headers(base_target_url: str) -> Mapping[str, str] | None:
+    api_key: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="fal_ai", region_name=None)
+    return None if api_key is None else {"Authorization": f"Key {api_key}"}
 
 
 async def openai_passthrough_credential(base_target_url: str) -> str | None:

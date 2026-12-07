@@ -271,6 +271,9 @@ class BackgroundResponsePoller:
         default_factory=dict
     )
 
+    def database_recorded(self) -> bool:
+        return _proxy_database_configured()
+
     def lease_until(self) -> datetime:
         return self.now() + timedelta(seconds=self.lease_seconds)
 
