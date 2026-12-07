@@ -937,7 +937,7 @@ async def _stream_response_ids(
 
 def response_operation(path: str, method: str) -> tuple[str, str | None] | None:
     prefix, anchor, tail = path.partition("/responses")
-    if not anchor or prefix not in ("", "/v1", "/openai/v1") or (tail and not tail.startswith("/")):
+    if not anchor or prefix not in ("", "/v1", "/openai/v1") or tail[:1] not in ("", "/"):
         return None
     collection: Final = prefix + anchor
     match method, tail.split("/"):
