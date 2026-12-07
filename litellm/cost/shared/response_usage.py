@@ -9,6 +9,7 @@ import litellm
 from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
+from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
@@ -282,49 +283,53 @@ class ResponseTokenCounts:
     cache_read_input_tokens: int | None
 
 
+def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
+    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+        return decisions_usage(usage_obj).model_dump()
+    if isinstance(usage_obj, ExtractionUsage):
+        return extraction_usage(usage_obj).model_dump()
+    if usage_obj is None:
+        return {}
+    if isinstance(usage_obj, BaseModel):
+        return usage_obj.model_dump()
+    usage_mapping: Final = as_str_mapping(usage_obj)
+    if usage_mapping is None:
+        raise TypeError(f"usage must be a mapping or a pydantic model, got {type(usage_obj).__name__}")
+    return usage_mapping
+
+
+def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
+    if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+        return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
+    if ResponseAPILoggingUtils.is_response_api_usage(usage):
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()
+    if InteractionsUsageObjectTransformation.is_interactions_usage_object(usage):
+        return InteractionsUsageObjectTransformation.transform_interactions_usage_object(usage).model_dump()
+    return usage
+
+
 def response_token_counts(completion_response: object) -> ResponseTokenCounts:
-    if isinstance(completion_response, dict):
-        usage_obj: dict | Usage | None = completion_response.get("usage", {})
-    else:
-        usage_obj = getattr(completion_response, "usage", {})
+    usage_obj: Final[object] = (
+        completion_response.get("usage", {})
+        if isinstance(completion_response, dict)
+        else getattr(completion_response, "usage", {})
+    )
     if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
         setattr(
             completion_response,
             "usage",
             usage_from_model(usage_obj),
         )
-    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
-        _usage = decisions_usage(usage_obj).model_dump()
-    elif isinstance(usage_obj, ExtractionUsage):
-        _usage = extraction_usage(usage_obj).model_dump()
-    elif usage_obj is None:
-        _usage = {}
-    elif isinstance(usage_obj, BaseModel):
-        _usage = usage_obj.model_dump()
-    else:
-        _usage = usage_obj
-
-    if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
-        _usage = litellm.AnthropicConfig().calculate_usage(usage_object=_usage, reasoning_content=None).model_dump()
-    elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
-        _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
-    elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
-        tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
-        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
-    elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
-        _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(_usage).model_dump()
-    else:
-        _usage = _usage
-
-    prompt_tokens_details = _usage.get("prompt_tokens_details")
+    usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj))
+    prompt_tokens_details: Final = usage.get("prompt_tokens_details")
     return ResponseTokenCounts(
-        prompt_tokens=_usage.get("prompt_tokens", 0),
-        completion_tokens=_usage.get("completion_tokens", 0),
-        cache_creation_input_tokens=_usage.get("cache_creation_input_tokens", 0),
+        prompt_tokens=usage.get("prompt_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        completion_tokens=usage.get("completion_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
         cache_read_input_tokens=(
-            prompt_tokens_details.get("cached_tokens", 0)
-            if "prompt_tokens_details" in _usage and prompt_tokens_details != {} and prompt_tokens_details
-            else _usage.get("cache_read_input_tokens", 0)
+            require_attributes(prompt_tokens_details, _SupportsGetWithDefault, "get").get("cached_tokens", 0)  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+            if prompt_tokens_details
+            else usage.get("cache_read_input_tokens", 0)  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
         ),
     )
 
