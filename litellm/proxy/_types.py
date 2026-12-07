@@ -243,39 +243,6 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
 
-OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES: Final = (
-    "/openai",
-    "/openai_passthrough",
-    "/azure",
-    "/azure_ai",
-    "/vllm",
-    "/mistral",
-    "/openrouter",
-    "/gigachat",
-)
-
-ANTHROPIC_MESSAGE_ROUTES: Final = (
-    "/v1/messages",
-    "/v1/messages/count_tokens",
-    "/claude_code_gateway/v1/messages",
-    "/claude_code_gateway/v1/messages/count_tokens",
-)
-GOOGLE_MODEL_ROUTES: Final = (
-    "/v1beta/models/{model_name:path}:countTokens",
-    "/v1beta/models/{model_name:path}:generateContent",
-    "/v1beta/models/{model_name:path}:streamGenerateContent",
-    "/models/{model_name:path}:countTokens",
-    "/models/{model_name:path}:generateContent",
-    "/models/{model_name:path}:streamGenerateContent",
-    # Google Interactions API
-    "/interactions",
-    "/v1beta/interactions",
-    "/interactions/{interaction_id}",
-    "/v1beta/interactions/{interaction_id}",
-    "/interactions/{interaction_id}/cancel",
-    "/v1beta/interactions/{interaction_id}/cancel",
-)
-
 
 class LiteLLMRoutes(enum.Enum):
     openai_route_names = [
@@ -455,7 +422,6 @@ class LiteLLMRoutes(enum.Enum):
     ]
 
     mapped_pass_through_routes = [
-        *OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES,
         "/backend-api/codex",
         "/bedrock",
         "/comprehendmedical",
@@ -469,13 +435,21 @@ class LiteLLMRoutes(enum.Enum):
         "/gemini",
         "/anthropic",
         "/langfuse",
+        "/azure",
+        "/azure_ai",
+        "/openai",
+        "/openai_passthrough",
         "/assemblyai",
         "/eu.assemblyai",
         "/tinyfish",
+        "/vllm",
+        "/mistral",
         "/laya",
         "/bespoke",
+        "/openrouter",
         "/milvus",
         "/opensearch",
+        "/gigachat",
         "/watsonx",
         "/nvidia_nim",
         "/deepgram",
@@ -534,7 +508,10 @@ class LiteLLMRoutes(enum.Enum):
     ]
 
     anthropic_routes = [
-        *ANTHROPIC_MESSAGE_ROUTES,
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/claude_code_gateway/v1/messages",
+        "/claude_code_gateway/v1/messages/count_tokens",
         "/v1/skills",
         "/v1/skills/{skill_id}",
         "/claude-code/marketplace.json",
@@ -603,7 +580,19 @@ class LiteLLMRoutes(enum.Enum):
     agent_routes = agent_inference_routes + agent_management_routes
 
     google_routes = [
-        *GOOGLE_MODEL_ROUTES,
+        "/v1beta/models/{model_name:path}:countTokens",
+        "/v1beta/models/{model_name:path}:generateContent",
+        "/v1beta/models/{model_name:path}:streamGenerateContent",
+        "/models/{model_name:path}:countTokens",
+        "/models/{model_name:path}:generateContent",
+        "/models/{model_name:path}:streamGenerateContent",
+        # Google Interactions API
+        "/interactions",
+        "/v1beta/interactions",
+        "/interactions/{interaction_id}",
+        "/v1beta/interactions/{interaction_id}",
+        "/interactions/{interaction_id}/cancel",
+        "/v1beta/interactions/{interaction_id}/cancel",
         # Google Managed Agents API
         "/v1beta/agents",
         "/v1beta/agents/{name}",

@@ -43,7 +43,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import JsonValue, TypeAdapter
+from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
@@ -175,7 +175,6 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
-from litellm.proxy.pass_through_endpoints.managed_id_rewriter import HostedResponseOwner
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
     VectorStorePassthroughPlan,
@@ -284,7 +283,7 @@ class _RegisteredPassThroughRoute(TypedDict):
 _registered_pass_through_routes: Final[dict[str, _RegisteredPassThroughRoute]] = {}
 
 
-def get_response_body(response: httpx.Response) -> dict[str, JsonValue] | None:
+def get_response_body(response: httpx.Response) -> dict | None:
     try:
         return response.json()
     except Exception:
@@ -1953,9 +1952,6 @@ async def pass_through_request(
             general_settings_view,
         )
 
-        hosted_response: Final = await HostedResponseOwner.for_request(
-            url, request.method, hooked_body, user_api_key_dict, configured_alias=not builtin_provider_route
-        )
         _managed_id_provider: Final = resolve_passthrough_managed_id_provider(custom_llm_provider)
 
         if proxy_general_settings.get("passthrough_managed_object_ids", False) and _managed_id_provider is not None:
@@ -2218,7 +2214,6 @@ async def pass_through_request(
                             ),
                         ),
                         managed_id_provider=_managed_id_provider,
-                        hosted_response=hosted_response,
                         request=request,
                         user_api_key_dict=user_api_key_dict,
                     ),
@@ -2339,7 +2334,6 @@ async def pass_through_request(
                             ),
                         ),
                         managed_id_provider=_managed_id_provider,
-                        hosted_response=hosted_response,
                         request=request,
                         user_api_key_dict=user_api_key_dict,
                     ),
@@ -2391,9 +2385,7 @@ async def pass_through_request(
         # responses; response_body itself is parsed unconditionally so the
         # failure-hook log payload below still reflects upstream error bodies.
         _content_modified = False
-        parsed_response: Final = get_response_body(response)
-        await HostedResponseOwner.observe_body(hosted_response, response, parsed_response)
-        response_body: dict | None = parsed_response
+        response_body: dict | None = get_response_body(response)
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
@@ -4205,14 +4197,11 @@ def _is_streaming_response(response: httpx.Response) -> bool:
 def _own_streamed_managed_ids(
     stream: AsyncGenerator[bytes, None],
     managed_id_provider: str | None,
-    hosted_response: HostedResponseOwner | None,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> AsyncGenerator[bytes, None]:
     from litellm.proxy.proxy_server import general_settings, prisma_client, proxy_logging_obj
 
-    if hosted_response is not None:
-        return hosted_response.observe_stream(stream)
     if (
         managed_id_provider is None
         or not general_settings.get("passthrough_managed_object_ids", False)
