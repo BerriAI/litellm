@@ -2814,6 +2814,7 @@ def _served_by_a_recording_mcp_server(
             catalog=catalog,
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
             get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),
