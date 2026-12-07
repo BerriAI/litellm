@@ -255,6 +255,7 @@ from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
@@ -1154,7 +1155,7 @@ _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(str
 _UNSEEN_DEPLOYMENT: Final = DropPolicy(drop_params=True, additional_drop_params=frozenset())
 
 
-class _DashboardBillingRequest(BaseModel):
+class _DashboardBillingRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     dashboard_fallback_model: str | None = None
 

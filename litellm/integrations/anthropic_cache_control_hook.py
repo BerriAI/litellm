@@ -55,6 +55,7 @@ from litellm.types.llms.anthropic import (
     AllAnthropicToolsValues,
     AnthropicSystemMessageContent,
 )
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionCachedContent,
@@ -397,7 +398,7 @@ def openai_prompt_cache_breakpoint_support(
     return _named_model_breakpoint_support(model)
 
 
-class _DeclaredBaseModels(BaseModel):
+class _DeclaredBaseModels(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
 
     base_model: object = None
