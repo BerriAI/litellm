@@ -8,6 +8,7 @@ per-attempt timeout instead of being indistinguishable from "nobody set it".
 
 import os
 import sys
+from typing import Final
 
 import pytest
 
@@ -17,6 +18,7 @@ import litellm
 from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
+    get_service_tier_timeout,
 )
 
 
@@ -56,3 +58,12 @@ def test_non_default_runtime_value_treated_as_explicit(restore_request_timeout):
     litellm.request_timeout = 300
     litellm.request_timeout_explicitly_set = False
     assert get_configured_request_timeout() == 300.0
+
+
+def test_stream_timeout_uses_the_requested_service_tier() -> None:
+    params: Final = {
+        "timeout_by_service_tier": {"priority": 30.0},
+        "stream_timeout_by_service_tier": {"default": 10.0, "priority": 10.0},
+    }
+
+    assert get_service_tier_timeout("default", params, "stream_timeout_by_service_tier") == 10.0
