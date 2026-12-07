@@ -442,8 +442,9 @@ def test_rerank_instruction_is_sent_to_fireworks_as_task():
     }
 
 
-def test_rerank_without_instruction_sends_no_task_to_fireworks():
-    assert _fireworks_request_body(None) == {
+@pytest.mark.parametrize("instruction", [None, "", "   "])
+def test_rerank_with_missing_or_blank_instruction_sends_no_task_to_fireworks(instruction: str | None):
+    assert _fireworks_request_body(instruction) == {
         "model": "fireworks/qwen3-reranker-8b",
         "query": "apple",
         "documents": ["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],

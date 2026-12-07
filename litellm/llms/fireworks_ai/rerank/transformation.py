@@ -107,7 +107,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if return_documents is not None:
             params["return_documents"] = return_documents
 
-        if instruction is not None:
+        if instruction is not None and instruction.strip():
             params["task"] = instruction
 
         # Fireworks AI doesn't support these params
