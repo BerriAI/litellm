@@ -29,7 +29,12 @@ from ..utils import OVHCloudException
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
-_OVHCLOUD_ONLY_FORM_PARAMS: Final = ("diarize",)
+_OVHCLOUD_BOOLEAN_FORM_PARAMS: Final = ("diarize",)
+
+
+def _as_form_boolean(value: object) -> object:
+    lowered: Final = str(value).lower()
+    return lowered if lowered in ("true", "false") else value
 
 
 class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
@@ -121,10 +126,15 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             "model": model,
         }
 
-        for key in (*self.get_supported_openai_params(model), *_OVHCLOUD_ONLY_FORM_PARAMS):
+        for key in self.get_supported_openai_params(model):
             value = optional_params.get(key)
             if value is not None:
                 form_fields[key] = value
+
+        for key in _OVHCLOUD_BOOLEAN_FORM_PARAMS:
+            value = optional_params.get(key)
+            if value is not None:
+                form_fields[key] = _as_form_boolean(value)
 
         files: Final = {
             "file": (

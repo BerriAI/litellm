@@ -114,9 +114,9 @@ def test_transform_audio_transcription_response_keeps_a_non_json_body_out_of_the
     assert "spoken secret" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize(("diarize", "expected_field"), [(True, "true"), (False, "false")])
+@pytest.mark.parametrize(("diarize", "expected_field"), [(True, "true"), (False, "false"), ("True", "true"), ("FALSE", "false")])
 @respx.mock
-def test_transcription_sends_diarize_as_a_form_field(diarize: bool, expected_field: str):
+def test_transcription_sends_diarize_as_a_form_field(diarize: bool | str, expected_field: str):
     route: Final = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
         return_value=httpx.Response(200, json={"text": "hello"})
     )
