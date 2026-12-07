@@ -1838,6 +1838,7 @@ async def _native_authorize(client_id, session_user_id="u1", lookup=None, **over
         "response_type": "code",
         "session_user_id": session_user_id,
         "lookup_consent_teams": lookup if lookup is not None else _ConsentTeams(),
+        "lookup_teams_from_database": lookup if lookup is not None else _ConsentTeams(),
     }
     return await native_client_authorize(**{**arguments, **overrides})
 
@@ -2151,6 +2152,48 @@ async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moya
     continued = await _complete_consent(chooser, team_id="team-a")
     assert continued.status_code == 303
     assert continued.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+
+
+@pytest.mark.asyncio
+async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database():
+    """Nobody reviews a team picked without an approval page, so it comes from the database row the
+    minter re-checks: a user the cache still shows with no team returns with the team they just joined,
+    and one it shows with a single team is asked which of their two to use. Every other sign-in keeps
+    reading the cached user."""
+    client_id = (await _register([MOYAI_CALLBACK, LOOPBACK_REDIRECT_URI]))["client_id"]
+    cached, moyai = _ConsentTeams(()), {"lookup_hosted_redirect_origin": _connected("https://moyai.example")}
+    joined_first_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        **moyai,
+    )
+    minter = _Minter()
+    await _redeem(
+        _code_from(joined_first_team),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+    )
+    assert minter.calls == [("u1", "team-b")]
+    joined_second_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams(),
+        **moyai,
+    )
+    assert (
+        '<option value="team-a">Team A</option><option value="team-b">team-b</option>'
+        in joined_second_team.body.decode()
+    )
+    assert cached.calls == []
+    database = _ConsentTeams()
+    await _native_authorize(client_id, lookup_consent_teams=cached, lookup_teams_from_database=database, **moyai)
+    assert (cached.calls, database.calls) == (["u1"], [])
 
 
 @pytest.mark.asyncio

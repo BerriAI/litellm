@@ -828,6 +828,7 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
@@ -839,7 +840,9 @@ async def native_client_authorize(
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
     into the per-flow cookie and its handle carried only in the form, never in a URL. Connecting
     that hosted app was the admin's approval of its sign-in callback, so a user returning to exactly
-    that callback is not asked again: they go straight back, or first pick a team when they have several."""
+    that callback is not asked again: they go straight back, or first pick a team when they have several.
+    Nobody reviews a team picked that way, so those teams are read from the database row the minter
+    re-checks instead of the cached user."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
@@ -856,7 +859,8 @@ async def native_client_authorize(
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
-    teams: Final = await lookup_consent_teams(session_user_id)
+    admin_approved: Final = connected is not None and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
+    teams: Final = await (lookup_teams_from_database if admin_approved else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
     flow: Final = _new_connect_flow(
@@ -868,7 +872,6 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
-    admin_approved: Final = connected is not None and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
     if admin_approved and len(teams) <= 1:
         team_id: Final = teams[0].team_id if teams else None
         return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
