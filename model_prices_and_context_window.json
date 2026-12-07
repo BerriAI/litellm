@@ -130996,6 +130996,8 @@
         ]
     },
     "databricks/system.ai.amazon-ergo-1-0": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 0.0,
         "input_cost_per_token": 0.0,
         "litellm_provider": "databricks",
         "max_input_tokens": 868928,
