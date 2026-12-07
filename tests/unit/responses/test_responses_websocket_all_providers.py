@@ -4015,8 +4015,20 @@ class TestWebSocketTurnAdmission:
         [
             ({}, {"max_output_tokens": 16}, False, (1, 400 + 16)),
             ({"max_output_tokens": 16}, {"max_output_tokens": 500}, True, (0, 0)),
+            ({"max_output_tokens": 16}, {"extra_body": {"max_output_tokens": 500}}, True, (0, 0)),
+            (
+                {"max_output_tokens": 16},
+                {"max_output_tokens": 16, "extra_body": {"max_output_tokens": 500}},
+                True,
+                (0, 0),
+            ),
         ],
-        ids=["deployment-sets-a-missing-cap", "deployment-replaces-the-frame-cap"],
+        ids=[
+            "deployment-sets-a-missing-cap",
+            "deployment-replaces-the-frame-cap",
+            "deployment-extra-body-replaces-the-frame-cap",
+            "deployment-extra-body-beats-its-own-top-level-cap",
+        ],
     )
     async def test_a_managed_turn_reserves_the_output_cap_the_deployment_sends(
         self,

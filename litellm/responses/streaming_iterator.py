@@ -3686,10 +3686,14 @@ class ManagedResponsesWebSocketHandler:
         self._failure: Exception | None = None
         # Carry through safe pass-through kwargs (e.g. extra_headers)
         self.extra_kwargs: dict[str, object] = {k: v for k, v in kwargs.items() if k not in _MANAGED_WS_SKIP_KWARGS}
+        deployment_extra_body: Final = self.extra_kwargs.get("extra_body")
         self.deployment_request_params: ResponsesWebSocketRequestDefaults = ResponsesWebSocketRequestDefaults(
             fill_missing=MappingProxyType({}),
             overrides=MappingProxyType(
-                dict(ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(self.extra_kwargs)))
+                {
+                    **ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(self.extra_kwargs)),
+                    **(deployment_extra_body if _is_json_object(deployment_extra_body) else {}),
+                }
             ),
         )
         # In-memory session history: response_id → full accumulated message list.
