@@ -452,6 +452,8 @@ def test_customer_registered_prices_keep_precedence_when_catalog_prices_move(
         pytest.param({}, (4.0, 6.0), id="catalog-only"),
         pytest.param({"input_cost_per_token": 7.0}, (7.0, 6.0), id="registered-input"),
         pytest.param({"output_cost_per_token": 8.0}, (4.0, 8.0), id="registered-output"),
+        pytest.param({"input_cost_per_token": -1.0}, (4.0, 6.0), id="negative-registered-input"),
+        pytest.param({"output_cost_per_token": -1.0}, (4.0, 6.0), id="negative-registered-output"),
     ],
 )
 def test_catalog_schedule_tiers_keep_registered_flat_prices(
@@ -673,6 +675,27 @@ def test_flat_rate_registered_after_catalog_variant_starts_takes_precedence(
             id="numeric-string-input",
         ),
         pytest.param(
+            {"input_cost_per_token": -1.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (9.0, 4.0),
+            id="negative-window-input",
+        ),
+        pytest.param(
+            {"input_cost_per_token": -1.0, "output_cost_per_token": 4.0},
+            {},
+            (9.0, 10.0),
+            (9.0, 4.0),
+            id="negative-window-input-without-registration",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 4.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": -1.0},
+            (9.0, 10.0),
+            (4.0, 4.0),
+            id="negative-registered-input",
+        ),
+        pytest.param(
             {"input_cost_per_token": 3.0, "output_cost_per_token": 4.0},
             {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
             (11.0, 10.0),
@@ -723,9 +746,91 @@ def test_catalog_schedule_off_peak_keeps_registered_flat_prices(
     assert (before, during, after) == (outside, during_window, outside)
 
 
+@pytest.mark.parametrize(("service_tier", "reasoning_cost"), [(None, 4.0), ("priority", 5.0)])
+@pytest.mark.parametrize(
+    ("lower_output", "upper_output", "prompt_tokens", "input_cost", "text_cost", "image_tokens", "image_rate"),
+    [
+        pytest.param({}, {}, 3, 12.0, 9.0, 0, 9.0, id="input-only"),
+        pytest.param({}, {"output_cost_per_token": 3.0}, 2, 2.0, 9.0, 0, 9.0, id="before-priced-tier"),
+        pytest.param({}, {"output_cost_per_token": 3.0}, 3, 12.0, 0.0, 0, 9.0, id="priced-tier"),
+        pytest.param({"output_cost_per_token": "0"}, {}, 3, 12.0, 0.0, 0, 9.0, id="inherited-zero"),
+        pytest.param({}, {"output_cost_per_token": False}, 3, 12.0, 9.0, 0, 9.0, id="invalid-output"),
+        pytest.param({}, {}, 3, 12.0, 0.0, 1, 9.0, id="itemized-image"),
+        pytest.param({}, {}, 3, 12.0, 0.0, 0, None, id="no-image-rate"),
+    ],
+)
+def test_scheduled_tier_zero_text_rate_only_replaces_billable_output(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    service_tier: str | None,
+    reasoning_cost: float,
+    lower_output: Mapping[str, object],
+    upper_output: Mapping[str, object],
+    prompt_tokens: int,
+    input_cost: float,
+    text_cost: float,
+    image_tokens: int,
+    image_rate: float | None,
+) -> None:
+    model: Final = "scheduled-tier-zero-text-rate"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "output_cost_per_image_token": image_rate,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "tiered_pricing": [
+                            {"range": [0.0, 2.0], "input_cost_per_token": 1.0, **lower_output},
+                            {"range": [2, 100], "input_cost_per_token": 4.0, **upper_output},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    litellm.register_model(
+        {
+            model: {
+                "output_cost_per_token": 0.0,
+                "output_cost_per_reasoning_token": 4.0,
+                "output_cost_per_reasoning_token_priority": 5.0,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    usage: Final = litellm.Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=2 + image_tokens,
+        total_tokens=prompt_tokens + 2 + image_tokens,
+        completion_tokens_details=CompletionTokensDetailsWrapper(
+            reasoning_tokens=1, image_tokens=image_tokens, text_tokens=1 if image_tokens else None
+        ),
+    )
+    billed: Final = litellm.cost_per_token(
+        model, custom_llm_provider="openai", usage_object=usage, service_tier=service_tier
+    )
+
+    assert billed == (input_cost, text_cost + reasoning_cost + image_tokens * (image_rate or 0.0))
+
+
 @pytest.mark.parametrize(
     ("rates", "registration", "service_tier", "expected_output_cost"),
     [
+        pytest.param(
+            {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]},
+            {"output_cost_per_token": 0.0, "output_cost_per_token_priority": 0.0},
+            "priority",
+            0.0,
+            id="input-only-preserves-exact-priority-zero",
+        ),
         pytest.param(
             {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]},
             {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 4.0},
@@ -826,6 +931,7 @@ def test_scheduled_tables_keep_registered_reasoning_prices(
                 "mode": "chat",
                 "input_cost_per_token": 1.0,
                 "output_cost_per_token": 2.0,
+                "output_cost_per_image_token": 9.0,
                 "output_cost_per_reasoning_token_priority": 11.0,
                 "scheduled_pricing": [{"effective_at": "2028-01-01T01:00:00Z", **rates}],
             }
@@ -1100,8 +1206,17 @@ def test_registered_prices_do_not_activate_or_reserve_output_only_scheduled_tier
     assert (billed, estimate, input_floor) == ((7.0, output_rate), 7.0 + output_rate, 7.0)
 
 
-def test_scheduled_window_reservation_covers_completion_after_close(
-    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+@pytest.mark.parametrize(
+    ("scheduled_input", "row_output", "window_output", "estimate_cost"),
+    [(0.5, 40.0, 2.0, 90.0), (-1.0, 2.0, 4.0, 18.0)],
+)
+def test_scheduled_window_reservation_covers_completion_during_or_after_window(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    scheduled_input: float,
+    row_output: float,
+    window_output: float,
+    estimate_cost: float,
 ) -> None:
     model: Final = "openai/scheduled-window-close"
     monkeypatch.setattr(
@@ -1112,14 +1227,14 @@ def test_scheduled_window_reservation_covers_completion_after_close(
                 "litellm_provider": "openai",
                 "mode": "chat",
                 "input_cost_per_token": 1.0,
-                "output_cost_per_token": 40.0,
+                "output_cost_per_token": row_output,
                 "scheduled_pricing": [
                     {
                         "effective_at": "2028-01-01T01:00:00Z",
                         "off_peak_pricing": {
                             "hours_utc": "01:00-02:00",
-                            "input_cost_per_token": 0.5,
-                            "output_cost_per_token": 2.0,
+                            "input_cost_per_token": scheduled_input,
+                            "output_cost_per_token": window_output,
                         },
                     }
                 ],
@@ -1139,7 +1254,7 @@ def test_scheduled_window_reservation_covers_completion_after_close(
     with pinned_billing_time(datetime(2028, 1, 1, 2, tzinfo=timezone.utc)):
         billed: Final = litellm.cost_per_token(model, 10, 2, custom_llm_provider="openai")
 
-    assert (estimate, billed) == (90.0, (10.0, 80.0))
+    assert (estimate, billed) == (estimate_cost, (10.0, 2 * row_output))
 
 
 def test_off_peak_budget_estimates_keep_deployment_rates_together(
