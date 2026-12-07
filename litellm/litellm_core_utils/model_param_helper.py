@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from functools import lru_cache
+from itertools import chain
 from typing import ClassVar, Final, get_args
 
 from openai.types.chat.completion_create_params import (
@@ -13,6 +14,8 @@ from openai.types.completion_create_params import (
     CompletionCreateParamsStreaming as TextCompletionCreateParamsStreaming,
 )
 from openai.types.embedding_create_params import EmbeddingCreateParams
+from openai.types.image_edit_params import ImageEditParamsNonStreaming, ImageEditParamsStreaming
+from openai.types.image_generate_params import ImageGenerateParamsNonStreaming, ImageGenerateParamsStreaming
 from openai.types.responses.response_create_params import (
     ResponseCreateParamsNonStreaming,
     ResponseCreateParamsStreaming,
@@ -21,6 +24,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
+from litellm.types.images.main import IMAGE_CONFIG_FIELDS
 from litellm.types.llms.anthropic import AnthropicMessagesRequest
 from litellm.types.llms.openai import OpenAIAudioTranscriptionOptionalParams
 from litellm.types.rerank import RerankRequest
@@ -57,6 +61,9 @@ def embeds_thought_signature_in_tool_call_id(litellm_params: Mapping[str, object
 _PARAMS_WITH_CREDENTIAL_ENTRIES: Final = frozenset({"tools", "mcp_servers"})
 _ENTRY_CREDENTIAL_KEYS: Final = frozenset({"authorization", "authorization_token", "headers"})
 
+
+_IMAGE_UPLOAD_PARAMS: Final = frozenset({"image", "mask"})
+_GEMINI_IMAGE_PARAMS: Final = frozenset({*IMAGE_CONFIG_FIELDS, "imageSize", "image_size", "aspectRatio", "aspect_ratio"})
 
 _CREDENTIAL_ENTRY: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _CREDENTIAL_ENTRIES: Final = TypeAdapter[list[object]](list[object])
@@ -129,6 +136,7 @@ class ModelParamHelper:
         embedding_kwargs: Final = ModelParamHelper._get_litellm_supported_embedding_kwargs()
         transcription_kwargs: Final = ModelParamHelper._get_litellm_supported_transcription_kwargs()
         rerank_kwargs: Final = ModelParamHelper._get_litellm_supported_rerank_kwargs()
+        image_kwargs: Final = ModelParamHelper._get_litellm_supported_image_kwargs()
         responses_api_kwargs: Final = ModelParamHelper._get_litellm_supported_responses_api_kwargs()
         anthropic_messages_kwargs: Final = ModelParamHelper._get_litellm_supported_anthropic_messages_kwargs()
         exclude_kwargs: Final = ModelParamHelper._get_exclude_kwargs()
@@ -138,6 +146,7 @@ class ModelParamHelper:
             embedding_kwargs,
             transcription_kwargs,
             rerank_kwargs,
+            image_kwargs,
             responses_api_kwargs,
             anthropic_messages_kwargs,
         )
@@ -185,6 +194,24 @@ class ModelParamHelper:
         Get the litellm supported rerank kwargs
         """
         return set(RerankRequest.model_fields.keys())
+
+    @staticmethod
+    def _get_litellm_supported_image_kwargs() -> frozenset[str]:
+        """
+        Get the litellm supported image generation and image edit kwargs, without the uploaded files
+        """
+        openai_image_kwargs: Final = frozenset(
+            chain.from_iterable(
+                params.__annotations__
+                for params in (
+                    ImageGenerateParamsNonStreaming,
+                    ImageGenerateParamsStreaming,
+                    ImageEditParamsNonStreaming,
+                    ImageEditParamsStreaming,
+                )
+            )
+        )
+        return (openai_image_kwargs | _GEMINI_IMAGE_PARAMS) - _IMAGE_UPLOAD_PARAMS
 
     @staticmethod
     def _get_litellm_supported_embedding_kwargs() -> set[str]:
