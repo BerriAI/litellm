@@ -147,6 +147,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     resolve_customer_hierarchy,
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
@@ -167,12 +168,15 @@ from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_id
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    can_rewrite_request_model,
+    is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -200,6 +204,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.spend_tracking.budget_scopes import read_scope_counter, scope_counters
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -211,6 +216,7 @@ from litellm.proxy.spend_tracking.committed_spend import (
 )
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     bind_admission_counter_keys,
+    bind_spend_counter_keys,
     release_spend_counter_batch,
     spend_counter_batch_scope,
 )
@@ -223,6 +229,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
 )
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import (
     RoutingContext,
@@ -436,7 +443,7 @@ async def _resolve_router_settings_model_group_alias(
         and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
-    if not isinstance(requested, str) or await read_raw_json_body(request=request) is None:
+    if not isinstance(requested, str) or not await can_rewrite_request_model(request):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
@@ -547,7 +554,7 @@ async def _latest_alias_candidates(
     ):
         return None
     candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
-    if not candidates or await read_raw_json_body(request=request) is None:
+    if not candidates or not await can_rewrite_request_model(request):
         return None
     return requested, candidates, path_model
 
@@ -1182,8 +1189,9 @@ async def _try_team_member_model_budget_fallback(
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
 ) -> bool:
-    if request.headers.get("content-type", "").lower().startswith(
-        "multipart/form-data"
+    if (
+        request.headers.get("content-type", "").lower().startswith("multipart/form-data")
+        and not is_form_served_from_parsed_body(request)
     ) or references_provider_scoped_resource(request_data):
         return False
 
@@ -1956,13 +1964,14 @@ async def _preflight_failure_request_data(
     request: Request, route: str, cached_key: UserAPIKeyAuth
 ) -> Mapping[str, object]:
     from litellm.proxy.common_request_processing import resolve_litellm_call_id
-    from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
+    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers, key_and_team_logging_fields
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
         _call_type_for_route,  # pyright: ignore[reportPrivateUsage]  # share proxy failure route classification
     )
 
     body: Final = await _small_preflight_failure_json(request)
+    chain_id: Final = get_chain_id_from_headers(dict(request.headers))
     model: Final = _preflight_failure_model(body, route, request, cached_key.team_id)
     call_type: Final = _call_type_for_route(route, method=request.method)
     _seed_request_destinations(cached_key, request)
@@ -1970,6 +1979,17 @@ async def _preflight_failure_request_data(
     return {
         **{key: value for key, value in body.items() if key != "model"},
         **({"model": model} if model is not None else {}),
+        **(
+            {
+                "metadata": {
+                    **(metadata if isinstance(metadata := body.get("metadata"), Mapping) else {}),
+                    "trace_id": chain_id,
+                    "session_id": chain_id,
+                }
+            }
+            if chain_id
+            else {}
+        ),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
         **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
@@ -2128,9 +2148,22 @@ async def _reject_from_headers_before_reading_body(
     try:
         await raise_if_over_limit_before_body(limiter, rate_limited)
     except HTTPException as rejection:
-        failure_data: Final = dict(await _preflight_failure_request_data(request, route, rate_limited))
+        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+
+        proxy_server_request: Final = MappingProxyType(
+            {
+                "url": str(request.url),
+                "method": request.method,
+                "headers": logging_safe_request_headers(request, proxy_server.general_settings_view(), rate_limited),
+            }
+        )
+        failure_data: Final = {
+            **await _preflight_failure_request_data(request, route, rate_limited),
+            "proxy_server_request": dict(proxy_server_request),
+        }
         transformed: Final = await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
             request_data=failure_data,
+            logging_safe_proxy_server_request=proxy_server_request,
             original_exception=rejection,
             user_api_key_dict=rate_limited,
             route=route,
@@ -2139,7 +2172,19 @@ async def _reject_from_headers_before_reading_body(
         failure: Final = transformed if transformed is not None else rejection
         if isinstance(failure, ProxyException):
             raise failure
-        raise proxy_exception_from_http_exception(failure, dict(failure.headers or {}))
+        raise proxy_exception_from_http_exception(failure, {})
+
+
+async def run_pre_body_auth_checks(
+    request: Request, api_key: str | None, custom_litellm_key_header: str | None
+) -> None:
+    _ensure_parent_otel_span_on_request_state(request)
+    await _reject_from_headers_before_reading_body(
+        request=request,
+        api_key=api_key,
+        custom_litellm_key_header=custom_litellm_key_header,
+        route=get_request_route(request=request),
+    )
 
 
 async def _record_unparsable_body_failure(
@@ -2186,6 +2231,8 @@ async def _custom_auth(
         if isinstance(response, str):
             return response
         if not isinstance(response, UserAPIKeyAuth):
+            if hasattr(request.state, "agentcore_caller_token"):
+                del request.state.agentcore_caller_token  # rebind-ok: clear the declined credential
             return None
         return _custom_auth_token_for_this_request(response)
     if user_custom_auth is None:
@@ -3088,7 +3135,10 @@ async def run_centralized_common_checks(
     # _tag_max_budget_check inside common_checks only inspects request_data;
     # without this pre-merge, header-supplied tags bypass tag-budget
     # enforcement.
+    from litellm.proxy.litellm_pre_call_utils import strip_caller_system_tags
+
     for tag_target in LiteLLMProxyRequestSetup.pre_auth_tag_merge_targets(request, request_data):
+        strip_caller_system_tags(tag_target)
         LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=tag_target, route=route)
         LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
             request=request,
@@ -3099,6 +3149,8 @@ async def run_centralized_common_checks(
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
     try:
+        if not skip_budget_checks and not route_skips_budget_checks(route=route):
+            await _check_budget_scopes(user_api_key_auth_obj, request, typed_team_object, prisma_client)
         _ = await common_checks(
             request=request,
             request_body=request_data,
@@ -3211,6 +3263,52 @@ async def run_centralized_common_checks(
 _run_centralized_common_checks: Final = run_centralized_common_checks
 
 
+async def _check_budget_scopes(
+    identity: UserAPIKeyAuth,
+    request: Request,
+    team: LiteLLM_TeamTable | None,
+    prisma_client: PrismaClient | None,
+) -> None:
+    headers: Final = cast(  # cast-ok: safe_get_request_headers returns an untyped dict of header strings
+        "Mapping[str, str]", safe_get_request_headers(request)
+    )
+    tool: Final = ai_tool_id(headers.get("user-agent"))
+    if not identity.team_id or prisma_client is None:
+        return
+    org_id: Final = team.organization_id if team is not None else identity.org_id
+    scopes: Final = (
+        team.budget_scopes
+        if isinstance(team, LiteLLM_TeamTableCachedObj) and team.budget_scopes is not None
+        else await BudgetScopeRepository().for_team(identity.team_id, org_id)
+    )
+    counters: Final = scope_counters(
+        scopes, identity.team_id, org_id, identity.user_id, tool, datetime.now(timezone.utc)
+    )
+    identity.budget_scope_counters = counters  # rebind-ok: carry the matched scope counters into request accounting
+    bind_spend_counter_keys(frozenset(counter.counter_key for counter in counters))
+    for counter in counters:
+        spend = await read_scope_counter(counter)
+        if spend >= counter.max_budget:
+            scope_id, _, member = counter.entity_id.partition(":")
+            subject = ", ".join(
+                (
+                    *((f"AI tool {tool}",) if tool else ()),
+                    f"team {identity.team_id}",
+                    *((f"user {identity.user_id}",) if member else ()),
+                )
+            )
+            raise litellm.BudgetExceededError(
+                current_cost=spend,
+                max_budget=counter.max_budget,
+                message=(
+                    f"Budget has been exceeded! Scope={scope_id} ({subject}) "
+                    f"Current cost: {spend}, Max budget: {counter.max_budget}"
+                ),
+                entity_type="scope",
+                entity_id=scope_id,
+            )
+
+
 async def _noop_none() -> None:
     """Sentinel coroutine for asyncio.gather when a fetch is unnecessary
     (e.g. token has no team_id). Keeps the result tuple positional."""
@@ -3300,6 +3398,7 @@ async def _reserve_budget_after_common_checks(
             fail_closed_budget_enforcement=(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
+                or bool(user_api_key_auth_obj.budget_scope_counters)
             ),
             raw_body=await read_raw_json_body(request=request),
             path_params=reservation_path_params,
@@ -3325,9 +3424,11 @@ async def _should_skip_budget_checks(
         llm_router=llm_router,
         team_id=valid_token.team_id,
     )
+    if sub_call:
+        return is_model_cost_zero(model=model, llm_router=llm_router)
     return request_skips_budget_checks(
         route=route,
-        model=(model if sub_call else await budget_served_model(model, request_data, request, llm_router, valid_token)),
+        model=await budget_served_model(model, request_data, request, llm_router, valid_token),
         llm_router=llm_router,
         request_body=request_data,
         http_method=RouteChecks.get_request_method(request),
@@ -3374,6 +3475,13 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
+    dpop_jkt: Final = key_metadata.get(DPOP_JKT_METADATA_KEY) if key_metadata is not None else None
+    if dpop_jkt is not None:
+        from litellm.proxy.mcp_server.gateway_dcr_flow import require_dpop_proof
+        from litellm.proxy.proxy_server import mcp_state_cache
+
+        await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
@@ -3730,12 +3838,11 @@ async def user_api_key_auth(
     # body. _read_request_body can raise ProxyException for malformed JSON;
     # without this, that path leaves no span for the exception handler to
     # close, and the trace never reaches the backend.
-    _ensure_parent_otel_span_on_request_state(request)
+    await run_pre_body_auth_checks(
+        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header
+    )
 
     route: Final[str] = get_request_route(request=request)
-    await _reject_from_headers_before_reading_body(
-        request=request, api_key=api_key, custom_litellm_key_header=custom_litellm_key_header, route=route
-    )
     request_data, body_parse_exception = await _read_request_body_deferring_parse_failure(request=request)
     phase_event("litellm.request.body_parsed")
     ## CHECK IF ROUTE IS ALLOWED

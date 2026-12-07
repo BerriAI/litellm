@@ -294,6 +294,9 @@ class BackgroundResponsePoller:
         default_factory=dict
     )
 
+    def database_recorded(self) -> bool:
+        return _proxy_database_configured()
+
     def lease_until(self) -> datetime:
         return self.now() + timedelta(seconds=self.lease_seconds)
 
@@ -375,9 +378,12 @@ async def sweep_background_response_polls(
     api_base: str,
     poll_headers: PollHeaders,
     interaction_poll_headers: InteractionPollHeaders = _interactions_passthrough_poll_headers,
+    resumes_interactions: bool = True,
 ) -> tuple["asyncio.Task[None]", ...]:
     try:
-        return await _sweep(creators, poller, settle, api_base, poll_headers, interaction_poll_headers)
+        return await _sweep(
+            creators, poller, settle, api_base, poll_headers, interaction_poll_headers, resumes_interactions
+        )
     except Exception as e:  # noqa: BLE001  # a failed sweep must not end the sweeps; an unpolled row waits for the next
         verbose_proxy_logger.warning(
             "Could not resume background response polls, so the next sweep or a later read through the proxy bills "
@@ -394,6 +400,7 @@ async def _sweep(
     api_base: str,
     poll_headers: PollHeaders,
     interaction_poll_headers: InteractionPollHeaders,
+    resumes_interactions: bool,
 ) -> tuple["asyncio.Task[None]", ...]:
     with background_job_span("sweep_background_response_polls"):
         now: Final = poller.now()
@@ -403,7 +410,7 @@ async def _sweep(
         candidates: Final = tuple(
             creator
             for creator in unleased
-            if (_resumable(creator, api_base_origin) or _resumable_interaction(creator))
+            if (_resumable(creator, api_base_origin) or (resumes_interactions and _resumable_interaction(creator)))
             and not poller.polls(creator.response_id)
         )
         if not candidates:

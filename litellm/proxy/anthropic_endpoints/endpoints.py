@@ -438,7 +438,7 @@ async def _count_tokens(
         )
     except HTTPException as e:
         return _anthropic_error_json_response(
-            with_litellm_call_id(proxy_exception_from_http_exception(e, {}), litellm_call_id), request
+            proxy_exception_from_http_exception(e, litellm_call_id_headers(litellm_call_id) or {}), request
         )
     except ProxyException as e:
         return _anthropic_error_json_response(with_litellm_call_id(e, litellm_call_id), request)

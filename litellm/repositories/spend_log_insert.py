@@ -31,6 +31,7 @@ _COLUMNS: Final[tuple[LiteralString, ...]] = (
     "cache_hit",
     "cache_key",
     "request_tags",
+    "ai_tool",
     "team_id",
     "organization_id",
     "end_user",

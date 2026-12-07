@@ -2565,8 +2565,8 @@
         "enablePromptCaching": "启用提示词缓存",
         "enablePromptCachingHint": "自动为此密钥的请求添加提示词缓存断点（cache_control 标记），降低重复提示词的输入成本。适用于 Anthropic 和 Bedrock Claude 模型，不会修改已自行设置 cache_control 标记的请求。",
         "maxParallelRequests": "最大并发请求数",
-        "modelTpmLimit": "模型 TPM 限额",
-        "modelRpmLimit": "模型 RPM 限额",
+        "perModelRateLimits": "各模型速率限制",
+        "perModelRateLimitsHint": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。",
         "estimatedOutputTokens": "预计输出 Token 数",
         "estimatedOutputTokensPerModel": "各模型预计输出 Token 数",
         "perTagRateLimits": "各标签速率限制",
@@ -3190,6 +3190,10 @@
       "help": "TPD 不能超过团队 TPD 上限：{{limit}}",
       "ceiling": "TPD 上限不能超过团队 TPD 上限：{{limit}}"
     },
+    "modelRateLimits": {
+      "label": "各模型速率限制",
+      "tooltip": "为此密钥上的单个模型设置 TPM 和 RPM 限制。未在此处设置的模型仅使用密钥级限制。"
+    },
     "tagRateLimits": {
       "label": "各标签速率限制",
       "tooltip": "按请求标签设置速率限制，使每个标签独立计算 RPM。没有匹配标签的请求使用密钥级限制。"
@@ -3383,6 +3387,16 @@
       "rpmPlaceholder": "RPM",
       "removeTagLimit": "移除标签限额",
       "addTagLimit": "+ 添加标签限额"
+    },
+    "modelRateLimitEditor": {
+      "model": "模型",
+      "modelPlaceholder": "选择模型",
+      "tpmLimit": "每分钟 Token 限额（TPM）",
+      "tpmPlaceholder": "TPM",
+      "rpmLimit": "每分钟请求限额（RPM）",
+      "rpmPlaceholder": "RPM",
+      "removeModelLimit": "移除模型限额",
+      "addModelLimit": "添加模型限额"
     }
   },
   "permissions": {
@@ -3808,7 +3822,7 @@
     },
     "panel": {
       "title": "预算",
-      "description": "可分配给密钥、客户、组织、项目和标签的费用、TPM 和 RPM 限额。",
+      "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
@@ -15539,6 +15553,8 @@
       },
       "toolbar": {
         "customRange": "自定义范围",
+        "browserLocal": "浏览器本地时间",
+        "timeZone": "时区",
         "rangeSeparator": "至",
         "export": "导出",
         "exportCapped": "仅导出前 {{count}} 条日志。",
@@ -15878,6 +15894,80 @@
     "placeholder": "选择策略（生产或已发布版本）"
   },
   "usage": {
+    "wrapped": {
+      "open": "LiteLLM 年度回顾",
+      "announcement": "查看你的 {{year}} 年度回顾",
+      "homeBadge": "新",
+      "banner": {
+        "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
+        "open": "打开年度回顾",
+        "dismiss": "关闭提示"
+      },
+      "release": "已安装 v{{version}}",
+      "version": "v{{version}}",
+      "cardTitle": "我的 {{year}}",
+      "insights": {
+        "growth": "请求增长",
+        "growthMonths": "{{first}}至{{last}}",
+        "tool": "最常用的 AI 工具",
+        "multiple": "{{value}} 倍",
+        "cacheBaseline": "占预计未使用缓存时支出的比例"
+      },
+      "title": "你的网关 {{year}} 年度回顾",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "share": {
+        "linkedIn": "分享到 LinkedIn",
+        "x": "分享到 X",
+        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
+      },
+      "releaseNotes": "阅读发行说明",
+      "download": "下载 PNG",
+      "downloading": "正在下载 PNG",
+      "downloadFailed": "无法下载图片，请重试。",
+      "metric": {
+        "label": "回顾指标",
+        "spend": "费用"
+      },
+      "close": "关闭",
+      "requests": "请求",
+      "tokens": "令牌",
+      "routed": "通过 LiteLLM 路由",
+      "topModel": "最常用模型",
+      "topAgents": "请求数最多的智能体",
+      "topClients": "请求数最多的客户端",
+      "empty": "今年尚无使用记录。",
+      "preparing": "正在准备您的年度回顾",
+      "unavailable": "暂时无法查看年度回顾",
+      "partial": "此回顾不完整，部分用量未能纳入。",
+      "peakDay": "峰值日期",
+      "requestCount_one": "{{formatted}} 次请求",
+      "requestCount_other": "{{formatted}} 次请求",
+      "cacheSaved": "缓存节省",
+      "providers": "提供商",
+      "unattributed": "未归属",
+      "modelsUsed": "使用的模型",
+      "busiestWeekday": "最繁忙的星期",
+      "totalSpend": "总费用",
+      "gatewayLevel": "网关等级",
+      "monthlyRequests": "每月请求",
+      "dailyRequests": "每日请求",
+      "weekdays": {
+        "Monday": "星期一",
+        "Tuesday": "星期二",
+        "Wednesday": "星期三",
+        "Thursday": "星期四",
+        "Friday": "星期五",
+        "Saturday": "星期六",
+        "Sunday": "星期日"
+      },
+      "levels": {
+        "active": "活跃网关",
+        "single_model": "模型专家",
+        "multi_model": "多模型专家",
+        "multi_provider": "多提供商专家"
+      }
+    },
     "pageView": {
       "accessDenied": "无权访问此用量视图",
       "linkCopied": "链接已复制",
@@ -15932,6 +16022,10 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
+      "allAITools": "所有 AI 工具",
+      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
+      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
+      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16132,6 +16226,8 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
+        "antigravity": "Google 的智能体开发平台",
+        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17005,8 +17101,17 @@
         "memberAddFailed": "添加组织成员失败",
         "memberUpdated": "已成功更新组织成员",
         "memberUpdateFailed": "更新组织成员失败",
-        "memberDeleted": "已成功删除组织成员",
+        "memberDeleted": "已移除组织成员，其在该组织各团队中的成员身份和密钥已一并删除",
         "memberDeleteFailed": "删除组织成员失败"
+      },
+      "deleteMember": {
+        "title": "移除组织成员",
+        "alert": "移除此成员时，也会将其从该组织的所有团队中移除，并删除其在这些团队中拥有的密钥。",
+        "message": "确定从组织中移除此成员吗？此操作无法撤销。",
+        "informationTitle": "组织成员信息",
+        "userId": "用户 ID",
+        "email": "邮箱",
+        "role": "角色"
       },
       "overview": {
         "detailsTitle": "组织详情",
@@ -17660,6 +17765,51 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
+    },
+    "aiToolBudgets": {
+      "sharedLimit": "共享限额",
+      "remove": "移除",
+      "removeFor": "移除 {{tool}} 共享限额",
+      "title": "各 AI 工具的限额",
+      "column": "AI 工具",
+      "viewDetails": "查看 AI 工具支出和限额",
+      "setLimits": "设置限额",
+      "addLimit": "添加限额",
+      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
+      "description": "为每个工具设置支出限额和可选的重置周期。",
+      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
+      "resetPeriod": "重置周期",
+      "lifetime": "从不",
+      "period1d": "每天",
+      "period7d": "每周",
+      "period30d": "每月",
+      "resetsAt": "重置时间：{{date}}",
+      "teamDefault": "团队默认值",
+      "override": "成员自定义限额",
+      "memberDefaultLimit": "每位成员的默认限额（美元）",
+      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
+      "balance": "{{spend}} / {{limit}}",
+      "withoutLimit": "已支出 {{spend}} · 无限制",
+      "atLimit": "已达限额",
+      "nearLimit": "接近限额",
+      "limit": "限额（美元）",
+      "limitFor": "{{tool}} 的限额（美元）",
+      "unlimited": "无限额",
+      "set": "设置限额",
+      "setFor": "设置 {{tool}} 的限额",
+      "edit": "编辑限额",
+      "editFor": "编辑 {{tool}} 的限额",
+      "cancel": "取消",
+      "save": "保存",
+      "saveFor": "保存 {{tool}} 的限额",
+      "saved": "已保存 AI 工具预算",
+      "saveError": "无法保存 AI 工具预算。请重试。",
+      "moreTools": "无支出或限额的工具",
+      "allToolsUsage": "查看所有 AI 工具的用量",
+      "viewUsage": "查看用量",
+      "clientUsage": "查看 {{tool}} 的用量",
+      "loadError": "无法加载 AI 工具预算。",
+      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {
@@ -22029,7 +22179,32 @@
       "help": "可重复使用的预算，适用于整个应用组。创建或编辑应用组时可选择一个预算组。更改会应用到使用该预算的所有应用组。"
     }
   },
+  "lensPrivacy": {
+    "preference": "退出 Lens 数据收集",
+    "preferenceLoadFailed": "无法加载你的 Lens 偏好。",
+    "preferenceSaveFailed": "无法保存你的 Lens 偏好。",
+    "excludedByAdmin": "已被管理员排除",
+    "allowSelfOptOut": "允许用户退出 Lens 数据收集",
+    "allowSelfOptOutDescription": "在每位用户的账户菜单中显示 Lens 退出开关。关闭此设置不会清除现有的退出偏好。",
+    "settingsTab": "Lens 设置",
+    "exclusionsTitle": "Lens 数据收集排除列表",
+    "exclusionsDescription": "停止通过网关收集分配给这些用户的所有密钥的新数据并发送给 Lens。移除排除项不会更改用户自己的选择。",
+    "userId": "用户 ID",
+    "addExclusion": "添加排除项",
+    "exclusionAdded": "已将 {{userId}} 排除在 Lens 数据收集之外。",
+    "loadingExclusions": "正在加载排除项…",
+    "loadExclusionsFailed": "无法加载 Lens 排除列表。",
+    "retry": "重试",
+    "actions": "操作",
+    "noExclusions": "没有被排除的用户。",
+    "remove": "移除",
+    "removeUser": "移除对 {{userId}} 的排除",
+    "loadMore": "加载更多"
+  },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
+    "stalled": "Lens 尚未完成加载。请重新加载后再试。",
+    "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22040,7 +22215,15 @@
     },
     "unavailable": {
       "title": "无法连接到 Lens",
-      "body": "无法验证 Lens 连接。如果已配置 Lens，请检查服务是否正在运行以及网关是否具有连接凭据，然后重试。"
+      "body": "网关无法连接到 Lens。请重新检查连接或重新打开此页面。"
+    },
+    "signedOut": {
+      "title": "登录已过期",
+      "body": "请重新登录网关，然后打开 Lens。"
+    },
+    "forbidden": {
+      "title": "没有 Lens 访问权限",
+      "body": "你的账户无法在此网关上打开 Lens。请联系代理管理员。"
     },
     "retry": "检查连接",
     "docs": "Lens 文档",
