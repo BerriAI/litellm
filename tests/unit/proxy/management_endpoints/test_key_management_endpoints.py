@@ -14633,6 +14633,35 @@ async def test_regenerate_rejects_when_custom_key_policy_denies_the_effective_ex
 
 
 @pytest.mark.asyncio
+async def test_regenerate_links_a_legacy_aliasless_key_to_its_initial_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.secret_managers.base_secret_manager import BaseSecretManager
+    from litellm.types.secret_managers.main import KeyManagementSettings
+
+    database: Final = _make_regenerate_mock_prisma()
+    archive: Final = database.db.litellm_deletedverificationtoken.create_many
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(store_virtual_keys=True))
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock(spec=BaseSecretManager))
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+
+    await _execute_virtual_key_regeneration(
+        prisma_client=database,
+        key_in_db=LiteLLM_VerificationToken(token="initial-token"),
+        hashed_api_key="initial-token",
+        key="initial-token",
+        data=None,
+        user_api_key_dict=_make_regenerate_user_api_key_dict(),
+        litellm_changed_by=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+    )
+
+    new_key_id: Final = database.db.litellm_verificationtoken.update.await_args.kwargs["data"]["key_id"]
+    assert str(UUID(new_key_id)) == new_key_id
+    archived: Final = archive.await_args.kwargs["data"][0]
+    assert (archived["token"], archived["key_id"]) == ("initial-token", new_key_id)
+
+
+@pytest.mark.asyncio
 async def test_regenerate_within_custom_key_policy_rotates_the_key():
     existing_key = _make_regenerate_existing_key()
     mock_prisma_client = _make_regenerate_mock_prisma()
