@@ -9,9 +9,11 @@ from typing import (
 )
 
 from litellm._logging import verbose_proxy_logger
-from litellm.accounting.application import apply_deliveries
-from litellm.accounting.metrics import record_deliveries
-from litellm.accounting.projection import Contribution
+from litellm.accounting.application import AppliedDeliveries, apply_deliveries
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
+from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
+from litellm.proxy.db.db_spend_update_writer import charged_team_ids
+from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -35,58 +37,76 @@ class _AccountingAlerts(Protocol):
 _JOB: Final = "accounting_delivery"
 
 
-def _filled(result: DeliveryBatchResult, batch_size: int) -> bool:
+def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
     return result.applied + len(result.parked) >= batch_size
 
 
-def _progressed(result: DeliveryBatchResult) -> bool:
+def _progressed(result: DeliveryBatchResult[object]) -> bool:
     return bool(result.applied or result.failed)
+
+
+def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
+    return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
 
 
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
-    acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
-    if acquired is False:
-        return
-    applied: tuple[Contribution, ...] = ()  # rebind-ok: keep committed contributions for cache invalidation
-
-    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
-        nonlocal applied
-        applied = await apply_deliveries(  # rebind-ok: invalidate caches only after the outer transaction commits
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> AppliedDeliveries:
+        return await apply_deliveries(
             transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
         )
 
-    try:
-        database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
-            LedgerDatabase, prisma_client
+    database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
+        LedgerDatabase, prisma_client
+    )
+    repository: Final = AccountingDeliveryRepository(database)
+    started: Final = time.monotonic()
+    batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
+
+    async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]:
+        result: Final = await repository.apply_pending(
+            apply,
+            batch_size=batch_size,
+            retry_only=retry_only,
+            lock_group=_locked_teams,
+            retry_batch_size=batch_size,
         )
-        repository: Final = AccountingDeliveryRepository(database)
-        started: Final = time.monotonic()
-        batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
+        for applied in result.committed:
+            await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
+            await CustomerBudgetAlerting.detect_committed_batch(
+                entity_transactions(applied.contributions),
+                prisma_client,
+                proxy_logging_obj.internal_usage_cache.dual_cache,
+                windows=applied.windows,
+            )
+        if result.deferred:
+            record_deferred(result.deferred)
+            verbose_proxy_logger.info(
+                "Accounting delivery left %d requests for a later flush after %s", result.deferred, result.error
+            )
+        if result.parked:
+            verbose_proxy_logger.error(
+                "Accounting delivery parked %d requests after isolated failures", len(result.parked)
+            )
+            await _alert(
+                proxy_logging_obj,
+                message=f"Accounting delivery parked {len(result.parked)} requests. Included spend totals require repair.",
+            )
+        return result
 
-        async def run_batch(*, retry_only: bool) -> DeliveryBatchResult:
-            result: Final = await repository.apply_pending(apply, batch_size=batch_size, retry_only=retry_only)
-            if result.applied:
-                await writer.invalidate_accounting_entities(applied, proxy_logging_obj)
-            if result.parked:
-                verbose_proxy_logger.error(
-                    "Accounting delivery parked %d requests after isolated failures", len(result.parked)
-                )
-                await _alert(
-                    proxy_logging_obj,
-                    message=f"Accounting delivery parked {len(result.parked)} requests. Included spend totals require repair.",
-                )
-            return result
-
-        fresh_deadline: Final = time.monotonic() + 5
-        for _ in range(batch_size):
-            if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-                break
-        retry_deadline: Final = time.monotonic() + 5
-        for _ in range(batch_size):
-            if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
-                break
+    fresh_deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+            break
+    retry_deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+            break
+    acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
+    if acquired is False:
+        return
+    try:
         retention_days: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
         cleanup_deadline: Final = time.monotonic() + 5
         for _ in range(batch_size):
@@ -96,23 +116,36 @@ async def flush_accounting_deliveries(
                 or time.monotonic() >= cleanup_deadline
             ):
                 break
-        metrics: Final = await repository.metrics()
-        record_deliveries(metrics, time.monotonic() - started)
-        if metrics.batch_count >= int(
-            os.environ.get("LITELLM_ACCOUNTING_BATCH_DELIVERY_ALERT_COUNT", "1000000")
-        ) or metrics.table_bytes >= int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ALERT_BYTES", "1073741824")):
-            await _alert(
-                proxy_logging_obj,
-                message=f"Accounting delivery storage requires review. Retained batches={metrics.batch_count}, table bytes={metrics.table_bytes}.",
-            )
-        if metrics.oldest_pending_seconds > 300:
-            await _alert(
-                proxy_logging_obj,
-                message=f"Accounting deliveries are delayed. Pending={metrics.pending_count}, oldest={metrics.oldest_pending_seconds:.0f}s.",
-            )
+        await _report(writer, repository, proxy_logging_obj, time.monotonic() - started)
     finally:
         if acquired:
             await writer.pod_lock_manager.release_lock(cronjob_id=_JOB)
+
+
+async def _report(
+    writer: "DBSpendUpdateWriter",
+    repository: AccountingDeliveryRepository,
+    proxy_logging_obj: _AccountingAlerts,
+    seconds: float,
+) -> None:
+    backlog: Final = await repository.backlog()
+    record_backlog(backlog, seconds)
+    interval: Final = float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_CHECK_INTERVAL_SECONDS", "900"))
+    if writer.accounting_storage_checks.due(interval):
+        storage: Final = await repository.storage()
+        record_storage(storage)
+        if storage.batch_count >= int(
+            os.environ.get("LITELLM_ACCOUNTING_BATCH_DELIVERY_ALERT_COUNT", "1000000")
+        ) or storage.table_bytes >= int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ALERT_BYTES", "1073741824")):
+            await _alert(
+                proxy_logging_obj,
+                message=f"Accounting delivery storage requires review. Retained batches={storage.batch_count}, table bytes={storage.table_bytes}.",
+            )
+    if backlog.oldest_pending_seconds > 300 and writer.accounting_delay_alerts.due(interval):
+        await _alert(
+            proxy_logging_obj,
+            message=f"Accounting deliveries are delayed. Pending={backlog.pending_count}, oldest={backlog.oldest_pending_seconds:.0f}s.",
+        )
 
 
 async def _alert(alerts: _AccountingAlerts, message: str) -> None:

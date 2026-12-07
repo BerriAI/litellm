@@ -17,7 +17,10 @@ which outcome callbacks the Python router would still have running for a request
 router core.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 from weakref import WeakSet
@@ -25,13 +28,26 @@ from weakref import WeakSet
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import PROMPT_CACHE_PIN_CACHE_MAX_SIZE
+from litellm.constants import PROMPT_CACHE_PIN_CACHE_MAX_SIZE, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.integrations.custom_logger_v2.enums import Hook
+from litellm.integrations.custom_logger_v2.hook_point_fields import CandidateFields
+from litellm.integrations.custom_logger_v2.legacy import (
+    Admit,
+    hook_subscribers,
+    kwargs_after,
+    kwargs_patch,
+    run_subscribers,
+)
+from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
+from litellm.integrations.custom_logger_v2.outcomes import Patch
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs, set_item
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+from litellm.router_rust.steps.selection import pick_async, picked_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
+from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler
 from litellm.router_utils.global_callback_holders import (
     live_check_owners,
     routers_holding_global_callbacks,
@@ -44,16 +60,31 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
-from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
+from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
+    PromptCachingDeploymentCheck,
+    new_responses_pins_in_flight,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.redis.stores.router_session_pins import RouterSessionPinStore
+    from litellm.redis.stores.router_usage import RouterUsage
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.steps.selection import StrategySelectors
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
+
+
+@dataclass(frozen=True, slots=True)
+class _PickScope:
+    name: str
+    input: object
+
+
+_PICK_SCOPE: Final[ContextVar[_PickScope | None]] = ContextVar("callback_filter_pick_scope", default=None)
 
 _AFFINITY_CHECKS: Final = (
     "deployment_affinity",
@@ -106,13 +137,19 @@ class OptionalChecks:
         owner: "GlobalCallbackHolder",
         host: "PythonHost",
         cache: DualCache,
+        usage: "RouterUsage",
+        pins: "RouterSessionPinStore",
         hosted: "HostRegistry",
         ctx: object,
         arguments: Mapping[str, object],
+        strategy_of: Callable[[str, Mapping[str, object]], tuple[str | None, object]],
     ) -> None:
         self._owner: Final = owner
+        self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
+        self._usage: Final = usage
+        self._pins: Final = pins
         self._hosted: Final = hosted
         self._ctx: Final = ctx
         self.optional_callbacks: list[object] | None = None  # mutable-ok: the router's live list, as Python keeps it
@@ -130,6 +167,7 @@ class OptionalChecks:
             redis_cache=cache.redis_cache,
             in_memory_cache=InMemoryCache(max_size_in_memory=PROMPT_CACHE_PIN_CACHE_MAX_SIZE),
         )
+        self.prompt_caching_pins_in_flight: Final = new_responses_pins_in_flight()
         self._request_scoped_selectors: tuple[CustomLogger, ...] = ()
         self._request_scoped_policies: tuple[CustomLogger, ...] = ()
         # ``_slack_alerting_loggers``: the Slack alerting logger ``alerting_config`` builds, if any.
@@ -167,6 +205,9 @@ class OptionalChecks:
         group: Final = hosted.get_routing_group(resolved)
         return group is not None and group.routing_strategy == "priority"
 
+    def _group_has_alternatives(self, model: str) -> bool:
+        return len(self._hosted._core_deployments_named(model) or ()) > 1  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+
     async def repin_session_after_success(
         self, litellm_params: Mapping[str, object], response: object, cooldowns: "CooldownCache"
     ) -> None:
@@ -196,13 +237,15 @@ class OptionalChecks:
                     model_ids=list(registered_ids), parent_otel_span=None
                 )
             )
-            await callback.async_repin_session_after_success(litellm_params, model_group, registered_ids - cooldown_ids)
+            await callback.async_repin_session_after_success(
+                litellm_params, model_group, registered_ids - cooldown_ids - _declined_session_pin(litellm_params)
+            )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)
 
     def _affinity_check(self, user_key: bool, responses_api: bool, session_id: bool) -> DeploymentAffinityCheck:
         return DeploymentAffinityCheck(
-            cache=self._cache,
+            pins=self._pins,
             ttl_seconds=self.deployment_affinity_ttl_seconds,  # pyright: ignore[reportArgumentType]  # the argument as passed
             enable_user_key_affinity=user_key,
             enable_responses_api_affinity=responses_api,
@@ -210,7 +253,30 @@ class OptionalChecks:
             model_group_affinity_config=self.model_group_affinity_config,
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
+            session_pin_admits=self._session_pin_admits,
         )
+
+    async def _session_pin_admits(
+        self,
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: "Sequence[AllMessageValues] | None",
+        request_kwargs: Mapping[str, object],
+    ) -> bool:
+        """A session pin holds unless latency-based routing, the request's effective strategy, would
+        skip the pinned deployment for its tpm/rpm limits."""
+        scope: Final = _PICK_SCOPE.get()
+        name: Final = model_group if scope is None else scope.name
+        pick_input: Final = request_kwargs.get("input") if scope is None else scope.input
+        strategy, selector = self._strategy_of(name, request_kwargs)
+        admits: Final = (
+            strategy != "latency-based-routing"
+            or not isinstance(selector, LowestLatencyLoggingHandler)
+            or await pick_async(strategy, selector, name, [dict(deployment)], messages, pick_input, None) is not None
+        )
+        if self.session_affinity_repin_on_failover:
+            _note_declined_session_pin(request_kwargs, None if admits else picked_id(deployment))
+        return admits
 
     def _own(self, callback: CustomLogger) -> None:
         if self.optional_callbacks is None:
@@ -291,7 +357,10 @@ class OptionalChecks:
             callback: CustomLogger | None = None
             if name == "prompt_caching":
                 callback = PromptCachingDeploymentCheck(
-                    cache=self.prompt_caching_pin_cache, is_priority_group=self._is_priority_group
+                    cache=self.prompt_caching_pin_cache,
+                    is_priority_group=self._is_priority_group,
+                    responses_pins_in_flight=self.prompt_caching_pins_in_flight,
+                    group_has_alternatives=self._group_has_alternatives,
                 )
             elif name == "router_budget_limiting":
                 if self.budget_limiter() is not None:
@@ -303,7 +372,7 @@ class OptionalChecks:
                 )
                 self.router_budget_logger = callback
             elif name == "enforce_model_rate_limits":
-                callback = ModelRateLimitingCheck(dual_cache=self._cache)
+                callback = ModelRateLimitingCheck(usage=self._usage)
             if callback is None:
                 continue
             if self.optional_callbacks is not None and any(
@@ -407,6 +476,28 @@ class OptionalChecks:
         bound: Final = request.get("litellm_logging_obj") in self._bound_requests
         return {"success": bound and not sync, "failure": bound, "make_call": make_call}
 
+    def decryptable_reasoning(
+        self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
+    ) -> tuple[object, ...]:
+        """``registry().decryptable_reasoning``: one target decrypting is enough only when encrypted
+        content affinity pins ``model_group`` to the reasoning's origin."""
+        target_dicts: Final = tuple(target.model_dump(exclude_none=True) for target in targets)
+        pinned: Final = any(
+            isinstance(callback, EncryptedContentAffinityCheck) and callback.is_enabled_for_model_group(model_group)
+            for callback in self.optional_callbacks or ()
+        )
+        target_groups: Final = (target_dicts,) if pinned else tuple((target,) for target in target_dicts)
+        kept: Final = list(request_input)
+        for group in target_groups:
+            EncryptedContentAffinityCheck.strip_reasoning_the_targets_cannot_decrypt(
+                self._ctx,  # pyright: ignore[reportArgumentType]  # the core's RoutingContext serves registry()
+                kept,
+                None,
+                group,
+                unmarked_origin=None,
+            )
+        return tuple(kept)
+
     def routing_callbacks(self) -> Iterable[object]:
         """``_routing_callbacks``: the host's callbacks, or after ``observe(request_scoped=True)`` the
         host's callbacks with the router's own selectors and policies in place of theirs."""
@@ -420,30 +511,50 @@ class OptionalChecks:
             *self._policies_not_set_globally(),
         )
 
+    def has_filters(self, request: Mapping[str, object]) -> bool:
+        """Whether ``filter_deployments`` would run a callback for ``request``: without one it keeps
+        every deployment."""
+        callbacks: Final = tuple(self.routing_callbacks())
+        return any(_filters_request(callback, request) for callback in callbacks) or (
+            Hook.filter_deployments in CustomLoggerV2.declared_hooks
+            and hook_subscribers(Hook.filter_deployments, callbacks, admit=Admit.every_logger).has_v2
+        )
+
     async def filter_deployments(
         self,
         model: str,
         deployments: list[dict[str, object]],  # mutable-ok: CustomLogger deployment-list contract
         messages: object,
         request: Mapping[str, object],
-    ) -> list[object]:  # mutable-ok: as the filters return it
+    ) -> tuple[list[object], str | None]:  # mutable-ok: as the filters return it
         """``async_callback_filter_deployments``: each routing callback narrows the deployments in
-        turn; a filter's error is raised for the Rust core to decide on."""
-        remaining: list[object] = list(deployments)  # mutable-ok: filter contract  # rebind-ok: narrowed
-        base: Final[object] = CustomLogger.async_filter_deployments  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped deployment dicts
+        turn, then the prompt caching check names the deployment it prefers among the rest, which
+        the Rust core takes only if its later filters keep it; a filter's error is raised for the
+        Rust core to decide on."""
+        remaining: object = list(deployments)  # rebind-ok: narrowed by each filter
         request_kwargs: Final = dict(request)
-        for callback in tuple(self.routing_callbacks()):
-            # The base filter returns its input unchanged: only overriding filters are run.
-            if not isinstance(callback, CustomLogger) or type(callback).async_filter_deployments is base:  # pyright: ignore[reportUnknownMemberType]  # see above
-                continue
-            remaining = await callback.async_filter_deployments(  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType]  # see above
-                model=model,
-                healthy_deployments=remaining,
-                messages=messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
-                request_kwargs=request_kwargs,
-                parent_otel_span=None,
-            )
-        return remaining
+        callbacks: Final = tuple(self.routing_callbacks())
+        if (
+            Hook.filter_deployments in CustomLoggerV2.declared_hooks
+            and (subscribers := hook_subscribers(Hook.filter_deployments, callbacks, admit=Admit.every_logger)).has_v2
+        ):
+            filters: Final = partial(_start_filter, model, messages, request_kwargs)
+            narrowed: Final = await run_subscribers(subscribers, CandidateFields(remaining, model), filters)
+            remaining = kwargs_after(narrowed)  # rebind-ok: narrowed by the hook's subscribers
+        else:
+            for callback in callbacks:
+                started = _filter_call(callback, model, messages, request_kwargs, remaining)
+                if started is not None:
+                    remaining = await started
+        prompt_caching: Final = next((cb for cb in callbacks if isinstance(cb, PromptCachingDeploymentCheck)), None)
+        if prompt_caching is None:
+            return remaining, None  # pyright: ignore[reportReturnType]  # whatever the last filter returned
+        return remaining, await prompt_caching.async_preferred_deployment_id(  # pyright: ignore[reportReturnType]  # see above
+            model,
+            remaining,  # pyright: ignore[reportArgumentType]  # RustCore's deployment dicts
+            messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
+            request_kwargs,
+        )
 
     # -- release --------------------------------------------------------------------------------
 
@@ -505,6 +616,29 @@ class OptionalChecks:
 _ENCRYPTED_PIN: Final = "_encrypted_content_affinity_pinned"
 
 
+def _note_declined_session_pin(request_kwargs: Mapping[str, object], declined_id: str | None) -> None:
+    """Record, in the request's own metadata, the session pin this pick declined, for the repin after its
+    success; a pick that keeps the pin clears an earlier attempt's record."""
+    bucket: Final = as_str_mapping(request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs)))
+    if bucket is not None and (
+        declined_id is not None or bucket.get(SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY) is not None
+    ):
+        set_item(bucket, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY, declined_id)
+
+
+def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        declined
+        for field in ("metadata", "litellm_metadata")
+        if isinstance(
+            declined := (as_str_mapping(litellm_params.get(field)) or {}).get(
+                SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+            ),
+            str,
+        )
+    )
+
+
 def _request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
     """The request as the filters read it in the Python router: the Rust walk holds what the Python
     one keeps in the attempt's kwargs, ``_excluded_deployment_ids`` from a weighted failover hop,
@@ -527,14 +661,65 @@ def _ids_of(value: object) -> Sequence[object]:
     return value if isinstance(value, list | tuple) else ()  # pyright: ignore[reportUnknownVariableType]  # the step's id list
 
 
+def _filter_call(
+    callback: object,
+    model: str,
+    messages: object,
+    request_kwargs: dict[str, object],  # mutable-ok: the filters take the request dict
+    remaining: object,
+) -> Awaitable[object] | None:
+    if not isinstance(callback, CustomLogger) or not filters_deployments(callback):
+        return None
+    if isinstance(callback, PromptCachingDeploymentCheck):
+        return None
+    return callback.async_filter_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped deployment dicts
+        model=model,
+        healthy_deployments=remaining,  # pyright: ignore[reportArgumentType]  # whatever the previous filter returned
+        messages=messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
+        request_kwargs=request_kwargs,
+        parent_otel_span=None,
+    )
+
+
+def _start_filter(
+    model: str,
+    messages: object,
+    request_kwargs: dict[str, object],  # mutable-ok: the filters take the request dict
+    callback: object,
+    remaining: object,
+) -> Awaitable[Patch | None] | None:
+    started: Final = _filter_call(callback, model, messages, request_kwargs, remaining)
+    return None if started is None else _narrowed_by(remaining, started)
+
+
+async def _narrowed_by(remaining: object, started: Awaitable[object]) -> Patch | None:
+    return kwargs_patch(remaining, await started)
+
+
+def filters_deployments(callback: object) -> bool:
+    """A routing callback that overrides ``async_filter_deployments``: the base filter returns its
+    input unchanged, so only overriding filters are run."""
+    base: Final[object] = CustomLogger.async_filter_deployments  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped deployment dicts
+    return isinstance(callback, CustomLogger) and type(callback).async_filter_deployments is not base  # pyright: ignore[reportUnknownMemberType]  # see above
+
+
+def _filters_request(callback: object, request: Mapping[str, object]) -> bool:
+    return (
+        isinstance(callback, CustomLogger)
+        and filters_deployments(callback)
+        and callback.filters_deployments_for(request)
+    )
+
+
 def filtered_ids(remaining: Iterable[object], candidates: Sequence[str]) -> list[str]:  # mutable-ok: a JSON list
     """The ids of the deployments the filters left, in their order, among the candidates."""
-    ids: Final[list[str]] = []  # mutable-ok: built here
+    allowed: Final = frozenset(candidates)
+    ids: Final[dict[str, None]] = {}  # mutable-ok: built here, insertion-ordered
     for deployment in remaining:
         found = (as_str_mapping((as_str_mapping(deployment) or {}).get("model_info")) or {}).get("id")
-        if isinstance(found, str) and found in candidates and found not in ids:
-            ids.append(found)
-    return ids
+        if isinstance(found, str) and found in allowed:
+            ids.setdefault(found)
+    return list(ids)
 
 
 class RustOptionalChecks:
@@ -646,17 +831,20 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object
+        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
     ) -> tuple[object, BaseException | None]:
-        """A ``callback_filters`` step: the remaining ids, or a filter's error as an attempt
-        failure with the error itself, which the caller keeps to raise."""
+        """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
+        filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
         from litellm.router_rust.core import attempt_failure
 
         candidates: Final = [str(id) for id in step.get("candidates") or ()]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType, reportUnknownArgumentType]  # the step's id list
+        if not self._opt.has_filters(request):
+            return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
         narrowed: Final = _request_with_failed_ids(request, step)
+        pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
-            remaining: Final = await self._opt.filter_deployments(
+            remaining, preferred_id = await self._opt.filter_deployments(
                 str(step.get("model_group")),
                 records,  # pyright: ignore[reportUnknownArgumentType]  # see above
                 messages,
@@ -664,10 +852,13 @@ class RustOptionalChecks:
             )
         except Exception as error:  # noqa: BLE001  # handed to the Rust core as the try's failure
             return attempt_failure(error), error
+        finally:
+            _PICK_SCOPE.reset(pick_scope)
         # A filter's pin lands on the request kwargs the pick goes on to read.
         if narrowed is not request and narrowed.get(_ENCRYPTED_PIN) and isinstance(request, dict):
             request[_ENCRYPTED_PIN] = True  # rebind-ok: the request dict the pick goes on to read
-        return filtered_ids(remaining, candidates), None  # pyright: ignore[reportUnknownArgumentType]  # see above
+        kept: Final = filtered_ids(remaining, candidates)  # pyright: ignore[reportUnknownArgumentType]  # see above
+        return (kept, preferred_id), None
 
 
 __all__ = [

@@ -1,9 +1,10 @@
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import socket
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, Final, Literal, Optional
@@ -48,6 +49,7 @@ from litellm.proxy.utils import PrismaClient
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
 from litellm.types.router import (
+    SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
     LiteLLM_Params,
     ModelAccessWindow,
@@ -570,6 +572,34 @@ class TestModelManagementAuthChecks:
         assert (getattr(exc_info.value, "param", None), getattr(exc_info.value, "code", None)) == ("api_key", "400")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model_info", "team_admin", "refusal"),
+        [
+            ({}, True, "User does not have permission to make this model call"),
+            ({"team_id": "test_team"}, False, "Team ID=test_team does not match the API key's team"),
+        ],
+        ids=["proxy-level model", "team model, caller not team admin"],
+    )
+    async def test_a_refused_write_carrying_a_reference_keeps_its_original_refusal(
+        self, model_info: dict, team_admin: bool, refusal: str
+    ) -> None:
+        model_params: Final = Deployment(
+            model_name="test_model",
+            litellm_params=LiteLLM_Params(model="openai/gpt-4o-mini", api_key="os.environ/OTHER_VALUE"),
+            model_info=model_info,
+        )
+
+        with pytest.raises(HTTPException, match=refusal) as refused:
+            await ModelManagementAuthChecks.can_user_make_model_call(
+                model_params=model_params,
+                user_api_key_dict=self.normal_user,
+                prisma_client=MockPrismaClient(team_exists=True, user_admin=team_admin),
+                premium_user=True,
+                incoming_params={"model": "openai/gpt-4o-mini", "api_key": "os.environ/OTHER_VALUE"},
+            )
+        assert refused.value.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_can_user_make_model_call_normal_user_fails(self):
         """Test that normal users cannot make model calls"""
         model_params = Deployment(
@@ -1085,7 +1115,7 @@ class TestClearCache:
         Test that clear_cache successfully clears router model caches and reloads models.
         """
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = ["openai/gpt-4o", "openai/gpt-4o-mini"]
 
@@ -1113,7 +1143,7 @@ class TestClearCache:
     @pytest.mark.asyncio
     async def test_clear_cache_preserve_config_models(self):
         """
-        clear_cache resets DB-backed auto-router entries and delegates every deployment
+        clear_cache preserves DB-backed auto-router entries and delegates every deployment
         change to the reload, leaving config models untouched. It must not wipe
         deployments itself -- see the delete_deployment assertion below.
         """
@@ -1122,10 +1152,9 @@ class TestClearCache:
         )
 
         # Create mock router with mixed DB and config router deployments. The two DB
-        # entries are auto_router/* deployments (so their router-map entries should be
-        # cleared for reload); the config-defined router is preserved.
+        # entries and the config-defined router must remain available during reload.
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = [
             {
@@ -1165,20 +1194,9 @@ class TestClearCache:
         ):
             await clear_cache()
 
-            # clear_cache must wipe ONLY the db auto-router deployments -- the ones whose
-            # strategy entries are popped below and can only be rebuilt via the add path.
-            # Ordinary db models are left alone: wiping them un-served every db model for
-            # the width of the reload, and the reconcile converges without it.
-            assert mock_router.apply.call_count == 2
-            mock_router.apply.assert_any_call(ChangeSet(delete=["db-model-1"]))
-            mock_router.apply.assert_any_call(ChangeSet(delete=["db-model-2"]))
-
-            # DB-backed router entries are cleared so they can be re-populated by the
-            # reload below; the config-backed router must survive, since add_deployment()
-            # only reloads DB models and would otherwise leave it permanently unroutable
-            # (see TestClearCachePreservesConfigRouters).
-            assert "db-auto-router" not in plugins["auto"]
-            assert "db-complexity-router" not in plugins["complexity"]
+            mock_router.apply.assert_not_called()
+            assert "db-auto-router" in plugins["auto"]
+            assert "db-complexity-router" in plugins["complexity"]
             assert "config-router" in plugins["auto"]
             assert "config-router" in plugins["complexity"]
 
@@ -1188,28 +1206,14 @@ class TestClearCache:
             )
 
     @pytest.mark.asyncio
-    async def test_clear_cache_wipes_auto_routers_but_leaves_ordinary_db_models(self):
-        """An ordinary db model must survive clear_cache; a db auto-router must not.
-
-        Two separate hazards meet here, and fixing one naively breaks the other:
-
-        - Wiping ordinary db models un-serves EVERY db model for the width of the
-          reload. The reconcile converges without that, so the wipe is a pure
-          data-plane hole.
-        - NOT wiping a db auto-router strands it. Its strategy registries are keyed by
-          model_name and are popped here, but Router.upsert_deployment returns early
-          for an unchanged deployment and never reaches the add path that rebuilds
-          them. Any unrelated model write would then leave every db-backed auto,
-          complexity, adaptive and quality router unroutable until a restart.
-
-        So the wipe is scoped to exactly the auto-router deployments.
-        """
+    async def test_clear_cache_preserves_auto_routers_and_ordinary_db_models(self):
+        """Deployments and their strategies remain available while the reload runs."""
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             clear_cache,
         )
 
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = [
             {
@@ -1242,10 +1246,8 @@ class TestClearCache:
         ):
             await clear_cache()
 
-        # The auto-router deployment is wiped so the reload takes the add path and
-        # rebuilds its strategy entry; the ordinary db model is never touched.
-        mock_router.apply.assert_called_once_with(ChangeSet(delete=["db-auto-1"]))
-        assert "db-auto-router" not in plugins["auto"]
+        mock_router.apply.assert_not_called()
+        assert "db-auto-router" in plugins["auto"]
 
 
 class TestClearCachePreservesConfigRouters:
@@ -1270,7 +1272,7 @@ class TestClearCachePreservesConfigRouters:
         )
 
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = [
             {
@@ -1299,9 +1301,7 @@ class TestClearCachePreservesConfigRouters:
         ):
             await clear_cache()
 
-        # The DB-backed router for the model that was actually updated is cleared
-        # so the reload below can re-populate it.
-        assert "team-a-db-router" not in plugins["complexity"]
+        assert "team-a-db-router" in plugins["complexity"]
         # Config-defined routers for unrelated tenants must survive untouched.
         assert "config-defined-complexity-router" in plugins["complexity"]
         assert "config-semantic-router" in plugins["auto"]
@@ -1315,7 +1315,7 @@ class TestClearCachePreservesConfigRouters:
         from litellm.proxy.management_endpoints.model_management_endpoints import clear_cache
 
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = [
             {
@@ -1346,15 +1346,12 @@ class TestClearCachePreservesConfigRouters:
         assert "shared-name" in plugins["complexity"]
 
     @pytest.mark.asyncio
-    async def test_db_quality_and_adaptive_routers_are_evicted(self):
-        """The auto_router/ prefix also covers quality_router/ and adaptive_router/. Their
-        registry entries must be popped too, or reload's init raises 'already exists'
-        (quality) or leaves a stale entry (adaptive).
-        """
+    async def test_db_quality_adaptive_and_switchyard_routers_are_preserved(self):
+        """Every strategy remains available until the deployment reconcile replaces it."""
         from litellm.proxy.management_endpoints.model_management_endpoints import clear_cache
 
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.registry.return_value.all.return_value = [
             {
@@ -1367,11 +1364,17 @@ class TestClearCachePreservesConfigRouters:
                 "model_info": {"id": "db-a", "db_model": True},
                 "litellm_params": {"model": "auto_router/adaptive_router/a1"},
             },
+            {
+                "model_name": "s1",
+                "model_info": {"id": "db-s", "db_model": True},
+                "litellm_params": {"model": "auto_router/switchyard"},
+            },
         ]
         plugins["auto"] = {}
         plugins["complexity"] = {}
         plugins["quality"] = {"q1": MagicMock()}
         plugins["adaptive"] = {"a1": MagicMock()}
+        plugins["switchyard"] = {"s1": MagicMock()}
 
         mock_config = MagicMock()
         mock_config.add_deployment_locked = AsyncMock(
@@ -1387,8 +1390,9 @@ class TestClearCachePreservesConfigRouters:
         ):
             await clear_cache()
 
-        assert "q1" not in plugins["quality"]
-        assert "a1" not in plugins["adaptive"]
+        assert "q1" in plugins["quality"]
+        assert "a1" in plugins["adaptive"]
+        assert "s1" in plugins["switchyard"]
 
 
 class TestDeleteModelClearsRouterRegistry:
@@ -1503,7 +1507,7 @@ class TestDeleteModelClearsRouterRegistry:
         mock_prisma.db.litellm_proxymodeltable.delete = AsyncMock(return_value=db_row)
 
         mock_router = MagicMock()
-        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}}
+        plugins: dict[str, dict] = {"auto": {}, "complexity": {}, "adaptive": {}, "quality": {}, "switchyard": {}}
         mock_router.registry.return_value.plugins.side_effect = plugins.__getitem__
         mock_router.apply.return_value = ApplyResult(
             version=1,
@@ -1564,7 +1568,7 @@ def deleted_auto_router_catalog(monkeypatch):
     config = proxy_server.ProxyConfig()
     config.auto_router_db_catalog = build_auto_router_catalog(rows)
     monkeypatch.setattr(proxy_server, "proxy_config", config)
-    monkeypatch.setattr(proxy_server, "MODEL_RECONCILE_LOCK", asyncio.Lock())
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
     monkeypatch.setattr(proxy_server, "_license_check", SimpleNamespace(auto_router_capability_limit=lambda: 1))
     monkeypatch.setattr(proxy_server, "heuristic_v1_tuning_baselines", {})
@@ -4009,6 +4013,123 @@ def test_model_info_patch_changes_the_endpoint_gate_only_when_it_sends_the_flag(
     assert json.loads(result["model_info"]).get("enforce_supported_endpoints") is expected_gate
 
 
+@pytest.mark.asyncio
+async def test_saving_the_model_info_page_does_not_pin_the_limits_discovered_from_the_backend():
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    await _discover_from_upstream(router, {"id": "local-model", "max_model_len": 128000})
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == 128000
+
+    result: Final = update_db_model(
+        db_model=Deployment.model_validate(dict(deployment)),
+        updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5, "max_output_tokens": 4096})),
+        llm_router=router,
+    )
+
+    stored: Final = json.loads(result["model_info"])
+    assert {k: stored.get(k) for k in ("tpm", "max_output_tokens", "max_input_tokens")} == {
+        "tpm": 5,
+        "max_output_tokens": 4096,
+        "max_input_tokens": None,
+    }
+
+
+def _patched_max_input_tokens(db_model: Deployment, model_info: ModelInfo, router: Router) -> object:
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+    result: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=model_info), llm_router=router)
+    return json.loads(result["model_info"]).get("max_input_tokens")
+
+
+def _legacy_updated_max_input_tokens(db_model: Deployment, model_info: ModelInfo, router: Router) -> object:
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _ListedRow,
+        legacy_update_model_info_changes,
+    )
+
+    return legacy_update_model_info_changes(db_model, model_info, listed_row=_ListedRow(None, router)).get(
+        "max_input_tokens"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_max_input_tokens", [_patched_max_input_tokens, _legacy_updated_max_input_tokens])
+async def test_a_typed_limit_equal_to_the_discovered_one_is_saved(saved_max_input_tokens):
+    deployment: Final = MappingProxyType(
+        {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    await _discover_from_upstream(router, {"id": "local-model", "max_model_len": 128000})
+    assert router.registry().discovered_model_info("m1")["max_input_tokens"] == 128000
+
+    saved: Final = saved_max_input_tokens(
+        Deployment.model_validate(dict(deployment)), ModelInfo(id="m1", max_input_tokens=128000), router
+    )
+
+    assert saved == 128000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed_name", ["openrouter/vendor/capped", None], ids=["listed-row", "key-only"])
+async def test_saving_an_expanded_openrouter_wildcard_row_does_not_pin_its_catalog_limits(listed_name):
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _ListedRow,
+        legacy_update_model_info_changes,
+        update_db_model,
+    )
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    wildcard: Final = MappingProxyType(
+        {
+            "model_name": "openrouter/*",
+            "litellm_params": {"model": "openrouter/*", "api_key": "openrouter-key"},
+            "model_info": {"id": "wild-id"},
+        }
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(wildcard)))])
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    catalog: Final = {"data": [{"id": "vendor/capped", "context_length": 4096, "top_provider": {"max_completion_tokens": 1024}}]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=catalog))) as client:
+        handler.client = client
+        await router.arefresh_model_info(client=handler)
+    listed_row: Final = {
+        "model_name": "openrouter/vendor/capped",
+        "litellm_params": {"model": "openrouter/vendor/capped", "api_key": "openrouter-key"},
+        "model_info": {"id": "wild-id"},
+    }
+    shown: Final = _enrich_model_info_with_litellm_data(listed_row, llm_router=router)["model_info"]
+    assert isinstance(shown, dict) and (shown["max_input_tokens"], shown["max_output_tokens"]) == (4096, 1024)
+    db_model: Final = Deployment.model_validate(dict(wildcard))
+
+    patched: Final = json.loads(
+        update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+            llm_router=router,
+            listed_name=listed_name,
+        )["model_info"]
+    )
+    legacy: Final = legacy_update_model_info_changes(
+        db_model,
+        ModelInfo.model_validate({**shown, "access_groups": ["prod"]}),
+        loaded_catalog=lambda: {},
+        listed_row=_ListedRow(listed_name, router),
+    )
+
+    shown_fields: Final = ("key", "max_tokens", "max_input_tokens", "max_output_tokens")
+    assert patched["tpm"] == 5 and [patched.get(field) for field in shown_fields] == [None] * 4
+    assert legacy.get("access_groups") == ["prod"] and [legacy.get(field) for field in shown_fields] == [None] * 4
+
+
 def _build_db_model_for_blocked_test():
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -4256,6 +4377,55 @@ class TestUpdateDBModelClearPricing:
     Restricted to SPECIAL_MODEL_INFO_PARAMS so non-pricing fields (e.g. team_id)
     cannot be cleared via this path.
     """
+
+    @pytest.mark.parametrize("field", tuple(field for field in SPECIAL_MODEL_INFO_PARAMS if field != "tiered_pricing"))
+    @pytest.mark.parametrize("price", (0.000009, 0.0))
+    @pytest.mark.parametrize("existing_price", (None, 0.000002))
+    def test_explicit_price_beats_echoed_model_info_null(
+        self, field: str, price: float, existing_price: float | None
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="price-test",
+            litellm_params=LiteLLM_Params.model_validate({"model": "openai/*", field: existing_price}),
+            model_info=ModelInfo(id="dep-pricing-test"),
+        )
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                litellm_params=updateLiteLLMParams.model_validate({field: price}),
+                model_info=ModelInfo.model_validate({"id": "dep-pricing-test", field: None}),
+            ),
+        )
+
+        params: Final = json.loads(result["litellm_params"])
+        info: Final = json.loads(result["model_info"])
+        assert params[field] == price
+        assert field not in info
+
+    @pytest.mark.parametrize("field", tuple(field for field in SPECIAL_MODEL_INFO_PARAMS if field != "tiered_pricing"))
+    def test_model_info_null_still_clears_when_params_omit_that_field(self, field: str) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="price-test",
+            litellm_params=LiteLLM_Params.model_validate({"model": "openai/*", field: 0.000002}),
+            model_info=ModelInfo(id="dep-pricing-test"),
+        )
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                litellm_params=updateLiteLLMParams(tpm=100),
+                model_info=ModelInfo.model_validate({"id": "dep-pricing-test", field: None}),
+            ),
+        )
+
+        params: Final = json.loads(result["litellm_params"])
+        info: Final = json.loads(result["model_info"])
+        assert field not in params
+        assert field not in info
+        assert params["tpm"] == 100
 
     def test_clear_input_cost_removes_from_both_blobs(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -4861,6 +5031,146 @@ class TestModelInfoCostMapEchoFilter:
         assert "max_input_tokens" not in info and "mode" not in info and "supports_vision" not in info, (
             "cost-map metadata must not be persisted from an unchanged /model/info echo"
         )
+
+    def test_echo_of_an_expanded_wildcard_row_is_not_persisted_on_the_wildcard(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "my-openai/*",
+                    "litellm_params": {"model": "openai/*", "api_key": "x"},
+                    "model_info": {"id": "dep-echo-wildcard"},
+                }
+            ]
+        )
+        entry: Final = litellm.get_model_info("openai/gpt-5.6")
+        echo: Final = {**entry, "id": "dep-echo-wildcard", "db_model": True, "access_groups": ["prod"]}
+        db_model: Final = Deployment(
+            model_name="my-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-echo-wildcard"),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(model_name="my-openai/gpt-5.6", model_info=ModelInfo(**echo)),
+            llm_router=router,
+        )
+
+        info: Final = json.loads(result["model_info"])
+        assert info["access_groups"] == ["prod"]
+        assert set(info).isdisjoint(entry), "one listed model's metadata must not be saved onto the whole wildcard"
+
+    def test_echo_saved_on_a_worker_that_has_not_loaded_the_wildcard_is_not_persisted(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        router_without_the_wildcard: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "openai-mini",
+                    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "x"},
+                    "model_info": {"id": "dep-other"},
+                }
+            ]
+        )
+        entry: Final = litellm.get_model_info("openai/gpt-5.6")
+        db_model: Final = Deployment(
+            model_name="my-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-echo-wildcard"),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_name="my-openai/gpt-5.6",
+                model_info=ModelInfo(**{**entry, "id": "dep-echo-wildcard", "access_groups": ["prod"]}),
+            ),
+            llm_router=router_without_the_wildcard,
+        )
+
+        info: Final = json.loads(result["model_info"])
+        assert info["access_groups"] == ["prod"]
+        assert set(info).isdisjoint(entry), "one listed model's metadata must not be saved onto the whole wildcard"
+
+    def test_legacy_update_echo_of_an_expanded_wildcard_row_is_not_persisted_on_the_wildcard(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            _ListedRow,
+            legacy_update_model_info_changes,
+        )
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "my-openai/*",
+                    "litellm_params": {"model": "openai/*", "api_key": "x"},
+                    "model_info": {"id": "dep-echo-wildcard"},
+                }
+            ]
+        )
+        entry: Final = litellm.get_model_info("openai/gpt-5.6")
+        db_model: Final = Deployment(
+            model_name="my-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-echo-wildcard"),
+        )
+
+        changes: Final = legacy_update_model_info_changes(
+            db_model,
+            ModelInfo(**{**entry, "id": "dep-echo-wildcard", "access_groups": ["prod"]}),
+            loaded_catalog=lambda: {},
+            listed_row=_ListedRow("my-openai/gpt-5.6", router),
+        )
+
+        assert dict(changes) == {"access_groups": ["prod"]}
+
+    @pytest.mark.asyncio
+    async def test_echo_of_a_team_wildcard_row_is_not_persisted_on_the_wildcard(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import _update_team_model_in_db
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "team-openai/*",
+                    "litellm_params": {"model": "openai/*", "api_key": "x"},
+                    "model_info": {"id": "dep-team-wildcard", "team_id": "team-a"},
+                }
+            ]
+        )
+        entry: Final = litellm.get_model_info("openai/gpt-5.6")
+        echo: Final = {**entry, "id": "dep-team-wildcard", "team_id": "team-a", "access_groups": ["prod"]}
+        db_model: Final = Deployment(
+            model_name="team-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-team-wildcard", team_id="team-a"),
+        )
+
+        with (
+            patch("litellm.proxy.proxy_server.premium_user", True),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"),
+        ):
+            result: Final = await _update_team_model_in_db(
+                db_model=db_model,
+                patch_data=updateDeployment(model_name="team-openai/gpt-5.6", model_info=ModelInfo(**echo)),
+                user_api_key_dict=UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.PROXY_ADMIN),
+                prisma_client=MockPrismaClient(team_exists=True),
+                write_row=_passthrough_row,
+                llm_router=router,
+            )
+
+        info: Final = json.loads(result["model_info"])
+        assert info["access_groups"] == ["prod"]
+        assert set(info).isdisjoint(entry), "one listed model's metadata must not be saved onto a team's wildcard"
 
     def test_an_edited_value_survives_the_echo_filter(self):
         import litellm
@@ -5952,7 +6262,7 @@ class TestConcurrentModelWritesDoNotEvictEachOther:
 
     @pytest.mark.asyncio
     async def test_reconciles_serialize_so_no_stale_snapshot_can_evict(self, monkeypatch):
-        """MODEL_RECONCILE_LOCK admits one reconcile at a time.
+        """DB_RECONCILE_LOCK admits one reconcile at a time.
 
         The fake body awaits, which is the whole point: without the lock the gather below
         parks all five inside the critical section at that await and observed depth goes
@@ -5989,8 +6299,7 @@ class TestConcurrentModelWritesDoNotEvictEachOther:
 
     @pytest.mark.asyncio
     async def test_clear_cache_reloads_under_the_lock_without_deadlocking(self, monkeypatch):
-        """clear_cache un-serves every db model before reloading, so it has to hold the
-        lock across the pair -- and therefore must call the already-locked reload.
+        """clear_cache holds the reconcile lock and must call the already-locked reload.
 
         asyncio.Lock is not reentrant: routing this back through the public
         add_deployment would block forever on a lock this coroutine already owns, taking
@@ -6081,7 +6390,7 @@ class TestConcurrentModelWritesDoNotEvictEachOther:
 
 class TestDeleteEvictionsHoldTheReconcileLock:
     """A delete evicts from ``llm_router`` directly instead of reconciling, so it must
-    take MODEL_RECONCILE_LOCK to do it.
+    take DB_RECONCILE_LOCK to do it.
 
     The db row is gone by then, but a reconcile that snapshotted the db BEFORE the row
     was deleted still lists that id as desired, and its ``_add_deployment`` upserts the
@@ -6095,7 +6404,7 @@ class TestDeleteEvictionsHoldTheReconcileLock:
     async def _assert_evicts_under_lock(monkeypatch, call_endpoint, model_id: str, config) -> None:
         """Run ``call_endpoint`` with the lock already held and assert it blocks.
 
-        Holding MODEL_RECONCILE_LOCK stands in for a reconcile that is mid-flight. If
+        Holding DB_RECONCILE_LOCK stands in for a reconcile that is mid-flight. If
         the eviction takes the lock it cannot run until we release; if it does not, it
         runs straight through and the deployment is evicted while the "reconcile" is
         still in its critical section -- exactly the interleaving that resurrects it.
@@ -6108,7 +6417,7 @@ class TestDeleteEvictionsHoldTheReconcileLock:
         own, exactly as here.
         """
         lock = asyncio.Lock()
-        monkeypatch.setattr("litellm.proxy.proxy_server.MODEL_RECONCILE_LOCK", lock)
+        monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", lock)
         stale_catalog = config.auto_router_db_catalog
 
         async with lock:
@@ -6117,7 +6426,7 @@ class TestDeleteEvictionsHoldTheReconcileLock:
             for _ in range(50):
                 await asyncio.sleep(0)
             assert not task.done(), (
-                f"deleting {model_id} did not wait for MODEL_RECONCILE_LOCK -- an "
+                f"deleting {model_id} did not wait for DB_RECONCILE_LOCK -- an "
                 f"in-flight reconcile can resurrect the deployment it just evicted"
             )
             config.auto_router_db_catalog = stale_catalog
@@ -6706,6 +7015,8 @@ class TestStrategyRouterWriteValidation:
 
         async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
             self.raw_calls.append((sql, args))
+            if "AS tags" in sql:
+                return []
             if "AS litellm_params" in sql:
                 return [row for row in self.tuning_rows if row.get("model_id") != args[0]]
             return [{"model": model} for model in self.db_models] if "AS model" in sql else []
@@ -8567,7 +8878,7 @@ class TestAccessGroupModelSync:
         async def query_raw(sql, *params):
             if sql.startswith("SELECT COUNT(*)"):
                 return [{"deployment_count": deployment_count}]
-            if sql.startswith('UPDATE "LiteLLM_AccessGroupTable"'):
+            if 'UPDATE "LiteLLM_AccessGroupTable"' in sql:
                 return [{"access_group_id": "ag-1"}]
             if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')):
                 return []
@@ -8593,7 +8904,7 @@ class TestAccessGroupModelSync:
         return [
             call
             for call in mock_prisma.db.query_raw.await_args_list
-            if call.args[0].startswith('UPDATE "LiteLLM_AccessGroupTable"')
+            if 'UPDATE "LiteLLM_AccessGroupTable"' in call.args[0]
         ]
 
     @staticmethod
@@ -8969,8 +9280,10 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     @pytest.mark.parametrize("change_config", [False, True])
     async def test_team_admin_unrelated_updates_preserve_stored_environment_references(
-        self, endpoint: str, change_config: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change_config: bool
     ) -> None:
+        monkeypatch.setenv("SAVED_JEV_KEY", "synthetic-saved-jev-key")
+        monkeypatch.setenv("SAVED_JEV_BASE", "https://classifier.example")
         connection: Final = {"api_key": "os.environ/SAVED_JEV_KEY", "api_base": "os.environ/SAVED_JEV_BASE"}
         stored_config: Final = self._classifier_config(connection, True)
         row: Final = self._row().model_copy(update={"litellm_params": {
@@ -8993,6 +9306,195 @@ class TestTeamMemberAutoRouterWrites:
         assert saved == (
             self._classifier_config({**connection, "timeout_ms": 8100}, False) if change_config else stored_config
         )
+
+    @staticmethod
+    def _plain_row(stored: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return TestTeamMemberAutoRouterWrites._row().model_copy(
+            update={"litellm_params": {"model": "openai/gpt-4o-mini", **stored}}
+        )
+
+    @staticmethod
+    def _team_admin_setup(row: LiteLLM_ProxyModelTable) -> tuple[MagicMock, UserAPIKeyAuth]:
+        team: Final = TestTeamMemberAutoRouterWrites._team().model_copy(
+            update={"members_with_roles": [Member(user_id="owner", role="admin")]}
+        )
+        return (
+            TestTeamMemberAutoRouterWrites._database(team, row),
+            UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("field", ["api_key", "api_base"])
+    async def test_team_admin_model_writes_reject_new_environment_references(self, endpoint: str, field: str) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row({"api_key": "sk-stored", "api_base": "https://provider.test/v1"})
+        database, actor = self._team_admin_setup(row)
+        written: Final = {"model": "openai/gpt-4o-mini", field: "os.environ/OTHER_VALUE"}
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        operation: Final = (
+            add_new_model(
+                Deployment(
+                    model_name="team-model",
+                    litellm_params=LiteLLM_Params(**written),
+                    model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                ),
+                actor,
+            )
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await operation
+
+        assert (denied.value.code, denied.value.param) == ("403", field)
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_team_admin_edits_resend_a_stored_environment_reference(self, endpoint: str) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        stored: Final = {"api_key": "os.environ/TEAM_VALUE", "api_base": "os.environ/TEAM_BASE"}
+        row: Final = self._plain_row(stored)
+        database, actor = self._team_admin_setup(row)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate({**stored, "rpm": 10}),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        with self._environment(database, row):
+            await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
+
+        written: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+        saved: Final = {name: decrypt_value_helper(value=written[name], key=name) for name in stored}
+        assert (saved, written["rpm"]) == (stored, 10)
+
+    @pytest.mark.asyncio
+    async def test_team_admin_edit_keeps_a_nested_reference_beside_a_masked_value(self) -> None:
+        stored: Final = {
+            "dataSources": [
+                {
+                    "type": "azure_search",
+                    "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": "os.environ/SEARCH_KEY"},
+                }
+            ]
+        }
+        row: Final = self._plain_row(stored)
+        database, actor = self._team_admin_setup(row)
+        resent: Final = {
+            "dataSources": [
+                {"type": "azure_search", "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": "os.e****_KEY"}}
+            ],
+            "tpm": 100,
+        }
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(resent), model_info=ModelInfo(id=row.model_id)
+        )
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+
+        written: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+        assert (written["dataSources"][0]["parameters"]["endpoint"], written["tpm"]) == ("os.environ/SEARCH_ENDPOINT", 100)
+
+    @pytest.mark.asyncio
+    async def test_team_admin_cannot_copy_a_stored_reference_into_another_data_source(self) -> None:
+        row: Final = self._plain_row(
+            {"dataSources": [{"parameters": {"key": "sk-plain"}}, {"parameters": {"key": "os.environ/SEARCH_KEY"}}]}
+        )
+        database, actor = self._team_admin_setup(row)
+        copied: Final = {"parameters": {"key": "os.environ/SEARCH_KEY"}}
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate({"dataSources": [copied, copied]}),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await patch_model(row.model_id, request, actor)
+
+        assert (denied.value.code, denied.value.param) == ("403", "dataSources")
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_team_admin_can_save_a_value_that_only_mentions_the_reference_prefix(self) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        row: Final = self._plain_row({"api_key": "sk-stored"})
+        database, actor = self._team_admin_setup(row)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(api_key="sk-os.environ/text"), model_info=ModelInfo(id=row.model_id)
+        )
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+
+        written: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+        assert decrypt_value_helper(value=written["api_key"], key="api_key") == "sk-os.environ/text"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("written", "field"),
+        [
+            ({"api_key": "os.environ/OTHER_VALUE"}, "api_key"),
+            ({"api_base": "os.environ/TEAM_VALUE"}, "api_base"),
+            ({"dataSources": [{"type": "azure_search", "parameters": {"key": "os.environ/OTHER_VALUE"}}]}, "dataSources"),
+        ],
+        ids=["another reference", "stored reference in another field", "nested reference"],
+    )
+    async def test_team_admin_cannot_write_a_reference_other_than_the_stored_one(
+        self, written: Mapping[str, object], field: str
+    ) -> None:
+        row: Final = self._plain_row({"api_key": "os.environ/TEAM_VALUE"})
+        database, actor = self._team_admin_setup(row)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written), model_info=ModelInfo(id=row.model_id)
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await patch_model(row.model_id, request, actor)
+
+        assert (denied.value.code, denied.value.param) == ("403", field)
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_proxy_admin_model_writes_keep_environment_references(self, endpoint: str) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row({"api_key": "sk-stored"})
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        written: Final = {"model": "openai/gpt-4o-mini", "api_key": "os.environ/TEAM_VALUE"}
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        with (
+            self._environment(database, row),
+            patch("litellm.proxy.proxy_server.proxy_config.add_deployment", new=AsyncMock(return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+            ))),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+        ):
+            await (
+                add_new_model(
+                    Deployment(
+                        model_name="team-model",
+                        litellm_params=LiteLLM_Params(**written),
+                        model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                    ),
+                    actor,
+                )
+                if endpoint == "create"
+                else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+            )
+
+        table: Final = database.db.litellm_proxymodeltable
+        write: Final = table.create if endpoint == "create" else table.update
+        saved: Final = json.loads(write.await_args.kwargs["data"]["litellm_params"])
+        assert decrypt_value_helper(value=saved["api_key"], key="api_key") == "os.environ/TEAM_VALUE"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -9126,6 +9628,273 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize(
+        "classifier,required",
+        [
+            ({}, "TYPESAFE_API_KEY is required"),
+            ({"api_key": "os.environ/UNSET_JEV_WRITE_KEY"}, "TYPESAFE_API_KEY is required"),
+            ({"provider": "laya", "model": "english"}, "laya requires api_base"),
+            ({"provider": "databricks", "model": "ai_decide"}, "Databricks requires api_key"),
+        ],
+    )
+    async def test_unloadable_classifier_connection_is_rejected_before_persistence_on_every_attempt(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        endpoint: str,
+        legacy: bool,
+        classifier: Mapping[str, object],
+        required: str,
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        unset: Final = (
+            "TYPESAFE_API_KEY",
+            "UNSET_JEV_WRITE_KEY",
+            "LAYA_API_BASE",
+            "DATABRICKS_API_BASE",
+            "DATABRICKS_API_KEY",
+        )
+        for name in unset:
+            monkeypatch.delenv(name, raising=False)
+        row: Final = self._row()
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        config: Final = self._classifier_config(classifier, legacy)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(complexity_router_config=config),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        deployment: Final = Deployment(
+            model_name="keyless-classifier-router",
+            litellm_params=LiteLLM_Params(model="auto_router/complexity_router", complexity_router_config=config),
+            model_info=ModelInfo(id="keyless-classifier-router"),
+        )
+        operations: Final = {
+            "create": lambda: add_new_model(deployment, actor),
+            "patch": lambda: patch_model(row.model_id, request, actor),
+            "legacy": lambda: update_model(request, actor),
+        }
+        with self._environment(database, row):
+            for _ in range(2):
+                with pytest.raises(ProxyException) as denied:
+                    await operations[endpoint]()
+                assert denied.value.code == "400"
+                assert required in denied.value.message
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @staticmethod
+    def _defaultless_config(**extra: str) -> Mapping[str, object]:
+        return {"tiers": {"COMPLEX": "allowed"}, "classifier_fallback": "default_model", **extra}
+
+    def _default_model_writes(
+        self,
+        row: LiteLLM_ProxyModelTable,
+        create_params: Mapping[str, object],
+        update_params: Mapping[str, object],
+    ) -> Mapping[str, Callable[[], Awaitable[object]]]:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(update_params),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        deployment: Final = Deployment(
+            model_name="defaulted-router",
+            litellm_params=LiteLLM_Params.model_validate({"model": "auto_router/complexity_router", **create_params}),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        return {
+            "create": lambda: add_new_model(deployment, actor),
+            "patch": lambda: patch_model(row.model_id, request, actor),
+            "legacy": lambda: update_model(request, actor),
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize(
+        "stored,create_default,update,required",
+        [
+            (
+                {"complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"}},
+                None,
+                "config",
+                "complexity_router_default_model is required",
+            ),
+            (
+                {"complexity_router_default_model": "allowed"},
+                "",
+                "default",
+                "classifier_fallback='default_model' requires a default model",
+            ),
+        ],
+    )
+    async def test_complexity_router_without_a_resolvable_default_model_is_rejected_before_persistence(
+        self,
+        endpoint: str,
+        stored: Mapping[str, object],
+        create_default: str | None,
+        update: str,
+        required: str,
+    ) -> None:
+        original: Final = self._row()
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": self._defaultless_config(),
+                    **stored,
+                }
+            }
+        )
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        create_params: Final = {
+            "complexity_router_config": self._defaultless_config(),
+            "complexity_router_default_model": create_default,
+        }
+        update_params: Final = (
+            {"complexity_router_config": self._defaultless_config()}
+            if update == "config"
+            else {"complexity_router_default_model": ""}
+        )
+        operations: Final = self._default_model_writes(row, create_params, update_params)
+        with self._environment(database, row):
+            for _ in range(2):
+                with pytest.raises(ProxyException) as denied:
+                    await operations[endpoint]()
+                assert denied.value.code == "400"
+                assert required in denied.value.message
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_an_encrypted_empty_stored_default_model_is_judged_after_decryption(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    ) -> None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", "default-model-test-salt")
+        original: Final = self._row()
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": self._defaultless_config(default_model="allowed"),
+                    "complexity_router_default_model": encrypt_value_helper(""),
+                }
+            }
+        )
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        operations: Final = self._default_model_writes(
+            row, {}, {"complexity_router_config": self._defaultless_config()}
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await operations[endpoint]()
+        assert denied.value.code == "400"
+        assert "classifier_fallback='default_model' requires a default model" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    def _row_with_deployment_default(self, config: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return self._row().model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                    "complexity_router_default_model": "allowed",
+                }
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_removing_the_only_default_model_is_rejected_before_persistence(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config())
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await patch_model(row.model_id, removal, actor)
+        assert denied.value.code == "400"
+        assert "complexity_router_default_model is required" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
+    async def test_removing_the_deployment_default_model_is_accepted_when_the_config_has_one(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config(default_model="allowed"))
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row):
+            await patch_model(row.model_id, removal, actor)
+        written: Final = database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]
+        assert "complexity_router_default_model" not in json.loads(written["litellm_params"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("default_source", ["deployment", "config"])
+    async def test_complexity_router_default_model_from_the_deployment_or_config_is_accepted(
+        self, endpoint: str, default_source: str
+    ) -> None:
+        original: Final = self._row()
+        row: Final = (
+            original
+            if default_source == "deployment"
+            else original.model_copy(
+                update={
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                    }
+                }
+            )
+        )
+        config: Final = (
+            self._defaultless_config()
+            if default_source == "deployment"
+            else self._defaultless_config(default_model="allowed")
+        )
+        database: Final = self._database(self._team(), row)
+        operations: Final = self._default_model_writes(
+            row,
+            {
+                "complexity_router_config": config,
+                "complexity_router_default_model": "allowed" if default_source == "deployment" else None,
+            },
+            {"complexity_router_config": config},
+        )
+        with (
+            self._environment(database, row),
+            patch(
+                "litellm.proxy.proxy_server.proxy_config.add_deployment",
+                new=AsyncMock(
+                    return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                        still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+                    )
+                ),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()
+            ),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+        ):
+            await operations[endpoint]()
+        table: Final = database.db.litellm_proxymodeltable
+        written: Final = (table.create if endpoint == "create" else table.update).await_args.kwargs["data"]
+        assert json.loads(written["litellm_params"])["complexity_router_config"] == config
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint,change", [("patch", "config"), ("legacy", "strategy"), ("patch", "unrelated")])
     async def test_admin_router_changes_release_member_scope(self, endpoint: str, change: str) -> None:
         from litellm.proxy.management_endpoints.model_management_endpoints import patch_model, update_model
@@ -9159,8 +9928,9 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("stored_legacy,supplied_legacy", [(True, True), (True, False), (False, True), (False, False)])
     @pytest.mark.parametrize("change", ["save", "rotate", "move", "move-without-key", "reset", "heuristic"])
     async def test_jev_dashboard_save_preserves_server_transport(
-        self, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
         original: Final = self._row()
         transport: Final = {"api_key": "synthetic-original-jev-key", "api_base": "https://jev.example.com"}
         stored_config: Final = self._classifier_config(
@@ -9256,10 +10026,13 @@ class TestTeamMemberAutoRouterWrites:
         ],
     )
     async def test_decision_provider_changes_cannot_reuse_a_stored_key(
-        self, endpoint: str, stored_provider: str, stored_base: str | None,
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, stored_provider: str, stored_base: str | None,
         supplied: Mapping[str, object], expected_transport: Mapping[str, object],
         stored_legacy: bool, supplied_legacy: bool,
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
+        monkeypatch.setenv("LAYA_API_BASE", "https://laya-environment.test")
+        monkeypatch.setenv("BESPOKE_API_BASE", "https://bespoke-environment.test")
         original: Final = self._row()
         row: Final = original.model_copy(update={"litellm_params": {
             "model": "auto_router/complexity_router",
@@ -11212,6 +11985,7 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
                     user_api_key_dict=non_admin,
                 )
             assert "proxy admin" in str(exc_info.value.message).lower()
+            assert "GitHub Copilot authentication" in str(exc_info.value.message)
             assert exc_info.value.param == "github_copilot_auth_type"
             mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
 
@@ -11431,6 +12205,98 @@ async def test_add_new_model_reports_a_database_outage_during_the_insert_as_503(
     assert (exc_info.value.code, exc_info.value.type) == ("503", "no_db_connection")
 
 
+@pytest.mark.parametrize("invalid", [
+    {"algorithm": "random"},
+    {"classifier": {}},
+    {"options": {"capable_system_prompt": "ignored"}},
+])
+def test_switchyard_write_rejects_unloadable_configuration(invalid: dict[str, object]) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _strategy_router_write_violation
+    from litellm.types.router import updateLiteLLMParams
+
+    violation: Final = _strategy_router_write_violation(
+        incoming_params=updateLiteLLMParams(
+            model="auto_router/switchyard",
+            switchyard_router_config={"models": {"capable": "strong", "efficient": "fast"}, **invalid},
+        ),
+        existing_params=None,
+    )
+    assert violation is not None
+    assert "Invalid switchyard_router_config" in violation
+
+
+SWITCHYARD_PARAMS: Final = {
+    "model": "auto_router/switchyard",
+    "switchyard_router_config": {"models": {"capable": "strong", "efficient": "fast"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("model_name", "incoming", "existing"),
+    [
+        ("strong", SWITCHYARD_PARAMS, None),
+        ("fast", {"model": "auto_router/switchyard"}, SWITCHYARD_PARAMS),
+        ("fast", None, SWITCHYARD_PARAMS),
+        (
+            "smart",
+            {
+                "model": "auto_router/complexity_router",
+                "complexity_router_config": {"tiers": {"SIMPLE": "smart", "COMPLEX": "strong"}},
+            },
+            None,
+        ),
+    ],
+)
+def test_strategy_router_that_lists_itself_is_rejected_before_saving(
+    model_name: str, incoming: dict[str, object] | None, existing: dict[str, object] | None
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _raise_on_strategy_router_write_violation,
+    )
+    from litellm.types.router import updateLiteLLMParams
+
+    with pytest.raises(ProxyException) as exc_info:
+        _raise_on_strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(**incoming) if incoming is not None else None,
+            existing_params=updateLiteLLMParams(**existing) if existing is not None else None,
+            model_name=model_name,
+        )
+    assert exc_info.value.code == "400"
+    assert model_name in exc_info.value.message
+
+
+def test_strategy_router_with_other_targets_saves() -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _self_routing_violation
+    from litellm.types.router import updateLiteLLMParams
+
+    assert _self_routing_violation("route", updateLiteLLMParams(**SWITCHYARD_PARAMS), None) is None
+
+
+def test_self_routing_is_caught_when_the_stored_model_is_encrypted(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _raise_on_strategy_router_write_violation,
+    )
+    from litellm.types.router import updateLiteLLMParams
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
+    stored: Final = updateLiteLLMParams(
+        **{**SWITCHYARD_PARAMS, "model": encrypt_value_helper("auto_router/switchyard")}
+    )
+    assert stored.model != "auto_router/switchyard"
+    with pytest.raises(ProxyException) as exc_info:
+        _raise_on_strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(
+                switchyard_router_config={"models": {"capable": "route", "efficient": "fast"}}
+            ),
+            existing_params=stored,
+            model_name="route",
+        )
+    assert exc_info.value.code == "400"
+
+
 @pytest.mark.asyncio
 async def test_rename_rewrites_only_in_a_transaction_holding_every_locked_teams_advisory_lock():
     """A team that starts listing the old name between the advisory snapshot and the row lock must not be
@@ -11472,3 +12338,449 @@ async def test_rename_rewrites_only_in_a_transaction_holding_every_locked_teams_
     assert len(rewrites) == 1
     advisory = [params[0] for sql, params in rewrites[0] if "pg_advisory_xact_lock" in sql]
     assert advisory == ["team-1", "team-2"]
+
+
+
+_STRATEGY_ROUTER_CONFIG: Final = {"classifier_type": "heuristic", "tiers": {"SIMPLE": "gpt-4o-mini"}}
+
+
+class _RouterRowsDatabase:
+    """Committed model rows plus one asyncio.Lock standing in for Postgres' shared advisory lock. A transaction's
+    writes become visible only when it exits, and it holds the lock until then, as pg_advisory_xact_lock does."""
+
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self.db = self
+        self.committed: list[dict[str, object]] = [dict(row) for row in rows]
+        self.advisory = asyncio.Lock()
+        self.lock_requests: asyncio.Queue[str] = asyncio.Queue()
+        self.litellm_proxymodeltable = _RouterRowsWrites(self.committed)
+
+    def tx(self) -> "_RouterRowsTransaction":
+        return _RouterRowsTransaction(self)
+
+
+def _upsert(rows: list[dict[str, object]], row: Mapping[str, object]) -> None:
+    rows[:] = [*(existing for existing in rows if existing["model_id"] != row["model_id"]), dict(row)]
+
+
+class _RouterRowsWrites:
+    def __init__(self, target: list[dict[str, object]]) -> None:
+        self.target = target
+
+    async def create(self, *, data: Mapping[str, object]) -> None:
+        _upsert(self.target, data)
+
+    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None:
+        _upsert(self.target, {**data, "model_id": where["model_id"]})
+
+
+class _RouterRowsTransaction:
+    def __init__(self, database: _RouterRowsDatabase) -> None:
+        self.database = database
+        self.pending: list[dict[str, object]] = []
+        self.litellm_proxymodeltable = _RouterRowsWrites(self.pending)
+        self.holds_lock = False
+
+    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        if "pg_advisory_xact_lock" in sql:
+            self.database.lock_requests.put_nowait(sql)
+            await self.database.advisory.acquire()
+            self.holds_lock = True
+            return [{"locked": 1}]
+        name, model_id = args
+        current: Final = next((row for row in self.database.committed if row["model_id"] == model_id), None)
+        resolved: Final = name if name is not None else (None if current is None else current["model_name"])
+        matching: Final = [
+            row for row in self.database.committed if row["model_id"] == model_id or row["model_name"] == resolved
+        ]
+        return [_identity_columns(row) for row in matching]
+
+    async def __aenter__(self) -> "_RouterRowsTransaction":
+        return self
+
+    async def __aexit__(self, exc_type: object, *_: object) -> None:
+        if exc_type is None:
+            for row in self.pending:
+                _upsert(self.database.committed, row)
+        if self.holds_lock:
+            self.database.advisory.release()
+
+
+def _identity_columns(row: Mapping[str, object]) -> dict[str, object]:
+    params: Final = json.loads(str(row["litellm_params"]))
+    return {
+        "model_id": row["model_id"],
+        "model_name": row["model_name"],
+        "model": params.get("model"),
+        "tags": json.dumps(params["tags"]) if "tags" in params else None,
+    }
+
+
+def _router_row(model_id: str, model_name: str, model: str, tags: list[str] | None = None) -> dict[str, object]:
+    params: Final = {"model": encrypt_value_helper(model), "complexity_router_config": _STRATEGY_ROUTER_CONFIG}
+    return {
+        "model_id": model_id,
+        "model_name": model_name,
+        "litellm_params": json.dumps({**params, **({"tags": tags} if tags is not None else {})}),
+    }
+
+
+@contextlib.contextmanager
+def _slot_environment(config_router: Router | None = None) -> Iterator[None]:
+    with (
+        patch(
+            "litellm.proxy.proxy_server._license_check.auto_router_capability_limit", lambda: None
+        ),  # test-quality-ok: the slot reads the proxy license singleton with no injection seam
+        patch(
+            "litellm.proxy.proxy_server.llm_router", config_router
+        ),  # test-quality-ok: the slot reads config routers from the proxy router global with no injection seam
+        patch(  # test-quality-ok: the cross-pod publish needs redis, which is not configured here
+            "litellm.proxy.management_endpoints.model_management_endpoints.publish_config_change", new=AsyncMock()
+        ),
+    ):
+        yield
+
+
+_COMPLEXITY: Final = "auto_router/complexity_router"
+_SEMANTIC: Final = "auto_router/support_router"
+_ADAPTIVE: Final = "auto_router/adaptive_router"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored,written_id,written_name,written_model,written_tags,refused",
+    [
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, None),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            True,
+            id="same-name-no-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, None),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            [],
+            True,
+            id="empty-tags-equal-no-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod", "eu"]),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            ["prod", "eu"],
+            True,
+            id="same-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod", "eu"]),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            ["eu", "prod"],
+            False,
+            id="reordered-tags-stay-a-distinct-variant",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod"]),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            ["prod", "prod"],
+            False,
+            id="repeated-tag-stays-a-distinct-variant",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod"]),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            ["canary"],
+            False,
+            id="different-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, None),),
+            "second",
+            "ar-other",
+            _COMPLEXITY,
+            None,
+            False,
+            id="different-name",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _SEMANTIC, None),), "second", "ar-dup", _COMPLEXITY, None, False, id="cross-kind"
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None),), "second", "ar-dup", _ADAPTIVE, None, True, id="adaptive-duplicate"
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, ["prod"]),),
+            "second",
+            "ar-dup",
+            _ADAPTIVE,
+            ["canary"],
+            False,
+            id="adaptive-different-tags",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None), ("legacy", "ar-dup", _ADAPTIVE, None)),
+            "first",
+            None,
+            _ADAPTIVE,
+            None,
+            False,
+            id="adaptive-self-update-of-legacy-duplicate",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None), ("other", "ar-other", _ADAPTIVE, None)),
+            "other",
+            "ar-dup",
+            _ADAPTIVE,
+            None,
+            True,
+            id="adaptive-rename-onto-existing",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _ADAPTIVE, None),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            False,
+            id="complexity-beside-adaptive",
+        ),
+        pytest.param(
+            (("first", "ar-dup", "openai/gpt-4o", None),),
+            "second",
+            "ar-dup",
+            "openai/gpt-4o-mini",
+            None,
+            False,
+            id="plain-load-balancing",
+        ),
+        pytest.param(
+            (("first", "ar-dup", "openai/gpt-4o", None),),
+            "second",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            False,
+            id="router-beside-plain",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, None), ("legacy", "ar-dup", _COMPLEXITY, None)),
+            "first",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            False,
+            id="self-update-of-legacy-duplicate",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, None), ("other", "ar-other", _COMPLEXITY, None)),
+            "other",
+            "ar-dup",
+            _COMPLEXITY,
+            None,
+            True,
+            id="rename-onto-existing",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod"]), ("other", "ar-dup", _COMPLEXITY, ["canary"])),
+            "other",
+            "ar-dup",
+            _COMPLEXITY,
+            ["prod"],
+            True,
+            id="retag-onto-existing",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod"]), ("other", "ar-dup", _COMPLEXITY, ["canary"])),
+            "other",
+            None,
+            _COMPLEXITY,
+            ["prod"],
+            True,
+            id="retag-keeping-stored-name",
+        ),
+        pytest.param(
+            (("first", "ar-dup", _COMPLEXITY, ["prod"]), ("other", "ar-other", _COMPLEXITY, ["canary"])),
+            "other",
+            None,
+            _COMPLEXITY,
+            ["prod"],
+            False,
+            id="retag-keeping-other-stored-name",
+        ),
+    ],
+)
+async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
+    monkeypatch: pytest.MonkeyPatch,
+    stored: tuple[tuple[str, str, str, list[str] | None], ...],
+    written_id: str,
+    written_name: str | None,
+    written_model: str,
+    written_tags: list[str] | None,
+    refused: bool,
+) -> None:
+    """The write is judged on the registry's own key: strategy kind, name and the exact tag tuple. A write that
+    keeps its name is judged on the name the row holds, and a row keeps an identity it already has. An accepted
+    write is committed as sent, and a refused one leaves every row as it was."""
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _auto_router_capability_slot,
+        _strategy_router_identity,
+    )
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
+    database: Final = _RouterRowsDatabase(tuple(_router_row(*row) for row in stored))
+    before: Final = {row["model_id"]: row for row in database.committed}
+    stored_name: Final = next((name for model_id, name, _, _ in stored if model_id == written_id), None)
+    written_row: Final = _router_row(written_id, written_name or str(stored_name), written_model, written_tags)
+    slot: Final = _auto_router_capability_slot(
+        database,
+        effective_params={"model": written_model},
+        model_id=written_id,
+        router_identity=_strategy_router_identity(written_name, written_model, written_tags),
+    )
+    with _slot_environment():
+        if not refused:
+            async with slot as table:
+                if stored_name is None:
+                    await table.create(data=written_row)
+                else:
+                    await table.update(where={"model_id": written_id}, data=written_row)
+            assert {row["model_id"]: row for row in database.committed} == {**before, written_id: written_row}
+            assert not database.advisory.locked()
+            return
+        with pytest.raises(HTTPException) as exc_info:
+            async with slot:
+                pytest.fail("a duplicate router write reached the table")
+    assert exc_info.value.status_code == 409
+    assert f"deployment ar-dup with tags {written_tags or []} already exists" in str(exc_info.value.detail)
+    assert {row["model_id"]: row for row in database.committed} == before
+    assert not database.advisory.locked()
+
+
+@pytest.mark.asyncio
+async def test_strategy_router_slot_refuses_a_duplicate_of_a_config_router() -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _auto_router_capability_slot,
+        _strategy_router_identity,
+    )
+
+    config_router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
+            {
+                "model_name": "ar-dup",
+                "litellm_params": {"model": _COMPLEXITY, "complexity_router_config": _STRATEGY_ROUTER_CONFIG},
+                "model_info": {"id": "config-id"},
+            },
+        ]
+    )
+    database: Final = _RouterRowsDatabase(())
+    with _slot_environment(config_router), pytest.raises(HTTPException) as exc_info:
+        async with _auto_router_capability_slot(
+            database,
+            effective_params={"model": _COMPLEXITY},
+            model_id="db-id",
+            router_identity=_strategy_router_identity("ar-dup", _COMPLEXITY, None),
+        ):
+            pytest.fail("a duplicate of a config router reached the table")
+    assert exc_info.value.status_code == 409
+    assert database.committed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_model", [_COMPLEXITY, _ADAPTIVE])
+async def test_concurrent_strategy_router_creates_save_exactly_one_row(router_model: str) -> None:
+    """The second writer must wait on the advisory lock and read the first writer's committed row; reading
+    before the lock would let both pass the check and save two rows."""
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _auto_router_capability_slot,
+        _strategy_router_identity,
+    )
+
+    database: Final = _RouterRowsDatabase(())
+    first_checked: Final = asyncio.Event()
+    release_first: Final = asyncio.Event()
+
+    async def create(model_id: str, hold: bool) -> None:
+        async with _auto_router_capability_slot(
+            database,
+            effective_params={"model": router_model},
+            model_id=model_id,
+            router_identity=_strategy_router_identity("ar-race", router_model, None),
+        ) as table:
+            if hold:
+                first_checked.set()
+                await release_first.wait()
+            await table.create(
+                data={
+                    "model_id": model_id,
+                    "model_name": "ar-race",
+                    "litellm_params": json.dumps({"model": router_model}),
+                }
+            )
+
+    second_go: Final = asyncio.Event()
+
+    async def create_second() -> None:
+        await second_go.wait()
+        await create("second", hold=False)
+
+    with _slot_environment():
+        first: Final = asyncio.create_task(create("first", hold=True))
+        second: Final = asyncio.create_task(create_second())
+        try:
+            await asyncio.wait_for(first_checked.wait(), timeout=5)
+            assert await database.lock_requests.get()
+            second_go.set()
+            assert await asyncio.wait_for(database.lock_requests.get(), timeout=5)
+            assert not second.done()
+            assert database.committed == []
+            release_first.set()
+            await asyncio.wait_for(first, timeout=5)
+            with pytest.raises(HTTPException) as exc_info:
+                await asyncio.wait_for(second, timeout=5)
+        finally:
+            release_first.set()
+            for task in (first, second):
+                task.cancel()
+            await asyncio.gather(first, second, return_exceptions=True)
+    assert exc_info.value.status_code == 409
+    assert [row["model_id"] for row in database.committed] == ["first"]
+    assert not database.advisory.locked()
+
+
+@pytest.mark.asyncio
+async def test_rename_judged_on_the_locked_row_not_the_stale_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A write planned from a stale read that would restore an identity another router took meanwhile is
+    refused, because the check compares against the row as committed when the lock is held."""
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _auto_router_capability_slot,
+        _strategy_router_identity,
+    )
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
+    database: Final = _RouterRowsDatabase(
+        (
+            _router_row("edited", "ar-moved", _COMPLEXITY, ["prod"]),
+            _router_row("newcomer", "ar-dup", _COMPLEXITY, ["prod"]),
+        )
+    )
+    with _slot_environment(), pytest.raises(HTTPException) as exc_info:
+        async with _auto_router_capability_slot(
+            database,
+            effective_params={"model": _COMPLEXITY},
+            model_id="edited",
+            router_identity=_strategy_router_identity("ar-dup", _COMPLEXITY, ["prod"]),
+        ):
+            pytest.fail("a stale write reached the table")
+    assert exc_info.value.status_code == 409

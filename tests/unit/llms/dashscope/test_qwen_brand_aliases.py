@@ -9,11 +9,11 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import completion, get_llm_provider
-from litellm.llms.dashscope.chat.transformation import DashScopeChatConfig
-from litellm.llms.dashscope.common_utils import missing_dashscope_family_key_message
-from litellm.llms.dashscope.cost_calculator import (
+from litellm.cost.chat.providers.dashscope import (
     cost_per_token as dashscope_cost_per_token,
 )
+from litellm.llms.dashscope.chat.transformation import DashScopeChatConfig
+from litellm.llms.dashscope.common_utils import missing_dashscope_family_key_message
 from litellm.llms.dashscope.embed.transformation import DashScopeEmbeddingConfig
 from litellm.llms.dashscope.image_generation.transformation import (
     DashScopeImageGenerationConfig,

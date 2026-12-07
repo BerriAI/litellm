@@ -128,10 +128,10 @@ def _body(route: Route, model: str, marker: str, **extra: JsonValue) -> dict[str
     return {"model": model, "input": _state(marker), "questions": _OPENAI_QUESTIONS, **extra}
 
 
-def _expected_response(route: Route, marker: str) -> dict[str, JsonValue]:
+def _expected_response(route: Route, marker: str, model: str = "clef-omni") -> dict[str, JsonValue]:
     if _speaks_system_one(route):
         return {
-            "model": "clef-omni",
+            "model": model,
             "answers": {
                 "pineapple": {"type": "noul", "noul": _probability(marker)},
                 "red": {"type": "noul", "noul": _RED},
@@ -139,7 +139,7 @@ def _expected_response(route: Route, marker: str) -> dict[str, JsonValue]:
             "usage": {"input_tokens": _INPUT_TOKENS, "output_tokens": 0},
         }
     return {
-        "model": "clef-omni",
+        "model": model,
         "answers": [
             {"type": "predicate", "name": "pineapple", "probability": _probability(marker)},
             {"type": "predicate", "name": "red", "probability": _RED},
@@ -236,9 +236,11 @@ def _assert_billed(gateway: Gateway, response: httpx.Response, model: str, route
     assert math.isclose(_number(reported["spend"]), expected, rel_tol=1e-9), reported
 
 
-def _assert_served_with_media(response: httpx.Response, route: Route, marker: str, request: Request) -> None:
+def _assert_served_with_media(
+    response: httpx.Response, route: Route, marker: str, request: Request, model: str
+) -> None:
     assert response.status_code == 200, response.text
-    assert response.json() == _expected_response(route, marker)
+    assert response.json() == _expected_response(route, marker, model)
     assert _upstream_body(request) == _expected_upstream_body(marker, audio=[_WAV], videos=[_MP4])
 
 
@@ -249,7 +251,7 @@ def test_data_url_clips_reach_clef_omni_on_every_route_and_are_billed(gateway: G
         model: Final = scenario.model(model=_CANONICAL, api_base=wire.url, api_key=_API_KEY)
         response: Final = _decide(gateway, route, model, marker, audio=[_WAV], videos=[_MP4])
         (request,) = wire.drain()
-        _assert_served_with_media(response, route, marker, request)
+        _assert_served_with_media(response, route, marker, request, model)
         _assert_billed(gateway, response, model, route)
 
 
@@ -264,7 +266,7 @@ async def test_an_async_caller_on_the_unversioned_decisions_route_gets_its_media
                 headers={"Authorization": f"Bearer {gateway.key}"},
             )
         (request,) = wire.drain()
-        _assert_served_with_media(response, "/decisions", marker, request)
+        _assert_served_with_media(response, "/decisions", marker, request, model)
         _assert_billed(gateway, response, model, "/decisions")
 
 
@@ -282,7 +284,7 @@ async def test_object_form_clips_are_forwarded_verbatim(gateway: Gateway, audio_
                 headers={"Authorization": f"Bearer {gateway.key}"},
             )
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response("/v1/systemone", marker)
+        assert response.json() == _expected_response("/v1/systemone", marker, model)
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body(marker, audio=[audio_clip], videos=[_MP4_OBJECT])
 
@@ -297,7 +299,7 @@ def test_both_clef_omni_spellings_forward_media_and_carry_the_cost_map_price(gat
             marker: Final = uuid.uuid4().hex
             response: Final = _decide(gateway, "/v1/systemone", model, marker, audio=[_WAV], videos=[_MP4])
             (request,) = wire.drain()
-            _assert_served_with_media(response, "/v1/systemone", marker, request)
+            _assert_served_with_media(response, "/v1/systemone", marker, request, model)
             _assert_billed(gateway, response, model, "/v1/systemone")
         listed: Final = list_value(gateway.get("/model/info")["data"])
         for model in deployments:
@@ -341,7 +343,7 @@ def test_missing_empty_and_null_media_send_the_same_text_only_body(gateway: Gate
         null: Final = _decide(gateway, "/v1/systemone", model, marker, audio=None, videos=None)
         for response in (missing, empty, null):
             assert response.status_code == 200, response.text
-            assert response.json() == _expected_response("/v1/systemone", marker)
+            assert response.json() == _expected_response("/v1/systemone", marker, model)
         bodies: Final = tuple(_upstream_body(request) for request in wire.drain())
         assert bodies == (_expected_upstream_body(marker),) * 3, bodies
 
@@ -356,7 +358,7 @@ def test_null_clips_mean_no_clips_of_that_kind_on_every_route(gateway: Gateway, 
         video_only: Final = _decide(gateway, route, model, marker, audio=None, videos=[_MP4])
         for response in (both_null, audio_only, video_only):
             assert response.status_code == 200, response.text
-            assert response.json() == _expected_response(route, marker)
+            assert response.json() == _expected_response(route, marker, model)
         bodies: Final = tuple(_upstream_body(request) for request in wire.drain())
         assert bodies == (
             _expected_upstream_body(marker),
@@ -549,7 +551,7 @@ def test_a_malformed_clip_on_a_media_model_is_refused_even_when_the_deployment_d
         _assert_refused_before_any_upstream_call(refused, "Invalid Decisions request", len(wire.drain()))
         served: Final = _decide(gateway, "/v1/systemone", model, marker, audio=[_WAV], videos=[_MP4])
         (request,) = wire.drain()
-        _assert_served_with_media(served, "/v1/systemone", marker, request)
+        _assert_served_with_media(served, "/v1/systemone", marker, request, model)
 
 
 def _advertised_media_flags(gateway: Gateway, deployments: Mapping[str, str]) -> dict[str, tuple[JsonValue, JsonValue]]:
@@ -735,7 +737,7 @@ def test_repeated_and_clip_changed_requests_each_reach_the_upstream_and_are_each
         responses: Final = (first, second, swapped)
         for response in responses:
             assert response.status_code == 200, response.text
-            assert response.json() == _expected_response("/v1/systemone", marker)
+            assert response.json() == _expected_response("/v1/systemone", marker, model)
         call_ids: Final = tuple(response.headers["x-litellm-call-id"] for response in responses)
         assert len(set(call_ids)) == 3, call_ids
         bodies: Final = tuple(_upstream_body(request) for request in wire.drain())

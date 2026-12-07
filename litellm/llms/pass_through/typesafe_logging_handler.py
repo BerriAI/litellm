@@ -6,8 +6,8 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
-from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,  # pyright: ignore[reportUnknownVariableType]  # legacy helper has an untyped signature
