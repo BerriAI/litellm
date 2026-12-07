@@ -7158,7 +7158,21 @@ async def _execute_virtual_key_regeneration(
         upsert=object_permission_upsert,
         prisma_client=prisma_client,
     )
-    update_data: Final = MappingProxyType({"token": new_token_hash, "key_name": new_token_key_name, **update_values})
+    aliasless_key_id: Final = (
+        str(uuid.uuid4())
+        if key_in_db.key_id is None
+        and not key_in_db.key_alias
+        and KeyManagementEventHooks.stored_virtual_key_secret_manager() is not None
+        else None
+    )
+    update_data: Final = MappingProxyType(
+        {
+            "token": new_token_hash,
+            "key_name": new_token_key_name,
+            **update_values,
+            **({"key_id": aliasless_key_id} if aliasless_key_id is not None else {}),
+        }
+    )
 
     jsonified_update_data: Final[Mapping[str, object]] = prisma_client.jsonify_object(data=update_data)
 
@@ -7170,7 +7184,7 @@ async def _execute_virtual_key_regeneration(
     )
 
     await persist_deleted_verification_tokens(
-        keys=[key_in_db],
+        keys=[key_in_db.model_copy(update={"key_id": aliasless_key_id}) if aliasless_key_id is not None else key_in_db],
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
