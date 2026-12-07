@@ -128,7 +128,7 @@ impl ContentBlock {
     }
 
     pub fn known_type(&self) -> Option<&ContentBlockType> {
-        self.block_type.as_ref().and_then(Recognized::known)
+        self.block_type.as_ref().and_then(Recognized::as_known)
     }
 
     pub fn is_type(&self, block_type: ContentBlockType) -> bool {
@@ -349,10 +349,12 @@ pub enum ThinkingConfig {
     Enabled(EnabledThinking),
     Adaptive(AdaptiveThinking),
     Disabled(DisabledThinking),
+    #[serde(rename = "between_tools")]
+    BetweenTools(DisabledThinking),
 }
 
 impl ThinkingConfig {
-    pub fn enabled(budget_tokens: u64) -> Self {
+    pub fn with_budget(budget_tokens: u64) -> Self {
         Self::Enabled(EnabledThinking {
             budget_tokens: Some(Recognized::Known(budget_tokens)),
             ..EnabledThinking::default()

@@ -359,14 +359,18 @@ def _classifier_router(cost_per_token: float) -> Router:
     ],
     ids=["key-budget-spent", "team-budget-spent"],
 )
+@pytest.mark.parametrize("parent_route", [None, "/mcp-rest/tools/call", "/mcp"])
 async def test_a_spent_budget_denies_a_paid_classifier_even_when_the_parent_model_is_free(
-    proxy_auth_state: ProxyAuthState, caller: UserAPIKeyAuth, rows: Sequence[_ProxyRow]
+    proxy_auth_state: ProxyAuthState, caller: UserAPIKeyAuth, rows: Sequence[_ProxyRow], parent_route: str | None
 ) -> None:
     router: Final = _classifier_router(cost_per_token=0.001)
     proxy_auth_state.serve(router)
     proxy_auth_state.seed(*rows)
 
-    assert await caller_model_verdict(caller, CLASSIFIER, llm_router=router) == "denied"
+    assert (
+        await caller_model_verdict(caller.model_copy(update={"request_route": parent_route}), CLASSIFIER, router)
+        == "denied"
+    )
 
 
 @pytest.mark.asyncio

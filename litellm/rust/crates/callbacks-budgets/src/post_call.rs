@@ -30,7 +30,7 @@ fn reserved_counter_keys(reservation: &BudgetReservation) -> Vec<Option<String>>
         .collect()
 }
 
-async fn observed(store: &SpendCounters, keys: &[Option<String>]) -> Vec<Option<f64>> {
+async fn read_counter_spends(store: &SpendCounters, keys: &[Option<String>]) -> Vec<Option<f64>> {
     let mut values = Vec::with_capacity(keys.len());
     for key in keys {
         let value = match key.as_deref().map(SpendCounter::parse) {
@@ -60,7 +60,7 @@ pub async fn release(
     }
     let store = budgets.store();
     let keys = reserved_counter_keys(reservation);
-    let observed = observed(store, &keys).await;
+    let observed = read_counter_spends(store, &keys).await;
     let settled = engine::settle(
         store,
         &Settle {
@@ -119,7 +119,7 @@ pub async fn release_or_invalidate(
 mod tests {
     use std::sync::Arc;
 
-    use litellm_callbacks::{HostRequest, ReservationEntry, hosted};
+    use litellm_callbacks::{HostRequest, ReservationEntry, hosted_coroutine};
     use litellm_coroutine::CoroutineState;
     use rstest::rstest;
 
@@ -201,23 +201,23 @@ mod tests {
     async fn a_cold_reserved_counter_is_reseeded_from_its_stored_spend_on_release() {
         let budgets = Arc::new(budgets(None));
         let released = Arc::clone(&budgets);
-        let mut body = hosted(move |host| async move {
+        let mut body = hosted_coroutine(move |host| async move {
             let mut held = reservation(2.0);
             release(&released, &host, &mut held, &[None]).await.unwrap();
             held
         });
-        let mut asked = Vec::new();
+        let mut host_calls = Vec::new();
         let held = loop {
             match body.resume().await.unwrap() {
                 CoroutineState::Yielded(HostRequest { call, reply, .. }) => {
-                    asked.push(call);
+                    host_calls.push(call);
                     reply.send(Ok(serde_json::json!([7.0])));
                 }
                 CoroutineState::Complete(held) => break held,
             }
         };
 
-        assert_eq!(asked, ["stored_spend"]);
+        assert_eq!(host_calls, ["stored_spend"]);
         assert_eq!(value(&budgets), Some(7.0));
         assert_eq!(held.finalized, Some(true));
     }

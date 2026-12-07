@@ -1316,7 +1316,7 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
     """Anthropic prices fast mode and non-global regions with a multiplier read off
     ``usage.speed`` / ``usage.inference_geo``. Dropping them while reassembling a stream
     bills streamed fast-mode calls at the standard rate."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     def _usage(**extra):
         usage = Usage(completion_tokens=100, prompt_tokens=1000, total_tokens=1100)
@@ -1328,26 +1328,26 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
         return ModelResponseStream(
             id="chatcmpl-1",
             created=1745513206,
-            model="claude-opus-4-8",
+            model="claude-opus-5-5",
             choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content="Hi"))],
             usage=usage,
         )
 
     fast_chunk = _chunk(_usage(speed="fast", inference_geo="global"))
     fast_usage = ChunkProcessor(chunks=[fast_chunk]).calculate_usage(
-        chunks=[fast_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[fast_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
     standard_chunk = _chunk(_usage(inference_geo="global"))
     standard_usage = ChunkProcessor(chunks=[standard_chunk]).calculate_usage(
-        chunks=[standard_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[standard_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
 
     assert fast_usage.speed == "fast"
     assert fast_usage.inference_geo == "global"
     assert getattr(standard_usage, "speed", None) is None
 
-    fast_cost = sum(cost_per_token(model="claude-opus-4-8", usage=fast_usage))
-    standard_cost = sum(cost_per_token(model="claude-opus-4-8", usage=standard_usage))
+    fast_cost = sum(cost_per_token(model="claude-opus-5-5", usage=fast_usage))
+    standard_cost = sum(cost_per_token(model="claude-opus-5-5", usage=standard_usage))
     assert fast_cost == pytest.approx(standard_cost * 2.0)
 
 
@@ -3102,3 +3102,41 @@ def test_stream_chunk_builder_keeps_the_last_chunks_provider_specific_fields(ove
 
     assert response is not None
     assert getattr(response.choices[0], "provider_specific_fields", None) == {"native_finish_reason": "SAFETY"}
+
+
+def test_anthropic_fallback_attempts_survive_stream_assembly():
+    """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
+    refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
+    the stream would zero the earlier attempts' charges."""
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
+
+    def _refusal_cost(iterations: list[dict[str, object]]) -> float:
+        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage.iterations = iterations
+        chunk: Final = ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-opus-4-8",
+            choices=[StreamingChoices(finish_reason="content_filter", index=0, delta=Delta(content=None))],
+            usage=usage,
+        )
+        assembled: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
+            chunks=[chunk], model="claude-opus-4-8", completion_output=""
+        )
+        response: Final = ModelResponse(
+            model="claude-opus-4-8",
+            choices=[
+                Choices(
+                    finish_reason="content_filter",
+                    message=Message(content=None, provider_specific_fields={"stop_reason": "refusal"}),
+                )
+            ],
+            usage=assembled,
+        )
+        return completion_cost(completion_response=response, model="claude-opus-4-8", custom_llm_provider="anthropic")
+
+    assert _refusal_cost([attempt]) == 0
+    assert _refusal_cost([attempt, attempt]) > 0

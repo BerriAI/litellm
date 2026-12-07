@@ -51,7 +51,7 @@ enum Script {
     Claim,
 }
 
-// sha1 of _READ_PIN_SCRIPT and _CLAIM_PIN_SCRIPT on main
+// sha1 of _READ_PIN_SCRIPT and _CLAIM_PIN_SCRIPT in Python
 #[rstest]
 #[case::read_pin(Script::Read, "f5f07e272c68ee98239d41ee590bd6d17c2ed2c2")]
 #[case::claim_pin(Script::Claim, "e3942e42b49307b19d1f79eaeff8f207bcc96934")]

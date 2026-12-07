@@ -6,7 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 litellm-auth-types.workspace = true
+litellm-llms-types.workspace = true
 litellm-error.workspace = true
 litellm-http.workspace = true
 reqwest.workspace = true
@@ -15,7 +17,6 @@ moka.workspace = true
 litellm-secret-value.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-sha2.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

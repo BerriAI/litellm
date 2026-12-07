@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     refetch_model_cost_map,
     registration_rows,
 )
-from litellm.rust_bridge._native import NativeInstalled, NativeModelCostMap, NativeRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
@@ -167,7 +167,7 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 )
 def test_integrity_limits_out_of_range_name_the_limit_and_value(limits: dict[str, float], message: str):
     with pytest.raises(ValueError, match=re.escape(message)):
-        NativeModelCostMap.bundled(**limits)
+        ModelCostMap.from_bundled(**limits)
 
 
 # ---------------------------------------------------------------------------
@@ -677,10 +677,10 @@ def test_without_registrations_the_registered_catalog_is_the_loaded_catalog():
 # ---------------------------------------------------------------------------
 
 
-def _own_instance(document: Mapping[str, Mapping[str, object]]) -> tuple[NativeModelCostMap, dict]:
-    instance: Final = NativeModelCostMap.bundled(0, 0.0)
+def _own_instance(document: Mapping[str, Mapping[str, object]]) -> tuple[ModelCostMap, dict]:
+    instance: Final = ModelCostMap.from_bundled(0, 0.0)
     installed: Final = instance.install(json.dumps(document).encode())
-    assert isinstance(installed, NativeInstalled)
+    assert isinstance(installed, RustInstalled)
     return instance, installed.rows
 
 
@@ -710,7 +710,7 @@ def test_an_instance_writes_only_the_published_dict_it_is_handed(monkeypatch: py
 
     written: Final = instance.register(rows, {"lit-own-new": {"litellm_provider": "openai"}}, True)
 
-    assert isinstance(written, NativeRegistered)
+    assert isinstance(written, RustRegistered)
     assert "lit-own-new" in rows
     assert "lit-own-new" not in previous
     assert instance.find_key(rows, "LIT-OWN-NEW") == "lit-own-new"
@@ -744,7 +744,7 @@ def test_a_key_written_straight_to_the_dict_is_found_until_the_next_install():
     assert instance.find_key(rows, "lit-direct") == "Lit-Direct"
 
     reinstalled: Final = instance.install(json.dumps({"lit-a": {"litellm_provider": "p"}}).encode())
-    assert isinstance(reinstalled, NativeInstalled)
+    assert isinstance(reinstalled, RustInstalled)
     assert instance.find_key(reinstalled.rows, "lit-direct") is None
 
 

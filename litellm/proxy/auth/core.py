@@ -13,7 +13,7 @@ import litellm
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.host.answer import answer
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAuth,
     RustAuthOutcome,
     RustAuthSettings,

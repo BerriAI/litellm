@@ -143,7 +143,7 @@ impl Serialize for Scalar {
     }
 }
 
-fn marked<E: de::Error>(raw: &str) -> Result<Scalar, E> {
+fn parse_raw_scalar<E: de::Error>(raw: &str) -> Result<Scalar, E> {
     match raw {
         "NaN" => Ok(Scalar::Float(f64::NAN)),
         "Infinity" => Ok(Scalar::Float(f64::INFINITY)),
@@ -241,7 +241,7 @@ impl<'de> Visitor<'de> for ScalarVisitor {
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Scalar, E> {
         match raw_json::decode(value) {
-            Some(raw) => marked(raw),
+            Some(raw) => parse_raw_scalar(raw),
             None => Ok(Scalar::Text(value.to_owned())),
         }
     }
