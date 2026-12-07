@@ -249,12 +249,12 @@ class TestVoyageEmbeddingConfig:
     def test_map_openai_params_encoding_format(self):
         """Test mapping of encoding_format parameter"""
         result = self.config.map_openai_params(
-            non_default_params={"encoding_format": "float"},
+            non_default_params={"encoding_format": "base64"},
             optional_params={},
             model="voyage-3-5-embedding",
             drop_params=False,
         )
-        assert result == {"encoding_format": "float"}
+        assert result == {"encoding_format": "base64"}
 
     def test_map_openai_params_dimensions(self):
         """Test mapping of dimensions parameter to output_dimension"""
@@ -421,7 +421,7 @@ class TestSagemakerEmbeddingIntegration:
             response = embedding(
                 model="sagemaker/voyage-3-5-embedding-endpoint",
                 input=["Hello", "World"],
-                encoding_format="float",
+                encoding_format="base64",
                 dimensions=1024,
             )
 
@@ -432,7 +432,7 @@ class TestSagemakerEmbeddingIntegration:
             assert call_args[1]["input"] == ["Hello", "World"]
             # Check that the parameters are in the optional_params
             optional_params = call_args[1].get("optional_params", {})
-            assert optional_params.get("encoding_format") == "float"
+            assert optional_params.get("encoding_format") == "base64"
             assert optional_params.get("output_dimension") == 1024  # dimensions is mapped to output_dimension
 
     def test_hf_embedding_request_format(self):
@@ -473,12 +473,12 @@ class TestSagemakerEmbeddingIntegration:
         # Test valid parameters
         config = VoyageEmbeddingConfig()
         result = config.map_openai_params(
-            non_default_params={"encoding_format": "float", "dimensions": 512},
+            non_default_params={"encoding_format": "base64", "dimensions": 512},
             optional_params={},
             model="voyage-3-5-embedding",
             drop_params=False,
         )
-        assert result == {"encoding_format": "float", "output_dimension": 512}
+        assert result == {"encoding_format": "base64", "output_dimension": 512}
 
     def test_parameter_validation_hf(self):
         """Test parameter validation for HF models"""
