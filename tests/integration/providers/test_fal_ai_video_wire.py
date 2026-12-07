@@ -507,3 +507,45 @@ def test_fal_video_without_a_resolution_bills_the_rows_default_rate(gateway: Gat
         )
         assert created["status"] == "queued"
         settled_spend(key, 10 * rate("fal_ai", "output_cost_per_second", _UPSCALE_MODEL))
+
+
+@pytest.mark.parametrize("endpoint", ["text-to-video", "image-to-video"])
+@pytest.mark.parametrize(("size", "rate_per_second"), [(None, 0.20), ("480p", 0.05)])
+def test_fal_happy_wan_bills_default_duration(
+    gateway: Gateway, endpoint: str, size: str | None, rate_per_second: float
+) -> None:
+    upstream_model: Final = f"alibaba/happy-wan/{endpoint}"
+    request_id: Final = uuid.uuid4().hex
+    prompt: Final = "A kite flying above the beach"
+    source_image: Final = "https://example.com/beach.png"
+
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", f"/{upstream_model}")
+        assert json.loads(request.body) == {
+            "prompt": prompt,
+            **({"image_url": source_image} if endpoint == "image-to-video" else {}),
+            **({"resolution": size} if size is not None else {}),
+        }
+        return _h3_queue_reply(request_id)
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"fal_ai/{upstream_model}",
+            api_base=wire.url,
+            api_key="<API_KEY>",
+            model_info={"output_cost_per_second": 0.20, "output_cost_per_second_480p": 0.05},
+        )
+        key: Final = scenario.key(models=[model])
+        created: Final = gateway.post(
+            "/v1/videos",
+            {
+                "model": model,
+                "prompt": prompt,
+                **({"input_reference": source_image} if endpoint == "image-to-video" else {}),
+                **({"size": size} if size is not None else {}),
+            },
+            key=key,
+        )
+        assert created["status"] == "queued"
+        # Both Fal Happy Wan API schemas document a five-second default (2026-12-07).
+        settled_spend(key, 5 * rate_per_second)
