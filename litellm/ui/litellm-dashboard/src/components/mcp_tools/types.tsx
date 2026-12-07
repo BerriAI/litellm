@@ -68,6 +68,9 @@ export const mcpAuthTypeItems = (t: TFunction): { value: string; label: string }
 // verbatim for true_passthrough, alongside LiteLLM admission for oauth_delegate). The dashboard holds
 // their token in sessionStorage instead of persisting it, and the browser-authorize temp payload keeps
 // their real auth_type so the backend does not treat them as needing a stored per-user token.
+export const TOKEN_CLAIM_LIST_FIELDS = ["accepted_audiences", "accepted_scopes", "required_scopes"] as const;
+export const TOKEN_CLAIM_CHECK_FIELDS = [...TOKEN_CLAIM_LIST_FIELDS, "scopes_jwt_field"] as const;
+
 export const isClientForwardedTokenMode = (authType?: string | null): boolean =>
   authType === AUTH_TYPE.TRUE_PASSTHROUGH || authType === AUTH_TYPE.OAUTH_DELEGATE;
 
@@ -469,6 +472,10 @@ export interface MCPServer {
   delegate_auth_to_upstream?: boolean;
   oauth_passthrough?: boolean;
   dcr_bridge?: boolean | null;
+  accepted_audiences?: string[];
+  accepted_scopes?: string[];
+  required_scopes?: string[];
+  scopes_jwt_field?: string | null;
   max_concurrent_requests?: number | null;
   rpm?: number | null;
   /** Redacted to null in server responses; present when constructing a server locally. */

@@ -12,6 +12,7 @@ const createRoot = (values: Record<string, unknown>) => mountedCreateFieldNames(
 const createCreds = (values: Record<string, unknown>) => mountedCreateFieldNames(values).credentials;
 
 const HTTP_NONE = { transport: "http", auth_type: "none" };
+const TOKEN_CLAIM_CHECKS = ["accepted_audiences", "accepted_scopes", "required_scopes", "scopes_jwt_field"];
 
 describe("edit root: transport gates", () => {
   it("mounts url for http but not spec_path or the stdio group", () => {
@@ -377,7 +378,7 @@ describe("edit root: exact mounted set per auth configuration", () => {
     expectEditSets(
       { transport: "http", auth_type: "true_passthrough" },
       {
-        root: [...ALWAYS, "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [...ALWAYS, "url", "auth_type", "dcr_bridge", ...TOKEN_CLAIM_CHECKS, "env_vars", ...PERMS],
         credentials: ["client_id", "client_secret"],
       },
     );
@@ -466,7 +467,7 @@ describe("create root: exact mounted set per configuration", () => {
     expectCreateSets(
       { transport: "http", auth_type: "oauth_delegate" },
       {
-        root: [...ALWAYS, "source_url", "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [...ALWAYS, "source_url", "url", "auth_type", "dcr_bridge", ...TOKEN_CLAIM_CHECKS, "env_vars", ...PERMS],
         credentials: ["client_id", "client_secret"],
       },
     );

@@ -26,5 +26,8 @@ export const mapMcpEditDefaults = (server: MCPServer): MountedFormValues => ({
   extra_headers: server.extra_headers || [],
   oauth_flow_type: oauth2FlowToFormValue(server.oauth2_flow),
   dcr_bridge: Boolean(server.dcr_bridge),
+  accepted_audiences: server.accepted_audiences ?? [],
+  accepted_scopes: server.accepted_scopes ?? [],
+  required_scopes: server.required_scopes ?? [],
   token_validation_json: server.token_validation ? JSON.stringify(server.token_validation, null, 2) : undefined,
 });

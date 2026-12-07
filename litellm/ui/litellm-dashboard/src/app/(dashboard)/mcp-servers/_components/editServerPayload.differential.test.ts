@@ -456,3 +456,41 @@ it.each([
   if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
   expect(result.payload.credentials).toEqual({ scopes: expected, client_id: null, client_secret: null });
 });
+
+describe("buildEditServerPayload caller token checks", () => {
+  const savedChecks = {
+    accepted_audiences: ["api://billing"],
+    accepted_scopes: ["Mcp Invoke"],
+    required_scopes: ["mcp:read"],
+    scopes_jwt_field: "permissions",
+  };
+  const uiFor = (authType: string): EditServerUiState => ({
+    ...baseUi,
+    mcpServer: { ...baseUi.mcpServer, auth_type: authType, ...savedChecks },
+  });
+  const payloadOf = (values: EditServerFormValues, ui: EditServerUiState) => {
+    const result = buildEditServerPayload(values, ui);
+    if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
+    return result.payload;
+  };
+
+  it("sends emptied lists and a cleared scopes claim as the form holds them (characterizes the as-is ruling)", () => {
+    const cleared = { accepted_audiences: [], accepted_scopes: [], required_scopes: [], scopes_jwt_field: "" };
+    const values: EditServerFormValues = { auth_type: AUTH_TYPE.OAUTH_DELEGATE, transport: "http", ...cleared };
+    expect(payloadOf(values, uiFor(AUTH_TYPE.OAUTH_DELEGATE))).toMatchObject(cleared);
+  });
+
+  it.each([
+    [AUTH_TYPE.TRUE_PASSTHROUGH, AUTH_TYPE.NONE],
+    [AUTH_TYPE.OAUTH_DELEGATE, AUTH_TYPE.OAUTH2],
+  ])("clears the checks when a %s server switches to %s", (savedAuthType, authType) => {
+    const cleared = { accepted_audiences: [], accepted_scopes: [], required_scopes: [], scopes_jwt_field: null };
+    const payload = payloadOf({ auth_type: authType, transport: "http" }, uiFor(savedAuthType));
+    expect(payload).toMatchObject(cleared);
+  });
+
+  it("leaves the stored checks alone when a client-forwarded server is saved over stdio", () => {
+    const payload = payloadOf({ transport: "stdio", command: "npx" }, uiFor(AUTH_TYPE.TRUE_PASSTHROUGH));
+    expect(Object.keys(payload).filter((key) => key in savedChecks)).toEqual([]);
+  });
+});

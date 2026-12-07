@@ -13823,6 +13823,26 @@
       "label": "网关托管登录（DCR 桥接）",
       "tooltip": "允许 Claude Desktop 等仅支持 OAuth 的客户端通过网关注册和登录。关闭后改为转发上游服务的 OAuth 元数据，适用于已在上游 IdP 预注册的客户端。"
     },
+    "tokenClaimChecks": {
+      "title": "调用方令牌检查（可选）",
+      "description": "全部留空时，调用方令牌不经检查直接转发。只要设置了任一受众或作用域，LiteLLM 仅在令牌是由 litellm_jwtauth 中配置的签发方签发且未过期的 JWT，并通过以下检查时才会转发。",
+      "acceptedAudiences": {
+        "label": "允许的受众（aud）",
+        "help": "令牌的 aud 声明必须与其中之一匹配。留空则接受任意受众。"
+      },
+      "acceptedScopes": {
+        "label": "可接受的作用域（任一）",
+        "help": "令牌必须至少包含其中一个作用域。"
+      },
+      "requiredScopes": {
+        "label": "必需的作用域（全部）",
+        "help": "令牌必须包含此处列出的每一个作用域。"
+      },
+      "scopesJwtField": {
+        "label": "作用域声明",
+        "help": "读取作用域的声明：可以是声明名称（如 permissions），也可以是点分路径（如 realm_access.roles）。留空则读取 scope、scp 和 roles。"
+      }
+    },
     "truePassthroughWarning": {
       "title": "完全透传将禁用此服务器的 LiteLLM 认证",
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"

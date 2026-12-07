@@ -17,6 +17,7 @@ import { getSecureItem } from "@/utils/secureStorage";
 import { isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import MCPServerCostDisplay from "./mcp_server_cost_display";
 import { StdioDisabledBanner } from "./StdioAvailability";
+import { TokenClaimChecksRows } from "./TokenClaimChecksSection";
 import { getMaskedAndFullUrl, getMCPNetworkAccess } from "./utils";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { CheckIcon, CopyIcon } from "lucide-react";
@@ -329,6 +330,7 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                   </p>
                   <div className="col-span-2">{getAuthBadge(handleAuth(mcpServer.auth_type))}</div>
                 </div>
+                <TokenClaimChecksRows server={mcpServer} />
                 <div className="grid grid-cols-3 gap-4 py-3">
                   <p className="text-sm font-medium text-muted-foreground">
                     {t("mcpServers.serverView.settings.fields.extraHeaders")}

@@ -359,6 +359,48 @@ describe("MCPServerView", () => {
     expect(screen.queryByText("All tools enabled")).not.toBeInTheDocument();
   });
 
+  it("shows the caller token checks of a client-forwarded server", async () => {
+    const delegateServer: Partial<MCPServer> = {
+      auth_type: "oauth_delegate",
+      accepted_audiences: ["api://billing"],
+      accepted_scopes: ["Mcp Invoke", "mcp:read"],
+      required_scopes: [],
+      scopes_jwt_field: "realm_access.roles",
+    };
+    renderView(delegateServer);
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("api://billing")).toBeInTheDocument();
+    expect(screen.getByText("Mcp Invoke")).toBeInTheDocument();
+    expect(screen.getByText("mcp:read")).toBeInTheDocument();
+    expect(screen.getByText("Required scopes (all of)")).toBeInTheDocument();
+    expect(screen.getByText("realm_access.roles")).toBeInTheDocument();
+  });
+
+  it("shows the default scope claims when a server checks scopes without naming a claim", async () => {
+    renderView({ auth_type: "true_passthrough", required_scopes: ["mcp:write"] });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("mcp:write")).toBeInTheDocument();
+    expect(screen.getByText("scope, scp, roles")).toBeInTheDocument();
+  });
+
+  it("hides the caller token checks when no audience or scope is checked", async () => {
+    renderView({ auth_type: "oauth_delegate", accepted_audiences: [], scopes_jwt_field: "permissions" });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("MCP Server Settings")).toBeInTheDocument();
+    expect(screen.queryByText("Accepted audiences")).not.toBeInTheDocument();
+  });
+
+  it("hides the caller token checks on an auth type that ignores them", async () => {
+    renderView({ auth_type: "api_key", accepted_audiences: ["api://billing"] });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("MCP Server Settings")).toBeInTheDocument();
+    expect(screen.queryByText("api://billing")).not.toBeInTheDocument();
+  });
+
   it("says all tools are enabled when no allowlist is stored", async () => {
     renderView({ allowed_tools: [] });
     await userEvent.click(screen.getByRole("tab", { name: "Settings" }));

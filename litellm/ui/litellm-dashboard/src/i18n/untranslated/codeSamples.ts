@@ -28,6 +28,9 @@ export const codeSamples = {
     upstreamTokenHeader: "Authorization",
     envJson: '{\n  "KEY": "value"\n}',
     toolSearchToolNames: "my_server-get_rates\nmy_server-list_accounts",
+    acceptedAudience: "api://my-mcp-server",
+    tokenScope: "Mcp.Invoke",
+    defaultScopeClaims: "scope, scp, roles",
   },
   memory: {
     metadataJson: '{"tags": ["example"]}',
