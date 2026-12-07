@@ -1159,7 +1159,7 @@ async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogge
         with pytest.raises(asyncio.TimeoutError):
             await gave_up
         assert (
-            await asyncio.wait_for(asyncio.to_thread(lambda: "unrelated work ran"), timeout=5) == "unrelated work ran"
+            await asyncio.wait_for(asyncio.to_thread(lambda: "unrelated work ran"), timeout=2) == "unrelated work ran"
         )
         release.set()
         await asyncio.gather(*waiting)
@@ -1175,7 +1175,7 @@ async def test_waiting_chain_token_readers_share_one_worker_thread(workload_iden
 
     def slow_provider() -> str:
         calls.append("called")
-        release.wait(timeout=5)
+        release.wait(timeout=30)
         return "chain-token"
 
     logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=MagicMock(return_value=slow_provider))
@@ -1199,7 +1199,7 @@ async def test_waiting_service_principal_token_requests_share_one_worker_thread(
 
         def get_token(self, *scopes: str, **_options: object) -> AccessToken:
             calls.append(scopes)
-            release.wait(timeout=5)
+            release.wait(timeout=30)
             return AccessToken("service-principal-token", int(time.time()) + 3600)
 
     monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-with-a-slow-token-endpoint")
