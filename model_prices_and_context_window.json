@@ -112654,20 +112654,6 @@
         "supports_function_calling": true,
         "supports_reasoning": true
     },
-    "openlux/MiniMax-M3.1-Flash": {
-        "cache_read_input_token_cost": 4.5e-09,
-        "input_cost_per_token": 4.5e-08,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 512000,
-        "mode": "chat",
-        "output_cost_per_token": 1.8e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "openlux/MiniMax-M3": {
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 1.5e-07,
@@ -112890,29 +112876,6 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
-    "openlux/deepseek-v3-1": {
-        "input_cost_per_token": 1.7394e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 131072,
-        "max_output_tokens": 8192,
-        "mode": "chat",
-        "output_cost_per_token": 5.2182e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true
-    },
-    "openlux/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 1.54e-08,
-        "input_cost_per_token": 4.84e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 384000,
-        "mode": "chat",
-        "output_cost_per_token": 1.452e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true
-    },
     "openlux/deepseek-v4-pro-0813": {
         "cache_read_input_token_cost": 4.8395e-08,
         "input_cost_per_token": 1.452e-06,
@@ -113103,20 +113066,6 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
-    "openlux/gemini-3.1-flash-lite": {
-        "cache_read_input_token_cost": 3.75e-09,
-        "input_cost_per_token": 3.75e-08,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 65536,
-        "mode": "chat",
-        "output_cost_per_token": 2.25e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "openlux/gemini-3.1-pro-preview": {
         "cache_read_input_token_cost": 2.8722e-08,
         "input_cost_per_token": 2.8722e-07,
@@ -113125,20 +113074,6 @@
         "max_output_tokens": 65536,
         "mode": "chat",
         "output_cost_per_token": 1.72332e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
-    "openlux/gemini-3.5-flash-lite": {
-        "cache_read_input_token_cost": 4.5e-09,
-        "input_cost_per_token": 4.5e-08,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 65536,
-        "mode": "chat",
-        "output_cost_per_token": 3.75e-07,
         "source": "https://www.openlux.ai/console/models?view=table",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -113187,20 +113122,6 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
-    "openlux/gemini-4-argon": {
-        "cache_read_input_token_cost": 2.8722e-08,
-        "input_cost_per_token": 5.7444e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 65536,
-        "mode": "chat",
-        "output_cost_per_token": 2.8722e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "openlux/gemini-4-carbon": {
         "cache_read_input_token_cost": 2.8722e-08,
         "input_cost_per_token": 5.7444e-07,
@@ -113209,20 +113130,6 @@
         "max_output_tokens": 65536,
         "mode": "chat",
         "output_cost_per_token": 2.8722e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
-    "openlux/gemini-4-hydrogen": {
-        "cache_read_input_token_cost": 1.0771e-08,
-        "input_cost_per_token": 2.15415e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 65536,
-        "mode": "chat",
-        "output_cost_per_token": 1.077075e-06,
         "source": "https://www.openlux.ai/console/models?view=table",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -113305,30 +113212,6 @@
         "output_cost_per_token": 6.6e-07,
         "source": "https://www.openlux.ai/console/models?view=table"
     },
-    "openlux/gpt-4-turbo-2024-04-09": {
-        "input_cost_per_token": 4.4e-06,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 128000,
-        "max_output_tokens": 4096,
-        "mode": "chat",
-        "output_cost_per_token": 1.32e-05,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_vision": true
-    },
-    "openlux/gpt-4.1-2025-04-14": {
-        "cache_read_input_token_cost": 1.1e-07,
-        "input_cost_per_token": 4.4e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1047576,
-        "max_output_tokens": 32768,
-        "mode": "chat",
-        "output_cost_per_token": 1.76e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_vision": true
-    },
     "openlux/gpt-4.1-mini-2025-04-14": {
         "cache_read_input_token_cost": 4.4e-09,
         "input_cost_per_token": 1.76e-08,
@@ -113337,19 +113220,6 @@
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 7.04e-08,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_vision": true
-    },
-    "openlux/gpt-4.1-mini": {
-        "cache_read_input_token_cost": 4e-08,
-        "input_cost_per_token": 4e-08,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1047576,
-        "max_output_tokens": 32768,
-        "mode": "chat",
-        "output_cost_per_token": 1.6e-07,
         "source": "https://www.openlux.ai/console/models?view=table",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -113752,34 +113622,6 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
-    "openlux/grok-4.3": {
-        "cache_read_input_token_cost": 1.4706e-08,
-        "input_cost_per_token": 9.1912e-08,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 30000,
-        "mode": "chat",
-        "output_cost_per_token": 1.83825e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
-    "openlux/grok-4.5": {
-        "cache_read_input_token_cost": 2.2059e-08,
-        "input_cost_per_token": 1.4706e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 500000,
-        "max_output_tokens": 500000,
-        "mode": "chat",
-        "output_cost_per_token": 4.4118e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "openlux/grok-4.6": {
         "cache_read_input_token_cost": 3.6765e-08,
         "input_cost_per_token": 1.4706e-07,
@@ -113981,17 +113823,6 @@
         "supports_function_calling": true,
         "supports_reasoning": true
     },
-    "openlux/qwen-plus": {
-        "input_cost_per_token": 2e-07,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 32768,
-        "mode": "chat",
-        "output_cost_per_token": 6e-07,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_reasoning": true
-    },
     "openlux/qwen3-vl-plus": {
         "input_cost_per_token": 1e-07,
         "litellm_provider": "openlux",
@@ -114179,20 +114010,6 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
-    "openlux/qwen3.8-max-0902": {
-        "cache_read_input_token_cost": 1.25e-07,
-        "input_cost_per_token": 1e-06,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "output_cost_per_token": 3e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_vision": true
-    },
     "openlux/qwen3.8-max": {
         "cache_read_input_token_cost": 7.5e-08,
         "input_cost_per_token": 6e-07,
@@ -114236,17 +114053,6 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_vision": true
-    },
-    "openlux/qwq-32b": {
-        "input_cost_per_token": 1e-06,
-        "litellm_provider": "openlux",
-        "max_input_tokens": 131072,
-        "max_output_tokens": 8192,
-        "mode": "chat",
-        "output_cost_per_token": 3e-06,
-        "source": "https://www.openlux.ai/console/models?view=table",
-        "supports_function_calling": true,
-        "supports_reasoning": true
     },
     "openrouter/deepseek/deepseek-v4-pro": {
         "cache_read_input_token_cost": 2e-07,
