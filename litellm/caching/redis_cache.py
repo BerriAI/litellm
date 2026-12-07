@@ -385,6 +385,10 @@ class RedisCircuitBreakerOpenError(Exception):
     pass
 
 
+def is_redis_unavailable(error: BaseException) -> bool:
+    return isinstance(error, RedisCircuitBreakerOpenError) or _is_redis_health_failure(error)
+
+
 class RedisTimeoutLogThrottle:
     """Admits one Redis timeout log line per interval and counts the timeouts it suppressed in between."""
 
