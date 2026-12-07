@@ -1952,7 +1952,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 del server_content["modelTurn"]
             input_tx: Final = server_content.get("inputTranscription")
             if isinstance(input_tx, dict) and input_tx.get("text"):
-                self._awaiting_response = current_response_id is None
                 transcription_usage: Final = self._consume_input_transcription_usage_estimate(model)
                 returned_message.append(
                     cast(

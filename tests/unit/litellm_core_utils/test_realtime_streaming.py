@@ -8519,22 +8519,18 @@ async def test_response_cancel_before_the_first_gemini_live_output_drops_the_who
 
 
 @pytest.mark.asyncio
-async def test_response_cancel_after_a_spoken_question_drops_the_gemini_live_answer(monkeypatch):
-    """With Gemini's own turn detection the transcript of the user's speech is the only sign an
-    answer is coming, so a cancel sent after it must drop that answer and leave the next one alone."""
+async def test_response_cancel_with_no_gemini_live_answer_on_the_way_leaves_the_next_answer_alone(monkeypatch):
+    """Gemini can transcribe speech without answering it, so a transcript alone must not make a
+    cancel drop whatever answer comes next."""
     streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
     streaming.logging_obj = _mock_logging()
     await _relay_gemini_frames(
-        streaming, json.dumps({"serverContent": {"inputTranscription": {"text": "tell me a long story"}}})
+        streaming, json.dumps({"serverContent": {"inputTranscription": {"text": "talking to someone else"}}})
     )
     await _relay_client_events(streaming, {"type": "response.cancel"})
     before_answer: Final = _events_sent_to_client(streaming)
 
-    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
-    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
-    assert _events_sent_to_client(streaming) == before_answer
-
-    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, json.dumps({"serverContent": {"turnComplete": True}}))
     next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_answer) :]]
     assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
         1,
