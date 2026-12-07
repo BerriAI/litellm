@@ -10364,28 +10364,32 @@ def test_completion_keeps_the_role_and_tool_calls_of_the_callers_messages() -> N
     assert roleless_turn["tool_calls"] is roleless_tool_calls
 
 
-def _recording_openai_client(sent_bodies: list[object]) -> OpenAI:
-    def openai_api(request: httpx.Request) -> httpx.Response:
-        sent_bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-5.6",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "It is sunny"}, "finish_reason": "stop"}
-                ],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        )
+def _chat_completion_response(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-5.6",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "It is sunny"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
 
-    return OpenAI(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(openai_api)))
+
+def _openai_client(openai_api: Mock) -> OpenAI:
+    return OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=httpx.MockTransport(openai_api)))
+
+
+def _sent_body(openai_api: Mock) -> object:
+    return json.loads(openai_api.call_args.args[0].content)
 
 
 def test_completion_sends_tool_calls_given_as_a_generator() -> None:
-    sent_bodies: Final[list[object]] = []
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
     tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
 
     completion(
@@ -10395,10 +10399,10 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
             {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
             {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
         ],
-        client=_recording_openai_client(sent_bodies),
+        client=_openai_client(openai_api),
     )
 
-    assert sent_bodies[0]["messages"][1]["tool_calls"] == [tool_call]
+    assert _sent_body(openai_api)["messages"][1]["tool_calls"] == [tool_call]
 
 
 @pytest.mark.parametrize(
@@ -10424,7 +10428,7 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
 def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model_name_with_gemini(
     call_metadata: dict[str, dict[str, str | None]], keeps_signature: bool
 ) -> None:
-    sent_bodies: Final[list[object]] = []
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
     tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
 
@@ -10436,15 +10440,13 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
             {"role": "assistant", "content": None, "tool_calls": [tool_call]},
             {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
         ],
-        client=_recording_openai_client(sent_bodies),
+        client=_openai_client(openai_api),
         **call_metadata,
     )
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
-    assert [sent_bodies[0]["messages"][1]["tool_calls"][0]["id"], sent_bodies[0]["messages"][2]["tool_call_id"]] == [
-        sent_id,
-        sent_id,
-    ]
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
 
 
 @pytest.mark.parametrize(
@@ -10461,7 +10463,7 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
 def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_alias_called(
     requested_model: str, team_id: str | None, keeps_signature: bool
 ) -> None:
-    sent_bodies: Final[list[object]] = []
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
     tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
     router: Final = litellm.Router(
@@ -10495,12 +10497,10 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
             {"role": "assistant", "content": None, "tool_calls": [tool_call]},
             {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
         ],
-        client=_recording_openai_client(sent_bodies),
+        client=_openai_client(openai_api),
         metadata={"user_api_key_team_id": team_id},
     )
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
-    assert [sent_bodies[0]["messages"][1]["tool_calls"][0]["id"], sent_bodies[0]["messages"][2]["tool_call_id"]] == [
-        sent_id,
-        sent_id,
-    ]
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
