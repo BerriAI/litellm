@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import requests
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
@@ -235,12 +235,12 @@ def _origin(url: str) -> str | None:
     """``scheme://host:port`` with the default port made explicit, so the same server spelled
     two ways (``https://llm.example.com`` and ``https://LLM.example.com:443/``) compares equal
     and two different servers never do."""
-    parsed: Final = urlparse(url)
     try:
+        parsed: Final = urlparse(url)
         port: Final = parsed.port
     except ValueError:
         return None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0:
         return None
     host: Final = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     return f"{parsed.scheme}://{host}:{port or (443 if parsed.scheme == 'https' else 80)}"
@@ -251,6 +251,25 @@ def _canonical_url(url: str) -> str | None:
     identity check, so a document can only ever be accepted for the proxy it was fetched from."""
     origin: Final = _origin(url)
     return None if origin is None else f"{origin}{urlparse(url).path.rstrip('/')}"
+
+
+def gateway_url_identity(url: object) -> str | None:
+    if not isinstance(url, str) or any(character in url for character in ("?", "#", "\\")):
+        return None
+    if any(character.isspace() or ord(character) < 32 for character in url):
+        return None
+    origin: Final = _origin(url)
+    if origin is None:
+        return None
+    parsed: Final = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return f"{origin}{parsed.path.rstrip('/')}"
+
+
+def gateway_urls_match(actual: object, expected: str) -> bool:
+    identity: Final = gateway_url_identity(actual)
+    return identity is not None and identity == gateway_url_identity(expected)
 
 
 class _ClientRegistration(TypedDict):
@@ -449,7 +468,9 @@ def run_pkce_login(
     discovered: Final = discover_cli_auth(base_url, http)
     if isinstance(discovered, PkceFailure):
         return discovered
-    if inference_only and discovered.inference_resource != f"{base_url.rstrip('/')}{CLI_LOCAL_PROXY_RESOURCE_PATH}":
+    if inference_only and not gateway_urls_match(
+        discovered.inference_resource, f"{base_url.rstrip('/')}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
+    ):
         return PkceFailure("the gateway has not enabled local proxy sign-in")
     contract: Final = (
         discovered.model_copy(update={"resource": discovered.inference_resource}) if inference_only else discovered
@@ -526,16 +547,15 @@ def fresh_api_key(
         return key
     if now() < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS:
         return key
-    still_valid: Final = key if now() < expires_at else None
     refresh_inputs: Final = _refresh_inputs(token_data)
     if refresh_inputs is None:
-        return still_valid
+        return key if now() < expires_at else None
     refreshed: Final = refresh_credential(*refresh_inputs, http=http, now=now)
     if isinstance(refreshed, PkceFailure):
         sibling_key: Final = _key_rotated_by_a_sibling(reload(), token_data, now())
         if sibling_key is None:
             warn(f"Could not renew the key: {refreshed.reason}")
-        return sibling_key or still_valid
+        return sibling_key or (key if now() < expires_at else None)
     base_url: Final = token_data.get("base_url")
     save(pkce_token_record(base_url if isinstance(base_url, str) else "", refreshed))
     return refreshed.access_token

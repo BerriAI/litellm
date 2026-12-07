@@ -12,7 +12,7 @@ from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import click
 import httpx
@@ -33,7 +33,15 @@ from litellm.litellm_core_utils.cli_keyring import (
 from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, get_cli_token_file_path
 
 from .auth import CliTokenData, cli_context_obj, context_secret_vault, load_token
-from .pkce_login import PkceFailure, fresh_api_key, pkce_token_record, revoke_stored_credential, run_pkce_login
+from .pkce_login import (
+    PkceFailure,
+    fresh_api_key,
+    gateway_url_identity,
+    gateway_urls_match,
+    pkce_token_record,
+    revoke_stored_credential,
+    run_pkce_login,
+)
 
 _LOCAL_KEY: Final = KeyringVault(account="local-proxy-key")
 _GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login")
@@ -41,7 +49,16 @@ _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in aga
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta")
-_RESPONSE_HEADERS: Final = ("content-encoding", "content-type", "retry-after", "x-request-id")
+_RESPONSE_HEADERS: Final = (
+    "content-encoding",
+    "content-type",
+    "retry-after",
+    "x-litellm-response-cost",
+    "x-request-id",
+)
+_MODEL_LIST_OPTIONS: Final = frozenset(
+    ("client_version", "fallback_type", "healthy_only", "include_metadata", "return_wildcard_routes")
+)
 
 
 def _lock(name: str, timeout: float) -> FileLock:
@@ -83,22 +100,11 @@ def _key(vault: SecretVault) -> str:
 
 
 def _secure_url(url: str) -> bool:
-    try:
-        parsed: Final = urlsplit(url)
-        port: Final = parsed.port
-    except ValueError:
+    if gateway_url_identity(url) is None:
         return False
-    return (
-        bool(parsed.hostname)
-        and port != 0
-        and parsed.username is None
-        and parsed.password is None
-        and not parsed.query
-        and not parsed.fragment
-        and (
-            parsed.scheme == "https"
-            or (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"))
-        )
+    parsed: Final = urlsplit(url)
+    return parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
     )
 
 
@@ -109,26 +115,45 @@ def _oauth_session() -> requests.Session:
     return session
 
 
+def _route_allowed(method: str, target: str) -> bool:
+    path, separator, query = target.partition("?")
+    if path not in CLI_LOCAL_PROXY_ROUTES:
+        return False
+    if path != "/v1/models":
+        return method == "POST" and not separator
+    if method != "GET" or "#" in query:
+        return False
+    try:
+        options: Final = parse_qsl(query, keep_blank_values=True, max_num_fields=len(_MODEL_LIST_OPTIONS))
+    except ValueError:
+        return False
+    return all(name in _MODEL_LIST_OPTIONS for name, _ in options)
+
+
 def clear_local_proxy_login() -> None:
-    # The state lock serializes logout with the write of a rotated refresh token.
-    if not _state_marker().exists():
+    marker: Final = _state_marker()
+    if not marker.exists():
         return
     try:
         with _lock("state", 15):
-            _state_marker().write_text(_SIGNED_OUT, encoding="ascii")
-            result: Final = _GATEWAY_LOGIN.read()
-            if not isinstance(result, SecretMissing) and not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
-                raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
-            _state_marker().unlink(missing_ok=True)
-    except (click.ClickException, OSError, Timeout) as error:
-        click.echo(f"Could not clear the local proxy login: {error}", err=True)
-        return
-    if isinstance(result, SecretFound):
-        with suppress(ValidationError), _oauth_session() as http:
-            record: Final = CliTokenRecord.model_validate_json(result.blob)
-            if revoke_stored_credential(record.model_dump(), http) is None:
+            if not marker.exists():
                 return
-        click.echo("The local proxy login was cleared. The gateway did not confirm revocation.", err=True)
+            # Retain the latest refresh token until the gateway confirms revocation.
+            marker.write_text(_SIGNED_OUT, encoding="ascii")
+            record: Final = _read_login(_GATEWAY_LOGIN)
+            if record is not None:
+                if not _valid_login(record):
+                    raise click.ClickException("The local proxy is signed out, but its saved gateway login is invalid.")
+                with _oauth_session() as http:
+                    if revoke_stored_credential(record.model_dump(), http) is not None:
+                        raise click.ClickException(
+                            "The local proxy is signed out, but the gateway did not confirm revocation. Run lite logout again."
+                        )
+                if not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
+                    raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
+            marker.unlink(missing_ok=True)
+    except (OSError, Timeout):
+        raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
 
 
 class LocalProxyServer(ThreadingHTTPServer):
@@ -141,7 +166,6 @@ class LocalProxyServer(ThreadingHTTPServer):
         self.client_id = client_id
         self.vault = vault
         self.tls = tls
-        self.disabled = False
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
@@ -153,34 +177,26 @@ class LocalProxyServer(ThreadingHTTPServer):
     def handle_error(self, request: object, client_address: object) -> None:
         click.echo("Local proxy request failed.", err=True)
 
-    def _disable(self, _reason: str) -> None:
-        self.disabled = True
-
     def gateway_key(self) -> str | None:
         try:
             with _lock("state", 15), _oauth_session() as http:
-                if self.disabled or not _login_active():
+                if not _login_active():
                     return None
                 record: Final = _read_login(self.vault)
                 if (
                     record is None
-                    or record.base_url != self.base_url
+                    or not _valid_login(record)
+                    or not gateway_urls_match(record.base_url, self.base_url)
                     or (record.model_extra or {}).get("client_id") != self.client_id
                 ):
-                    self.disabled = True
                     return None
-                key: Final = fresh_api_key(
+                return fresh_api_key(
                     record.model_dump(),
                     lambda updated: _write_login(self.vault, updated),
                     http,
                     reload=lambda: None,
-                    warn=self._disable,
                 )
-                if key is None:
-                    self.disabled = True
-                return None if self.disabled else key
         except (click.ClickException, OSError, Timeout):
-            self.disabled = True
             return None
 
 
@@ -237,8 +253,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
             self._error(403, "Request refused.")
             return
         target: Final = self.requestline.split()[1]
-        method: Final = "GET" if target == "/v1/models" else "POST"
-        if target not in CLI_LOCAL_PROXY_ROUTES or self.command != method:
+        if not _route_allowed(self.command, target):
             self._error(403, "Route refused.")
             return
         if not self._authorized():
@@ -273,7 +288,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
             ) as http,
             suppress(OSError),
         ):
-            self._stream(http, method, target, headers, body)
+            self._stream(http, self.command, target, headers, body)
 
     def _stream(self, http: httpx.Client, method: str, target: str, headers: Mapping[str, str], body: bytes) -> None:
         started = False  # rebind-ok: once downstream headers are flushed only the stream can be closed
@@ -321,6 +336,10 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
     client's provider settings. Add /chat/completions to the URL if the
     client asks for a full Chat Completions endpoint. Keep this command
     running while you use it.
+
+    The gateway uses the account and team you approve in the browser.
+    If the gateway login expires after inactivity, run lite logout and
+    restart the relay to sign in again. The local key stays the same.
     """
     options: Final = cli_context_obj(ctx)
     try:
@@ -333,24 +352,18 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
                 if saved is None:
                     _state_marker().touch(mode=0o600)
                     _state_marker().write_text("", encoding="ascii")
-            if saved is not None and options.get("base_url_explicit") and options["base_url"] != saved.base_url:
+            if (
+                saved is not None
+                and options.get("base_url_explicit")
+                and not gateway_urls_match(options["base_url"], saved.base_url)
+            ):
                 raise click.ClickException("Run lite logout before switching the local proxy to another gateway.")
             login: Final = _login(ctx) if saved is None else saved
-            extra: Final = login.model_extra or {}
-            client_id: Final = extra.get("client_id")
-            if not _secure_url(login.base_url) or not login.refresh_token or login.expires_at is None:
+            if not _valid_login(login):
                 raise click.ClickException(_RELOGIN)
-            endpoints: Final = (
-                ("resource", CLI_LOCAL_PROXY_RESOURCE_PATH),
-                ("token_endpoint", "/token"),
-                ("revocation_endpoint", "/revoke"),
-            )
-            if not isinstance(client_id, str) or any(
-                extra.get(name) != login.base_url + path for name, path in endpoints
-            ):
-                raise click.ClickException(_RELOGIN)
+            client_id: Final = str((login.model_extra or {})["client_id"])
             with LocalProxyServer(
-                port, login.base_url, local_key, client_id, _GATEWAY_LOGIN, ssl.create_default_context()
+                port, login.base_url.rstrip("/"), local_key, client_id, _GATEWAY_LOGIN, ssl.create_default_context()
             ) as server:
                 click.echo(f"Copilot base URL: http://127.0.0.1:{port}/v1")
                 if show_key:
@@ -362,6 +375,23 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
         raise click.ClickException("Could not start the local proxy. Check the port and CLI directory.") from None
     except KeyboardInterrupt:
         pass
+
+
+def _valid_login(login: CliTokenRecord) -> bool:
+    if not _secure_url(login.base_url) or not login.refresh_token or login.expires_at is None:
+        return False
+    extra: Final = login.model_extra or {}
+    client_id: Final = extra.get("client_id")
+    endpoints: Final = (
+        ("resource", CLI_LOCAL_PROXY_RESOURCE_PATH),
+        ("token_endpoint", "/token"),
+        ("revocation_endpoint", "/revoke"),
+    )
+    return (
+        isinstance(client_id, str)
+        and bool(client_id)
+        and all(gateway_urls_match(extra.get(name), login.base_url.rstrip("/") + path) for name, path in endpoints)
+    )
 
 
 def _login(ctx: click.Context) -> CliTokenRecord:
@@ -383,7 +413,9 @@ def _login(ctx: click.Context) -> CliTokenRecord:
             if _login_active():
                 _write_login(_GATEWAY_LOGIN, token)
                 return CliTokenRecord.model_validate(token)
-        revoke_stored_credential(token, http)
+            if revoke_stored_credential(token, http) is not None:
+                _state_marker().write_text(_SIGNED_OUT, encoding="ascii")
+                _write_login(_GATEWAY_LOGIN, token)
     raise click.ClickException("Local proxy sign-in was canceled by lite logout.")
 
 

@@ -9,11 +9,13 @@ import time
 import urllib.error
 import urllib.request
 from base64 import urlsafe_b64encode
+from http.server import HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
 
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
 from litellm.litellm_core_utils.cli_token_utils import is_cli_token_fresh
 from litellm.proxy.client.cli.commands.pkce_login import (
     CallbackCode,
@@ -600,9 +602,7 @@ def test_fresh_api_key_refreshes_near_expiry_and_saves_before_returning():
 
 
 @pytest.mark.parametrize(("seconds_left", "refreshes"), [(200, True), (600, False)])
-def test_fresh_api_key_refreshes_exactly_when_is_cli_token_fresh_stops_calling_the_key_fresh(
-    seconds_left, refreshes
-):
+def test_fresh_api_key_refreshes_exactly_when_is_cli_token_fresh_stops_calling_the_key_fresh(seconds_left, refreshes):
     """`lite up` and `lite auth print-token` ask `is_cli_token_fresh` and then `fresh_api_key`; a key
     the first calls stale that the second would not renew left `lite up` refusing a renewable login."""
     record = {**STORED, "expires_at": time.time() + seconds_left}
@@ -634,6 +634,45 @@ def test_fresh_api_key_falls_back_to_the_old_key_only_while_it_is_still_valid():
     assert saved == []
 
 
+def test_fresh_api_key_does_not_return_a_key_that_expires_during_a_failed_refresh():
+    clock = [999_999.0]
+
+    def fail_after_expiry(_data, _json):
+        clock[0] = 1_000_001.0
+        return _FakeResponse(503, {"error": "temporarily_unavailable"})
+
+    http = _FakeHttp({("POST", f"{BASE}/token"): fail_after_expiry})
+    saved = []
+    assert _fresh(STORED, saved.append, http, now=lambda: clock[0]) is None
+    assert saved == []
+
+
+@pytest.mark.parametrize(
+    ("resource", "reason"),
+    [
+        (f"https://LLM.example.com:443{CLI_LOCAL_PROXY_RESOURCE_PATH}", "registration failed"),
+        (f"https://llm.example.com:444{CLI_LOCAL_PROXY_RESOURCE_PATH}", "has not enabled"),
+        (f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH}?scope=extra", "has not enabled"),
+        (f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH};params", "has not enabled"),
+    ],
+)
+def test_inference_only_login_checks_the_gateway_resource_identity(monkeypatch, resource, reason):
+    def server_init(self, _address, _handler):
+        self.server_address = ("127.0.0.1", 8766)
+
+    monkeypatch.setattr(HTTPServer, "__init__", server_init)
+    monkeypatch.setattr(HTTPServer, "server_close", lambda self: None)
+    http = _FakeHttp(
+        {
+            ("GET", DISCOVERY_URL): _FakeResponse(200, {**CONTRACT_DOC, "inference_resource": resource}),
+            ("POST", f"{BASE}/register"): _FakeResponse(503, {"error": "temporarily_unavailable"}),
+        }
+    )
+    outcome = run_pkce_login(BASE, http, inference_only=True)
+    assert isinstance(outcome, PkceFailure)
+    assert reason in outcome.reason
+
+
 def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_first():
     failing = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(503, {"error": "temporarily_unavailable"})})
     rotated = {**STORED, "key": "sk-cli-sibling", "refresh_token": "llm_srefresh_sibling", "expires_at": 1_003_600.0}
@@ -643,7 +682,9 @@ def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_fir
     assert _fresh(STORED, lambda _: None, failing, now=lambda: 999_950.0, warn=warnings.append) == "sk-cli-old"
     assert _fresh(STORED, lambda _: None, failing, now=lambda: 1_000_001.0, warn=warnings.append) is None
     assert warnings == ["Could not renew the key: token request failed with 503: temporarily_unavailable"] * 2
-    sibling = _fresh(STORED, lambda _: None, failing, reload=lambda: rotated, now=lambda: 1_000_001.0, warn=warnings.append)
+    sibling = _fresh(
+        STORED, lambda _: None, failing, reload=lambda: rotated, now=lambda: 1_000_001.0, warn=warnings.append
+    )
     assert sibling == "sk-cli-sibling"
     assert len(warnings) == 2
 
