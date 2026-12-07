@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1893,6 +1893,55 @@ async def test_streaming_sync_and_async_failure_dedupe_independently(
 
     assert failure_logger.async_failure_events.qsize() == 1
     assert failure_logger.sync_failure_events.qsize() == 1
+
+
+class _FailurePayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: tuple[StandardLoggingPayload, ...] = ()
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        self.payloads = (*self.payloads, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("called_a_provider", [False, True], ids=["cached-reply-alone", "after-a-provider-call"])
+async def test_a_failure_billing_a_cached_reply_is_labeled_a_cache_hit_only_when_no_provider_was_called(
+    called_a_provider: bool,
+) -> None:
+    failures: Final = _FailurePayloads()
+    messages: Final = [{"role": "user", "content": "Hey"}]
+    logging_obj: Final = LitellmLogging(
+        model="gpt-6-luna",
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="cached-reply-refused",
+        function_id="cached-reply-refused",
+        dynamic_async_failure_callbacks=[failures],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-6-luna", user=None, optional_params={}, litellm_params={"custom_llm_provider": "openai"}
+    )
+    if called_a_provider:
+        logging_obj.pre_call(input=messages, api_key="sk-cached-reply-refused")
+
+    logging_obj.record_assembled_response_for_failure(
+        ModelResponse(model="gpt-6-luna", usage=Usage(prompt_tokens=8, completion_tokens=3, total_tokens=11)),
+        cache_hit=True,
+    )
+    await logging_obj.async_failure_handler(
+        litellm.APIConnectionError(message="refused", llm_provider="openai", model="gpt-6-luna"), "tb"
+    )
+
+    assert [payload["cache_hit"] for payload in failures.payloads] == [not called_a_provider]
 
 
 def test_streaming_success_is_not_marked_complete(logging_obj: LitellmLogging) -> None:
