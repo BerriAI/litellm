@@ -384,6 +384,11 @@ def _number_or_none(value: object, limit: TypeAdapter[_SeriesLimitT]) -> _Series
         return None
 
 
+def _provider_call_started_at(request_kwargs: Mapping[str, object]) -> float | None:
+    started: Final = request_kwargs.get("api_call_start_time")
+    return started.timestamp() if isinstance(started, datetime) else None
+
+
 def _gauge_reading_or_none(value: object) -> float | None:
     if not isinstance(value, str | int | float):
         return None
@@ -3722,6 +3727,7 @@ class PrometheusLogger(CustomLogger):
                     model_id=model_id,
                     api_base=api_base,
                     api_provider=llm_provider or "",
+                    sent_at=_provider_call_started_at(request_kwargs),
                 )
             _deployment_label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
             if refused_prompt:
@@ -3942,8 +3948,8 @@ class PrometheusLogger(CustomLogger):
                     litellm_overhead_time_ms / 1000
                 )  # set as seconds
 
-            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
-                "api_call_start_time"
+            llm_call_started_at: Final = _provider_call_started_at(
+                _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs)
             )
             self._set_overhead_with_guardrails_metric(
                 standard_logging_payload=standard_logging_payload,
@@ -3952,9 +3958,7 @@ class PrometheusLogger(CustomLogger):
                 overhead_starts_at_proxy_receive=isinstance(
                     _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
                 ),
-                llm_call_started_at=(
-                    llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
-                ),
+                llm_call_started_at=llm_call_started_at,
             )
 
             gauge_context: Final = gauge_label_context if gauge_label_context is not None else label_context
@@ -3991,6 +3995,7 @@ class PrometheusLogger(CustomLogger):
                 model_id=model_id or "",
                 api_base=api_base or "",
                 api_provider=llm_provider or "",
+                sent_at=llm_call_started_at,
             )
 
             PrometheusLogger._inc_labeled_counter(
@@ -4382,9 +4387,10 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
+        sent_at: float | None = None,
     ):
         self._deployment_state_tracker.healthy(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), sent_at
         )
 
     def _set_deployment_state_after_failure(
@@ -4395,10 +4401,15 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
+        sent_at: float | None,
     ) -> None:
         set_state: Final = self.set_deployment_healthy if refused_prompt else self.set_deployment_partial_outage
         set_state(
-            litellm_model_name=litellm_model_name, model_id=model_id, api_base=api_base, api_provider=api_provider
+            litellm_model_name=litellm_model_name,
+            model_id=model_id,
+            api_base=api_base,
+            api_provider=api_provider,
+            sent_at=sent_at,
         )
 
     def set_deployment_partial_outage(
@@ -4407,9 +4418,10 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
+        sent_at: float | None = None,
     ):
         self._deployment_state_tracker.partial_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), sent_at
         )
 
     def set_deployment_complete_outage(

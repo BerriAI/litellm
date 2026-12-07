@@ -327,7 +327,7 @@ def cooled_chat_and_streaming(
 ) -> tuple[DeploymentStateSeriesTracker, Gauge, ManualClock, DeploymentStateSeries, DeploymentStateSeries]:
     gauge: Final[Gauge] = {}
     clock: Final = ManualClock()
-    tracker: Final = DeploymentStateSeriesTracker(write=gauge_writer(gauge), clock=clock)
+    tracker: Final = DeploymentStateSeriesTracker(write=gauge_writer(gauge), clock=clock, wall_clock=clock)
     chat: Final = request_series("dep-1")
     streaming: Final = request_series("dep-1", "https://api.example/v1/streaming")
     tracker.healthy(chat)
@@ -445,6 +445,59 @@ def test_a_new_cooldown_after_an_ended_one_marks_the_same_series_again() -> None
     tracker.healthy(chat)
 
     assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
+
+
+@pytest.mark.parametrize(
+    ("sent_at", "marked_state"),
+    [
+        pytest.param(-1.0, COMPLETE_OUTAGE, id="in_flight_when_reported"),
+        pytest.param(0.5, HEALTHY, id="sent_after_the_report"),
+    ],
+)
+def test_a_success_before_the_cooldown_ended_clears_every_series_the_cooldown_marked_once_sent_after_the_report(
+    sent_at: float, marked_state: DeploymentState
+) -> None:
+    tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
+    clock.now = 4.9
+
+    tracker.healthy(chat, sent_at=sent_at)
+
+    assert gauge == {chat: marked_state, streaming: marked_state, config_series("dep-1"): marked_state}
+
+
+def test_a_failure_sent_after_the_cooldown_report_reads_one_and_ends_the_cooldown() -> None:
+    tracker, gauge, clock, chat, streaming = cooled_chat_and_streaming(cooldown_seconds=5.0)
+    clock.now = 1.0
+
+    tracker.partial_outage(chat, sent_at=0.5)
+
+    assert gauge == {chat: PARTIAL_OUTAGE, streaming: PARTIAL_OUTAGE, config_series("dep-1"): PARTIAL_OUTAGE}
+
+    tracker.healthy(streaming)
+
+    assert gauge == {chat: HEALTHY, streaming: HEALTHY, config_series("dep-1"): HEALTHY}
+
+
+def test_a_cooldown_reported_again_after_an_earlier_one_ended_ends_by_the_first_deadline_still_running() -> None:
+    gauge: Final[Gauge] = {}
+    clock: Final = ManualClock()
+    tracker: Final = DeploymentStateSeriesTracker(write=gauge_writer(gauge), clock=clock, wall_clock=clock)
+    chat: Final = request_series("dep-1")
+    tracker.healthy(chat)
+    for reported_at, seconds in ((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)):
+        clock.now = reported_at
+        tracker.complete_outage(config_series("dep-1"))
+        tracker.cooldown_lasts("dep-1", seconds)
+    clock.now = 9.9
+
+    tracker.healthy(chat)
+
+    assert gauge == {chat: COMPLETE_OUTAGE, config_series("dep-1"): COMPLETE_OUTAGE}
+
+    clock.now = 10.0
+    tracker.healthy(chat)
+
+    assert gauge == {chat: HEALTHY, config_series("dep-1"): HEALTHY}
 
 
 def test_a_cooldown_length_for_a_deployment_that_is_not_cooling_down_changes_nothing() -> None:

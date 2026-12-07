@@ -712,6 +712,7 @@ async def test_async_log_failure_event(prometheus_logger):
         model_id="model-123",
         api_base="https://api.openai.com",
         api_provider="openai",
+        sent_at=kwargs["api_call_start_time"].timestamp(),
     )
 
     # deployment failure responses incremented - verify key labels are populated
@@ -1029,6 +1030,7 @@ def test_set_llm_deployment_success_metrics(prometheus_logger):
         model_id="model-123",
         api_base="https://api.openai.com",
         api_provider="openai",
+        sent_at=None,
     )
 
     # Verify success responses metric
