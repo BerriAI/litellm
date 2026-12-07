@@ -6,7 +6,7 @@
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -167,7 +167,7 @@ class ZscalerAIGuard(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: "GenericGuardrailAPIInputs",
-        request_data: dict,
+        request_data: dict[str, Any],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> "GenericGuardrailAPIInputs":
