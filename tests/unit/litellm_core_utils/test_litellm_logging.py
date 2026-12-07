@@ -2877,6 +2877,36 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert await finished_batch_cost("finished-batch", price) == priced
         assert price.await_count == 1
 
+    def test_a_read_on_a_new_event_loop_prices_the_batch_itself_while_a_pricing_is_unfinished_on_an_older_loop(
+        self,
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+
+        priced: Final = BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+        output_downloaded: Final = asyncio.Event()
+
+        async def download_and_price() -> BatchCostUsageResult:
+            await output_downloaded.wait()
+            return priced
+
+        older_loop: Final = asyncio.new_event_loop()
+        unfinished_read: Final = older_loop.create_task(
+            finished_batch_cost("finished-batch", AsyncMock(side_effect=download_and_price))
+        )
+        older_loop.run_until_complete(asyncio.sleep(0))
+        try:
+            assert asyncio.run(finished_batch_cost("finished-batch", AsyncMock(return_value=priced))) == priced
+        finally:
+            output_downloaded.set()
+            older_loop.run_until_complete(unfinished_read)
+            older_loop.close()
+
     @pytest.mark.asyncio
     async def test_a_finished_batch_whose_pricing_failed_is_priced_again_on_the_next_read(self) -> None:
         from litellm.batches.batch_utils import BatchCostUsageResult
