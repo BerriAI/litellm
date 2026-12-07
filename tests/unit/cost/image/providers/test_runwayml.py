@@ -85,3 +85,17 @@ def test_a_deployment_price_per_image_replaces_the_resolution_rates(optional_par
     )
 
     assert cost == 0.5, optional_params
+
+
+@pytest.mark.parametrize("optional_params", [{}, {"ratio": "1280:720"}])
+def test_a_registered_price_per_image_replaces_the_resolution_rates(optional_params: Mapping[str, object]) -> None:
+    litellm.register_model({"runwayml/gen4_image": {"output_cost_per_image": 0.5}}, persist_across_reloads=False)
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="gen4_image",
+        completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
+        custom_llm_provider="runwayml",
+        optional_params=optional_params,
+    )
+
+    assert cost == 0.5, optional_params
