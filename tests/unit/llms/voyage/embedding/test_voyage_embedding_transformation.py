@@ -1,15 +1,14 @@
 import datetime
 import json
-from unittest.mock import patch
+from typing import Final
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 import litellm
-
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -113,23 +112,27 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
     )
 
 
-def _sent_body(model: str, **embedding_kwargs: object) -> dict[str, object]:
-    upstream = httpx.Response(
-        200,
-        json={"object": "list", "data": [EMBEDDING_ROW], "model": "voyage-3", "usage": {"total_tokens": 1}},
-        request=httpx.Request("POST", "https://api.voyageai.com/v1/embeddings"),
+_VOYAGE_ROUTES: Final = (
+    ("voyage/voyage-3", "https://api.voyageai.com/v1/embeddings"),
+    ("voyage/voyage-context-3", "https://api.voyageai.com/v1/contextualizedembeddings"),
+)
+
+
+def _sent_body(respx_mock: respx.MockRouter, model: str, url: str, encoding_format: str) -> dict[str, object]:
+    route: Final = respx_mock.post(url).respond(
+        json={"object": "list", "data": [EMBEDDING_ROW], "model": "voyage-3", "usage": {"total_tokens": 1}}
     )
-    with patch.object(HTTPHandler, "post", return_value=upstream) as post:
-        litellm.embedding(model=model, input=["hi"], api_key="test-key", **embedding_kwargs)
-    return json.loads(post.call_args.kwargs["data"])
+    litellm.embedding(model=model, input=["hi"], api_key="test-key", encoding_format=encoding_format)
+    return json.loads(route.calls.last.request.content)
 
 
-@pytest.mark.parametrize("model", ["voyage/voyage-3", "voyage/voyage-context-3"])
-def test_openai_float_encoding_format_is_not_sent_to_voyage(model: str):
-    # Voyage only accepts "base64" or an unset encoding_format, which returns floats (docs.voyageai.com/reference/embeddings-api, 2026-12-07)
-    assert "encoding_format" not in _sent_body(model, encoding_format="float")
+@pytest.mark.parametrize(("model", "url"), _VOYAGE_ROUTES)
+def test_openai_float_encoding_format_is_not_sent_to_voyage(respx_mock: respx.MockRouter, model: str, url: str) -> None:
+    # Voyage accepts only "base64" or an unset encoding_format, which returns floats
+    # (docs.voyageai.com/reference/embeddings-api, 2026-12-07)
+    assert "encoding_format" not in _sent_body(respx_mock, model, url, "float")
 
 
-@pytest.mark.parametrize("model", ["voyage/voyage-3", "voyage/voyage-context-3"])
-def test_base64_encoding_format_is_sent_to_voyage(model: str):
-    assert _sent_body(model, encoding_format="base64")["encoding_format"] == "base64"
+@pytest.mark.parametrize(("model", "url"), _VOYAGE_ROUTES)
+def test_base64_encoding_format_is_sent_to_voyage(respx_mock: respx.MockRouter, model: str, url: str) -> None:
+    assert _sent_body(respx_mock, model, url, "base64")["encoding_format"] == "base64"
