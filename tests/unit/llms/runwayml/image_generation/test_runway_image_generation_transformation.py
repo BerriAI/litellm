@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+import litellm
 from litellm.llms.runwayml.image_generation.transformation import RunwayMLImageGenerationConfig
 from litellm.types.utils import ImageResponse
 
@@ -105,3 +106,61 @@ def test_openai_wide_and_tall_sizes_map_to_ratios_gen4_image_accepts(size: str, 
     )
 
     assert request_body == {"model": "gen4_image", "promptText": "a lighthouse", "ratio": expected_ratio}
+
+
+GATEWAY_BASE = "https://gateway.example/runway"
+SUCCEEDED_TASK = {"id": "task_1", "status": "SUCCEEDED", "output": ["https://cdn.example/image.png"]}
+
+
+def _task_created_through_gateway() -> httpx.Response:
+    config: Final = RunwayMLImageGenerationConfig()
+    return httpx.Response(
+        200,
+        json={"id": "task_1", "status": "PENDING"},
+        request=httpx.Request(
+            "POST",
+            config.get_complete_url(
+                api_base=GATEWAY_BASE, api_key=None, model="gen4_image", optional_params={}, litellm_params={}
+            ),
+        ),
+    )
+
+
+@pytest.mark.respx()
+def test_task_is_polled_on_the_api_base_it_was_created_on(respx_mock):
+    gateway_poll: Final = respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(json=SUCCEEDED_TASK)
+
+    image_response: Final = RunwayMLImageGenerationConfig().transform_image_generation_response(
+        model="gen4_image",
+        raw_response=_task_created_through_gateway(),
+        model_response=ImageResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={"api_base": GATEWAY_BASE},
+        encoding=None,
+    )
+
+    assert gateway_poll.called
+    assert [image.url for image in image_response.data] == ["https://cdn.example/image.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx()
+async def test_async_task_is_polled_on_the_api_base_it_was_created_on(respx_mock, monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_poll: Final = respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(json=SUCCEEDED_TASK)
+
+    image_response: Final = await RunwayMLImageGenerationConfig().async_transform_image_generation_response(
+        model="gen4_image",
+        raw_response=_task_created_through_gateway(),
+        model_response=ImageResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={"api_base": GATEWAY_BASE},
+        encoding=None,
+    )
+
+    assert gateway_poll.called
+    assert [image.url for image in image_response.data] == ["https://cdn.example/image.png"]

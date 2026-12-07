@@ -216,10 +216,13 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         else:
             raise ValueError(f"Unknown RunwayML task status: {status}")
 
+    @staticmethod
+    def _task_url(created: httpx.Response, task_id: str) -> str:
+        return str(created.request.url.join(f"tasks/{task_id}"))
+
     def _poll_task_sync(
         self,
-        task_id: str,
-        api_base: str,
+        task_url: str,
         headers: dict[str, str],
         timeout_secs: float = 600,
     ) -> httpx.Response:
@@ -230,8 +233,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         We need to poll GET /v1/tasks/{task_id} until status is SUCCEEDED or FAILED.
 
         Args:
-            task_id: The task ID to poll
-            api_base: Base URL for RunwayML API
+            task_url: The task status URL to poll
             headers: Request headers (including auth)
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
@@ -242,9 +244,6 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         client: Final = get_httpx_client()
         start_time: Final = time.time()
-
-        # Build task status URL
-        task_url: Final = join_api_base(api_base, f"v1/tasks/{task_id}")
 
         verbose_logger.debug("Polling RunwayML task: %s", task_url)
 
@@ -268,8 +267,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
     async def _poll_task_async(
         self,
-        task_id: str,
-        api_base: str,
+        task_url: str,
         headers: dict[str, str],
         timeout_secs: float = 600,
     ) -> httpx.Response:
@@ -277,8 +275,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         Poll RunwayML task until completion (async).
 
         Args:
-            task_id: The task ID to poll
-            api_base: Base URL for RunwayML API
+            task_url: The task status URL to poll
             headers: Request headers (including auth)
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
@@ -290,9 +287,6 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
         start_time: Final = time.time()
-
-        # Build task status URL
-        task_url: Final = join_api_base(api_base, f"v1/tasks/{task_id}")
 
         verbose_logger.debug("Polling RunwayML task (async): %s", task_url)
 
@@ -373,8 +367,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         # Poll until task completes
         raw_response = self._poll_task_sync(
-            task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            task_url=self._task_url(created=raw_response, task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
@@ -438,8 +431,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         # Poll until task completes (async)
         raw_response = await self._poll_task_async(
-            task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            task_url=self._task_url(created=raw_response, task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
