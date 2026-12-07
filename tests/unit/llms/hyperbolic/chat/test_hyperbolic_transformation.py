@@ -41,11 +41,6 @@ def test_hyperbolic_get_openai_compatible_provider_info():
 
     config = HyperbolicChatConfig()
 
-    # Test default API base
-    api_base, api_key = config.get_openai_compatible_provider_info(None, None)
-    assert api_base == "https://api.hyperbolic.xyz/v1"
-    # api_key may be set from environment, so we don't test for None
-
     # Test custom API base
     custom_base = "https://custom.hyperbolic.com/v1"
     api_base, api_key = config.get_openai_compatible_provider_info(custom_base, "test-key")
@@ -53,17 +48,33 @@ def test_hyperbolic_get_openai_compatible_provider_info():
     assert api_key == "test-key"
 
 
+def test_hyperbolic_default_api_base_is_the_live_inference_endpoint(monkeypatch):
+    monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
+
+    _, _, _, api_base = get_llm_provider(model="hyperbolic/deepseek-v3")
+
+    # https://hyperbolic.ai/docs/inference/overview.md, read 2026-12-07: api.hyperbolic.xyz/v1 is decommissioned (404)
+    assert api_base == "https://api.hyperbolic.ai/inference/v1"
+
+
+def test_hyperbolic_default_api_base_resolves_back_to_hyperbolic(monkeypatch):
+    monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
+    _, _, _, default_api_base = get_llm_provider(model="hyperbolic/deepseek-v3")
+
+    model, provider, _, _ = get_llm_provider(model="deepseek-v3", api_base=default_api_base)
+
+    assert (model, provider) == ("deepseek-v3", "hyperbolic")
+
+
 def test_hyperbolic_in_provider_lists():
     """Test that hyperbolic is in all relevant provider lists"""
     from litellm.constants import (
-        openai_compatible_endpoints,
         openai_compatible_providers,
         openai_text_completion_compatible_providers,
     )
 
     assert "hyperbolic" in openai_compatible_providers
     assert "hyperbolic" in openai_text_completion_compatible_providers
-    assert "https://api.hyperbolic.xyz/v1" in openai_compatible_endpoints
 
 
 def test_hyperbolic_supported_params():
