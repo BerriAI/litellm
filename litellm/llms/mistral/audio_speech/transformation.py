@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -62,6 +63,8 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         "prompt_cache_key",
         "watermarking",
     )
+    FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"expressiveness", "phoneme_hints"})
+    FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"voxtral-mini-tts-2603", "voxtral-mini-tts-latest"})
 
     def get_supported_openai_params(
         self, model: str
@@ -101,9 +104,21 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             )
             if isinstance(value, str)
         }
-        forwarded_params: Final = {
+        requested_params: Final = {
             key: request_kwargs[key] for key in self.FORWARDED_REQUEST_FIELDS if request_kwargs.get(key) is not None
         }
+        rejected_fields: Final = (
+            tuple(key for key in requested_params if key in self.FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS)
+            if model in self.FIRST_GENERATION_MODELS
+            else ()
+        )
+        if rejected_fields:
+            verbose_logger.warning(
+                "Mistral model %s does not support %s, so it was left out of the request.",
+                model,
+                ", ".join(rejected_fields),
+            )
+        forwarded_params: Final = {key: value for key, value in requested_params.items() if key not in rejected_fields}
         return mapped_voice, {**string_params, **forwarded_params}
 
     def validate_environment(

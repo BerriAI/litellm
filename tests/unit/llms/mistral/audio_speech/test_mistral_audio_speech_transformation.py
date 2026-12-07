@@ -365,3 +365,29 @@ def test_speech_keeps_undocumented_and_internal_kwargs_out_of_the_mistral_reques
         "input": "hello from litellm",
         "voice_id": "en_paul_neutral",
     }
+
+
+@pytest.mark.parametrize("model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest"])
+def test_speech_leaves_out_only_the_fields_a_first_generation_mistral_model_rejects(
+    model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
+    route: Final = _mistral_speech_route(respx_mock)
+
+    litellm.speech(
+        model=f"mistral/{model}",
+        input="hello from litellm",
+        voice="en_paul_neutral",
+        expressiveness=2.0,
+        phoneme_hints={"LiteLLM": ["l", "aɪ", "t"]},
+        prompt_cache_key="greeting",
+        watermarking=True,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": model,
+        "input": "hello from litellm",
+        "voice_id": "en_paul_neutral",
+        "prompt_cache_key": "greeting",
+        "watermarking": True,
+    }
