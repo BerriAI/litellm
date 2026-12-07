@@ -138,7 +138,7 @@ fn nothing_raised() -> ErrorInformation {
 
 /// `get_error_information_for_logging_payload`: the exception's `error_information` and the
 /// failure handler's `redact_string(str(exception))`, or the fixed 499 of a client that left.
-fn error(
+pub(super) fn error(
     failure: Option<&CallFailure>,
     redact: &impl Fn(&str) -> String,
 ) -> (LoggedErrorInformation, Option<String>) {
