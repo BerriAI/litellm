@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -452,6 +453,7 @@ def audio_seconds_tokens(seconds: float, rate: int) -> int:
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"
+SUBTITLE_SPEECH_MEDIA_TYPES: Final = MappingProxyType({"srt": "application/x-subrip", "vtt": "text/vtt"})
 
 
 def _speech_media_type_for_response_format(response_format: str) -> str | None:
@@ -466,8 +468,12 @@ def _speech_media_type_for_response_format(response_format: str) -> str | None:
 
 def resolve_speech_media_type(upstream_content_type: str | None, response_format: str | None) -> str:
     upstream_media_type: Final = (upstream_content_type or "").split(";", 1)[0].strip().lower()
-    if upstream_media_type.startswith("audio/"):
+    if upstream_media_type.startswith("audio/") or upstream_media_type in SUBTITLE_SPEECH_MEDIA_TYPES.values():
         return upstream_media_type
+    requested_format: Final = response_format.lower() if response_format is not None else None
+    subtitle_media_type: Final = SUBTITLE_SPEECH_MEDIA_TYPES.get(requested_format) if requested_format else None
+    if subtitle_media_type is not None:
+        return subtitle_media_type
     requested_media_type: Final = (
         None if response_format is None else _speech_media_type_for_response_format(response_format)
     )

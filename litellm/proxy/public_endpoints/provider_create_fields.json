@@ -1770,6 +1770,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "FreeElevenLabs",
+    "provider_display_name": "Free ElevenLabs",
+    "litellm_provider": "free-elevenlabs",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "http://127.0.0.1:8790/v1",
+        "tooltip": "Leave blank for the local free-elevenlabs default. Set this when the server runs on another host or port.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": "Only needed when the free-elevenlabs server was started with FREE_ELEVENLABS_API_KEY set.",
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "free-elevenlabs/tts-1"
+  },
+  {
     "provider": "GALADRIEL",
     "provider_display_name": "Galadriel",
     "litellm_provider": "galadriel",
