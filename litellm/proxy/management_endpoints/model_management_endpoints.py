@@ -15,8 +15,8 @@ import datetime
 import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
-from dataclasses import dataclass
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from json import JSONDecodeError
@@ -30,7 +30,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME, TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
+from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
@@ -62,6 +62,14 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY
+from litellm.proxy.auth.model_checks import (
+    GLOBAL_ALIASES_ONLY,
+    OtherDeploymentsBill,
+    WildcardDeployment,
+    model_info_cost_map_entry,
+    wildcard_deployment_priced_model,
+    wildcard_row_filled_model,
+)
 from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import (
@@ -78,6 +86,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
+from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
@@ -138,8 +147,11 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
+    StrategyRouterKind,
     capability_limit_violation,
     carries_complexity_router_settings,
+    classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
@@ -178,6 +190,7 @@ from litellm.types.router import (
     GenericLiteLLMParams,
     LiteLLM_Params,
     ModelInfo,
+    server_owned_param_kind,
     updateDeployment,
     updateLiteLLMParams,
 )
@@ -212,9 +225,60 @@ class KubernetesPodsResponse(BaseModel):
 CLEARABLE_LITELLM_PARAMS: Final = frozenset({"cache_control_injection_points", "litellm_credential_name"})
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
-async def update_team(*args, **kwargs):
+_Node: TypeAlias = tuple[tuple[object, ...], object]
+
+
+def _child_nodes(node: _Node) -> tuple[_Node, ...]:
+    path, value = node
+    if is_str_keyed_mapping(value):
+        return tuple(((*path, key), child) for key, child in value.items())
+    if isinstance(value, list):
+        return tuple(((*path, index), child) for index, child in enumerate(_OBJECT_LIST.validate_python(value)))
+    return ()
+
+
+def _next_level(level: tuple[_Node, ...], _: None) -> tuple[_Node, ...]:
+    return tuple(itertools.chain.from_iterable(map(_child_nodes, level)))
+
+
+def _string_leaves(value: object) -> Mapping[tuple[object, ...], str]:
+    levels: Final = itertools.takewhile(
+        bool, itertools.accumulate(itertools.repeat(None), _next_level, initial=(((), value),))
+    )
+    return MappingProxyType(
+        {path: leaf for path, leaf in itertools.chain.from_iterable(levels) if isinstance(leaf, str)}
+    )
+
+
+def _adds_environment_reference(value: object, stored: object) -> bool:
+    kept: Final = _string_leaves(stored)
+    return any(
+        leaf.startswith("os.environ/") and kept.get(path) != leaf for path, leaf in _string_leaves(value).items()
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _EnvironmentReferenceDenied:
+    field: str
+
+
+def _raise_environment_reference_denied(denial: _EnvironmentReferenceDenied | None) -> None:
+    match denial:
+        case None:
+            return
+        case _EnvironmentReferenceDenied(field=field):
+            raise ProxyException(
+                message=f"Only proxy admins can set an os.environ/ reference on a model ({field!r}).",
+                type=ProxyErrorTypes.auth_error.value,
+                code=status.HTTP_403_FORBIDDEN,
+                param=field,
+            )
+
+
+async def update_team(*args, **kwargs: object):
     """
     Backward-compatible shim for tests/legacy call sites that patch this symbol.
     Team model management now uses team_model_add/team_model_delete directly.
@@ -286,7 +350,9 @@ class _TxModelTables(Protocol):
 
 @runtime_checkable
 class _TransactionFactory(Protocol):
-    def __call__(self, *, timeout: datetime.timedelta = ...) -> AbstractAsyncContextManager[_TxModelTables]: ...
+    def __call__(
+        self, *, timeout: datetime.timedelta = ..., max_wait: datetime.timedelta = ...
+    ) -> AbstractAsyncContextManager[_TxModelTables]: ...
 
 
 class _ModelTransactionClient(LiteLLMBaseModel):
@@ -332,6 +398,16 @@ class _TeamTable(_TeamLookupTable, Protocol):
     ) -> Awaitable[LiteLLM_TeamTable]: ...
 
 
+class _TeamTableDatabase(Protocol):
+    @property
+    def litellm_teamtable(self) -> _TeamTable: ...
+
+
+class _TeamTableClient(Protocol):
+    @property
+    def db(self) -> _TeamTableDatabase: ...
+
+
 def _proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
     return ModelRepository(prisma_client).table
 
@@ -341,11 +417,22 @@ def _repo_team_table(prisma_client: PrismaClient) -> _TeamLookupTable:
 
 
 def _db_team_table(prisma_client: PrismaClient) -> _TeamTable:
-    return prisma_client.db.litellm_teamtable
+    return require_attributes(prisma_client, _TeamTableClient, "db").db.litellm_teamtable
 
 
 def _model_alias_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_ModelTable]":
     return ModelTableRepository(prisma_client).table
+
+
+@dataclass(frozen=True, slots=True)
+class _DumpedModelRow:
+    fields: Mapping[str, object]
+    deployment: Deployment
+
+
+def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
+    fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
+    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
@@ -354,7 +441,7 @@ async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment
     if not db_model:
         return None
 
-    deployment_pydantic_obj: Final = Deployment(**db_model.model_dump(exclude_none=True))
+    deployment_pydantic_obj: Final = _dump_model_row(db_model, exclude_none=True).deployment
     return deployment_pydantic_obj
 
 
@@ -374,9 +461,13 @@ def _self_routing_violation(
     return None
 
 
+_COMPLEXITY_ROUTER_DEFAULT_SOURCES: Final = frozenset({"complexity_router_config", "complexity_router_default_model"})
+
+
 def _strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> str | None:
     """Reject writes that would corrupt a strategy router's pseudo-model.
 
@@ -398,11 +489,10 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
+    carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
-            _effective_complexity_router_config(incoming_params, existing_params)
-            if incoming_params.complexity_router_config is not None
-            else None
+            _effective_complexity_router_config(incoming_params, existing_params) if carries_config else None
         )
     )
     if config_violation is not None:
@@ -421,9 +511,39 @@ def _strategy_router_write_violation(
         placement_violation: Final = validate_complexity_router_config_placement(incoming_params.model_extra)
         if placement_violation is not None:
             return placement_violation
-    return validate_strategy_router_model_write(
+    model_violation: Final = validate_strategy_router_model_write(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
+    )
+    if model_violation is not None or not isinstance(effective_model, str):
+        return model_violation
+    if classify_strategy_router_model(effective_model) != "complexity":
+        return None
+    clears_default: Final = bool(removed_fields & _COMPLEXITY_ROUTER_DEFAULT_SOURCES)
+    if not carries_config and not clears_default and incoming_params.complexity_router_default_model is None:
+        return None
+    stored_default_model: Final = _decrypted_stored_default_model(existing_params)
+    default_model: Final = (
+        incoming_params.complexity_router_default_model
+        if incoming_params.complexity_router_default_model is not None
+        else stored_default_model
+    )
+    default_violation: Final = complexity_router_default_model_violation(
+        _effective_complexity_router_config(incoming_params, existing_params), default_model
+    )
+    if default_violation is None:
+        return None
+    return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
+    if existing_params is None or existing_params.complexity_router_default_model is None:
+        return None
+    return decrypt_value_helper(
+        value=existing_params.complexity_router_default_model,
+        key="complexity_router_default_model",
+        exception_type="debug",
+        return_original_value=True,
     )
 
 
@@ -431,9 +551,12 @@ def _raise_on_strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
     model_name: str | None = None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> None:
     violation: Final = _self_routing_violation(model_name, incoming_params, existing_params) or (
-        _strategy_router_write_violation(incoming_params=incoming_params, existing_params=existing_params)
+        _strategy_router_write_violation(
+            incoming_params=incoming_params, existing_params=existing_params, removed_fields=removed_fields
+        )
     )
     if violation is None:
         return
@@ -540,6 +663,21 @@ def _effective_complexity_router_config(
     return resolve_complexity_router_config_write(
         config_adapter.validate_python(incoming), config_adapter.validate_python(existing)
     ).effective
+
+
+def _encrypted_litellm_params(
+    dumped: Mapping[str, object],
+    incoming_params: GenericLiteLLMParams | None,
+    existing_params: GenericLiteLLMParams | None,
+) -> Mapping[str, object]:
+    return {
+        name: (
+            _effective_complexity_router_config(incoming_params, existing_params)
+            if name == "complexity_router_config"
+            else encrypt_value_helper(value)
+        )
+        for name, value in dumped.items()
+    }
 
 
 def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
@@ -654,6 +792,106 @@ async def _claimed_capability_violation(
     return capability_limit_violation(capability=capability, held=held + 1, limit=limit)
 
 
+_UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = MappingProxyType(
+    {
+        "semantic": "Auto-router",
+        "complexity": "Complexity-router",
+        "quality": "Quality-router",
+        "switchyard": "Switchyard",
+        "adaptive": "Adaptive-router",
+    }
+)
+_ROUTER_TAGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
+_STRATEGY_ROUTER_IDENTITY_ROWS_SQL: Final = f"""
+SELECT model_id, model_name, {_STORED_LITELLM_PARAMS_SQL} ->> 'model' AS model,
+       ({_STORED_LITELLM_PARAMS_SQL} -> 'tags')::text AS tags
+FROM "LiteLLM_ProxyModelTable"
+WHERE model_id = $2
+   OR model_name = COALESCE($1::text, (SELECT model_name FROM "LiteLLM_ProxyModelTable" WHERE model_id = $2))
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyRouterIdentity:
+    """The key the router's pre-routing registry holds only one router under. ``model_name`` is None
+    when the write keeps the row's stored name, which is read under the lock."""
+
+    model_name: str | None
+    kind: StrategyRouterKind
+    tags: tuple[str, ...]
+
+
+class _StoredRouterIdentityRow(BaseModel):
+    model_config = ConfigDict(frozen=True, protected_namespaces=())
+
+    model_id: str
+    model_name: str
+    model: str | None
+    tags: str | None
+
+
+def _strategy_router_identity(model_name: str | None, model: object, tags: object) -> _StrategyRouterIdentity | None:
+    kind: Final = classify_strategy_router_model(model) if isinstance(model, str) else None
+    if kind is None or kind not in _UNIQUE_STRATEGY_ROUTER_LABELS:
+        return None
+    return _StrategyRouterIdentity(model_name=model_name, kind=kind, tags=_ROUTER_TAGS.validate_python(tags) or ())
+
+
+def _stored_router_identity(row: _StoredRouterIdentityRow) -> _StrategyRouterIdentity | None:
+    tags: Final = None if row.tags is None else _ROUTER_TAGS.validate_json(row.tags)
+    return _strategy_router_identity(row.model_name, _decrypted_model(row.model), tags)
+
+
+def _deployment_router_identity(deployment: Deployment) -> _StrategyRouterIdentity | None:
+    return _strategy_router_identity(
+        deployment.model_name, deployment.litellm_params.model, deployment.litellm_params.tags
+    )
+
+
+async def _raise_on_duplicate_strategy_router(
+    tables: _TxModelTables,
+    *,
+    written: _StrategyRouterIdentity,
+    model_id: str,
+    config_rows: Sequence[Mapping[str, object]],
+) -> None:
+    """Refuse a write that would leave two rows the router registers under one name and tag tuple.
+
+    The router keeps only the first and drops the other after it is saved, so the second row would
+    be hidden until the first is deleted. A row that already has this identity keeps it, so edits to
+    duplicates saved before this check still go through.
+    """
+    rows: Final = tuple(
+        _StoredRouterIdentityRow.model_validate(row)
+        for row in await tables.query_raw(_STRATEGY_ROUTER_IDENTITY_ROWS_SQL, written.model_name, model_id)
+    )
+    current: Final = next((row for row in rows if row.model_id == model_id), None)
+    model_name: Final = written.model_name or (None if current is None else current.model_name)
+    if model_name is None:
+        return
+    identity: Final = replace(written, model_name=model_name)
+    if current is not None and _stored_router_identity(current) == identity:
+        return
+    stored_identities: Final = (_stored_router_identity(row) for row in rows if row.model_id != model_id)
+    config_deployments: Final = (
+        Deployment.model_validate(row) for row in config_rows if row.get("model_name") == model_name
+    )
+    config_identities: Final = (
+        _deployment_router_identity(deployment)
+        for deployment in config_deployments
+        if deployment.model_info.id != model_id
+    )
+    if identity not in (*stored_identities, *config_identities):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"{_UNIQUE_STRATEGY_ROUTER_LABELS[identity.kind]} deployment {model_name} with tags "
+            f"{list(identity.tags)} already exists. Please use a different model name or set different tags."
+        ),
+    )
+
+
 @asynccontextmanager
 async def _auto_router_capability_slot(
     prisma_client: PrismaClient,
@@ -662,6 +900,7 @@ async def _auto_router_capability_slot(
     model_id: str | None,
     member_write: MemberAutoRouterWrite | None = None,
     lock_model_row: bool = False,
+    router_identity: _StrategyRouterIdentity | None = None,
 ) -> AsyncGenerator[_ProxyModelTable, None]:
     """Hand out the model table to write through while the row's claim on a licensed capability is settled.
 
@@ -681,6 +920,9 @@ async def _auto_router_capability_slot(
 
     ``lock_model_row`` runs the write in a transaction holding the row's ``FOR UPDATE`` lock,
     so a caller that re-reads the row through the yielded table writes onto its committed state.
+
+    ``router_identity`` is the strategy router the write leaves on the row. It is checked for a
+    duplicate under the same advisory lock, so two pods cannot both save the same router.
     """
     from litellm.proxy.proxy_server import (
         _license_check,  # pyright: ignore[reportPrivateUsage]  # existing capability slot reads the proxy license singleton
@@ -695,7 +937,7 @@ async def _auto_router_capability_slot(
     tuning_candidate: Final = _tuning_candidate(effective_params, model_id=model_id)
     judges_tuning: Final = baselines is not None and is_mutable_tuned_candidate(tuning_candidate, baselines)
     checks_license: Final = member_write is not None or (limit is not None and (bool(capabilities) or judges_tuning))
-    if not checks_license and not lock_model_row:
+    if not checks_license and not lock_model_row and router_identity is None:
         yield _proxy_model_table(prisma_client)
         return
     transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
@@ -706,7 +948,7 @@ async def _auto_router_capability_slot(
     )
     async with transaction as tx_ctx:
         tables: Final[_TxModelTables] = tx_ctx
-        if checks_license:
+        if checks_license or router_identity is not None:
             await tx_ctx.query_raw(_CAPABILITY_LOCK_SQL, AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY)
         locked_model_id: Final = (
             member_write.model_id if member_write is not None else (model_id if lock_model_row else None)
@@ -785,6 +1027,10 @@ async def _auto_router_capability_slot(
                 team=team,
                 prisma_client=pinned_client,
                 llm_router=llm_router,
+            )
+        if router_identity is not None:
+            await _raise_on_duplicate_strategy_router(
+                tables, written=router_identity, model_id=model_id or "", config_rows=config_rows
             )
         judged_capabilities: Final = capabilities if checks_license else ()
         for capability in judged_capabilities:
@@ -1314,14 +1560,61 @@ def _ptu_priced_deployment(model_params: Deployment) -> Deployment:
     )
 
 
-def _cost_map_entry(db_model: Deployment, incoming_model_info: Mapping[str, object]) -> Mapping[str, object]:
+@dataclass(frozen=True, slots=True)
+class _ListedRow:
+    name: str | None = None
+    llm_router: Router | None = None
+    caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY
+
+
+_NO_LISTED_ROW: Final = _ListedRow()
+
+
+def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | None:
+    stored_model: Final = _decrypted_model(db_model.litellm_params.model)
+    if stored_model is None or "*" not in stored_model or listed_row.name is None or listed_row.llm_router is None:
+        return stored_model
+    return wildcard_row_filled_model(
+        listed_row.llm_router, db_model.model_name, stored_model, listed_row.name, listed_row.caller_aliases
+    )
+
+
+def _cost_map_entry(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
+) -> Mapping[str, object]:
     base_model: Final = incoming_model_info.get("base_model")
-    lookup: Final = base_model if isinstance(base_model, str) else _decrypted_model(db_model.litellm_params.model)
-    if lookup is None:
+    lookup: Final = base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+    return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+
+
+def _discovered_limits(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> tuple[Mapping[str, object], ...]:
+    if listed_row.llm_router is None:
+        return ()
+    catalog_key: Final = incoming_model_info.get(COST_MAP_LOOKUP_KEY)
+    registry: Final = listed_row.llm_router.registry()
+    shown_as: Final = (
+        (model, registry.discovered_model_info(db_model.model_info.id, model))
+        for model in (_live_cost_map_model(db_model, listed_row), catalog_key if isinstance(catalog_key, str) else None)
+    )
+    return tuple(MappingProxyType({**limits, COST_MAP_LOOKUP_KEY: model}) for model, limits in shown_as if limits)
+
+
+def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapping[str, object]:
+    stored_model: Final = _decrypted_model(db_model.litellm_params.model)
+    if stored_model is None or "*" not in stored_model or listed_row.name is None or listed_row.llm_router is None:
         return MappingProxyType({})
-    with suppress(Exception):
-        return MappingProxyType(dict(litellm.get_model_info(model=lookup)))
-    return MappingProxyType({})
+    priced_as: Final = wildcard_deployment_priced_model(
+        listed_row.llm_router,
+        WildcardDeployment(
+            db_model.model_info.id or "", db_model.model_name, stored_model, db_model.model_info.team_id
+        ),
+        listed_row.name,
+        listed_row.caller_aliases,
+    )
+    billed_model: Final = priced_as.model if isinstance(priced_as, OtherDeploymentsBill) else priced_as
+    return model_info_cost_map_entry(billed_model) if isinstance(billed_model, str) else MappingProxyType({})
 
 
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
@@ -1359,8 +1652,8 @@ _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
 def legacy_update_model_info_changes(
     db_model: Deployment,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object] = MappingProxyType({}),
     loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
+    listed_row: _ListedRow = _NO_LISTED_ROW,
 ) -> Mapping[str, object]:
     """The ``model_info`` fields ``POST /model/update`` persists from its request.
 
@@ -1380,9 +1673,10 @@ def legacy_update_model_info_changes(
     echoed: Final = frozenset(
         echoed_cost_map_fields(
             requested,
-            _cost_map_entry(db_model, {**stored, **sent}),
+            _cost_map_entry(db_model, {**stored, **sent}, listed_row),
+            _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(requested, loaded_catalog),
-            discovered_model_info,
+            *_discovered_limits(db_model, requested, listed_row),
         )
     )
     kept: Final[Mapping[str, object]] = without_server_derived_pricing(sent)
@@ -1397,11 +1691,11 @@ def legacy_update_model_info_changes(
 def _legacy_update_model_info_writes(
     current: Deployment,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object],
     member_marker: bool | None,
+    listed_row: _ListedRow,
 ) -> Mapping[str, object]:
     changes: Final = {
-        **legacy_update_model_info_changes(current, incoming_model_info, discovered_model_info),
+        **legacy_update_model_info_changes(current, incoming_model_info, listed_row=listed_row),
         **({"member_auto_router": member_marker} if member_marker is not None else {}),
     }
     return MappingProxyType({k: v for k, v in changes.items() if getattr(current.model_info, k, None) != v})
@@ -1411,19 +1705,17 @@ async def _locked_legacy_update_model_info_json(
     table: _ProxyModelTable,
     model_id: str,
     incoming_model_info: ModelInfo,
-    discovered_model_info: Mapping[str, object],
     member_marker: bool | None,
+    listed_row: _ListedRow,
 ) -> str | None:
     row: Final = await table.find_unique(where={"model_id": model_id})
     if row is None:
         return None
-    payload: Final = row.model_dump()
-    writes: Final = _legacy_update_model_info_writes(
-        Deployment(**payload), incoming_model_info, discovered_model_info, member_marker
-    )
+    dumped: Final = _dump_model_row(row)
+    writes: Final = _legacy_update_model_info_writes(dumped.deployment, incoming_model_info, member_marker, listed_row)
     if not writes:
         return None
-    stored_model_info: Final[object] = payload.get("model_info")
+    stored_model_info: Final[object] = dumped.fields.get("model_info")
     stored: Final = (
         _STR_OBJECT_DICT.validate_json(stored_model_info)
         if isinstance(stored_model_info, str)
@@ -1445,6 +1737,9 @@ def update_db_model(
     db_model: Deployment,
     updated_patch: updateDeployment,
     loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
+    llm_router: Router | None = None,
+    caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    listed_name: str | None = None,
 ) -> PrismaCompatibleUpdateDBModel:
     if updated_patch.model_info is not None:
         _raise_if_ptu_cost_attribution_disabled(updated_patch.model_info.model_dump(exclude_none=True))
@@ -1460,24 +1755,24 @@ def update_db_model(
     # update litellm params
     if updated_patch.litellm_params:
         # Encrypt any sensitive values
-        encrypted_params: Final = {
-            k: (
-                _effective_complexity_router_config(updated_patch.litellm_params, db_model.litellm_params)
-                if k == "complexity_router_config"
-                else encrypt_value_helper(v)
-            )
-            for k, v in updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True).items()
-        }
+        encrypted_params: Final = _encrypted_litellm_params(
+            updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+            updated_patch.litellm_params,
+            db_model.litellm_params,
+        )
 
         merged_litellm_params.update(encrypted_params)
 
     # update model info
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
+        listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
         echoed_fields: Final = echoed_cost_map_fields(
             incoming_model_info,
-            _cost_map_entry(db_model, incoming_model_info),
+            _cost_map_entry(db_model, incoming_model_info, listed_row),
+            _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
+            *_discovered_limits(db_model, incoming_model_info, listed_row),
         )
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
@@ -1511,8 +1806,10 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
     if updated_patch.model_info:
         for field in updated_patch.model_info.model_fields_set:
-            if field in SPECIAL_MODEL_INFO_PARAMS and getattr(updated_patch.model_info, field) is None:
-                merged_model_info.pop(field, None)
+            if field not in SPECIAL_MODEL_INFO_PARAMS or getattr(updated_patch.model_info, field) is not None:
+                continue
+            merged_model_info.pop(field, None)
+            if updated_patch.litellm_params is None or field not in updated_patch.litellm_params.model_fields_set:
                 merged_litellm_params.pop(field, None)
         for field in _explicitly_cleared_ptu_fields(updated_patch.model_info):
             merged_model_info.pop(field, None)
@@ -1656,6 +1953,7 @@ async def patch_model(
         llm_router,
         premium_user,
         prisma_client,
+        request_caller_aliases,
         store_model_in_db,
         user_api_key_cache,
     )
@@ -1777,6 +2075,7 @@ async def patch_model(
             incoming_params=incoming_params,
             existing_params=remaining_params,
             model_name=patch_data.model_name or db_model.model_name,
+            removed_fields=frozenset(removals),
         )
 
         written_team_id: Final = (
@@ -1811,11 +2110,17 @@ async def patch_model(
             stored_model_name = update_data.get("model_name")
             update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
             update_data["updated_at"] = cast(str, get_utc_datetime())
+            written_litellm_params: Final = _STR_OBJECT_DICT.validate_json(update_data.get("litellm_params") or "{}")
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
+                router_identity=_strategy_router_identity(
+                    update_data.get("model_name") or db_model.model_name,
+                    effective_params.get("model"),
+                    written_litellm_params.get("tags"),
+                ),
             ) as table:
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
@@ -1826,6 +2131,8 @@ async def patch_model(
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
             write_row=write_row,
+            llm_router=llm_router,
+            caller_aliases=await request_caller_aliases(user_api_key_dict),
         )
 
         if updated_model is None:
@@ -2181,6 +2488,8 @@ async def _update_team_model_in_db(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
     write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
+    llm_router: Router | None = None,
+    caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
 ) -> _RowT:
     """
     Handle team model updates with proper alias management.
@@ -2225,7 +2534,11 @@ async def _update_team_model_in_db(
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
-        return await write_row(update_db_model(db_model=db_model, updated_patch=patch_data))
+        return await write_row(
+            update_db_model(
+                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
+            )
+        )
 
     # Determine public model name
     public_model_name: Final = _get_public_model_name(
@@ -2246,7 +2559,15 @@ async def _update_team_model_in_db(
             ),
         }
     )
-    row: Final = await write_row(update_db_model(db_model=db_model, updated_patch=team_patch))
+    row: Final = await write_row(
+        update_db_model(
+            db_model=db_model,
+            updated_patch=team_patch,
+            llm_router=llm_router,
+            caller_aliases=caller_aliases,
+            listed_name=patch_data.model_name,
+        )
+    )
 
     if is_new_team_assignment:
         await _setup_new_team_model_assignment(
@@ -2355,7 +2676,7 @@ async def _get_team_deployments(
         return []
 
     # Confirm team_id in model_info (defensive check)
-    result: Final = []
+    result: Final[list[_ProxyModelRow]] = []
     for row in response:
         model_info = model_info_as_mapping(row.model_info)
         if model_info is not None and model_info.get("team_id") == team_id:
@@ -2381,7 +2702,8 @@ async def delete_team_models(
     """
     deleted_model_ids: Final[list[str]] = []
     transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
-    async with transaction_client.tx(timeout=datetime.timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)) as tx:
+    tx_budget: Final = datetime.timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)
+    async with transaction_client.tx(max_wait=tx_budget, timeout=tx_budget) as tx:
         for team_id in team_ids:
             rows = await _get_team_deployments(team_id, prisma_client, table=tx.litellm_proxymodeltable)
             model_ids = [row.model_id for row in rows]
@@ -2392,12 +2714,12 @@ async def delete_team_models(
     if deleted_model_ids:
         await publish_config_change(redis_cache=coordination_redis_cache(), object_type="litellm_proxymodeltable")
 
-    # Under MODEL_RECONCILE_LOCK, for the same reason as delete_model: the rows are
+    # Under DB_RECONCILE_LOCK, for the same reason as delete_model: the rows are
     # gone, but a reconcile holding a pre-delete snapshot would upsert these ids back
     # onto this pod. The lock orders the eviction after any in-flight reconcile.
-    from litellm.proxy.proxy_server import MODEL_RECONCILE_LOCK, proxy_config
+    from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, proxy_config
 
-    async with MODEL_RECONCILE_LOCK:
+    async with DB_RECONCILE_LOCK:
         proxy_config.remove_auto_router_catalog_entries(frozenset(deleted_model_ids))
         if llm_router is not None:
             for model_id in deleted_model_ids:
@@ -2716,7 +3038,7 @@ class ModelManagementAuthChecks:
             raise ProxyException(
                 message=(
                     f"Only proxy admins can change the credentials of a deployment configured for "
-                    f"workload identity federation or OAuth token exchange, or holding an oidc/ api_key secret "
+                    f"{server_owned_param_kind(wif_fields[0])}, or holding an oidc/ api_key secret "
                     f"reference ({wif_fields[0]!r})."
                 ),
                 type=ProxyErrorTypes.auth_error.value,
@@ -2759,6 +3081,27 @@ class ModelManagementAuthChecks:
             type=ProxyErrorTypes.bad_request_error.value,
             code=status.HTTP_400_BAD_REQUEST,
             param="api_key",
+        )
+
+    @staticmethod
+    def _non_admin_environment_reference(
+        *,
+        incoming_params: Mapping[str, object] | None,
+        stored_params: GenericLiteLLMParams | None,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> _EnvironmentReferenceDenied | None:
+        if incoming_params is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return None
+        stored: Final[Mapping[str, object]] = (
+            MappingProxyType({}) if stored_params is None else _decrypted_litellm_params(stored_params)
+        )
+        return next(
+            (
+                _EnvironmentReferenceDenied(name)
+                for name, value in incoming_params.items()
+                if _adds_environment_reference(value, stored.get(name))
+            ),
+            None,
         )
 
     @staticmethod
@@ -2842,12 +3185,20 @@ class ModelManagementAuthChecks:
                     llm_router=llm_router,
                 )
 
-            return ModelManagementAuthChecks.can_user_make_team_model_call(
+            team_write: Final = ModelManagementAuthChecks.can_user_make_team_model_call(
                 team_id=model_params.model_info.team_id,
                 user_api_key_dict=user_api_key_dict,
                 team_obj=team_obj,
                 premium_user=premium_user,
             )
+            _raise_environment_reference_denied(
+                ModelManagementAuthChecks._non_admin_environment_reference(
+                    incoming_params=incoming_params,
+                    stored_params=model_params.litellm_params if member_operation == "update" else None,
+                    user_api_key_dict=user_api_key_dict,
+                )
+            )
+            return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
             raise HTTPException(
@@ -2884,7 +3235,7 @@ async def delete_model(
         """
 
         from litellm.proxy.proxy_server import (
-            MODEL_RECONCILE_LOCK,
+            DB_RECONCILE_LOCK,
             general_settings_view,
             llm_router,
             premium_user,
@@ -2910,7 +3261,7 @@ async def delete_model(
                 detail={"error": f"Model with id={model_info.id} not found in db"},
             )
 
-        model_params: Final = Deployment(**model_in_db.model_dump())
+        model_params: Final = _dump_model_row(model_in_db).deployment
         await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=model_params,
             user_api_key_dict=user_api_key_dict,
@@ -2945,13 +3296,13 @@ async def delete_model(
                 )
 
             ## DELETE FROM ROUTER ##
-            # Under MODEL_RECONCILE_LOCK. The db row is already gone, but a reconcile
+            # Under DB_RECONCILE_LOCK. The db row is already gone, but a reconcile
             # that snapshotted the db BEFORE that delete still lists this id as desired,
             # and its _add_deployment upserts the deployment straight back -- leaving
             # this pod serving a model the database no longer has, until the next
             # reconcile. Taking the lock orders this eviction after any such in-flight
             # reconcile's re-add, so the eviction is the last word.
-            async with MODEL_RECONCILE_LOCK:
+            async with DB_RECONCILE_LOCK:
                 proxy_config.remove_auto_router_catalog_entries(frozenset({model_info.id}))
                 if llm_router is not None:
                     llm_router.apply(ChangeSet(delete=[model_info.id]))
@@ -3205,6 +3556,11 @@ async def add_new_model(
                         ),
                         model_id=priced_model_params.model_info.id,
                         member_write=member_write,
+                        router_identity=(
+                            None
+                            if priced_model_params.model_info.team_id is not None
+                            else _deployment_router_identity(priced_model_params)
+                        ),
                     ),
                 )
                 reload_outcome = await proxy_config.add_deployment(
@@ -3292,6 +3648,7 @@ async def update_model(
         llm_router,
         premium_user,
         prisma_client,
+        request_caller_aliases,
         store_model_in_db,
         user_api_key_cache,
     )
@@ -3324,7 +3681,7 @@ async def update_model(
                 )
             else:
                 raise Exception("model not found")
-        deployment: Final = Deployment(**_existing_litellm_params.model_dump())
+        deployment: Final = _dump_model_row(_existing_litellm_params).deployment
 
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=deployment,
@@ -3399,14 +3756,9 @@ async def update_model(
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
-                {
-                    k: (
-                        _effective_complexity_router_config(model_params.litellm_params, deployment.litellm_params)
-                        if k == "complexity_router_config"
-                        else encrypt_value_helper(value=v)
-                    )
-                    for k, v in _new_litellm_params_dict.items()
-                }
+                _encrypted_litellm_params(
+                    _new_litellm_params_dict, model_params.litellm_params, deployment.litellm_params
+                )
             )
 
             ### MERGE WITH EXISTING DATA ###
@@ -3424,13 +3776,11 @@ async def update_model(
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
                 {**base_update, "model_name": renamed_to} if renamed_to is not None else base_update
             )
-            discovered_model_info: Final[Mapping[str, int]] = (
-                llm_router.registry().discovered_model_info(_model_id)
-                if llm_router is not None
-                else MappingProxyType({})
+            listed_row: Final = _ListedRow(
+                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
             )
             requested_model_info: Final = _legacy_update_model_info_writes(
-                deployment, _model_info, discovered_model_info, member_marker
+                deployment, _model_info, member_marker, listed_row
             )
             _raise_if_access_groups_malformed(requested_model_info)
             async with _auto_router_capability_slot(
@@ -3439,10 +3789,13 @@ async def update_model(
                 model_id=_model_id,
                 member_write=member_write,
                 lock_model_row=bool(requested_model_info),
+                router_identity=_strategy_router_identity(
+                    renamed_to, effective_params.get("model"), merged_dictionary.get("tags")
+                ),
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(
-                        table, _model_id, _model_info, discovered_model_info, member_marker
+                        table, _model_id, _model_info, member_marker, listed_row
                     )
                     if requested_model_info
                     else None
@@ -3798,7 +4151,7 @@ async def get_auto_router_classifier_default_prompt(
     )
 
 
-def deduplicate_litellm_router_models(models: list[dict]) -> list[dict]:
+def deduplicate_litellm_router_models(models: list[dict]) -> list[dict[str, object]]:
     """
     Deduplicate models based on their model_info.id field.
     Returns a list of unique models keeping only the first occurrence of each model ID.
@@ -3892,7 +4245,7 @@ def reload_serving_verdict(
     Without it (no reconcile ran) every drop is reported, which is the safe direction.
 
     ``live_after`` is the router's serving state captured by the reload itself, while it
-    still held MODEL_RECONCILE_LOCK. Pass it whenever the caller has it: re-reading the
+    still held DB_RECONCILE_LOCK. Pass it whenever the caller has it: re-reading the
     router here instead means sampling it after the lock was released, where the NEXT
     reconcile's leading wipe (clear_cache un-serves every db model before reloading
     them) shows up as this reload having dropped them. Falling back to a fresh read is
@@ -3970,13 +4323,13 @@ async def clear_cache() -> ReconcileOutcome:
     Returns what the reload saw (see ReconcileOutcome) so callers can pass it to
     raise_if_reload_degraded_serving.
 
-    Runs under MODEL_RECONCILE_LOCK for its whole extent, not just the reload at the
-    end, so the auto-router reset and the reload that rebuilds those routers are atomic
-    to any other reconcile. The inner call is _add_deployment_locked because
+    Runs under DB_RECONCILE_LOCK for its whole extent, not just the reload at the
+    end, so concurrent model writes cannot interleave their reconciles.
+    The inner call is _add_deployment_locked because
     add_deployment would re-acquire the same non-reentrant lock and deadlock.
     """
     from litellm.proxy.proxy_server import (
-        MODEL_RECONCILE_LOCK,
+        DB_RECONCILE_LOCK,
         llm_router,
         prisma_client,
         proxy_config,
@@ -3988,79 +4341,26 @@ async def clear_cache() -> ReconcileOutcome:
         verbose_proxy_logger.debug("llm_router or prisma_client is None, skipping cache clear")
         return ReconcileOutcome(still_desired=None, live_after=None)
 
-    async with MODEL_RECONCILE_LOCK:
+    async with DB_RECONCILE_LOCK:
         try:
-            # Only clear DB models, preserve config models
-            verbose_proxy_logger.debug("Clearing only DB models, preserving config models")
+            verbose_proxy_logger.debug("Reconciling DB models, preserving config models")
 
             # Get current models and filter out DB models
             current_models: Final = llm_router.registry().all().copy()
-            config_models: Final = []
-            db_model_ids: Final = []
-
-            db_router_names: Final = set()
+            config_models: Final[list[object]] = []
+            db_model_ids: Final[list[object]] = []
 
             for model in as_object_list(current_models) or ():
                 deployment = decoded_json_object(model)
                 model_info = decoded_json_object(deployment.get("model_info", {}))
                 if model_info.get("db_model", False):
                     db_model_ids.append(model_info.get("id"))
-                    # Auto-router deployments (and only those) are wiped here, in the
-                    # same pass, so the reload rebuilds them -- see the comment below.
-                    deployment_name = deployment.get("model_name")
-                    if isinstance(deployment_name, str) and str(
-                        decoded_json_object(deployment.get("litellm_params", {})).get("model", "")
-                    ).startswith("auto_router/"):
-                        db_router_names.add(deployment_name)
-                        router_model_id = model_info.get("id")
-                        if isinstance(router_model_id, str):
-                            llm_router.apply(ChangeSet(delete=[router_model_id]))
                 else:
                     # This is a config model, preserved by the reconcile below
                     config_models.append(model)
 
-            # ORDINARY db deployments are deliberately NOT wiped. This used to
-            # delete_deployment() every db model before the reload put them back, which
-            # left the router serving ZERO db models for the whole width of the reload
-            # -- a real data-plane hole that every inference request landing in it fell
-            # into. It was also redundant for them: the reload's _delete_deployment
-            # evicts exactly the ids the db no longer lists, and upsert_deployment
-            # pops-and-re-adds a deployment whose params changed while no-opping one
-            # that did not, so the reconcile converges on its own. Every mutation is
-            # visible to that comparison -- `blocked` and (for premium) `updated_at`
-            # are written into model_info.
-            #
-            # AUTO-ROUTER db deployments are the exception and ARE wiped -- in the
-            # classification pass above, together with the strategy entries popped
-            # just below. Their strategy registries are keyed
-            # by model_name, which no deployment-id reconcile touches, so they have to
-            # be popped and rebuilt here. But the rebuild only happens on the ADD path:
-            # Router.upsert_deployment returns early when a deployment is unchanged and
-            # never reaches add_deployment -> _add_deployment ->
-            # init_auto_router_deployment, which is what repopulates the registries.
-            # Popping without deleting would therefore strip every db-backed auto,
-            # complexity, adaptive and quality router on this pod and never put it back,
-            # so ANY unrelated model write would leave them unroutable until a restart.
-            # Deleting the deployment forces upsert down the add path, which rebuilds
-            # both the deployment and its strategy entry.
-            #
-            # That pass restricts the wipe to deployments whose model is actually an
-            # auto_router/* so a config router that merely shares a model_name with a
-            # regular db model isn't evicted -- config routers are never re-added by the
-            # reload (it only reloads db models) and would be permanently unroutable.
-            # The auto_router/ prefix also covers quality_router/ and adaptive_router/,
-            # so pop the name from every registry (no-op where absent); a missing
-            # quality/adaptive entry would otherwise make init raise "already exists"
-            # on reload and abort it.
-            for model_name in db_router_names:
-                llm_router.registry().plugins("auto").pop(model_name, None)
-                llm_router.registry().plugins("complexity").pop(model_name, None)
-                llm_router.registry().plugins("adaptive").pop(model_name, None)
-                llm_router.registry().plugins("quality").pop(model_name, None)
-                llm_router.registry().plugins("switchyard").pop(model_name, None)
-
             # Reload only DB models. _add_deployment_locked, not add_deployment: this
-            # coroutine already holds MODEL_RECONCILE_LOCK and asyncio.Lock is not
+            # coroutine already holds DB_RECONCILE_LOCK and asyncio.Lock is not
             # reentrant, so the public wrapper would deadlock against itself.
             outcome: Final = await proxy_config.add_deployment_locked(
                 prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj

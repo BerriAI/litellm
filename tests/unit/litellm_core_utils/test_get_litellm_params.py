@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.get_litellm_params import (
     get_litellm_params,
     parse_control_options,
     stored_control_options,
-    with_aws_credential_fallbacks,
+    with_aws_signing_fallbacks,
 )
 from litellm.types.litellm_params import ControlOptions
 from litellm.utils import get_non_default_completion_params
@@ -201,6 +201,10 @@ class TestGetLitellmParamsKwargsExtraction:
         ({"stream_chunk_size": "64"}, ControlOptions(stream_chunk_size=64)),
         ({"stream_chunk_size": None}, ControlOptions()),
         ({"temperature": 0.2}, ControlOptions()),
+        ({"fake_stream": True}, ControlOptions(fake_stream=True)),
+        ({"fake_stream": "true", "stream_chunk_size": 64}, ControlOptions(stream_chunk_size=64, fake_stream=True)),
+        ({"fake_stream": False}, ControlOptions(fake_stream=False)),
+        ({"fake_stream": "false"}, ControlOptions(fake_stream=False)),
     ],
 )
 def test_control_options_are_read_from_the_request_kwargs(kwargs: dict[str, object], expected: ControlOptions) -> None:
@@ -234,6 +238,13 @@ def test_control_options_reject_a_stream_chunk_size_that_is_not_a_positive_int(r
     assert parse_control_options({"stream_chunk_size": raw}) == InvalidControlOption(
         param="stream_chunk_size",
         message=f"Invalid stream_chunk_size={shown}: expected a positive integer of at most 18 digits",
+    )
+
+
+@pytest.mark.parametrize("raw", ["maybe", "yes", "1", "True", 1, 0, 1.0])
+def test_control_options_reject_a_fake_stream_that_is_not_true_or_false(raw: object) -> None:
+    assert parse_control_options({"fake_stream": raw}) == InvalidControlOption(
+        param="fake_stream", message=f"Invalid fake_stream={raw!r}: expected true or false"
     )
 
 
@@ -562,14 +573,15 @@ class TestOpenAIWifKeys:
             assert key not in params
 
 
-def test_aws_credential_fallbacks_only_fill_credentials_optional_params_leave_unset():
-    merged = with_aws_credential_fallbacks(
+def test_aws_signing_fallbacks_only_fill_credentials_and_caller_metadata_optional_params_leave_unset():
+    merged = with_aws_signing_fallbacks(
         {"temperature": 0.2, "aws_region_name": "us-west-2", "aws_profile_name": None},
         {
             "aws_role_name": "arn:aws:iam::000000000000:role/attributed",
             "aws_session_name": "user-123",
             "aws_region_name": "us-east-1",
             "aws_profile_name": "from-deployment",
+            "metadata": {"user_api_key_alias": "caller"},
             "api_key": "not-an-aws-param",
         },
     )
@@ -580,4 +592,5 @@ def test_aws_credential_fallbacks_only_fill_credentials_optional_params_leave_un
         "aws_profile_name": "from-deployment",
         "aws_role_name": "arn:aws:iam::000000000000:role/attributed",
         "aws_session_name": "user-123",
+        "metadata": {"user_api_key_alias": "caller"},
     }

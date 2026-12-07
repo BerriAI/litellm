@@ -2,6 +2,8 @@
 import asyncio
 import json
 import os
+import queue
+from collections.abc import Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -11,12 +13,13 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
 from starlette.types import Receive, Scope, Send
 
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+from litellm.proxy._types import LiteLLM_MCPServerTable, LiteLLM_ObjectPermissionTable
 from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServer,
     MCPServerManager,
     MCPTransport,
 )
+from litellm.types.mcp import MCPAuth
 
 mcp_server_manager = MCPServerManager()
 
@@ -66,7 +69,8 @@ async def test_mcp_server_manager_https_server():
 
     # Create a mock MCPClient
     mock_client = AsyncMock()
-    mock_client.list_tools = AsyncMock(return_value=mock_tools)
+    mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
+    mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
     mock_client.call_tool = AsyncMock(return_value=mock_result)
 
     # Mock the MCPClient constructor
@@ -130,7 +134,7 @@ async def test_mcp_server_manager_https_server():
         assert result.content[0].text == "Email sent successfully"
 
         # Verify client methods were called
-        mock_client.list_tools.assert_called()
+        mock_client.list_tools_result.assert_called()
         mock_client.call_tool.assert_called_once()
 
 
@@ -173,7 +177,8 @@ async def test_mcp_http_transport_list_tools_mock():
 
     # Create a mock MCPClient that returns our test tools
     mock_client = AsyncMock()
-    mock_client.list_tools = AsyncMock(return_value=mock_tools)
+    mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
+    mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -215,7 +220,7 @@ async def test_mcp_http_transport_list_tools_mock():
         assert tools[1].name == f"{expected_prefix}-calendar_create_event"
 
         # Verify client methods were called
-        mock_client.list_tools.assert_called()
+        mock_client.list_tools_result.assert_called()
 
         # Verify tool mapping was updated
         expected_prefix = "test_http_server"
@@ -980,6 +985,7 @@ async def test_get_tools_from_mcp_servers():
                 proxy_logging_obj=None,
                 catalog_auth_header=None,
                 record_listing=True,
+                use_tool_list_cache: bool = True,
             ):
                 if server.server_id == "server1_id":
                     return [mock_tool_1]
@@ -1103,9 +1109,10 @@ async def test_list_tools_only_returns_allowed_servers(monkeypatch):
         mock_client = AsyncMock()
         # Return tools based on server URL
         if kwargs.get("server_url") == "https://server-a.com/mcp":
-            mock_client.list_tools = AsyncMock(return_value=mock_tools_a)
+            mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools_a))
         else:
-            mock_client.list_tools = AsyncMock(return_value=mock_tools_b)
+            mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools_b))
+        mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
         return mock_client
@@ -1400,7 +1407,8 @@ async def test_mcp_server_manager_alias_tool_prefixing():
 
     # Mock MCPClient
     mock_client = AsyncMock()
-    mock_client.list_tools = AsyncMock(return_value=mock_tools)
+    mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
+    mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -1460,7 +1468,8 @@ async def test_mcp_server_manager_server_name_tool_prefixing():
 
     # Mock MCPClient
     mock_client = AsyncMock()
-    mock_client.list_tools = AsyncMock(return_value=mock_tools)
+    mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
+    mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -1520,7 +1529,8 @@ async def test_mcp_server_manager_server_id_tool_prefixing():
 
     # Mock MCPClient
     mock_client = AsyncMock()
-    mock_client.list_tools = AsyncMock(return_value=mock_tools)
+    mock_client.list_tools_result = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
+    mock_client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -1552,195 +1562,24 @@ async def test_mcp_server_manager_server_id_tool_prefixing():
 
 
 @pytest.mark.asyncio
-async def test_add_update_server_with_alias():
-    """
-    Test that add_update_server correctly handles servers with alias.
-    """
-    test_manager = MCPServerManager()
-
-    # Create a mock LiteLLM_MCPServerTable with alias
-    mock_mcp_server = MagicMock()
-    mock_mcp_server.server_id = "test-server-123"
-    mock_mcp_server.alias = "my_alias"
-    mock_mcp_server.server_name = "Test Server"
-    mock_mcp_server.url = "https://test-server.com/mcp"
-    mock_mcp_server.transport = MCPTransport.http
-    mock_mcp_server.auth_type = None
-    mock_mcp_server.credentials = {}
-    mock_mcp_server.description = "Test server description"
-    mock_mcp_server.mcp_info = {}
-    mock_mcp_server.static_headers = {}
-    mock_mcp_server.command = None
-    mock_mcp_server.args = []
-    mock_mcp_server.env = None
-    mock_mcp_server.spec_path = None
-    mock_mcp_server.pinned_tools = None
-    # OAuth fields - set explicitly to None to avoid MagicMock objects
-    mock_mcp_server.client_id = None
-    mock_mcp_server.client_secret = None
-    mock_mcp_server.authorization_url = None
-    mock_mcp_server.registration_url = None
-    mock_mcp_server.token_url = None
-    mock_mcp_server.oauth2_flow = None
-    mock_mcp_server.token_exchange_endpoint = None
-    mock_mcp_server.audience = None
-    mock_mcp_server.subject_token_type = None
-    mock_mcp_server.token_exchange_profile = None
-    # Additional fields used by build_mcp_server_from_table
-    mock_mcp_server.extra_headers = None
-    mock_mcp_server.allow_all_keys = False
-    mock_mcp_server.available_on_public_internet = True
-    mock_mcp_server.mcp_access_groups = None
-    mock_mcp_server.allowed_tools = None
-    mock_mcp_server.disallowed_tools = None
-    mock_mcp_server.tool_name_to_display_name = None
-    mock_mcp_server.tool_name_to_description = None
-    mock_mcp_server.is_byok = False
-    mock_mcp_server.byok_description = None
-    mock_mcp_server.byok_api_key_help_url = None
-    mock_mcp_server.created_at = None
-    mock_mcp_server.updated_at = None
-    mock_mcp_server.instructions = None
-    mock_mcp_server.source_url = None
-    mock_mcp_server.approval_status = "active"
-
-    # Add server to manager
-    await test_manager.add_server(mock_mcp_server)
-
-    # Verify server was added with correct name (should use alias)
-    assert "test-server-123" in test_manager.registry
-    added_server = test_manager.registry["test-server-123"]
-    assert added_server.name == "my_alias"
-    assert added_server.alias == "my_alias"
-    assert added_server.server_name == "Test Server"
-
-
-@pytest.mark.asyncio
-async def test_add_update_server_without_alias():
-    """
-    Test that add_update_server correctly handles servers without alias.
-    """
-    test_manager = MCPServerManager()
-
-    # Create a mock LiteLLM_MCPServerTable without alias
-    mock_mcp_server = MagicMock()
-    mock_mcp_server.server_id = "test-server-123"
-    mock_mcp_server.alias = None
-    mock_mcp_server.server_name = "Test Server"
-    mock_mcp_server.url = "https://test-server.com/mcp"
-    mock_mcp_server.transport = MCPTransport.http
-    mock_mcp_server.auth_type = None
-    mock_mcp_server.credentials = {}
-    mock_mcp_server.description = "Test server description"
-    mock_mcp_server.mcp_info = {}
-    mock_mcp_server.static_headers = {}
-    mock_mcp_server.command = None
-    mock_mcp_server.args = []
-    mock_mcp_server.env = None
-    mock_mcp_server.spec_path = None
-    mock_mcp_server.pinned_tools = None
-    # OAuth fields - set explicitly to None to avoid MagicMock objects
-    mock_mcp_server.client_id = None
-    mock_mcp_server.client_secret = None
-    mock_mcp_server.authorization_url = None
-    mock_mcp_server.registration_url = None
-    mock_mcp_server.token_url = None
-    mock_mcp_server.oauth2_flow = None
-    mock_mcp_server.token_exchange_endpoint = None
-    mock_mcp_server.audience = None
-    mock_mcp_server.subject_token_type = None
-    mock_mcp_server.token_exchange_profile = None
-    # Additional fields used by build_mcp_server_from_table
-    mock_mcp_server.extra_headers = None
-    mock_mcp_server.allow_all_keys = False
-    mock_mcp_server.available_on_public_internet = True
-    mock_mcp_server.mcp_access_groups = None
-    mock_mcp_server.allowed_tools = None
-    mock_mcp_server.disallowed_tools = None
-    mock_mcp_server.tool_name_to_display_name = None
-    mock_mcp_server.tool_name_to_description = None
-    mock_mcp_server.is_byok = False
-    mock_mcp_server.byok_description = None
-    mock_mcp_server.byok_api_key_help_url = None
-    mock_mcp_server.created_at = None
-    mock_mcp_server.updated_at = None
-    mock_mcp_server.instructions = None
-    mock_mcp_server.source_url = None
-    mock_mcp_server.approval_status = "active"
-
-    # Add server to manager
-    await test_manager.add_server(mock_mcp_server)
-
-    # Verify server was added with correct name (should use server_name)
-    assert "test-server-123" in test_manager.registry
-    added_server = test_manager.registry["test-server-123"]
-    assert added_server.name == "Test Server"
-    assert added_server.alias is None
-    assert added_server.server_name == "Test Server"
-
-
-@pytest.mark.asyncio
-async def test_add_update_server_fallback_to_server_id():
-    """
-    Test that add_update_server falls back to server_id when neither alias nor server_name are available.
-    """
-    test_manager = MCPServerManager()
-
-    # Create a mock LiteLLM_MCPServerTable without alias or server_name
-    mock_mcp_server = MagicMock()
-    mock_mcp_server.server_id = "test-server-123"
-    mock_mcp_server.alias = None
-    mock_mcp_server.server_name = None
-    mock_mcp_server.url = "https://test-server.com/mcp"
-    mock_mcp_server.transport = MCPTransport.http
-    mock_mcp_server.auth_type = None
-    mock_mcp_server.credentials = {}
-    mock_mcp_server.description = "Test server description"
-    mock_mcp_server.mcp_info = {}
-    mock_mcp_server.static_headers = {}
-    mock_mcp_server.command = None
-    mock_mcp_server.args = []
-    mock_mcp_server.env = None
-    mock_mcp_server.spec_path = None
-    mock_mcp_server.pinned_tools = None
-    # OAuth fields - set explicitly to None to avoid MagicMock objects
-    mock_mcp_server.client_id = None
-    mock_mcp_server.client_secret = None
-    mock_mcp_server.authorization_url = None
-    mock_mcp_server.registration_url = None
-    mock_mcp_server.token_url = None
-    mock_mcp_server.oauth2_flow = None
-    mock_mcp_server.token_exchange_endpoint = None
-    mock_mcp_server.audience = None
-    mock_mcp_server.subject_token_type = None
-    mock_mcp_server.token_exchange_profile = None
-    # Additional fields used by build_mcp_server_from_table - set explicitly
-    # to avoid MagicMock objects being passed to Pydantic MCPServer constructor
-    mock_mcp_server.extra_headers = None
-    mock_mcp_server.allow_all_keys = False
-    mock_mcp_server.available_on_public_internet = True
-    mock_mcp_server.mcp_access_groups = None
-    mock_mcp_server.allowed_tools = None
-    mock_mcp_server.disallowed_tools = None
-    mock_mcp_server.tool_name_to_display_name = None
-    mock_mcp_server.tool_name_to_description = None
-    mock_mcp_server.is_byok = False
-    mock_mcp_server.byok_description = None
-    mock_mcp_server.byok_api_key_help_url = None
-    mock_mcp_server.created_at = None
-    mock_mcp_server.updated_at = None
-    mock_mcp_server.instructions = None
-    mock_mcp_server.source_url = None
-    mock_mcp_server.approval_status = "active"
-    # Add server to manager
-    await test_manager.add_server(mock_mcp_server)
-
-    # Verify server was added with correct name (should use server_id)
-    assert "test-server-123" in test_manager.registry
-    added_server = test_manager.registry["test-server-123"]
-    assert added_server.name == "test-server-123"
-    assert added_server.alias is None
-    assert added_server.server_name is None
+@pytest.mark.parametrize(
+    ("alias", "server_name", "expected_name"),
+    (("my_alias", "Test Server", "my_alias"), (None, "Test Server", "Test Server"), (None, None, "test-server-123")),
+)
+async def test_add_update_server_uses_alias_then_name_then_id(
+    alias: str | None, server_name: str | None, expected_name: str
+) -> None:
+    manager: Final = MCPServerManager()
+    row: Final = LiteLLM_MCPServerTable(
+        server_id="test-server-123",
+        alias=alias,
+        server_name=server_name,
+        transport="http",
+        url="https://example.com/mcp",
+    )
+    await manager.add_server(row)
+    added: Final = manager.registry[row.server_id]
+    assert (added.name, added.alias, added.server_name) == (expected_name, alias, server_name)
 
 
 def test_normalize_server_name():
@@ -2019,6 +1858,7 @@ async def test_get_tools_for_single_server():
             user_api_key_auth=None,
             proxy_logging_obj=ANY,
             record_listing=False,
+            use_tool_list_cache=True,
         )
 
         # Verify the result
@@ -2977,7 +2817,7 @@ async def test_get_allowed_mcp_servers_returns_empty_for_non_admin_without_permi
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_uses_manager_permission_lookup():
+async def test_call_mcp_tool_uses_manager_permission_lookup() -> None:
     from litellm.proxy.mcp_server.server import (
         call_mcp_tool,
         global_mcp_server_manager,
@@ -3007,6 +2847,7 @@ async def test_call_mcp_tool_uses_manager_permission_lookup():
             return_value=mock_server,
         ),
         patch.object(global_mcp_server_manager, "server_exposes_tool", return_value=True),
+        patch.dict(global_mcp_server_manager.registry, {mock_server.server_id: mock_server}),
         patch(
             "litellm.proxy.mcp_server.operations.global_mcp_tool_registry"
         ) as mock_tool_registry,
@@ -3039,7 +2880,7 @@ async def test_call_mcp_tool_uses_manager_permission_lookup():
 
 
 @pytest.mark.asyncio
-async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permissions():
+async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permissions() -> None:
     """
     Ensure `call_mcp_tool` resolves an unprefixed tool name on a request scoped to
     one server against that server and enforces server-level permissions with it.
@@ -3073,6 +2914,7 @@ async def test_call_mcp_tool_resolves_unprefixed_tool_name_and_checks_permission
             return_value=mock_server,
         ),
         patch.object(global_mcp_server_manager, "server_exposes_tool", return_value=True),
+        patch.dict(global_mcp_server_manager.registry, {mock_server.server_id: mock_server}),
         patch(
             "litellm.proxy.mcp_server.operations.global_mcp_tool_registry"
         ) as mock_tool_registry,
@@ -3207,6 +3049,140 @@ async def test_mcp_routing_stashes_only_method_for_auth_and_replays_full_body(me
     assert await _read_request_body(_admission_request(scope)) == (
         {"method": method} if isinstance(method, str) else {}
     )
+
+
+def _docs_server(auth_type: str, legacy_client_credentials: bool = False) -> MCPServer:
+    return MCPServer(
+        server_id="docs-id",
+        name="docs",
+        alias="docs",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth(auth_type),
+        token_url="https://idp.example/token" if legacy_client_credentials else None,
+        client_id="client" if legacy_client_credentials else None,
+        client_secret="secret" if legacy_client_credentials else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "method", "shape", "selected_servers", "docs", "expected"),
+    [
+        ("/mcp/docs", "tools/list", "plain", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/docs", "prompts/list", "plain", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/docs", "resources/list", "plain", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/docs", "resources/templates/list", "plain", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/DOCS", "tools/list", "plain", ["DOCS"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/DOCS"),
+        ("/mcp/docs", "tools/list", "plain", ["docs"], _docs_server("api_key"), "none"),
+        ("/mcp/docs", "tools/list", "plain", ["docs"], _docs_server("oauth2", legacy_client_credentials=True), "none"),
+        ("/mcp/docs", "tools/call", "plain", ["docs"], _docs_server("oauth_delegate"), "holds"),
+        ("/mcp/docs", "tools/list", "plain", ["docs", "wiki"], _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "tools/list", "plain", ["unregistered_group"], _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "tools/list", "plain", None, _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "ping", "plain", ["docs"], _docs_server("oauth_delegate"), "none"),
+        ("/docs/mcp", "tools/list", "plain", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/docs/mcp"),
+        ("/Docs/mcp", "tools/list", "plain", ["Docs"], _docs_server("oauth_delegate"), "reauthorizes:/Docs/mcp"),
+        ("/mcp/docs-id", "tools/list", "plain", ["docs-id"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs-id"),
+        ("/mcp", "tools/list", "plain", ["docs"], _docs_server("oauth_delegate"), "none"),
+        ("/toolset/team/mcp", "tools/list", "plain", ["docs"], _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "tools/list", "cursor-after-method", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/docs", "prompts/list", "cursor-after-method", ["docs"], _docs_server("oauth_delegate"), "reauthorizes:/mcp/docs"),
+        ("/mcp/docs", "tools/list", "cursor-before-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
+        ("/mcp/docs", "tools/call", "cursor-after-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
+        ("/mcp/docs", "ping", "duplicate-method", ["docs"], _docs_server("oauth_delegate"), "none"),
+    ],
+)
+async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_challenge(
+    path: str, method: str, shape: str, selected_servers: Sequence[str] | None, docs: MCPServer, expected: str
+) -> None:
+    try:
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+        from litellm.proxy.mcp_server.server import (
+            handle_streamable_http_mcp,
+            session_manager_stateful,
+            session_manager_stateless,
+        )
+    except ImportError:
+        pytest.skip("MCP server not available")
+
+    async def gate_kind(gate: object) -> str:
+        if not isinstance(gate, OAuthScopeResponse):
+            return "none"
+        gate.deny_reauth()
+        if gate.pending:
+            return "holds"
+        await gate({"type": "http.response.start", "status": 200, "headers": []})
+        challenge: Final = dict(sent.await_args_list[0].args[0]["headers"])[b"www-authenticate"].decode()
+        return "reauthorizes:" + challenge.split("oauth-protected-resource")[1].rstrip('"')
+
+    from litellm.proxy.mcp_server import operations
+
+    envelope: Final = {"jsonrpc": "2.0", "id": 2, "method": method, "params": {"cursor": "c" * 6000}}
+    bodies: Final = {
+        "plain": json.dumps({**envelope, "params": {}}).encode(),
+        "cursor-after-method": json.dumps(envelope).encode(),
+        "cursor-before-method": json.dumps({"params": envelope["params"], **envelope}).encode(),
+        "duplicate-method": b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{},"method":"ping"}',
+    }
+    jsonrpc_body: Final = bodies[shape]
+    scope: Final = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "scheme": "https",
+        "server": ("gateway.example", 443),
+        "headers": [
+            (b"host", b"gateway.example"),
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer test-key"),
+        ],
+    }
+    receive: Final = AsyncMock(side_effect=[{"type": "http.request", "body": jsonrpc_body, "more_body": False}])
+    held: Final = queue.SimpleQueue[object]()
+    sent: Final = AsyncMock()
+
+    async def stateless_handle(handled_scope: Scope, _receive: Receive, _send: Send) -> None:
+        held.put(handled_scope.get(SCOPE_RESPONSE_KEY))
+
+    with (
+        patch(  # test-quality-ok: the ASGI handler reads auth from a module-level helper; the suite's only seam
+            "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+            new_callable=AsyncMock,
+            return_value=(MagicMock(), None, selected_servers, None, None, None),
+        ),
+        patch(  # test-quality-ok: registry is empty in unit tests; key owns one server
+            "litellm.proxy.mcp_server.server._get_allowed_mcp_servers",
+            new_callable=AsyncMock,
+            return_value=[MagicMock()],
+        ),
+        patch(  # test-quality-ok: init flag is a module global; no injection seam
+            "litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED",
+            True,
+        ),
+        patch.object(  # test-quality-ok: session managers are module-level singletons; the suite's only seam
+            session_manager_stateless, "handle_request", side_effect=stateless_handle
+        ),
+        patch.object(  # test-quality-ok: session managers are module-level singletons; the suite's only seam
+            session_manager_stateful, "handle_request", side_effect=stateless_handle
+        ),
+        patch.object(  # test-quality-ok: the registry is a module-level singleton's attribute; the suite's only seam
+            operations.global_mcp_server_manager, "registry", {docs.server_id: docs}
+        ),
+        patch(  # test-quality-ok: the missing-token challenge runs before the gate and is not under test here
+            "litellm.proxy.mcp_server.server._raise_preemptive_401_for_unauthenticated_servers",
+            new_callable=AsyncMock,
+        ),
+        patch.object(  # test-quality-ok: session managers are module-level singletons; the suite's only seam
+            session_manager_stateless, "_server_instances", {}
+        ),
+        patch.object(  # test-quality-ok: session managers are module-level singletons; the suite's only seam
+            session_manager_stateful, "_server_instances", {}
+        ),
+    ):
+        await handle_streamable_http_mcp(scope, receive, sent)
+
+    assert await gate_kind(held.get_nowait()) == expected
 
 
 @pytest.mark.asyncio

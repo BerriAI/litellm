@@ -11,13 +11,18 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
-from litellm.litellm_core_utils.get_litellm_params import stored_control_options, with_aws_credential_fallbacks
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options, with_aws_signing_fallbacks
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
-from litellm.llms.bedrock.common_utils import get_all_bedrock_regions
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
+    BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
+    get_all_bedrock_regions,
+    strip_bedrock_runtime_route_suffix,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
 from litellm.types.llms.openai import AllMessageValues
@@ -31,6 +36,11 @@ if TYPE_CHECKING:
 _AWS: Final = BaseAWSLLM()
 _ROUTE_PREFIXES: Final = ("bedrock/converse/", "bedrock/", "converse/")
 _MODEL_SPEC_PREFIXES: Final = ("nova-2/", "nova/")
+_OPENAI_RUNTIME_ROUTE_SUFFIXES: Final = (
+    *BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
+    *BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
+    "/openai/v1",
+)
 _PARAMS_SENT_OUTSIDE_THE_BODY: Final = frozenset(
     {*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint", "model_id", "stream", "fake_stream"}
 )
@@ -86,16 +96,19 @@ class AmazonConverseRuntimeConfig(AmazonConverseConfig, SignsRequestsWithAWS):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        params: Final = with_aws_credential_fallbacks(optional_params, litellm_params)
+        params: Final = with_aws_signing_fallbacks(optional_params, litellm_params)
         runtime_endpoint: Final = params.get("aws_bedrock_runtime_endpoint")
-        _, endpoint_url = _AWS.get_runtime_endpoint(
+        _, runtime_url = _AWS.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=runtime_endpoint if isinstance(runtime_endpoint, str) else None,
             aws_region_name=_region(model, params),
         )
         model_id: Final = BaseAWSLLM.encode_model_id(_explicit_model_id(params) or _model_path(model).model_id)
         action: Final = "converse-stream" if stream is True else "converse"
-        return join_api_base(endpoint_url, f"model/{model_id}/{action}")
+        return join_api_base(
+            strip_bedrock_runtime_route_suffix(runtime_url, _OPENAI_RUNTIME_ROUTE_SUFFIXES),
+            f"model/{model_id}/{action}",
+        )
 
     def sign_request(
         self,

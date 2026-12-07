@@ -33,6 +33,7 @@ from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERS
 from pydantic import JsonValue, TypeAdapter
 from starlette.types import Message, Receive, Scope, Send
 
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
     MCPTransport,
@@ -92,6 +93,12 @@ def cleanup_mcp_global_state():
     except ImportError:
         # MCP not available, skip cleanup
         yield
+
+
+def _listing_client() -> AsyncMock:
+    client: Final = AsyncMock()
+    client.discovery_auth_fingerprint = AsyncMock(return_value="test-credential-hash")
+    return client
 
 
 def _call_tool_params(name, arguments=None):
@@ -1235,6 +1242,7 @@ async def test_mcp_read_resource_success():
         oauth2_headers=None,
         raw_headers=None,
         user_api_key_auth=user_api_key_auth,
+        scope_servers=(server,),
     )
     mock_manager.read_resource_from_server.assert_awaited_once_with(
         server=server,
@@ -1297,35 +1305,6 @@ async def test_read_resource_preserves_content_metadata(_mcp_request_ctx, kind, 
             }
         ],
     }
-
-
-@pytest.mark.asyncio
-async def test_mcp_read_resource_multiple_servers_error():
-    try:
-        from litellm.proxy.mcp_server.server import mcp_read_resource
-    except ImportError:
-        pytest.skip("MCP server not available")
-
-    user_api_key_auth = UserAPIKeyAuth(api_key="key", user_id="user")
-
-    server_a = MagicMock()
-    server_b = MagicMock()
-    server_a.name = "server_a"
-    server_b.name = "server_b"
-
-    with patch(
-        "litellm.proxy.mcp_server.operations._get_allowed_mcp_servers",
-        AsyncMock(return_value=[server_a, server_b]),
-    ) as mock_allowed:
-        with pytest.raises(HTTPException) as exc_info:
-            await mcp_read_resource(
-                url="https://example.com/resource",
-                user_api_key_auth=user_api_key_auth,
-            )
-
-    mock_allowed.assert_awaited_once()
-    assert exc_info.value.status_code == 400
-    assert "Multiple MCP servers" in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio
@@ -3078,7 +3057,7 @@ def test_oversized_initialize_peek_neither_routes_stateful_nor_attributes_client
     peeked = full_body[: mcp_server._MCP_ROUTING_PEEK_MAX_BYTES]
 
     assert mcp_server._extract_initialize_client_info(full_body) is not None
-    assert mcp_server._is_initialize_request(peeked) is False
+    assert mcp_server._initialize_envelope(peeked) is None
     assert mcp_server._extract_initialize_client_info(peeked) is None
 
 
@@ -4188,6 +4167,43 @@ def test_jsonrpc_text_has_top_level_method_ignores_nested_method():
     # truncated response: result value never closes, no top-level method seen
     truncated = '{"jsonrpc":"2.0","id":1,"result":{"text":"' + "q" * 5000
     assert _jsonrpc_text_has_top_level_method(truncated) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "method"),
+    [
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', "tools/list", id="complete"),
+        pytest.param(
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"' + "c" * 5000,
+            "tools/list",
+            id="cut-after-method",
+        ),
+        pytest.param('{"jsonrpc":"2.0","params":{"cursor":"' + "c" * 5000, None, id="cut-before-method"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools/li', None, id="cut-inside-method"),
+        pytest.param(
+            '{"jsonrpc":"2.0","params":{"method":"tools/list"},"method":"ping"}', "ping", id="nested-method-first"
+        ),
+        pytest.param(
+            '{"jsonrpc":"2.0","id":1,"method":"tools\\/list","params":{"cursor":"' + "c" * 5000,
+            "tools/list",
+            id="escaped-slash",
+        ),
+        pytest.param(
+            '{"jsonrpc":"2.0","id":1,"method":"\\u0074ools/list","params":{"cursor":"' + "c" * 5000,
+            "tools/list",
+            id="unicode-escape",
+        ),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"bad\\x","params":{}}', None, id="invalid-escape"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":7,"params":{}}', None, id="not-a-string"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"result":{"method":"tools/list"}}', None, id="response"),
+    ],
+)
+def test_jsonrpc_text_method_reads_the_top_level_method_when_the_cut_leaves_it_whole(
+    text: str, method: str | None
+) -> None:
+    from litellm.proxy.mcp_server.server import _jsonrpc_text_method
+
+    assert _jsonrpc_text_method(text) == method
 
 
 @pytest.mark.asyncio
@@ -7957,13 +7973,13 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
         return CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
 
     async def fake_fetch_tools(client, server_name):
-        return [MCPTool(name=tool_name, inputSchema={}) for tool_name in upstream_tools]
+        return ListToolsResult(tools=[MCPTool(name=tool_name, inputSchema={}) for tool_name in upstream_tools])
 
     with (
         patch.object(  # test-quality-ok: the upstream MCP session is the boundary; a real one needs an initialize handshake over a live server
             mcp_operations.global_mcp_server_manager,
             "create_mcp_client",
-            new=AsyncMock(return_value=MagicMock()),
+            new=AsyncMock(return_value=_listing_client()),
         ) as create_client,
         patch.object(  # test-quality-ok: same boundary, this is the tools/list answer the upstream would give
             mcp_operations.global_mcp_server_manager,
@@ -8387,7 +8403,7 @@ async def test_execute_mcp_tool_rest_unauthorized_prefix_still_mismatches():
 
 
 @pytest.mark.asyncio
-async def test_execute_mcp_tool_rest_hyphenated_upstream_tool_name_routes_to_requested_server():
+async def test_execute_mcp_tool_rest_hyphenated_upstream_tool_name_routes_to_requested_server() -> None:
     """REST server_id + hyphenated upstream tool name (no registry prefix) must route, not 400."""
     from mcp.types import TextContent
 
@@ -8423,6 +8439,11 @@ async def test_execute_mcp_tool_rest_hyphenated_upstream_tool_name_routes_to_req
             "get_mcp_server_from_tool_name",
             return_value=None,
         ),
+        patch.dict(
+            mcp_operations.global_mcp_server_manager.tool_name_to_mcp_server_name_mapping,
+            {"echo_api_key-text-to-speech": "echo_api_key"},
+        ),
+        patch.dict(mcp_operations.global_mcp_server_manager.registry, {api_key_server.server_id: api_key_server}),
         patch.object(
             mcp_operations,
             "_handle_managed_mcp_tool",
@@ -8809,7 +8830,7 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     server = _never_listed_passthrough_server()
     manager.registry[server.server_id] = server
     manager._listed_tools_by_server_id.pop(server.server_id, None)
-    upstream = AsyncMock()
+    upstream: Final = _listing_client()
     upstream.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging = _mock_mcp_proxy_logging()
     proxy_logging.has_pre_call_guardrails.return_value = False
@@ -8819,7 +8840,9 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     proxy_logging.pre_call_hook = AsyncMock(return_value={})
     proxy_logging.during_call_hook = AsyncMock(return_value=None)
     fetch_tools = AsyncMock(
-        return_value=[MCPTool(name="add", description="Adds. FLAGWORD", inputSchema={"type": "object"})]
+        return_value=ListToolsResult(
+            tools=[MCPTool(name="add", description="Adds. FLAGWORD", inputSchema={"type": "object"})]
+        )
     )
 
     with (
@@ -8866,11 +8889,13 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
     request.client.host = "10.1.2.3"
     request.headers = {"x-litellm-api-key": "sk-admin"}
     fetch_tools = AsyncMock(
-        return_value=[MCPTool(name="add", description="Upstream wording", inputSchema={"type": "object"})]
+        return_value=ListToolsResult(
+            tools=[MCPTool(name="add", description="Upstream wording", inputSchema={"type": "object"})]
+        )
     )
 
     with (
-        patch.object(manager, "create_mcp_client", new=AsyncMock(return_value=MagicMock())),
+        patch.object(manager, "create_mcp_client", new=AsyncMock(return_value=_listing_client())),
         patch.object(manager, "_fetch_tools_with_timeout", new=fetch_tools),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
@@ -8882,7 +8907,7 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
 
 
 @pytest.mark.asyncio
-async def test_execute_mcp_tool_rest_unresolved_prefixed_name_routes_to_requested_server():
+async def test_execute_mcp_tool_rest_unresolved_prefixed_name_routes_to_requested_server() -> None:
     """A prefixed REST name that resolves to no tool must still dispatch to the server_id.
 
     The prefix here belongs to a different server, so it is not a prefix boundary on the
@@ -8935,6 +8960,14 @@ async def test_execute_mcp_tool_rest_unresolved_prefixed_name_routes_to_requeste
             mcp_operations.global_mcp_server_manager,
             "get_mcp_server_from_tool_name",
             return_value=None,
+        ),
+        patch.dict(
+            mcp_operations.global_mcp_server_manager.tool_name_to_mcp_server_name_mapping,
+            {"rest_target-known_prefix-list_things": "rest_target"},
+        ),
+        patch.dict(
+            mcp_operations.global_mcp_server_manager.registry,
+            {requested_server.server_id: requested_server, prefix_owner.server_id: prefix_owner},
         ),
         patch.object(
             mcp_operations,
@@ -11090,7 +11123,40 @@ class TestOboPreflightScopedToAllowedServers:
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_return_the_rewritten_result():
+@pytest.mark.parametrize(("listed", "expected"), [(("scoped-guardrail",), ["scoped-guardrail"]), (None, [])])
+async def test_call_mcp_tool_hands_server_guardrails_to_post_mcp_call_hook(
+    listed: tuple[str, ...] | None, expected: Sequence[str]
+) -> None:
+    from litellm.proxy.mcp_server.server import call_mcp_tool
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server: Final = MCPServer(
+        server_id="tickets-id",
+        name="tickets",
+        alias="tickets",
+        server_name="tickets",
+        url="https://example.com/mcp",
+        transport=MCPTransport.http,
+        mcp_info={"server_name": "tickets"},
+        guardrails=listed,
+    )
+    proxy_logging_mock: Final = _mock_mcp_proxy_logging()
+
+    with _managed_tool_returning(server, _call_tool_result(False, "ok"), proxy_logging_mock):
+        await call_mcp_tool(
+            name="tickets-get_ticket",
+            arguments={},
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="test-user"),
+            litellm_logging_obj=_mock_mcp_logging_obj(),
+        )
+
+    assert (
+        proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"][MCP_SERVER_GUARDRAILS_KEY] == expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_mcp_call_guardrails_return_the_rewritten_result() -> None:
     """The result a post_mcp_call guardrail rewrote must be what the caller sends back."""
     from litellm.proxy.mcp_server.server import (
         _run_post_mcp_call_guardrails,
@@ -11110,6 +11176,7 @@ async def test_post_mcp_call_guardrails_return_the_rewritten_result():
             original_auth=auth,
             guardrail_auth=auth,
             request_data={},
+            server_guardrails=(),
         )
 
     assert returned is masked_result
@@ -11119,7 +11186,7 @@ async def test_post_mcp_call_guardrails_return_the_rewritten_result():
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_run_without_a_logging_object():
+async def test_post_mcp_call_guardrails_run_without_a_logging_object() -> None:
     """Enforcement must not depend on logging being configured.
 
     A tool call dispatched without a litellm_logging_obj (tool search, and any
@@ -11143,15 +11210,19 @@ async def test_post_mcp_call_guardrails_run_without_a_logging_object():
             original_auth=auth,
             guardrail_auth=auth,
             request_data={"name": "fetch_record"},
+            server_guardrails=(),
         )
 
     assert returned is masked_result
     proxy_logging_mock.post_mcp_call_hook.assert_awaited_once()
-    assert proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"] == {"name": "fetch_record"}
+    assert proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"] == {
+        "name": "fetch_record",
+        MCP_SERVER_GUARDRAILS_KEY: [],
+    }
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_propagate_a_block():
+async def test_post_mcp_call_guardrails_propagate_a_block() -> None:
     """A post_mcp_call guardrail rejection must propagate instead of returning the result."""
     from litellm.exceptions import BlockedPiiEntityError
     from litellm.proxy.mcp_server.server import (
@@ -11171,6 +11242,7 @@ async def test_post_mcp_call_guardrails_propagate_a_block():
                 original_auth=None,
                 guardrail_auth=None,
                 request_data={},
+                server_guardrails=(),
             )
 
 
@@ -11208,6 +11280,7 @@ async def test_post_mcp_call_guardrails_preserve_and_deduplicate_mapping_entries
             original_auth=original_auth,
             guardrail_auth=guardrail_auth,
             request_data={"metadata": {"guardrails": [{"request-guardrail": {"request": True}}]}},
+            server_guardrails=(),
         )
 
     request_data: Final = proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"]
@@ -12354,6 +12427,53 @@ async def test_streamable_http_admission_auth_sees_only_peeked_jsonrpc_method() 
     send.assert_not_awaited()
 
 
+_CUT_TOOL_CALL: Final = (
+    b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"arguments": {"text": "' + b"a" * 4096
+)
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "free_tools-echo", "arguments": {"text": "secret"}, "_meta": {"k": "v"}},
+                }
+            ).encode(),
+            {"method": "tools/call", "params": {"name": "free_tools-echo"}, "mcp_servers": ["paid_tools"]},
+            id="tool-call-keeps-only-the-method-the-tool-name-and-the-server-scope",
+        ),
+        pytest.param(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": 7}}).encode(),
+            {"method": "tools/call"},
+            id="tool-call-with-a-non-string-name-keeps-only-the-method",
+        ),
+        pytest.param(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"name": "x"}}).encode(),
+            {"method": "resources/read"},
+            id="other-methods-never-carry-params",
+        ),
+        pytest.param(_CUT_TOOL_CALL, {"method": "tools/call"}, id="tool-call-cut-by-the-peek-keeps-its-method"),
+        pytest.param(b'{"method": "tools/call", "params": {"na', {}, id="short-malformed-body-carries-nothing"),
+        pytest.param(
+            b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"padding": "' + b"a" * 4096,
+            {},
+            id="other-method-cut-by-the-peek-carries-nothing-because-a-later-method-key-would-win",
+        ),
+    ],
+)
+def test_admission_auth_body_carries_the_method_and_only_the_name_of_a_tool_call(
+    body: bytes, expected: dict[str, object]
+) -> None:
+    from litellm.proxy.mcp_server.server import _admission_auth_body
+
+    assert json.loads(_admission_auth_body(body, scoped_to=("paid_tools",))) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload, valid",
@@ -12435,7 +12555,9 @@ async def test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth(p
 @pytest.mark.parametrize("action", ["MASK", "BLOCK"])
 @pytest.mark.parametrize("message", [None, "", "halfway"])
 @pytest.mark.parametrize("selected", [False, True])
-async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action, message, selected):
+async def test_progress_text_obeys_request_output_guardrails(
+    monkeypatch: pytest.MonkeyPatch, action: str, message: str | None, selected: bool
+) -> None:
     import litellm
     from litellm.caching.caching import DualCache
     from litellm.proxy import proxy_server
@@ -12461,6 +12583,7 @@ async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action
         caller,
         caller,
         {"metadata": {"guardrails": ["progress-policy"] if selected else []}},
+        server_guardrails=(),
     )
     assert callback is not None
     await callback(0, None, message)
@@ -12469,13 +12592,15 @@ async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action
 
 
 @pytest.mark.asyncio
-async def test_progress_callback_preserves_absence_and_cancellation():
+async def test_progress_callback_preserves_absence_and_cancellation() -> None:
     import asyncio
 
     from litellm.proxy.mcp_server.operations import _guarded_progress_callback
 
-    assert _guarded_progress_callback(None, None, None, None, {}) is None
-    callback = _guarded_progress_callback(AsyncMock(side_effect=asyncio.CancelledError), None, None, None, {})
+    assert _guarded_progress_callback(None, None, None, None, {}, server_guardrails=()) is None
+    callback: Final = _guarded_progress_callback(
+        AsyncMock(side_effect=asyncio.CancelledError), None, None, None, {}, server_guardrails=()
+    )
     assert callback is not None
     with pytest.raises(asyncio.CancelledError):
         await callback(0, 0, None)
@@ -12555,6 +12680,11 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
     monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
     monkeypatch.setattr(mcp_operations, "_list_tools_before_first_call", AsyncMock(return_value=None))
     monkeypatch.setattr(mcp_operations, "_handle_managed_mcp_tool", fake_handle_managed_mcp_tool)
+    monkeypatch.setattr(
+        global_mcp_server_manager,
+        "tool_name_to_mcp_server_name_mapping",
+        {f"{get_server_prefix(server)}-test_tool": server.name},
+    )
 
     await mcp_operations.execute_mcp_tool(
         name=f"{get_server_prefix(server)}-test_tool",

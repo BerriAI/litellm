@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, groupby
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
@@ -71,13 +71,20 @@ class _SentinelBatchTable(Protocol):
 
 
 class _SentinelBatch(Protocol):
-    litellm_dailyteamspend: _SentinelBatchTable
+    @property
+    def litellm_dailyteamspend(self) -> _SentinelBatchTable: ...
 
 
 class _SentinelBatchManager(Protocol):
     async def __aenter__(self) -> _SentinelBatch: ...
 
-    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool | None: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None: ...
 
 
 class _SupportsGet(Protocol):
@@ -327,7 +334,7 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
     for charge in deployment_day.charges:
         table.upsert(
             where={
-                "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
+                "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint_user_id_ai_tool": {
                     "team_id": charge.team_id,
                     "date": deployment_day.date_str,
                     "api_key": PTU_SENTINEL_API_KEY,
@@ -335,6 +342,8 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
                     "custom_llm_provider": "",
                     "mcp_namespaced_tool_name": "",
                     "endpoint": "",
+                    "user_id": "",
+                    "ai_tool": "",
                 }
             },
             data={

@@ -41,6 +41,8 @@ __all__ = [
     "is_server_tool_search_tool",
     "provider_builds_anthropic_request",
     "provider_chat_config",
+    "request_runs_tool_search",
+    "route_runs_tool_search",
     "runs_tool_search_on_the_server",
     "tool_search_call_ids",
     "tool_search_routing",
@@ -202,10 +204,10 @@ def input_without_unanswered_anthropic_tool_search_calls(
 
 
 def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseConfig | None":
-    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.utils import ProviderConfigManager
 
-    _, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    _, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     try:
         llm_provider: Final = LlmProviders(provider)
     except ValueError:
@@ -215,6 +217,20 @@ def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseCo
 
 def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
     return chat_config_builds_anthropic_request(provider_chat_config(model, custom_llm_provider))
+
+
+def route_runs_tool_search(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.utils import supports_tool_search
+
+    return supports_tool_search(
+        model=model, custom_llm_provider=custom_llm_provider
+    ) and provider_builds_anthropic_request(model, custom_llm_provider)
+
+
+def request_runs_tool_search(tools: Sequence[object], model: str, custom_llm_provider: str | None) -> bool:
+    if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools):
+        return provider_builds_anthropic_request(model, custom_llm_provider)
+    return has_server_tool_search(tools) and route_runs_tool_search(model, custom_llm_provider)
 
 
 def chat_config_builds_anthropic_request(chat_config: object) -> bool:

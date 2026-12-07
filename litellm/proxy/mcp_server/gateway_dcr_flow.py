@@ -58,6 +58,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -100,6 +101,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 _DCR_CLAIMS_TARGET: Final = "mcp_dcr_claims"
 
@@ -177,6 +179,16 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
+HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
+"""What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
+a server rather than the user's machine, so it gets the inference routes, never the management ones,
+and expires in minutes. The rotating refresh token, which a revocation ends, renews it. Both are bound
+to the key the client proved at the token endpoint (RFC 9449), so neither is usable without it."""
+_DPOP_REPLAY_CACHE_PREFIX: Final = "mcp_gateway_dcr_dpop_used:"
+_DPOP_REQUIRED_DESCRIPTION: Final = (
+    f"a grant for a hosted callback needs a DPoP proof ({DPOP_ALGORITHM}) for POST on the token endpoint"
+)
 """The audience a native client (``lite login --pkce``, a Go CLI) asks for by sending the
 proxy base URL itself as the RFC 8707 ``resource``: the grant then mints the proxy-API CLI
 credential that LLM routes accept, instead of the MCP-only session pair."""
@@ -190,6 +202,7 @@ class MintedProxyCredential(LiteLLMBaseModel):
     expires_in: int = Field(gt=0)
     user_id: str = Field(min_length=1)
     team_id: str | None = None
+    user_role: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -198,7 +211,15 @@ class MintProxyCredential(Protocol):
     and mints the same credential ``lite login`` mints."""
 
     def __call__(
-        self, user_id: str, team_id: str | None, /, *, allowed_routes: Sequence[str] | None = None
+        self,
+        user_id: str,
+        team_id: str | None,
+        /,
+        *,
+        allowed_routes: Sequence[str] | None = None,
+        expires_in: int | None = None,
+        dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -264,6 +285,7 @@ class AssertionIdentity(SubjectIdentity):
     replay_ttl_seconds: int = Field(gt=0)
     scope: str | None = None
     allowed_routes: tuple[str, ...] | None = None
+    agent: AgentStamp | None = None
 
 
 class ExchangeSubjectToken(Protocol):
@@ -283,9 +305,7 @@ class ConsentTeam(LiteLLMBaseModel):
 class LookupVendorCredential(Protocol):
     """Injected read of a user's vendor credential for one server."""
 
-    def __call__(
-        self, user_id: str, server_id: str, requested_scopes: tuple[str, ...] = (), /
-    ) -> Awaitable[VendorCredentialState]: ...
+    def __call__(self, user_id: str, server: MCPServer, /) -> Awaitable[VendorCredentialState]: ...
 
 
 class LookupServerReachability(Protocol):
@@ -299,7 +319,13 @@ class LookupConsentTeams(Protocol):
 
 
 async def _refuse_proxy_credential(
-    user_id: str, team_id: str | None, *, allowed_routes: Sequence[str] | None = None
+    user_id: str,
+    team_id: str | None,
+    *,
+    allowed_routes: Sequence[str] | None = None,
+    expires_in: int | None = None,
+    dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -329,9 +355,7 @@ async def _refuse_assertion(
     )
 
 
-async def _unavailable_vendor_credential(
-    user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()
-) -> VendorCredentialState:
+async def _unavailable_vendor_credential(user_id: str, server: MCPServer) -> VendorCredentialState:
     return "unavailable"
 
 
@@ -411,6 +435,7 @@ class _ConnectFlow(_ServerScopedSealedModel):
     audience: SessionAudience | None = None
     requested_scopes: tuple[str, ...] = ()
     upstream_scopes: tuple[UpstreamScope, ...] = ()
+    unresolved_resource: Literal[True] | None = None
 
 
 class _GatewayAuthCode(_ServerScopedSealedModel):
@@ -438,7 +463,9 @@ def is_gateway_dcr_client_id(client_id: str | None) -> bool:
 
 def _oauth_error(status_code: int, error: str, description: str) -> JSONResponse:
     """RFC 6749 section 5.2 / RFC 7591 section 3.2.2 error body. Descriptions carry no
-    token, code, or URL material so they are safe to relay to any client."""
+    token, code, or URL material so they are safe to relay to any client, and to log: without
+    the log line an operator cannot tell why a client's token or registration request failed."""
+    verbose_logger.warning("MCP OAuth error response: %s %s: %s", status_code, error, description)
     return JSONResponse(
         status_code=status_code,
         content={"error": error, "error_description": description},
@@ -512,6 +539,12 @@ def open_gateway_dcr_client(client_id: str) -> GatewayDcrClient | None:
     return _open_sealed(client_id, GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient, _CLIENT_RECORD_DEBUG_KEY)
 
 
+def _bounded_redirect_uri_strings(raw_uris: Sequence[object]) -> tuple[str, ...] | None:
+    """Return the entries as strings, or ``None`` when any entry is not a string within the length limit."""
+    uris: Final = tuple(uri for uri in raw_uris if isinstance(uri, str) and len(uri) <= MAX_REDIRECT_URI_LENGTH)
+    return uris if len(uris) == len(raw_uris) else None
+
+
 async def register_aggregate_client(
     request: Request, request_body: Mapping[str, object], token_exchange_available: bool
 ) -> Response:
@@ -543,13 +576,14 @@ async def register_aggregate_client(
             "invalid_redirect_uri",
             f"redirect_uris must be a list of 1 to {MAX_REDIRECT_URIS} URIs",
         )
-    if not all(isinstance(uri, str) and len(uri) <= MAX_REDIRECT_URI_LENGTH for uri in raw_uris):
+    uris: Final = _bounded_redirect_uri_strings(raw_uris)
+    if uris is None:
         return _oauth_error(
             400,
             "invalid_redirect_uri",
             f"each redirect URI must be a string of at most {MAX_REDIRECT_URI_LENGTH} characters",
         )
-    for uri in raw_uris:
+    for uri in uris:
         parsed = urlparse(uri)
         try:
             if validate_redirect_uri_shape(parsed):
@@ -567,7 +601,7 @@ async def register_aggregate_client(
         )
     now: Final = datetime.now(timezone.utc)
     client_id: Final = _seal(
-        GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient(redirect_uris=tuple(raw_uris), iat=int(now.timestamp()))
+        GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient(redirect_uris=uris, iat=int(now.timestamp()))
     )
     if len(client_id) > MAX_CLIENT_ID_LENGTH:
         return _oauth_error(400, "invalid_client_metadata", "registered metadata is too large")
@@ -576,7 +610,7 @@ async def register_aggregate_client(
         content={
             "client_id": client_id,
             "client_id_issued_at": int(now.timestamp()),
-            "redirect_uris": list(raw_uris),
+            "redirect_uris": list(uris),
             "token_endpoint_auth_method": "none",
             "grant_types": list(supported_grant_types(token_exchange_available)),
             "response_types": ["code"],
@@ -756,11 +790,18 @@ def aggregate_authorize(
         if resource_scoped_server is not None and not upstream_scopes
         else (),
         upstream_scopes=upstream_scopes,
+        unresolved_resource=True
+        if resource is not None and resource_scoped_server is None and not _is_aggregate_resource(request, resource)
+        else None,
     )
-    connect_url: Final = _append_query_params(f"{base_url}/ui/connect", (("connect_flow", handle),))
+    connect_url: Final = _append_query_params(f"{base_url}/ui/connect/", (("connect_flow", handle),))
     response: Final = RedirectResponse(connect_url, status_code=303)
     _set_flow_cookie(response, request, handle, flow)
     return response
+
+
+async def _no_hosted_redirect_origin() -> str | None:
+    return None
 
 
 async def native_client_authorize(
@@ -773,21 +814,29 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
-    aggregate verb plus a loopback-only redirect (the credential this grant mints is the
-    user's personal proxy key, which belongs on their own machine and never behind a hosted
-    callback), then the consent page rendered right here (no connect-page interlude, since
-    there is no per-server vaulting to do) with the flow sealed into the per-flow cookie
-    and its handle carried only in the form, never in a URL."""
+    aggregate verb plus a redirect confined to loopback (the credential this grant mints is the
+    user's personal proxy key, which belongs on their own machine) or to the origin
+    ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
+    credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
+    connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
+    into the per-flow cookie and its handle carried only in the form, never in a URL."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    if not is_loopback_redirect_host(urlparse(redirect_uri)):
-        return _oauth_error(400, "invalid_request", "a proxy-API grant may only redirect to a loopback address")
+    if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
+        await lookup_hosted_redirect_origin() or ""
+    ):
+        return _oauth_error(
+            400,
+            "invalid_request",
+            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+        )
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
@@ -842,6 +891,7 @@ class NativeClientAuthContract(TypedDict):
     code_challenge_methods_supported: ReadOnly[tuple[str, ...]]
     token_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     revocation_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
+    dpop_signing_alg_values_supported: ReadOnly[tuple[str, ...]]
 
 
 def native_client_auth_contract(
@@ -865,6 +915,7 @@ def native_client_auth_contract(
         "code_challenge_methods_supported": ("S256",),
         "token_endpoint_auth_methods_supported": ("none",),
         "revocation_endpoint_auth_methods_supported": ("none",),
+        "dpop_signing_alg_values_supported": (DPOP_ALGORITHM,),
     }
     return contract
 
@@ -919,6 +970,7 @@ def _new_connect_flow(
     audience: SessionAudience | None,
     requested_scopes: tuple[str, ...] = (),
     upstream_scopes: tuple[UpstreamScope, ...] = (),
+    unresolved_resource: Literal[True] | None = None,
 ) -> _ConnectFlow:
     now: Final = datetime.now(timezone.utc)
     return _ConnectFlow(
@@ -933,6 +985,7 @@ def _new_connect_flow(
         audience=audience,
         requested_scopes=requested_scopes,
         upstream_scopes=upstream_scopes,
+        unresolved_resource=unresolved_resource,
     )
 
 
@@ -1028,6 +1081,8 @@ class ConnectFlowDescription(TypedDict):
     connected: ReadOnly[bool | None]
     servers: ReadOnly[Sequence[ConnectFlowServer] | None]
     requested_scopes: NotRequired[ReadOnly[tuple[str, ...]]]
+    selectable: NotRequired[ReadOnly[Literal[False]]]
+    required_server_ids: NotRequired[ReadOnly[tuple[str, ...]]]
 
 
 async def _describe_connect_flow_server(
@@ -1036,7 +1091,7 @@ async def _describe_connect_flow_server(
     interactive: bool,
     lookup_vendor_credential: LookupVendorCredential,
 ) -> ConnectFlowServer | Response:
-    credential: Final = await lookup_vendor_credential(user_id, server.server_id) if interactive else "present"
+    credential: Final = await lookup_vendor_credential(user_id, server) if interactive else "present"
     if credential == "unavailable":
         return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
     return {
@@ -1118,11 +1173,7 @@ async def _describe_interactive_target(
     scopes: tuple[str, ...],
     lookup_vendor_credential: LookupVendorCredential,
 ) -> ConnectFlowDescription | Response:
-    credential: Final = (
-        await lookup_vendor_credential(flow.user_id, server.server_id, scopes)
-        if scopes
-        else await lookup_vendor_credential(flow.user_id, server.server_id)
-    )
+    credential: Final = await lookup_vendor_credential(flow.user_id, server)
     if credential == "unavailable":
         return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
     described: Final[ConnectFlowDescription] = {
@@ -1174,6 +1225,17 @@ async def _describe_upstream_scope_flow(
     return descriptions[0]
 
 
+def _with_selection_limits(flow: _ConnectFlow, described: ConnectFlowDescription) -> ConnectFlowDescription:
+    if flow.unresolved_resource:
+        unselectable: Final[ConnectFlowDescription] = {**described, "selectable": False}
+        return unselectable
+    if not flow.upstream_scopes:
+        return described
+    required: Final = tuple(dict.fromkeys(item.server_id for item in flow.upstream_scopes))
+    with_required: Final[ConnectFlowDescription] = {**described, "required_server_ids": required}
+    return with_required
+
+
 async def describe_connect_flow(
     request: Request,
     flow_handle: str,
@@ -1188,7 +1250,7 @@ async def describe_connect_flow(
     return (
         described
         if isinstance(described, Response)
-        else JSONResponse(content=described, headers=TOKEN_NO_CACHE_HEADERS)
+        else JSONResponse(content=_with_selection_limits(opened, described), headers=TOKEN_NO_CACHE_HEADERS)
     )
 
 
@@ -1202,6 +1264,8 @@ async def complete_connect_flow(
     decision: str | None = None,
     lookup_vendor_credential: LookupVendorCredential = _unavailable_vendor_credential,
     lookup_server_reachability: LookupServerReachability = _unreachable_server,
+    selected_server_ids: Sequence[str] = (),
+    master_key: str | None = None,
 ) -> Response:
     """Mint the code only after a deliberate POST by the sealed user.
 
@@ -1227,22 +1291,78 @@ async def complete_connect_flow(
             return _oauth_error(400, "invalid_request", "authorize the requested MCP server before finishing")
         if described["connected"] is False:
             return _oauth_error(400, "invalid_request", "authorize the requested MCP server before finishing")
+    narrowed: Final = (
+        opened
+        if decision == "deny"
+        else await _narrowed_to_selection(opened, selected_server_ids, lookup_server_reachability, master_key)
+    )
+    if isinstance(narrowed, Response):
+        return narrowed
     flow_refusal: Final = _claim_refusal(
         await _SingleUseGuard(cache).claim(
             f"{_USED_FLOW_CACHE_PREFIX}{opened.jti}", CONNECT_FLOW_TTL_SECONDS + _CLAIM_TTL_BUFFER_SECONDS
         ),
-        replayed=_oauth_error(
+        replayed=lambda: _oauth_error(
             400, "invalid_request", "this connect flow was already completed; restart the connection"
         ),
     )
     if flow_refusal is not None:
         return flow_refusal
     response: Final = (
-        _denied_flow_response(opened) if decision == "deny" else _approved_flow_response(opened, delivery, team_id, now)
+        _denied_flow_response(narrowed)
+        if decision == "deny"
+        else _approved_flow_response(narrowed, delivery, team_id, now)
     )
     path, secure = _cookie_path_and_secure(request)
     response.delete_cookie(key=_flow_cookie_name(flow_handle), path=path, secure=secure, httponly=True, samesite="lax")
     return response
+
+
+async def _narrowed_to_selection(
+    flow: _ConnectFlow,
+    selected_server_ids: Sequence[str],
+    lookup_server_reachability: LookupServerReachability,
+    master_key: str | None,
+) -> _ConnectFlow | Response:
+    if (
+        not any(server_id.strip() for server_id in selected_server_ids)
+        or flow.resource_server_ids is not None
+        or flow.audience is not None
+        or flow.unresolved_resource
+    ):
+        return flow
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # import cycle
+        global_mcp_server_manager,
+    )
+
+    listed_ids: Final = frozenset(server.server_id for server in global_mcp_server_manager.get_registry().values())
+    known_ids: Final = tuple(dict.fromkeys(server_id for server_id in selected_server_ids if server_id in listed_ids))
+    if not known_ids:
+        return _oauth_error(400, "invalid_request", "the requested MCP server is no longer available")
+    reachable_ids: Final = tuple(
+        [server_id for server_id in known_ids if await lookup_server_reachability(flow.user_id, server_id)]
+    )
+    if not reachable_ids:
+        return _oauth_error(400, "invalid_request", "you do not have access to the requested MCP server")
+    upstream_ids: Final = tuple(item.server_id for item in flow.upstream_scopes)
+    granted: Final = tuple(dict.fromkeys((*upstream_ids, *reachable_ids)))
+    if not _session_tokens_fit(flow, granted, master_key):
+        return _oauth_error(
+            400, "invalid_request", "too many MCP servers are turned on for one connection, turn some off and try again"
+        )
+    return flow.model_copy(update={"resource_server_ids": granted})
+
+
+def _session_tokens_fit(flow: _ConnectFlow, server_ids: tuple[str, ...], master_key: str | None) -> bool:
+    """A grant that cannot be minted would fail at /token after the code is spent."""
+    keys: Final = None if master_key is None else active_session_signing_keys(master_key)
+    if not isinstance(keys, SessionSigningKeys):
+        return True
+    principal: Final = SessionPrincipal(user_id=flow.user_id, client_id=flow.client_id, resource_server_ids=server_ids)
+    now: Final = datetime.now(timezone.utc)
+    access: Final = mint_session_token(principal, keys, now)
+    rotated_refresh: Final = mint_session_refresh_token(principal, keys, now, family=secrets.token_urlsafe(16))
+    return isinstance(access, MintedSessionToken) and isinstance(rotated_refresh, MintedSessionToken)
 
 
 def _state_param(state: str) -> tuple[tuple[str, str], ...]:
@@ -1321,16 +1441,17 @@ ClaimOutcome = Literal["first", "replayed", "unavailable"]
 _CLAIM_UNAVAILABLE_DESCRIPTION: Final = "the single-use record is unavailable right now; try again shortly"
 
 
-def _claim_refusal(outcome: ClaimOutcome, replayed: Response) -> Response | None:
+def _claim_refusal(outcome: ClaimOutcome, replayed: Callable[[], Response]) -> Response | None:
     """A claim that is not the first caller's is refused, but the two reasons must stay apart on the
     wire: a replay is the grant's own 4xx, while a shared backend that could not record the claim is
     a 503 (RFC 7009 section 2.2.1, RFC 6749 section 5.2 ``temporarily_unavailable``), so the client
-    keeps the still-valid token and retries instead of being told it was already used."""
+    keeps the still-valid token and retries instead of being told it was already used. ``replayed``
+    is a thunk so the error body (and its log) is built only when a replay actually happened."""
     match outcome:
         case "first":
             return None
         case "replayed":
-            return replayed
+            return replayed()
         case "unavailable":
             return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
         case _:
@@ -1368,7 +1489,7 @@ class _SingleUseGuard:
         from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
 
         # Resolve the shared authority HERE rather than trusting the injected cache: callers pass
-        # user_api_key_cache, which only carries a redis_cache when enable_redis_auth_cache is set
+        # mcp_state_cache, which only carries a redis_cache when enable_redis_auth_cache is set
         # (off by default), so a guard that read its injected cache silently degraded every claim to
         # a per-worker count on a stock multi-worker deployment. redis_usage_cache is the store the
         # proxy already treats as cross-worker, so no call site can wire the guarantee away.
@@ -1450,13 +1571,15 @@ def _session_token_pair(
 
 class _ProxyCredentialTokenResponse(TypedDict):
     access_token: ReadOnly[str]
-    token_type: ReadOnly[Literal["Bearer"]]
+    token_type: ReadOnly[Literal["Bearer", "DPoP"]]
     expires_in: ReadOnly[int]
     refresh_token: NotRequired[ReadOnly[str]]
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
+    user_role: ReadOnly[str | None]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
+    agent_id: NotRequired[ReadOnly[str]]
 
 
 def proxy_credential_response(
@@ -1471,7 +1594,8 @@ def proxy_credential_response(
     login`` stores (accepted on every proxy route with user and team attribution), and
     the refresh token is a gateway-sealed rotating token bound to the team the credential
     was minted for, so a renewal keeps the team the user consented to, and to the rotation
-    chain (``family``) the presented token belonged to. A token exchange also states
+    chain (``family``) the presented token belonged to. ``user_role`` is the role the credential
+    carries, so an application that signs people in here can follow it. A token exchange also states
     ``issued_token_type``, which RFC 8693 section 2.2.1 requires."""
     bound_principal: Final = principal.model_copy(update=MappingProxyType({"team_id": minted.team_id}))
     refresh: Final = mint_session_refresh_token(bound_principal, signing.keys, signing.now, family=family)
@@ -1479,11 +1603,12 @@ def proxy_credential_response(
         return _oauth_error(500, "server_error", "failed to mint the session credential")
     renewable: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
-        "token_type": "Bearer",
+        "token_type": "Bearer" if principal.dpop_jkt is None else "DPoP",
         "expires_in": minted.expires_in,
         "refresh_token": refresh.token.get_secret_value(),
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
     credential: Final[_ProxyCredentialTokenResponse] = renewable if scope is None else {**renewable, "scope": scope}
     if issued_token_type is None:
@@ -1492,17 +1617,23 @@ def proxy_credential_response(
     return JSONResponse(status_code=200, content=exchanged, headers=TOKEN_NO_CACHE_HEADERS)
 
 
-def assertion_credential_response(minted: MintedProxyCredential, scope: str | None) -> Response:
+def assertion_credential_response(
+    minted: MintedProxyCredential, scope: str | None, agent: AgentStamp | None = None
+) -> Response:
     """The proxy-API token response for an assertion grant: the same access token, with the
-    scope the assertion carried, and no refresh token."""
+    scope the assertion carried, the agent it was stamped for, and no refresh token."""
     unscoped: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
         "token_type": "Bearer",
         "expires_in": minted.expires_in,
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
-    credential: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    scoped: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    credential: Final[_ProxyCredentialTokenResponse] = (
+        scoped if agent is None else {**scoped, "agent_id": agent.agent_id}
+    )
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)
 
 
@@ -1674,12 +1805,22 @@ class _ProxyCredentialIssuer:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
             return ended
-        minted: Final = await self._mint_proxy_credential(principal.user_id, principal.team_id)
+        minted: Final = await (
+            self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                allowed_routes=HOSTED_CLIENT_ROUTES,
+                expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
+                dpop_jkt=principal.dpop_jkt,
+            )
+            if principal.dpop_jkt is not None
+            else self._mint_proxy_credential(principal.user_id, principal.team_id)
+        )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         refusal: Final = _claim_refusal(
             await self._guard.claim(claim_key, claim_ttl_seconds),
-            replayed=_oauth_error(400, "invalid_grant", replayed),
+            replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
         )
         if refusal is not None:
             return refusal
@@ -1725,6 +1866,16 @@ class _GrantIssuer:
             case _:
                 assert_never(principal.audience)
 
+    async def token_endpoint_proof(self, bound_key: str | None = None) -> DpopProof | Response:
+        """This token request's proof, or the refusal for one that is missing, invalid, replayed or
+        signed by another key than the grant is bound to."""
+        proof: Final = await _unreplayed_proof(self._request, self._guard, "/token")
+        if isinstance(proof, DpopProof) and (bound_key is None or hmac.compare_digest(proof.jkt, bound_key)):
+            return proof
+        if proof == "unavailable":
+            return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
+        return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
+
     async def _issue_session_pair(
         self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
     ) -> Response:
@@ -1736,7 +1887,7 @@ class _GrantIssuer:
             return _reload_failure_response(failure)
         refusal: Final = _claim_refusal(
             await self._guard.claim(claim_key, claim_ttl_seconds),
-            replayed=_oauth_error(400, "invalid_grant", replayed),
+            replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
         )
         if refusal is not None:
             return refusal
@@ -1788,16 +1939,16 @@ class _GrantIssuer:
             return _subject_token_refusal_response(identity)
         refused: Final = _claim_refusal(
             await self._guard.claim(identity.replay_key, identity.replay_ttl_seconds),
-            _oauth_error(400, "invalid_grant", "the assertion has already been redeemed"),
+            lambda: _oauth_error(400, "invalid_grant", "the assertion has already been redeemed"),
         )
         if refused is not None:
             return refused
         minted: Final = await self._mint_proxy_credential(
-            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes
+            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes, agent=identity.agent
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
-        return assertion_credential_response(minted, identity.scope)
+        return assertion_credential_response(minted, identity.scope, identity.agent)
 
     def _assertion_target_refusal(self) -> Response | None:
         """An ID-JAG names the proxy origin or its MCP resource (``{base}/mcp``) as ``aud``, and an RFC
@@ -1843,6 +1994,10 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_target", "resource does not match the scope this code was issued for")
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
+    hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+    proof: Final = await issue.token_endpoint_proof() if hosted else None
+    if isinstance(proof, Response):
+        return proof
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(
@@ -1852,10 +2007,49 @@ async def _authorization_code_grant(
             resource_server_ids=parsed.resource_server_ids,
             audience=parsed.audience,
             team_id=parsed.team_id,
+            dpop_jkt=None if proof is None else proof.jkt,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
         replayed="the authorization code was already used",
+    )
+
+
+async def _unreplayed_proof(
+    request: Request, guard: _SingleUseGuard, route: str, access_token: str | None = None
+) -> DpopProof | Literal["invalid", "unavailable"]:
+    """The request's DPoP proof when it is valid for this exact method, URL and credential and its
+    ``jti`` has not been presented before, on the token endpoint and the API alike. A claim the shared
+    store could not record is ``unavailable``, never ``invalid``, so the client keeps its grant and retries."""
+    proof: Final = open_dpop_proof(
+        request.headers.get("dpop"),
+        method=request.method,
+        url=f"{get_request_base_url(request)}{route}",
+        now=datetime.now(timezone.utc).timestamp(),
+        access_token=access_token,
+    )
+    if proof is None:
+        return "invalid"
+    claimed: Final = await guard.claim(
+        f"{_DPOP_REPLAY_CACHE_PREFIX}{proof.jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
+    )
+    return proof if claimed == "first" else "invalid" if claimed == "replayed" else "unavailable"
+
+
+async def require_dpop_proof(
+    request: Request, route: str, access_token: str, dpop_jkt: object, cache: DualCache
+) -> None:
+    """Refuse a request carrying a key-bound proxy credential unless it also carries a fresh, unreplayed
+    proof signed by the key the credential is bound to."""
+    proof: Final = await _unreplayed_proof(request, _SingleUseGuard(cache), route, access_token)
+    if isinstance(proof, DpopProof) and isinstance(dpop_jkt, str) and hmac.compare_digest(proof.jkt, dpop_jkt):
+        return
+    if proof == "unavailable":
+        raise HTTPException(status_code=503, detail=_CLAIM_UNAVAILABLE_DESCRIPTION)
+    raise HTTPException(
+        status_code=401,
+        detail="This credential is bound to a client key: send a fresh DPoP proof for this request",
+        headers={"WWW-Authenticate": f'DPoP error="invalid_dpop_proof", algs="{DPOP_ALGORITHM}"'},
     )
 
 
@@ -1883,6 +2077,10 @@ async def _refresh_token_grant(
         return opened
     if _resource_conflicts_with_scope(request, resource, opened.principal.resource_server_ids):
         return _oauth_error(400, "invalid_target", "resource does not match the scope this token was issued for")
+    bound_key: Final = opened.principal.dpop_jkt
+    unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
+    if isinstance(unproven, Response):
+        return unproven
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

@@ -12,11 +12,12 @@ import litellm
 from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.rust_bridge.detectors import api_base, call_callbacks, overridden, present
 from litellm.rust_bridge.public_call import NativeCall, optional_mapping, optional_sequence, optional_str
+from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 
 if TYPE_CHECKING:
     from openai.types.responses import ResponseInputParam
 
-    from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS, ResponsesAPIOptionalRequestParams
+    from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS
 
 
 def client_headers(request: NativeCall) -> bool:
@@ -46,15 +47,21 @@ def chat_completions_bridge(request: NativeCall) -> bool:
     )
 
 
-def _openai_model(request: NativeCall) -> str:
+def _model_and_provider(request: NativeCall) -> tuple[str, str | None]:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
     model: Final = str(request.resolved["model"])
+    custom_llm_provider: Final = optional_str(request.resolved.get("custom_llm_provider"))
     try:
-        return get_llm_provider(model, optional_str(request.resolved.get("custom_llm_provider")))[0]
+        resolved_model, resolved_provider, _, _ = get_llm_provider(model, custom_llm_provider)
     except BadRequestError:
-        return model
+        return model, custom_llm_provider
+    return resolved_model, resolved_provider
+
+
+def _openai_model(request: NativeCall) -> str:
+    return _model_and_provider(request)[0]
 
 
 def _model_info(request: NativeCall) -> Mapping[str, object] | None:
@@ -84,16 +91,19 @@ def managed_resource_ids(request: NativeCall) -> bool:
 
 
 def input_rewrite(request: NativeCall) -> bool:
-    """Python normalizes replayed Responses items and removes unsupported IDs or namespaces."""
+    """Python normalizes replayed Responses items and removes unsupported IDs, namespaces or Gemini signatures."""
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.utils import responses_input_without_foreign_thought_signatures
 
     input_value: Final = request.resolved.get("input")
     if not isinstance(input_value, list):
         return False
-    config: Final = OpenAIResponsesAPIConfig()
-    replayable: Final = config._drop_bridge_minted_reasoning_items(  # pyright: ignore[reportPrivateUsage]  # use the handler's replay policy
+    unsigned: Final = responses_input_without_foreign_thought_signatures(
         cast("ResponseInputParam", input_value),  # cast-ok: the handler accepts unvalidated input items
+        *_model_and_provider(request),
     )
+    config: Final = OpenAIResponsesAPIConfig()
+    replayable: Final = config._drop_bridge_minted_reasoning_items(unsigned)  # pyright: ignore[reportPrivateUsage]  # use the handler's replay policy
     normalized: Final = config._validate_input_param(replayable)  # pyright: ignore[reportPrivateUsage]  # use the handler's normalization
     cleaned: Final = config._drop_foreign_tool_call_item_ids(normalized)  # pyright: ignore[reportPrivateUsage]  # use the handler's id cleanup
     return config.strip_custom_tool_call_namespace_from_responses_input(cleaned) != input_value
@@ -160,9 +170,12 @@ _PARAMS: Final = TypeAdapter(dict[str, object])
 def model_param_gating(request: NativeCall) -> bool:
     """Python clamps, drops or remaps Responses params according to the model's capabilities."""
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-    from litellm.rust_bridge.host.routes.responses import PARAMETERS
 
-    params: Final = {name: request.resolved[name] for name in PARAMETERS if request.resolved.get(name) is not None}
+    params: Final = {
+        name: request.resolved[name]
+        for name in ResponsesAPIOptionalRequestParams.__annotations__
+        if request.resolved.get(name) is not None
+    }
     mapped: Final = _PARAMS.validate_python(
         OpenAIResponsesAPIConfig().map_openai_params(  # pyright: ignore[reportUnknownMemberType]  # returns a bare dict
             cast("ResponsesAPIOptionalRequestParams", params),  # cast-ok: the handler passes these kwargs
