@@ -10,6 +10,7 @@ import { useChatShell } from "@/contexts/ChatShellContext";
 import { getChatRoutes } from "@/components/chat/ChatShell";
 import ChatMessages from "@/components/chat/ChatMessages";
 import MCPConnectPicker from "@/components/chat/MCPConnectPicker";
+import { useChatToolDiscovery } from "@/components/chat/useChatToolDiscovery";
 import { fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import type { AssistantMessageUpdate, ChatAttachment, ChatMessage } from "@/components/chat/types";
 import ChatModelPicker, { isChatModel, modelChatMode, type ChatMode } from "@/components/chat/ChatModelPicker";
@@ -99,6 +100,7 @@ export default function ChatConversationPage() {
     updateLastAssistantMessage,
     truncateFromMessage,
   } = useChatShell();
+  const discoverTools = useChatToolDiscovery(accessToken);
 
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [models, setModels] = useState<ModelGroup[]>([]);
@@ -644,6 +646,7 @@ export default function ChatConversationPage() {
                     <MCPConnectPicker
                       key={accessToken}
                       accessToken={accessToken}
+                      discoverTools={discoverTools}
                       selectedServers={selectedMCPServers}
                       onChange={setSelectedMCPServers}
                     />

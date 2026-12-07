@@ -5,27 +5,28 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Logo } from "@/components/molecules/logo/Logo";
-import { fetchMCPServers, listMCPTools } from "../networking";
+import { fetchMCPServers } from "../networking";
 import { MCPServer, mcpServerDisplayName } from "../mcp_tools/types";
+import type { DiscoveryFailure, useChatToolDiscovery } from "./useChatToolDiscovery";
 
 interface Props {
   accessToken: string;
+  discoverTools: ReturnType<typeof useChatToolDiscovery>;
   selectedServers: string[];
   onChange: React.Dispatch<React.SetStateAction<string[]>>;
 }
 
-type ToolState = "checking" | "toolsUnavailable" | "noTools" | "accessDenied" | "unreachable";
+type ToolState = "checking" | DiscoveryFailure;
 
-const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onChange }) => {
+const MCPConnectPicker: React.FC<Props> = ({ accessToken, discoverTools, selectedServers, onChange }) => {
   const { t } = useTranslation();
   const [catalog, setCatalog] = useState<MCPServer[] | "loading" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
   const [toolStates, setToolStates] = useState<Record<string, ToolState | undefined>>({});
-  const pendingDiscovery = useRef(new Map<string, ReturnType<typeof listMCPTools>>());
+  const pendingDiscovery = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
-    const pending = pendingDiscovery.current;
 
     fetchMCPServers(accessToken).then(
       (data) => {
@@ -39,7 +40,6 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
 
     return () => {
       cancelled = true;
-      pending.clear();
     };
   }, [accessToken, attempt]);
 
@@ -53,23 +53,17 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
 
     const pending = pendingDiscovery.current;
     if (pending.has(id)) return;
-    const request = listMCPTools(accessToken, id);
-    pending.set(id, request);
+    pending.add(id);
     setToolStates((current) => ({ ...current, [id]: "checking" }));
-    const result = await request.catch(() => null);
-    if (pending.get(id) !== request) return;
+    const result = await discoverTools(id);
     pending.delete(id);
-
-    if (result?.tools?.length && !result.error) {
+    if (result === "superseded") return;
+    if (result === "available") {
       setToolStates((current) => ({ ...current, [id]: undefined }));
       onChange((current) => (current.includes(name) ? current : [...current, name]));
       return;
     }
-    const reason = result?.details?.detail?.error ?? result?.error;
-    let failure: ToolState = result ? "noTools" : "toolsUnavailable";
-    if (reason === "unreachable") failure = "unreachable";
-    else if (result?.error) failure = result.status === 403 ? "accessDenied" : "toolsUnavailable";
-    setToolStates((current) => ({ ...current, [id]: failure }));
+    setToolStates((current) => ({ ...current, [id]: result }));
   };
 
   return (

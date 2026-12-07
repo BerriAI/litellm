@@ -2,6 +2,7 @@ import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import MCPConnectPicker from "./MCPConnectPicker";
+import { useChatToolDiscovery } from "./useChatToolDiscovery";
 import { fetchMCPServers, listMCPTools } from "../networking";
 import type { MCPServer } from "../mcp_tools/types";
 import { setServerRootPath } from "@/lib/serverRootPath";
@@ -38,7 +39,7 @@ describe("MCPConnectPicker logos", () => {
     setServerRootPath("/litellm");
     vi.mocked(fetchMCPServers).mockResolvedValue(servers);
 
-    render(<MCPConnectPicker accessToken="tok" selectedServers={[]} onChange={vi.fn()} />);
+    render(<ChatTools />);
 
     expect(await screen.findByText("external_logo")).toBeInTheDocument();
     expect(screen.getByAltText("external_logo logo")).toHaveAttribute("src", "https://cdn.example.com/ext.png");
@@ -48,7 +49,7 @@ describe("MCPConnectPicker logos", () => {
   it("renders no logo at all for servers without logo_url", async () => {
     vi.mocked(fetchMCPServers).mockResolvedValue(servers);
 
-    render(<MCPConnectPicker accessToken="tok" selectedServers={[]} onChange={vi.fn()} />);
+    render(<ChatTools />);
 
     expect(await screen.findByText("no_logo")).toBeInTheDocument();
     expect(screen.queryByAltText("no_logo logo")).not.toBeInTheDocument();
@@ -64,9 +65,17 @@ const lens: MCPServer = {
 
 function ChatTools({ open = true }: { open?: boolean }) {
   const [selected, setSelected] = React.useState<string[]>([]);
+  const discoverTools = useChatToolDiscovery("example");
   return (
     <>
-      {open && <MCPConnectPicker accessToken="example" selectedServers={selected} onChange={setSelected} />}
+      {open && (
+        <MCPConnectPicker
+          accessToken="example"
+          discoverTools={discoverTools}
+          selectedServers={selected}
+          onChange={setSelected}
+        />
+      )}
       <output aria-label="Selected routing names">{selected.join(",")}</output>
     </>
   );
@@ -125,6 +134,20 @@ describe("selecting chat tools", () => {
     pending.resolve(catalog);
     expect(await screen.findByRole("switch", { name: "lens", checked: true })).toBeChecked();
     expect(screen.getByLabelText("Selected routing names")).toHaveTextContent("external_logo,lens");
+  });
+
+  it("keeps a successful selection when discovery finishes after the menu closes", async () => {
+    vi.mocked(fetchMCPServers).mockResolvedValue([lens]);
+    const first = Promise.withResolvers<{ tools: { name: string }[] }>();
+    vi.mocked(listMCPTools).mockReturnValueOnce(first.promise);
+    const { rerender } = render(<ChatTools />);
+
+    fireEvent.click(await screen.findByText("LiteLLM Lens"));
+    rerender(<ChatTools open={false} />);
+    await act(async () => first.resolve({ tools: [{ name: "list_traces" }] }));
+    expect(screen.getByLabelText("Selected routing names")).toHaveTextContent("lens");
+    rerender(<ChatTools />);
+    expect(await screen.findByRole("switch", { name: "LiteLLM Lens", checked: true })).toBeChecked();
   });
 
   it("keeps Lens off when a closed picker finishes discovery after the retry failed", async () => {
