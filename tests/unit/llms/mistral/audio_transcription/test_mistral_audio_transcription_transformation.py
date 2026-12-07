@@ -1,3 +1,4 @@
+import base64
 import email
 import json
 import os
@@ -132,18 +133,20 @@ def test_mistral_audio_transcription_request_with_diarize():
 
 def test_mistral_audio_transcription_request_sends_lists_as_repeated_fields_and_dicts_as_json():
     wav_path = os.path.join(os.path.dirname(__file__), "../../../../..", "tests", "gettysburg.wav")
+    speaker_references = {"Alice": base64.b64encode(b"reference audio").decode()}
     with open(wav_path, "rb") as audio_file:
         result = MistralAudioTranscriptionConfig().transform_audio_transcription_request(
             model="voxtral-mini-latest",
             audio_file=audio_file,
             optional_params={
                 "context_bias": ["LiteLLM", "Gettysburg", True],
-                "speaker_references": {"Alice": "UklGRg=="},
+                "speaker_references": speaker_references,
             },
             litellm_params={},
         )
 
-    request = httpx.Request("POST", "https://api.mistral.ai/v1/audio/transcriptions", data=result.data, files=result.files)
+    url = "https://api.mistral.ai/v1/audio/transcriptions"
+    request = httpx.Request("POST", url, data=result.data, files=result.files)
     sent = email.message_from_bytes(
         b"Content-Type: " + request.headers["content-type"].encode() + b"\r\n\r\n" + request.read()
     )
@@ -154,7 +157,7 @@ def test_mistral_audio_transcription_request_sends_lists_as_repeated_fields_and_
     ]
 
     assert [value for name, value in fields if name == "context_bias"] == ["LiteLLM", "Gettysburg", "true"]
-    assert [json.loads(value) for name, value in fields if name == "speaker_references"] == [{"Alice": "UklGRg=="}]
+    assert [json.loads(value) for name, value in fields if name == "speaker_references"] == [speaker_references]
 
 
 def test_mistral_audio_transcription_request_leaves_non_json_dict_values_for_mistral_to_reject():
