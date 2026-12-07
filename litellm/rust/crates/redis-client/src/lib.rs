@@ -9,6 +9,7 @@ mod namespace;
 mod pipeline;
 mod pubsub;
 mod script;
+mod version;
 
 pub use batch::{Declared, RedisBatch};
 pub use client::{RedisClient, Ttl, WeakRedisClient};
@@ -29,3 +30,4 @@ pub use redis::{
     cluster_routing::Slot,
 };
 pub use script::Script;
+pub use version::ServerVersion;

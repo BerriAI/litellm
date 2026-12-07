@@ -5057,6 +5057,7 @@ dependencies = [
  "rstest",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
