@@ -826,6 +826,7 @@ _THOUGHT_SIGNATURE_CALL_TYPES: Final = frozenset(
 _MESSAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _OPAQUE_VALUE: Final = TypeAdapter(object)
 _OBJECT_SEQUENCE: Final = TypeAdapter(list[object] | tuple[object, ...])
+_OBJECT_ITERABLE: Final = TypeAdapter(Iterable[object])
 
 
 class _ToolCallIdRef(BaseModel):
@@ -870,9 +871,13 @@ def _unsigned_tool_call(call: object, separator: str) -> object:
     return {key: _unsigned(value, separator) if key == "id" else value for key, value in fields.items()}
 
 
+def _materialized(value: object) -> object:
+    return tuple(_OBJECT_ITERABLE.validate_python(value)) if isinstance(value, Iterator) else value
+
+
 def _unsigned_tool_calls(value: object, separator: str) -> object:
     try:
-        calls: Final = _OBJECT_SEQUENCE.validate_python(value, strict=True)
+        calls: Final = _OBJECT_SEQUENCE.validate_python(_materialized(value), strict=True)
     except ValidationError:
         return value
     return [_unsigned_tool_call(call, separator) for call in calls]

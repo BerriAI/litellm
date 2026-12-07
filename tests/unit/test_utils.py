@@ -10405,6 +10405,26 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
     assert _sent_body(openai_api)["messages"][1]["tool_calls"] == [tool_call]
 
 
+
+def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> None:
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        client=_openai_client(openai_api),
+    )
+
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == ["call_1", "call_1"]
+
+
 @pytest.mark.parametrize(
     ("call_metadata", "keeps_signature"),
     [
