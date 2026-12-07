@@ -520,6 +520,110 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
 
 #[rstest]
 #[tokio::test]
+async fn supervised_messages_aggregate_without_excluded_labels_or_families() {
+    let upstream = answering_streams().await;
+    let config = configured(
+        &upstream,
+        "[prometheus]\n  prometheus_emit_stream_label: true\n  prometheus_exclude_labels: [stream, hashed_api_key, api_provider]\n  prometheus_exclude_metrics: [litellm_input_tokens_metric]\n  prometheus_initialize_budget_metrics: false",
+        "",
+    );
+    let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+    let app = litellm_gateway::router(state.clone(), &config);
+    let initial = state.metrics.scrape(Vec::new());
+    assert!(!initial.contains("litellm_input_tokens_metric"));
+    assert!(initial.contains("litellm_provider_remaining_budget_metric 0.0\n"));
+    assert!(samples(&initial, "litellm_remaining_team_budget_metric").is_empty());
+
+    let first = admit.clone().admit(sent("claude", None)).await.unwrap();
+    assert_eq!(answered(&app, first).await, 200);
+    let second = admit.admit(sent("claude", Some(true))).await.unwrap();
+    assert_eq!(answered(&app, second).await, 200);
+    state.close().await;
+    let text = state.metrics.scrape(Vec::new());
+
+    let requests = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(value(requests[0]), "2.0");
+    assert!(requests[0].contains("model_id=\"claude-1\""));
+    assert!(!text.contains("litellm_input_tokens_metric"));
+    assert!(!text.contains("hashed_api_key=\""));
+    assert!(!text.contains("api_provider=\""));
+    assert!(!text.contains("stream=\""));
+    assert_eq!(
+        samples(&text, "litellm_llm_api_latency_metric_count")
+            .iter()
+            .map(|line| value(line))
+            .collect::<Vec<_>>(),
+        ["2.0"]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn reloading_different_exclusions_leaves_messages_to_python() {
+    let upstream = MockServer::start().await;
+    let first = in_front_of_python(&config(&upstream), "http://127.0.0.1:1").await;
+    let changed = configured(
+        &upstream,
+        "[prometheus]\n  prometheus_exclude_labels: [team]",
+        "",
+    );
+    let next = first.next(&changed).await.unwrap();
+    let admit = Arc::new(Admit::new(
+        &changed,
+        &next,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+
+    let (_, reason) = admit.admit(messages_request()).await.unwrap_err();
+    assert_eq!(reason.why, Refused::Settings);
+    assert_eq!(&*reason.over, "litellm_settings.prometheus_exclude_labels");
+}
+
+#[rstest]
+#[case::unknown_metric(
+    "prometheus_exclude_metrics: [litellm_total_users]",
+    "prometheus_exclude_metrics"
+)]
+#[case::unknown_label("prometheus_exclude_labels: [unknown]", "prometheus_exclude_labels")]
+#[case::malformed_list("prometheus_exclude_labels: team", "prometheus_exclude_labels")]
+#[case::initialize(
+    "prometheus_initialize_budget_metrics: true",
+    "prometheus_initialize_budget_metrics"
+)]
+#[case::quoted_flag(
+    "prometheus_initialize_budget_metrics: 'false'",
+    "prometheus_initialize_budget_metrics"
+)]
+#[case::service_callback("service_callback: [prometheus_system]", "service_callback")]
+#[tokio::test]
+async fn unsupported_prometheus_settings_leave_messages_to_python(
+    #[case] setting: &str,
+    #[case] key: &str,
+) {
+    let upstream = MockServer::start().await;
+    let config = configured(&upstream, &format!("[prometheus]\n  {setting}"), "");
+    let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+    let (_, reason) = admit.admit(messages_request()).await.unwrap_err();
+    assert_eq!(reason.why, Refused::Settings);
+    assert_eq!(&*reason.over, format!("litellm_settings.{key}"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn no_metrics_are_served_when_the_config_does_not_list_the_logger() {
     let upstream = MockServer::start().await;
     let config = Config::from_yaml(&format!(
