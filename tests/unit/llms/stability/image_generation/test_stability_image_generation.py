@@ -307,6 +307,39 @@ class TestStabilityGenerationModels:
         )
 
 
+def _request_body(model: str, optional_params: dict[str, object] | None = None) -> dict[str, object]:
+    return StabilityImageGenerationConfig().transform_image_generation_request(
+        model=model,
+        prompt="a red fox",
+        optional_params=optional_params or {},
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [
+        ("sd3.5-medium", "sd3.5-medium"),
+        ("sd3.5-large-turbo", "sd3.5-large-turbo"),
+        ("sd3.5-large", "sd3.5-large"),
+        ("stability/sd3.5-medium", "sd3.5-medium"),
+        ("stability/SD3.5-Medium", "sd3.5-medium"),
+    ],
+)
+def test_sd3_request_names_the_selected_model(model: str, sent_model: str):
+    assert _request_body(model) == {"prompt": "a red fox", "output_format": "png", "model": sent_model}
+
+
+@pytest.mark.parametrize("model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3-medium"])
+def test_requests_outside_the_sd3_5_family_carry_no_model_field(model: str):
+    assert _request_body(model) == {"prompt": "a red fox", "output_format": "png"}
+
+
+def test_explicit_model_param_overrides_the_selected_sd3_model():
+    assert _request_body("sd3.5-medium", {"model": "sd3.5-large-turbo"})["model"] == "sd3.5-large-turbo"
+
+
 def _transform(payload: object) -> ImageResponse:
     return StabilityImageGenerationConfig().transform_image_generation_response(
         model="sd3",

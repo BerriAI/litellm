@@ -178,10 +178,12 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
         will handle the conversion from dict to form data.
         """
         # Build Stability request
-        stability_request: Final[StabilityImageGenerationRequest] = {
-            "prompt": prompt,
-            "output_format": "png",  # Default to PNG
-        }
+        model_name: Final = model.lower().removeprefix("stability/")
+        stability_request: Final[StabilityImageGenerationRequest] = (
+            {"prompt": prompt, "output_format": "png", "model": model_name}
+            if model_name.startswith("sd3.5")
+            else {"prompt": prompt, "output_format": "png"}
+        )
 
         # Add optional params (already mapped in map_openai_params)
         for key, value in optional_params.items():
