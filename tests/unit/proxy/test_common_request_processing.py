@@ -16151,6 +16151,18 @@ class _ProviderStreamStillOpen(httpx.AsyncByteStream):
         await asyncio.Event().wait()
 
 
+def _logging_obj_of_a_stream_left_early(call_type: str) -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime.datetime(2026, 12, 7, 12, 0, 0),
+        litellm_call_id="left-before-billable-output",
+        function_id="left-before-billable-output",
+    )
+
+
 async def _messages_stream_fed(provider_events: list[dict[str, object]]) -> FallbackAwareAnthropicMessagesStream:
     """The stream the router returns for /v1/messages to a Responses API model, read up to where the provider
     has sent ``provider_events`` and is still working."""
@@ -16166,20 +16178,46 @@ async def _messages_stream_fed(provider_events: list[dict[str, object]]) -> Fall
         response=httpx.Response(200, stream=provider_stream),
         model="m",
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=LiteLLMLoggingObj(
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            stream=True,
-            call_type="aresponses",
-            start_time=datetime.datetime(2026, 12, 7, 12, 0, 0),
-            litellm_call_id="left-before-billable-output",
-            function_id="left-before-billable-output",
-        ),
+        logging_obj=_logging_obj_of_a_stream_left_early("aresponses"),
         request_data={"model": "m", "input": "hi"},
     )
+    return await _messages_stream_left_once(provider_stream.all_sent, upstream)
+
+
+async def _messages_stream_over_a_chat_model_that_sent_nothing() -> FallbackAwareAnthropicMessagesStream:
+    """The same stream when the Responses API call is itself served by a chat completions model."""
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    provider_is_working: Final = asyncio.Event()
+
+    async def chat_chunks() -> AsyncGenerator[object, None]:
+        provider_is_working.set()
+        await asyncio.Event().wait()
+        yield None
+
+    upstream: Final = LiteLLMCompletionStreamingIterator(
+        model="m",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=chat_chunks(),
+            model="m",
+            logging_obj=_logging_obj_of_a_stream_left_early("acompletion"),
+            custom_llm_provider="openai",
+        ),
+        request_input="hi",
+        responses_api_request={},
+        custom_llm_provider="openai",
+    )
+    return await _messages_stream_left_once(provider_is_working, upstream)
+
+
+async def _messages_stream_left_once(
+    provider_went_quiet: asyncio.Event, upstream: object
+) -> FallbackAwareAnthropicMessagesStream:
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
     reading: Final = asyncio.ensure_future(_read_on(sse))
-    await provider_stream.all_sent.wait()
+    await provider_went_quiet.wait()
     await asyncio.sleep(0)
     reading.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -16520,6 +16558,7 @@ class TestDetachedStreamFailureHook:
         ("provider_events", "reported_statuses"),
         [
             pytest.param([], [499], id="the provider sent nothing"),
+            pytest.param(None, [499], id="a chat completions model serving the Responses API call sent nothing"),
             pytest.param(
                 [{"type": "response.output_item.added", "output_index": 0, "item": _EMPTY_OUTPUT_MESSAGE}],
                 [499],
@@ -16542,10 +16581,14 @@ class TestDetachedStreamFailureHook:
         ],
     )
     async def test_client_leaving_a_messages_stream_over_the_responses_api_reports_a_499_until_output_is_billable(
-        self, provider_events: list[dict[str, object]], reported_statuses: list[int]
+        self, provider_events: list[dict[str, object]] | None, reported_statuses: list[int]
     ):
         recorder: Final = _FailureHookRecorder()
-        translated: Final = await _messages_stream_fed(provider_events)
+        translated: Final = await (
+            _messages_stream_over_a_chat_model_that_sent_nothing()
+            if provider_events is None
+            else _messages_stream_fed(provider_events)
+        )
 
         def iterator_hook_for(_logging_obj):
             async def iterator_hook(**_kwargs):
