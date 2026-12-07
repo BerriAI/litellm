@@ -62,6 +62,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
@@ -1114,6 +1115,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    cached_model_prefix: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -1358,6 +1360,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
+        self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
         self._stash_owed_on_success: bool = False
@@ -3754,6 +3757,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
 
+    def track_stream_success_log(self, success_log: asyncio.Task[object]) -> None:
+        self._stream_success_log = success_log
+
+    async def stream_success_logged(self) -> None:
+        """A failure log rewrites the payload an in-flight success log is still delivering, so it waits for that
+        log first, bounded like any logging coroutine."""
+        if self._stream_success_log is not None:
+            await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
+
     def served_round(self, response: object) -> ServedRound | None:
         usage: Final = _billed_usage(response)
         if usage is None:
@@ -3935,6 +3947,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["completion_start_time"] = self.completion_start_time
 
     _update_completion_start_time = update_completion_start_time
+
+    def clear_completion_start_time(self) -> None:
+        self.completion_start_time = None
+        self.model_call_details["completion_start_time"] = None
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type
@@ -6641,6 +6657,9 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_cached_model_prefix(self, model_prefix: str) -> None:
+        self.cached_model_prefix = model_prefix
 
     def record_bridged_chat_request(
         self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]

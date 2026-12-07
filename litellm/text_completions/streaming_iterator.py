@@ -1,8 +1,9 @@
 from collections.abc import Mapping
 from typing import Final, Protocol
 
-from litellm.constants import VLLM_CHOICE_FIELDS
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, json_contains, require_attributes, subscript
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
 
@@ -70,6 +71,9 @@ class TextCompletionStreamWrapper:
             else:
                 response.usage = None
 
+            model_prefix: Final = recorded_model_prefix(chunk)
+            if model_prefix is not None:
+                set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
             return response
         except Exception as e:
             raise Exception(f"Error occurred converting to text completion object - chunk: {chunk}; Error: {e}")

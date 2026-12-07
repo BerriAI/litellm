@@ -3,7 +3,6 @@
 import random
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from itertools import chain
 from math import ceil, isfinite
 from types import MappingProxyType
@@ -24,8 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_divide_seconds,
     subscript,
 )
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
-from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
+from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.caching import RedisPipelineIncrementOperation
@@ -161,9 +159,14 @@ class LowestLatencyLoggingHandler(CustomLogger):
     logged_success: int = 0
     logged_failure: int = 0
 
-    def __init__(self, router_cache: DualCache, routing_args: dict = {}, clock: Callable[[], datetime] = _local_now):
+    def __init__(
+        self,
+        router_cache: DualCache,
+        routing_args: Mapping[str, object] = {},
+        clock: Callable[[], datetime] = _local_now,
+    ):
         self.router_cache = router_cache
-        self.routing_args = RoutingArgs(**routing_args)
+        self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
 
     def _increment_shared_usage(
@@ -583,8 +586,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self,
         model_group: str,
         healthy_deployments: list,
-        messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input_tokens: Callable[[object], int],
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
         *,
@@ -614,13 +616,6 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     "latency_normalized": [0],
                     precise_minute: {"tpm": 0, "rpm": 0},
                 }
-
-        try:
-            input_tokens = embedding_aware_token_count(
-                messages, input, partial(deployment_backend_models, healthy_deployments)
-            )
-        except Exception:
-            input_tokens = 0
 
         # randomly sample from all_deployments, incase all deployments have latency=0.0
         _items: Final = all_deployments.items()
@@ -684,10 +679,12 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # End of Debugging Logic
             # -------------- #
 
-            if shared is not None and (shared[0] + input_tokens > _deployment_tpm or shared[1] + 1 > _deployment_rpm):
+            if shared is not None and (
+                shared[0] + input_tokens(_deployment) > _deployment_tpm or shared[1] + 1 > _deployment_rpm
+            ):
                 continue
             if (
-                item_tpm + input_tokens > _deployment_tpm or item_rpm + 1 > _deployment_rpm
+                item_tpm + input_tokens(_deployment) > _deployment_tpm or item_rpm + 1 > _deployment_rpm
             ):  # if user passed in tpm / rpm in the model_list
                 continue
             else:
@@ -720,7 +717,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         model_group: str,
         healthy_deployments: Sequence[Mapping[str, object]],
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
     ):
         # get list of potential deployments
@@ -735,8 +732,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         return self._get_available_deployments(
             model_group,
             list(healthy_deployments),
-            messages,
-            input,
+            await deployment_input_tokens_async(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,
@@ -749,7 +745,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         model_group: str,
         healthy_deployments: Sequence[Mapping[str, object]],
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
     ):
         """
@@ -765,8 +761,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         return self._get_available_deployments(
             model_group,
             list(healthy_deployments),
-            messages,
-            input,
+            deployment_input_tokens(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,

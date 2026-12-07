@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -297,6 +298,67 @@ async def test_retired_client_cannot_fall_back_to_ordinary_user_authentication()
     assert isinstance(result, AgentIdentityFailure)
     assert result.code == "identity_denied"
     assert "retired" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["0oa-agent", "wlp-agent"])
+async def test_removed_okta_bindings_keep_both_application_and_workload_identifiers_retired(identifier: str) -> None:
+    from prisma.models import LiteLLM_RetiredAgentIdentity
+
+    from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields
+    from litellm.repositories.table_repositories import RetiredAgentIdentityRepository
+
+    issuer: Final = "https://acme.okta.example/oauth2/aus1"
+    write: Final = managed_write_fields(
+        {
+            "identity": {
+                "provider": "okta",
+                "issuer": issuer,
+                "client_id": "0oa-agent",
+                "workload_principal_id": "wlp-agent",
+            }
+        },
+        None,
+        "admin",
+        {issuer: "acme"},
+    )
+    assert not isinstance(write, AgentIdentityFailure)
+    history: Final = write["retired_identities"]["create"]
+
+    async def retired_identity(*, where: Mapping[str, Mapping[str, str]]) -> LiteLLM_RetiredAgentIdentity | None:
+        key: Final = where["provider_tenant_id_client_id"]
+        entry: Final = next(
+            (
+                entry
+                for entry in history
+                if all(entry[name] == key[name] for name in ("provider", "tenant_id", "client_id"))
+            ),
+            None,
+        )
+        return LiteLLM_RetiredAgentIdentity(binding_id="history", agent_id=None, **entry) if entry is not None else None
+
+    identities: Final = AsyncMock()
+    identities.find_unique.return_value = None
+    retired: Final = AsyncMock()
+    retired.find_unique.side_effect = retired_identity
+    database: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_agentidentity=identities,
+            litellm_retiredagentidentity=retired,
+            litellm_agentstable=AsyncMock(),
+            litellm_verifiedsubject=AsyncMock(),
+        )
+    )
+    store: Final = AgentIdentityStore(
+        AgentsRepository(database),
+        AgentIdentityRepository(database),
+        VerifiedSubjectRepository(database),
+        RetiredAgentIdentityRepository(database),
+    )
+
+    result: Final = await store.okta_agent("acme", identifier, check_retired=True)
+
+    assert result == AgentIdentityFailure(message="This agent identity binding has been retired")
 
 
 @pytest.mark.asyncio
