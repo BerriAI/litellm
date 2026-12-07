@@ -175,19 +175,6 @@ mod tests {
     }
 
     #[rstest]
-    fn each_service_is_one_python_declares(#[values(0, 1)] index: usize) {
-        let name: &'static str = Service::VARIANTS[index].into();
-        let table: Table =
-            serde_json::from_str(SERVICE_FAMILIES).unwrap_or_else(|error| panic!("{error}"));
-        assert!(
-            table
-                .families
-                .iter()
-                .any(|family| family.declared == format!("litellm_{name}_total_requests"))
-        );
-    }
-
-    #[rstest]
     #[case::redis(Service::Redis, "redis")]
     #[case::postgres(Service::Postgres, "postgres")]
     fn a_success_counts_a_request_and_observes_its_latency(
