@@ -10,6 +10,7 @@ use litellm_callbacks_prometheus::services::{Service, ServiceCall, ServiceOutcom
 use litellm_circuit_breaker::{State, Transition};
 use litellm_config::{Config, Value};
 use litellm_db::{Observer, Outcome, QueryEvent};
+use litellm_inference::outbound::ExchangeObserver;
 use litellm_redis_client::{
     CallEvent, FailureKind, Operation, Outcome as RedisOutcome, RedisEvents,
 };
@@ -60,6 +61,26 @@ fn pre_call(services: &Services, took: Duration) {
 fn record(services: &Services, call: &ServiceCall<'_>) {
     if let Err(error) = services.record(call) {
         tracing::warn!(service = ?call.service, %error, "recording a service call failed");
+    }
+}
+
+/// Each HTTP exchange a route makes with a provider, recorded as Python's `self` service: one
+/// success with how long it took, failed or not, as Python's timed `AsyncHTTPHandler.post` records
+/// `ServiceTypes.LITELLM` from a `finally`.
+pub(crate) struct ProviderCalls {
+    pub(crate) services: Arc<Services>,
+}
+
+impl ExchangeObserver for ProviderCalls {
+    fn exchanged(&self, took: Duration) {
+        record(
+            &self.services,
+            &ServiceCall {
+                service: Service::Provider,
+                duration: took,
+                outcome: ServiceOutcome::Succeeded,
+            },
+        );
     }
 }
 
