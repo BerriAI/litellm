@@ -131062,12 +131062,12 @@
     },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.2,
-        "output_cost_per_second_1080p": 0.2,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_720p": 0.1,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_720p": 0.05,
         "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -131081,12 +131081,12 @@
     },
     "fal_ai/alibaba/happy-wan/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.2,
-        "output_cost_per_second_1080p": 0.2,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_720p": 0.1,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_720p": 0.05,
         "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
