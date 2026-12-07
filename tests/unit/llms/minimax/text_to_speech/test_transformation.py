@@ -76,6 +76,12 @@ def test_transform_text_to_speech_response_reports_api_status_errors(payload: di
         ({"status_code": 2054, "status_msg": "voice id not exist"}, 400, "MiniMax TTS error 2054: voice id not exist"),
         ({"status_code": 1000, "status_msg": "unknown error"}, 500, "MiniMax TTS error 1000: unknown error"),
         ({"status_code": 1024}, 500, "MiniMax TTS error 1024: Unknown error"),
+        ({"status_code": [1004], "status_msg": "login fail"}, 500, "MiniMax TTS error [1004]: login fail"),
+        (
+            {"status_code": {"code": 1004}, "status_msg": "login fail"},
+            500,
+            "MiniMax TTS error {'code': 1004}: login fail",
+        ),
         ({"status_code": "1004", "status_msg": ""}, 401, "MiniMax TTS error 1004: Unknown error"),
         (
             {"status_code": 1008, "status_msg": "insufficient balance"},

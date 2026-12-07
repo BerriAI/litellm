@@ -381,7 +381,7 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
             )
             if base_status != 0:
                 raise MinimaxException(
-                    status_code=_BASE_RESP_HTTP_STATUS.get(base_status, 500),
+                    status_code=_BASE_RESP_HTTP_STATUS.get(base_status, 500) if isinstance(base_status, int) else 500,
                     message=f"MiniMax TTS error {base_status}: {base_resp.get('status_msg') or 'Unknown error'}",
                     headers=dict(raw_response.headers),
                 )
