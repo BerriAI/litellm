@@ -16390,9 +16390,9 @@ class TestDetachedStreamFailureHook:
     async def test_client_leaving_before_the_first_chunk_reports_a_499_failure_before_the_budget_is_released(
         self, monkeypatch
     ):
-        recorder = _FailureHookRecorder()
-        provider_is_working = asyncio.Event()
-        failures_reported_when_budget_released: list[int] = []
+        recorder: Final = _FailureHookRecorder()
+        provider_is_working: Final = asyncio.Event()
+        failures_reported_when_budget_released: Final[list[int]] = []
 
         async def record_release(_budget_reservation: object) -> None:
             failures_reported_when_budget_released.append(len(recorder.calls))
@@ -16411,13 +16411,13 @@ class TestDetachedStreamFailureHook:
 
         logging_obj, stream = self._armed_stream(recorder, iterator_hook_for)
 
-        first_chunk = asyncio.create_task(stream.__anext__())
+        first_chunk: Final = asyncio.create_task(stream.__anext__())
         await asyncio.wait_for(provider_is_working.wait(), timeout=5)
         first_chunk.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first_chunk
 
-        reported = [call["original_exception"] for call in recorder.calls]
+        reported: Final = [call["original_exception"] for call in recorder.calls]
         assert [(type(error), error.status_code) for error in reported] == [(HTTPException, 499)], reported
         assert recorder.calls[0]["request_data"]["litellm_logging_obj"] is logging_obj
         assert failures_reported_when_budget_released == [1]
@@ -16433,7 +16433,7 @@ class TestDetachedStreamFailureHook:
     async def test_client_leaving_after_only_a_litellm_written_opening_frame_reports_a_499_failure(
         self, response: SimpleNamespace, reported_statuses: list[int]
     ):
-        recorder = _FailureHookRecorder()
+        recorder: Final = _FailureHookRecorder()
 
         def iterator_hook_for(_logging_obj):
             async def iterator_hook(**_kwargs):
