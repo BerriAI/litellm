@@ -32,7 +32,6 @@ else:
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
 
-# https://platform.minimax.io/docs/api-reference/errorcode (read 2026-12-07)
 _BASE_RESP_HTTP_STATUS: Final[Mapping[object, int]] = MappingProxyType(
     {
         1004: 401,
@@ -54,6 +53,13 @@ _BASE_RESP_HTTP_STATUS: Final[Mapping[object, int]] = MappingProxyType(
         20132: 400,
         2043: 400,
         2054: 400,
+        1026: 400,
+        1027: 400,
+        1008: 402,
+        2053: 402,
+        2067: 402,
+        2042: 403,
+        2022: 404,
     }
 )
 
@@ -349,8 +355,14 @@ class MinimaxTextToSpeechConfig(BaseTextToSpeechConfig):
                     headers=dict(raw_response.headers),
                 )
 
-            base_resp: Final = _JSON_OBJECT.validate_python(response_json.get("base_resp") or {})
-            base_status: Final = base_resp.get("status_code") or 0
+            raw_base_resp: Final = response_json.get("base_resp")
+            base_resp: Final = _JSON_OBJECT.validate_python(raw_base_resp if isinstance(raw_base_resp, Mapping) else {})
+            raw_base_status: Final = base_resp.get("status_code") or 0
+            base_status: Final = (
+                int(raw_base_status)
+                if isinstance(raw_base_status, str) and raw_base_status.isdecimal()
+                else raw_base_status
+            )
             if base_status != 0:
                 raise MinimaxException(
                     status_code=_BASE_RESP_HTTP_STATUS.get(base_status, 500),

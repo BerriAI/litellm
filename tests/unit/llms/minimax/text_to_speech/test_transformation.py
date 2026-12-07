@@ -75,8 +75,12 @@ def test_transform_text_to_speech_response_reports_api_status_errors(payload: di
         ({"status_code": 2013, "status_msg": "invalid params"}, 400, "MiniMax TTS error 2013: invalid params"),
         ({"status_code": 2054, "status_msg": "voice id not exist"}, 400, "MiniMax TTS error 2054: voice id not exist"),
         ({"status_code": 1000, "status_msg": "unknown error"}, 500, "MiniMax TTS error 1000: unknown error"),
-        ({"status_code": 1008}, 500, "MiniMax TTS error 1008: Unknown error"),
-        ({"status_code": "1004", "status_msg": ""}, 500, "MiniMax TTS error 1004: Unknown error"),
+        ({"status_code": 1024}, 500, "MiniMax TTS error 1024: Unknown error"),
+        ({"status_code": "1004", "status_msg": ""}, 401, "MiniMax TTS error 1004: Unknown error"),
+        ({"status_code": 1008, "status_msg": "insufficient balance"}, 402, "MiniMax TTS error 1008: insufficient balance"),
+        ({"status_code": 2042, "status_msg": "no access"}, 403, "MiniMax TTS error 2042: no access"),
+        ({"status_code": 2022, "status_msg": "model is not exist"}, 404, "MiniMax TTS error 2022: model is not exist"),
+        ({"status_code": 1026, "status_msg": "sensitive"}, 400, "MiniMax TTS error 1026: sensitive"),
     ],
 )
 def test_transform_text_to_speech_response_reports_base_resp_errors_sent_with_http_200(
@@ -503,3 +507,8 @@ if __name__ == "__main__":
     test_registration.test_get_llm_provider_minimax()
 
     print("All basic tests passed!")
+
+
+@pytest.mark.parametrize("base_resp", [{"status_code": "0", "status_msg": "success"}, "ok", None, {}])
+def test_transform_text_to_speech_response_returns_audio_when_base_resp_reports_no_error(base_resp: object):
+    assert _transform({"base_resp": base_resp, "data": {"audio": _AUDIO.hex()}}).content == _AUDIO
