@@ -2121,6 +2121,10 @@ async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[_Gather
     raise asyncio.CancelledError
 
 
+async def _wait_until_done(task: asyncio.Task[object]) -> None:
+    await asyncio.wait((task,))
+
+
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = re.compile(r"^\$\{(X-[^}]+)\}$")
 
@@ -6918,7 +6922,10 @@ class MCPServerManager:
             session.close()
         try:
             await asyncio.wait_for(
-                asyncio.gather(*(session.wait_closed() for session in sessions)),
+                asyncio.gather(
+                    *(session.wait_closed() for session in sessions),
+                    *(_wait_until_done(tool_call) for tool_call in tuple(self._abandoned_tool_calls)),
+                ),
                 MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:

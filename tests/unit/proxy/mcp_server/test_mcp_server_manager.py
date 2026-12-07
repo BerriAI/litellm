@@ -155,7 +155,7 @@ async def test_manager_sampling_preserves_explicit_headers_without_ambient_conte
 
 
 @pytest.mark.asyncio
-async def test_cancelled_tool_call_lets_shielded_upstream_teardown_finish():
+async def test_cancelled_tool_call_teardown_finishes_before_shutdown_returns():
     started = asyncio.Event()
     teardown_finished = asyncio.Event()
 
@@ -201,7 +201,8 @@ async def test_cancelled_tool_call_lets_shielded_upstream_teardown_finish():
         await asyncio.wait_for(handler, timeout=5)
 
     assert request_scope.cancelled_caught
-    await asyncio.wait_for(teardown_finished.wait(), timeout=5)
+    await manager.close_all_upstream_sessions()
+    assert teardown_finished.is_set()
 
 
 @pytest.mark.asyncio
