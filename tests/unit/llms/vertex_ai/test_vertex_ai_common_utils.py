@@ -1987,6 +1987,8 @@ def _deep_root_ref_chain(end: Mapping[str, JsonValue]) -> Mapping[str, JsonValue
         ),
         (_deep_root_ref_chain({"anyOf": [_OBJECT_BRANCH]}), True),
         (_deep_root_ref_chain(_OBJECT_BRANCH), False),
+        ({"properties": {"additionalProperties": {"type": "integer"}}}, False),
+        ({"type": "object", "default": {"additionalProperties": {"type": "integer"}}}, False),
     ],
     ids=[
         "object",
@@ -2015,6 +2017,8 @@ def _deep_root_ref_chain(end: Mapping[str, JsonValue]) -> Mapping[str, JsonValue
         "cyclic-root-ref-beside-a-union",
         "deep-root-ref-chain-to-union",
         "deep-root-ref-chain-to-object",
+        "property-named-additional-properties",
+        "default-value-contains-schema-keyword",
     ],
 )
 def test_needs_parameters_json_schema(parameters: Mapping[str, JsonValue], expected: bool) -> None:

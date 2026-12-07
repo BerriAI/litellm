@@ -4244,6 +4244,12 @@ _WEATHER_VERTEX_PARAMETERS: Final = {"type": "object", "properties": {"city": {"
             "$defs": {"Lookup": {"$ref": "#/$defs/Union"}, "Union": {"anyOf": [_LOOKUP_BY_A, _LOOKUP_BY_B]}},
         },
         {"allOf": [{"type": "object", "properties": _LOOKUP_PROPERTIES}, {"required": ["b"]}]},
+        {"type": "object", "additionalProperties": {"type": "integer"}},
+        {
+            "type": "object",
+            "properties": {"rows": {"type": "array", "items": {"$ref": "#/$defs/Row"}}},
+            "$defs": {"Row": {"type": "object", "additionalProperties": {"type": "integer"}}},
+        },
     ],
     ids=[
         "object-with-required-branches",
@@ -4253,10 +4259,12 @@ _WEATHER_VERTEX_PARAMETERS: Final = {"type": "object", "properties": {"city": {"
         "root-ref-to-union",
         "chained-root-ref-to-union",
         "root-all-of",
+        "typed-map",
+        "array-of-referenced-typed-maps",
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
-def test_gemini_sends_a_union_root_tool_schema_unchanged_as_parameters_json_schema(
+def test_gemini_preserves_tool_parameter_constraints_with_parameters_json_schema(
     respx_mock: respx.MockRouter, parameters: Mapping[str, object]
 ) -> None:
     route: Final = respx_mock.post(

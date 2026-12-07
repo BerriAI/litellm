@@ -21,8 +21,10 @@ from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import schema_has_node_matching
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.common_utils import (
@@ -1190,7 +1192,7 @@ def _root_cannot_be_vertex_parameters(root: Mapping[str, object]) -> bool:
     ) or not _is_absent_or_object_type(root.get("type"))
 
 
-def _root_ref_def_name(schema: Mapping[str, JsonValue], def_names: Mapping[str, str]) -> str | None:
+def _root_ref_def_name(schema: Mapping[str, object], def_names: Mapping[str, str]) -> str | None:
     match schema.get("$ref"):
         case str() as ref if ref.startswith(_ROOT_DEFS_REF_PREFIX):
             return def_names.get(ref.removeprefix(_ROOT_DEFS_REF_PREFIX))
@@ -1199,9 +1201,11 @@ def _root_ref_def_name(schema: Mapping[str, JsonValue], def_names: Mapping[str, 
 
 
 def _root_ref_chain(
-    schema: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]
-) -> tuple[Mapping[str, JsonValue], ...] | None:
-    object_defs: Final = MappingProxyType({name: value for name, value in defs.items() if isinstance(value, dict)})
+    schema: Mapping[str, object], defs: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...] | None:
+    object_defs: Final = MappingProxyType(
+        {name: body for name, value in defs.items() if (body := as_str_mapping(value)) is not None}
+    )
     def_names: Final = MappingProxyType({name: name for name in object_defs})
     next_names: Final = ((name, _root_ref_def_name(value, def_names)) for name, value in object_defs.items())
     next_def: Final = MappingProxyType({name: target for name, target in next_names if target is not None})
@@ -1212,10 +1216,21 @@ def _root_ref_chain(
     return None if names[-1] in next_def else (schema, *(object_defs[name] for name in frozenset(names)))
 
 
-def needs_parameters_json_schema(parameters: Mapping[str, JsonValue]) -> bool:
-    defs: Final = parameters.get("$defs")
-    chain: Final = _root_ref_chain(parameters, defs if isinstance(defs, dict) else {})
-    return chain is not None and any(_root_cannot_be_vertex_parameters(schema) for schema in chain)
+def _has_map_value_schema(node: Mapping[str, object]) -> bool:
+    value_schema: Final = node.get("additionalProperties")
+    return isinstance(value_schema, dict) and bool(value_schema)
+
+
+def needs_parameters_json_schema(parameters: Mapping[str, object]) -> bool:
+    chain: Final = (
+        _root_ref_chain(parameters, as_str_mapping(parameters.get("$defs")) or {})
+        if "$ref" in parameters
+        else (parameters,)
+    )
+    return chain is not None and (
+        any(_root_cannot_be_vertex_parameters(schema) for schema in chain)
+        or schema_has_node_matching(parameters, _has_map_value_schema)
+    )
 
 
 def _is_union(schema: Mapping[str, JsonValue]) -> bool:
@@ -1292,11 +1307,9 @@ def with_forced_bare_root_unions_on_parameters(
 def parameters_json_schema_for(
     parameters: Mapping[str, object], pin_consts: bool = True
 ) -> Mapping[str, JsonValue] | None:
-    if "$ref" not in parameters and not _root_cannot_be_vertex_parameters(parameters):
+    if not needs_parameters_json_schema(parameters):
         return None
     json_schema: Final = _JSON_SCHEMA.validate_python(to_jsonable_python(parameters))
-    if not needs_parameters_json_schema(json_schema):
-        return None
     pinned: Final = dict(json_schema)
     if pin_consts:
         _pin_scalar_consts(pinned, pins_empty_string=True)
