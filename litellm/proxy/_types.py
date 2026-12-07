@@ -3999,6 +3999,17 @@ class AllCallbacks(LiteLLMPydanticObjectBase):
         ui_callback_name="Lago Billing",
     )
 
+    meteroid: CallbackOnUI = CallbackOnUI(
+        litellm_callback_name="meteroid",
+        litellm_callback_params=[
+            "METEROID_API_KEY",
+            "METEROID_API_BASE",
+            "METEROID_EVENT_CODE",
+            "METEROID_CUSTOMER_FROM",
+        ],
+        ui_callback_name="Meteroid",
+    )
+
     traceloop: CallbackOnUI = CallbackOnUI(
         litellm_callback_name="traceloop",
         litellm_callback_params=[

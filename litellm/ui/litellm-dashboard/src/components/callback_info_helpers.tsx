@@ -5,6 +5,7 @@ import braintrustLogo from "../../public/assets/logos/braintrust.png";
 import datadogLogo from "../../public/assets/logos/datadog.png";
 import galileoLogo from "../../public/assets/logos/galileo.ico";
 import lagoLogo from "../../public/assets/logos/lago.svg";
+import meteroidLogo from "../../public/assets/logos/meteroid.svg";
 import langfuseLogo from "../../public/assets/logos/langfuse.png";
 import langsmithLogo from "../../public/assets/logos/langsmith.png";
 import newrelicLogo from "../../public/assets/logos/newrelic.png";
@@ -124,6 +125,19 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
       lago_api_key: "password",
     },
     descriptionKey: "callbackInfo.descriptions.lago",
+  },
+  {
+    id: "meteroid",
+    displayName: "Meteroid",
+    logo: meteroidLogo.src,
+    supports_key_team_logging: false,
+    dynamic_params: {
+      METEROID_API_KEY: "password",
+      METEROID_API_BASE: "text",
+      METEROID_EVENT_CODE: "text",
+      METEROID_CUSTOMER_FROM: "text",
+    },
+    descriptionKey: "callbackInfo.descriptions.meteroid",
   },
   {
     id: "langfuse",

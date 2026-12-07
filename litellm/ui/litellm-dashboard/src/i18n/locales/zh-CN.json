@@ -3624,6 +3624,7 @@
       "datadog": "Datadog 日志集成",
       "newrelic": "New Relic 日志集成",
       "lago": "Lago 计费日志集成",
+      "meteroid": "Meteroid 计费日志集成",
       "langfuse": "Langfuse v2 日志集成",
       "langfuseOtel": "Langfuse v3 OTEL 日志集成",
       "langsmith": "Langsmith 日志集成",

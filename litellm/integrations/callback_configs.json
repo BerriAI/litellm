@@ -198,6 +198,39 @@
     "description": "Lago Billing Logging Integration"
   },
   {
+    "id": "meteroid",
+    "displayName": "Meteroid",
+    "logo": "meteroid.svg",
+    "supports_key_team_logging": false,
+    "dynamic_params": {
+      "METEROID_API_KEY": {
+        "type": "password",
+        "ui_name": "API Key",
+        "description": "Meteroid API key of the tenant that bills the usage",
+        "required": true
+      },
+      "METEROID_API_BASE": {
+        "type": "text",
+        "ui_name": "API Base",
+        "description": "Meteroid REST API. Leave blank to use https://api.meteroid.com",
+        "required": false
+      },
+      "METEROID_EVENT_CODE": {
+        "type": "text",
+        "ui_name": "Event Code",
+        "description": "Event code of the usage events. Leave blank to use llm_tokens",
+        "required": false
+      },
+      "METEROID_CUSTOMER_FROM": {
+        "type": "text",
+        "ui_name": "Customer Identity Sources",
+        "description": "Comma-separated identities that name the Meteroid customer alias, first match wins. Leave blank to use customer_org_alias,end_user,team_alias",
+        "required": false
+      }
+    },
+    "description": "Meteroid Billing Logging Integration"
+  },
+  {
     "id": "langfuse",
     "displayName": "Langfuse",
     "logo": "langfuse.png",

@@ -3625,6 +3625,7 @@
       "mixpanel": "Mixpanel Agent Intelligence OpenTelemetry Integration. Setup: https://docs.mixpanel.com/docs/agent-intelligence",
       "newrelic": "New Relic Logging Integration",
       "lago": "Lago Billing Logging Integration",
+      "meteroid": "Meteroid Billing Logging Integration",
       "langfuse": "Langfuse v2 Logging Integration",
       "langfuseOtel": "Langfuse v3 OTEL Logging Integration",
       "langsmith": "Langsmith Logging Integration",

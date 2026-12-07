@@ -38,6 +38,7 @@ from litellm.integrations.langsmith import LangsmithLogger
 from litellm.integrations.litellm_agent import LiteLLMAgentModelResolver
 from litellm.integrations.literal_ai import LiteralAILogger
 from litellm.integrations.mavvrik_focus.mavvrik_focus_logger import MavvrikFocusLogger
+from litellm.integrations.meteroid import MeteroidLogger
 from litellm.integrations.mlflow import MlflowLogger
 from litellm.integrations.newrelic import NewRelicLogger
 from litellm.integrations.openmeter import OpenMeterLogger
@@ -71,6 +72,7 @@ class CustomLoggerRegistry:
 
     CALLBACK_CLASS_STR_TO_CLASS_TYPE = {
         "lago": LagoLogger,
+        "meteroid": MeteroidLogger,
         "openmeter": OpenMeterLogger,
         "braintrust": BraintrustLogger,
         "galileo": GalileoObserve,
