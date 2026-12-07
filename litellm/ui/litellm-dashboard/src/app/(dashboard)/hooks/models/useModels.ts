@@ -245,9 +245,7 @@ const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => ({
   ),
 });
 
-const NO_MODEL_FILTER_OPTIONS = selectModelFilterOptions(NO_DEPLOYMENTS);
-
-export const useModelFilterOptions = () => useDeployments(selectModelFilterOptions).data ?? NO_MODEL_FILTER_OPTIONS;
+export const useModelFilterOptions = () => useDeployments(selectModelFilterOptions).data;
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
   useDeployments(selectAutoRouterModelGroups).data ?? NO_AUTO_ROUTERS;

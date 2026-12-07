@@ -54,3 +54,19 @@ it.each([
   await user.click(screen.getByTestId("filter-drawer-apply"));
   expect(await within(screen.getByRole("table")).findAllByText("late-model")).toHaveLength(2);
 });
+
+it("keeps first-page choices when a later catalog page fails", async () => {
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+    if (url.pathname === "/v2/model/info" && Number(url.searchParams.get("page")) > 1) {
+      return Promise.resolve(jsonResponse({ error: "Page unavailable" }, 503));
+    }
+    return fetchCatalog(input);
+  });
+  const user = userEvent.setup();
+  renderWithProviders(<AllModelsPanel />);
+  await screen.findAllByText("early-model");
+  await user.click(screen.getByTestId("datatable-filters-trigger"));
+  await user.click(await screen.findByPlaceholderText("Filter by Model Access Group"));
+  expect(await screen.findByRole("option", { name: "early-group" })).toBeInTheDocument();
+});
