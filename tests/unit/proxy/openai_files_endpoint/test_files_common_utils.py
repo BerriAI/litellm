@@ -1499,17 +1499,31 @@ def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respel
     assert "batch-out1" in provider_file_id_spellings(respelling)
 
 
+def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve_batch") -> MagicMock:
+    return MagicMock(spend=spend, status=status, call_type=call_type)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("find_unique", "is_recorded"),
     (
-        (AsyncMock(return_value=MagicMock()), True),
+        (AsyncMock(return_value=_cost_row(0.42)), True),
+        (AsyncMock(return_value=_cost_row(0.0)), False),
+        (AsyncMock(return_value=_cost_row(0.42, status="failure")), False),
+        (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), False),
         (AsyncMock(return_value=None), False),
         (AsyncMock(side_effect=RuntimeError("database unavailable")), False),
     ),
-    ids=("cost_row_exists", "no_cost_row", "unreadable_spend_logs"),
+    ids=(
+        "charged_cost_row",
+        "free_row_of_a_poll_that_saw_the_batch_running",
+        "failed_poll",
+        "row_of_another_request",
+        "no_cost_row",
+        "unreadable_spend_logs",
+    ),
 )
-async def test_an_unmanaged_batch_cost_is_recorded_only_when_its_cost_row_exists(
+async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carries_a_charge(
     find_unique: AsyncMock, is_recorded: bool
 ):
     from litellm.proxy.openai_files_endpoints.common_utils import unmanaged_batch_cost_is_recorded

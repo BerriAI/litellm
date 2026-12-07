@@ -16988,6 +16988,75 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("cost_already_recorded", "priced"), [(True, False), (False, True)])
+async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_without_pricing_it_again(
+    monkeypatch: pytest.MonkeyPatch, cost_already_recorded: bool, priced: bool
+) -> None:
+    from litellm.batches.batch_utils import BatchCostUsageResult
+    from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+    from litellm.types.utils import LiteLLMBatch, Usage
+
+    class Recorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.costs: tuple[object, ...] = ()
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.costs = (*self.costs, kwargs.get("response_cost"))
+
+    handle_completed_batch: Final = AsyncMock(
+        return_value=BatchCostUsageResult(
+            cost=0.42,
+            usage=Usage(prompt_tokens=20, completion_tokens=18, total_tokens=38),
+            models=["gpt-4o-mini"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+    )
+    monkeypatch.setattr(logging_module, "handle_completed_batch", handle_completed_batch)
+    recorder: Final = Recorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="retrieve-1",
+        function_id="retrieve-1",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "metadata": {},
+            "litellm_metadata": {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: cost_already_recorded},
+        },
+        optional_params={},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(
+        result=LiteLLMBatch(
+            id="batch_abc",
+            completion_window="24h",
+            created_at=1,
+            endpoint="/v1/chat/completions",
+            input_file_id="file-in",
+            object="batch",
+            status="completed",
+            output_file_id="file-out",
+        )
+    )
+
+    assert handle_completed_batch.await_count == (1 if priced else 0)
+    assert recorder.costs == ((0.42 if priced else 0.0),)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "output_file_id", "deferred", "charged"),
     [("in_progress", None, True, False), ("completed", "file-out", False, True)],

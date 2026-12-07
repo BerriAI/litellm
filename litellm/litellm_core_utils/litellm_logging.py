@@ -66,6 +66,7 @@ from litellm.constants import (
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
+    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -2838,9 +2839,7 @@ class Logging(LiteLLMLoggingBaseClass):
             elif router_model_id is None and "model_id" in hidden_params:  # use model_id if not already set
                 router_model_id = hidden_params["model_id"]
 
-        if isinstance(priced_result, LiteLLMBatch) and (
-            not batch_cost_is_final(priced_result) or self._is_batch_poll_without_logging(priced_result)
-        ):
+        if isinstance(priced_result, LiteLLMBatch) and not self._batch_is_priced_by_this_call(priced_result):
             return 0.0
 
         # Fallback: extract router_model_id from litellm_params when not available
@@ -4698,9 +4697,19 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
-    def _is_batch_poll_without_logging(self, result: object) -> bool:
+    def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
-        return isinstance(result, LiteLLMBatch) and litellm_metadata.get("batch_ignore_default_logging", False) is True
+        return litellm_metadata.get(key, False) is True
+
+    def _is_batch_poll_without_logging(self, result: object) -> bool:
+        return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
+
+    def _batch_is_priced_by_this_call(self, batch: LiteLLMBatch) -> bool:
+        return (
+            batch_cost_is_final(batch)
+            and not self._is_batch_poll_without_logging(batch)
+            and not self._litellm_metadata_flag_is_set(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY)
+        )
 
     def _success_handler_body(
         self,
@@ -5309,7 +5318,11 @@ class Logging(LiteLLMLoggingBaseClass):
             batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
             batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
             has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
-            should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
+            should_compute_batch_data: Final = (
+                not has_explicit_batch_data
+                and batch_cost_is_final(result)
+                and not self._litellm_metadata_flag_is_set(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY)
+            )
             if has_explicit_batch_data:
                 set_hidden_param(result, "response_cost", batch_cost)
                 set_hidden_param(result, "batch_models", batch_models)

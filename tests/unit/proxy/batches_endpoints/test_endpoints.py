@@ -49,7 +49,10 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
+)
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -3628,7 +3631,8 @@ async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_record
         await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
     metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert (metadata.get("batch_ignore_default_logging") is not True) is priced_again
+    assert (metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) is not True) is priced_again
+    assert metadata.get("batch_ignore_default_logging") is not True
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is None
 
 

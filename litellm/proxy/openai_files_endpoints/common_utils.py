@@ -48,7 +48,7 @@ from litellm.repositories.table_repositories import (
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -2114,7 +2114,12 @@ async def unmanaged_batch_cost_is_recorded(batch_id: str, prisma_client: "Prisma
             "Could not read the cost row of batch %s, so its retrieve prices it: %s", batch_id, e
         )
         return False
-    return cost_row is not None
+    return (
+        cost_row is not None
+        and cost_row.call_type == CallTypes.aretrieve_batch.value
+        and cost_row.status == "success"
+        and cost_row.spend > 0
+    )
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

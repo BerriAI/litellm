@@ -17,7 +17,10 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY,
+)
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
@@ -190,6 +193,21 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
     created: Final[dict[str, object]] = {}  # mutable-ok: the logging layer copies and extends this mapping
     data["litellm_metadata"] = created  # rebind-ok: the success handler reads the request's own mapping
     return created
+
+
+async def _batch_accounting_metadata(
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None
+) -> Mapping[str, bool]:
+    poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
+        batch_id, prisma_client
+    )
+    if poller_owns_unmanaged_batch:
+        return {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
+    if unified_batch_id:
+        return {"batch_ignore_default_logging": True} if batch_cost_poller_is_active() else {}
+    if await unmanaged_batch_cost_is_recorded(batch_id, prisma_client):
+        return {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: True}
+    return {}
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -735,22 +753,10 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
-            batch_id, prisma_client
-        )
-        poller_owns_accounting: Final = (
-            batch_cost_poller_is_active() if unified_batch_id else poller_owns_unmanaged_batch
-        )
-        cost_already_recorded: Final = (
-            not unified_batch_id
-            and not poller_owns_unmanaged_batch
-            and await unmanaged_batch_cost_is_recorded(batch_id, prisma_client)
-        )
-        if poller_owns_accounting or cost_already_recorded:
-            accounting_metadata: Final = _litellm_metadata_of(data)
-            accounting_metadata["batch_ignore_default_logging"] = True
-            if poller_owns_unmanaged_batch:
-                accounting_metadata[UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY] = True
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            _litellm_metadata_of(data).update(accounting_metadata)
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging", False)
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
