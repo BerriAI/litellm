@@ -83,12 +83,14 @@ function ResolvedModelOptions({
     team_id: teamId || undefined,
     count_resolved_models: true,
   };
-  const counts = useQuery({
+  const countQuery = {
     queryKey: ["logs", "resolved-models", userId, userRole, query],
-    queryFn: ({ signal }) => apiClient.get<ModelCounts>("/spend/logs/ui", { accessToken, signal, query }),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      apiClient.get<ModelCounts>("/spend/logs/ui", { accessToken, signal, query }),
     enabled: Boolean(accessToken),
     retry: false,
-  });
+  } as const;
+  const counts = useQuery(countQuery);
   const pickModel = (model: string) => onChange({ deploymentId, deploymentName, model });
 
   return (

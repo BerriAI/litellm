@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.constants import UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.proxy.utils import query_raw_within_statement_timeout
@@ -14,6 +14,8 @@ MODEL_COUNT_LOG_LIMIT: Final = 10_000
 
 
 class ResolvedModelCount(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     model: str
     request_count: int
 
@@ -22,6 +24,8 @@ _MODEL_COUNTS: Final = TypeAdapter(tuple[ResolvedModelCount, ...])
 
 
 class ResolvedModelCounts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     models: tuple[ResolvedModelCount, ...]
     is_capped: bool
     log_limit: int

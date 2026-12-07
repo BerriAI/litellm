@@ -5,14 +5,9 @@ export interface ResolvedModelSelection {
 }
 
 export function isResolvedModelSelection(value: unknown): value is ResolvedModelSelection {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "deploymentId" in value &&
-    typeof value.deploymentId === "string" &&
-    "deploymentName" in value &&
-    typeof value.deploymentName === "string" &&
-    "model" in value &&
-    typeof value.model === "string"
-  );
+  if (typeof value !== "object" || value === null) return false;
+  const isDeploymentId = "deploymentId" in value && typeof value.deploymentId === "string";
+  const isDeploymentName = "deploymentName" in value && typeof value.deploymentName === "string";
+  const isModel = "model" in value && typeof value.model === "string";
+  return isDeploymentId && isDeploymentName && isModel;
 }
