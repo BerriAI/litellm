@@ -4701,6 +4701,12 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
         return litellm_metadata.get(key, False) is True
 
+    def _attribute_batch_without_a_model(self, batch_models: Sequence[str]) -> None:
+        if self.get_deployment_model_for_cost() or not batch_models:
+            return
+        self.model = batch_models[0]
+        self.model_call_details["model"] = batch_models[0]
+
     def _is_batch_poll_without_logging(self, result: object) -> bool:
         return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
 
@@ -5365,6 +5371,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_result.failed_requests)
                 result.usage = batch_result.usage
+                self._attribute_batch_without_a_model(batch_result.models)
                 self.set_cost_breakdown(
                     input_cost=batch_result.prompt_cost,
                     output_cost=batch_result.completion_cost,

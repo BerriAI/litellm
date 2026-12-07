@@ -17001,11 +17001,13 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
         def __init__(self) -> None:
             super().__init__()
             self.costs: tuple[object, ...] = ()
+            self.models: tuple[object, ...] = ()
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             self.costs = (*self.costs, kwargs.get("response_cost"))
+            self.models = (*self.models, kwargs.get("model"))
 
     handle_completed_batch: Final = AsyncMock(
         return_value=BatchCostUsageResult(
@@ -17021,7 +17023,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
     monkeypatch.setattr(litellm, "_async_success_callback", [])
     monkeypatch.setattr(litellm, "success_callback", [])
     logging_obj: Final = LitellmLogging(
-        model="gpt-4o-mini",
+        model=None,
         messages=[],
         stream=False,
         call_type="aretrieve_batch",
@@ -17054,6 +17056,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
 
     assert handle_completed_batch.await_count == (1 if priced else 0)
     assert recorder.costs == ((0.42 if priced else 0.0),)
+    assert recorder.models == (("gpt-4o-mini" if priced else None),)
 
 
 @pytest.mark.asyncio
