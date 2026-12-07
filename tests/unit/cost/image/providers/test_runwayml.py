@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from collections.abc import Mapping
 from typing import Final
 
@@ -182,3 +184,22 @@ def test_a_price_passed_as_the_third_positional_argument_is_still_the_price_bill
 def test_a_response_that_is_not_an_image_response_is_rejected() -> None:
     with pytest.raises(ValueError, match="image_response must be of type ImageResponse"):
         runwayml_cost_calculator("gen4_image", {"data": []})
+
+
+def test_a_fresh_process_costs_a_saved_response_before_any_runway_call() -> None:
+    script: Final = (
+        "import litellm\n"
+        "from litellm.types.utils import ImageObject, ImageResponse\n"
+        "response = ImageResponse(created=1, data=[ImageObject(url='https://cdn.example/image.png')])\n"
+        "cost = litellm.completion_cost(\n"
+        "    completion_response=response,\n"
+        "    model='runwayml/gen4_image',\n"
+        "    call_type='image_generation',\n"
+        "    size='1920x1080',\n"
+        ")\n"
+        "assert cost > 0, cost\n"
+    )
+
+    result: Final = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stderr

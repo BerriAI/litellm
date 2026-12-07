@@ -1,7 +1,6 @@
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -12,6 +11,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
     RUNWAYML_DEFAULT_IMAGE_RATIO,
+    RUNWAYML_IMAGE_SIZE_TO_RATIO,
     RUNWAYML_POLLING_TIMEOUT,
     RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM,
 )
@@ -60,21 +60,6 @@ def _runway_task(decoded: object) -> _RunwayMLTask:
 
 def _parse_runway_task(response: httpx.Response) -> _RunwayMLTask:
     return _runway_task(_decoded_json(response))
-
-
-_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
-    {
-        "1024x1024": "1024:1024",
-        "1792x1024": "1792:1024",
-        "1024x1792": "1024:1792",
-        "1920x1080": "1920:1080",
-        "1080x1920": "1080:1920",
-    }
-)
-
-
-def runwayml_ratio_for_size(size: object) -> str:
-    return _SIZE_TO_RATIO.get(size, RUNWAYML_DEFAULT_IMAGE_RATIO)
 
 
 class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
@@ -490,7 +475,9 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         # Map OpenAI 'size' parameter to RunwayML 'ratio' parameter
         if "size" in non_default_params:
-            optional_params["ratio"] = runwayml_ratio_for_size(non_default_params["size"])
+            optional_params["ratio"] = RUNWAYML_IMAGE_SIZE_TO_RATIO.get(
+                non_default_params["size"], RUNWAYML_DEFAULT_IMAGE_RATIO
+            )
 
         for k in non_default_params:
             if k not in optional_params:
