@@ -302,8 +302,8 @@ _ABANDONED_STDIO_SESSIONS: Final[set[asyncio.Task[object]]] = set()  # mutable-o
 
 def _forget_abandoned_stdio_session(session: asyncio.Task[object]) -> None:
     _ABANDONED_STDIO_SESSIONS.discard(session)
-    if not session.cancelled():
-        session.exception()
+    if not session.cancelled() and (error := session.exception()) is not None:
+        verbose_logger.warning("MCP stdio session failed while closing after its caller was cancelled: %s", error)
 
 
 async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[TSessionResult]) -> TSessionResult:
@@ -324,6 +324,8 @@ async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResul
     try:
         return await asyncio.shield(session)
     except asyncio.CancelledError:
+        if session.cancelled():
+            return session.result()
         scope.cancel()
         with suppress(asyncio.CancelledError):
             await asyncio.wait((session,))
