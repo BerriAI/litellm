@@ -24,7 +24,16 @@ from litellm.cost.realtime.calculator import (
     split_responses_ws_logging_object_by_service_tier,
 )
 from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
-from litellm.cost.routes import A2ARoute, McpRoute, RerankRoute, SearchRoute, SpeechRoute, UnroutedCall, cost_route
+from litellm.cost.routes import (
+    A2ARoute,
+    McpRoute,
+    RerankRoute,
+    SearchRoute,
+    SpeechRoute,
+    TranscriptionRoute,
+    UnroutedCall,
+    cost_route,
+)
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
     AREALTIME_CALL_TYPE,
@@ -32,7 +41,6 @@ from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
-    TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
     SupportsGetWithDefault,
 )
@@ -537,7 +545,7 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case RerankRoute() | SpeechRoute() | UnroutedCall():
+            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -702,7 +710,7 @@ def completion_cost(
                         prompt,
                         custom_llm_provider,
                     )
-                elif call_type in TRANSCRIPTION_CALL_TYPES:
+                elif isinstance(route, TranscriptionRoute):
                     audio_transcription_file_duration = transcription_duration_for_cost(completion_response)
                 elif call_type == AREALTIME_CALL_TYPE and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
