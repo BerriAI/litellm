@@ -27,6 +27,7 @@ use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeader
 use litellm_model_catalog::{Catalog, Model};
 use litellm_python_compat::{flags::lax_bool, json::from_json};
 use litellm_router_core::{Attempt, Deployment, Op};
+use litellm_router_types::LitellmParams;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -152,6 +153,11 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
         gateway.messages_settings.request_timeout()
     }
 
+    fn deployment_request_timeout(params: &LitellmParams) -> Option<Duration> {
+        routing::numeric_request_timeout(params)
+            .or_else(|| litellm_config::quoted_request_timeout(params))
+    }
+
     fn keep_output(ran: &Self::Output) {
         let body = match ran {
             RouteOutput::Complete(MessagesBody::Message(message)) => {
@@ -204,6 +210,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
                 attempt.timeout,
                 <Self as Endpoint>::is_streaming(&self.body),
                 shaping.settings.request_timeout(),
+                Self::deployment_request_timeout(&deployment.params),
             ),
             extra_headers: self.forwarded_headers.cloned(),
             ..project(

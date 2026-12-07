@@ -24,7 +24,7 @@ use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
     RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
 };
-use litellm_router_types::Spelled;
+use litellm_router_types::{LitellmParams, Spelled};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
     headers::Routing,
     hooks::{CallHooks, HeldStream},
     observed_stream::{BlockWatcher, ObservedStream},
-    record::{self, AttemptRecord, ServedDeployment},
+    record::{self, AttemptRecord},
     stream_event::Counts,
     stream_hold::{self, Cause, Held},
     stream_outcome,
@@ -548,50 +548,31 @@ pub(crate) fn is_stream_requested(body: &Map<String, Value>) -> bool {
     body.get("stream").and_then(Value::as_bool) == Some(true)
 }
 
-/// `resolve_llm_passthrough_timeout` over the settings the gateway reads: a streamed call's
-/// `stream_timeout` on the deployment, then the deployment's `timeout` and `request_timeout`, then
-/// `router`'s, then `configured`, the process `request_timeout`. As the Python router does, a
-/// `configured` timeout stands in for the router's own, and a stream reads it right after the
-/// deployment's `stream_timeout`.
+pub(crate) fn numeric_request_timeout(params: &LitellmParams) -> Option<Duration> {
+    let seconds = params.extra.get("request_timeout")?.as_f64()?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// Applies the proxy's timeout precedence to a deployment. A stream first uses the
+/// deployment's stream timeout or the process timeout if the router has its own timeout.
+/// The remaining order is deployment timeout, deployment request timeout, process
+/// request timeout, then router timeout.
 pub(crate) fn timeout(
     deployment: &Deployment,
     router: Option<Duration>,
     streamed: bool,
     configured: Option<Duration>,
+    request_timeout: Option<Duration>,
 ) -> Option<Duration> {
     let seconds =
         |written: &Option<Spelled<f64>>| Duration::try_from_secs_f64(written.as_ref()?.lax()?).ok();
     let params = &deployment.params;
-    let request_timeout = || {
-        let seconds = params.extra.get("request_timeout")?.as_f64()?;
-        Duration::try_from_secs_f64(seconds).ok()
-    };
     streamed
         .then(|| seconds(&params.stream_timeout).or(router.and(configured)))
         .flatten()
         .or_else(|| seconds(&params.timeout))
-        .or_else(request_timeout)
+        .or(request_timeout)
         .or(configured.or(router))
-}
-
-/// `deployment` with the timeout its attempt ran under, `configured` being the process
-/// `request_timeout` its route reads.
-pub(crate) fn served_deployment<H: Host>(
-    gateway: &Gateway<H>,
-    deployment: &Deployment,
-    streamed: bool,
-    configured: Option<Duration>,
-) -> ServedDeployment {
-    ServedDeployment {
-        model: deployment.params.model.clone(),
-        api_base: deployment.params.api_base.clone(),
-        timeout: timeout(
-            deployment,
-            gateway.router.settings().timeout,
-            streamed,
-            configured,
-        ),
-    }
 }
 
 pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
@@ -682,14 +663,43 @@ mod tests {
         #[case] streamed: bool,
         #[case] expected: Option<u64>,
     ) {
+        let attempt = attempt(params, router_timeout);
+        let request_timeout = numeric_request_timeout(&attempt.deployment.params);
         assert_eq!(
             timeout(
-                &attempt(params, router_timeout).deployment,
-                router_timeout.map(Duration::from_secs),
+                &attempt.deployment,
+                attempt.timeout,
                 streamed,
-                None
+                None,
+                request_timeout
             ),
             expected.map(Duration::from_secs)
+        );
+    }
+
+    #[rstest]
+    #[case::the_deployments_timeout_wins(
+        json!({"model": "a/b", "request_timeout": "2.5", "timeout": 30}), false, 30000
+    )]
+    #[case::the_deployments_stream_timeout_wins(
+        json!({"model": "a/b", "request_timeout": "2.5", "stream_timeout": 5}), true, 5000
+    )]
+    fn an_attempt_times_out_by_pythons_precedence_with_a_quoted_request_timeout(
+        #[case] params: Value,
+        #[case] streamed: bool,
+        #[case] expected_millis: u64,
+    ) {
+        let attempt = attempt(params, Some(600));
+        let request_timeout = litellm_config::quoted_request_timeout(&attempt.deployment.params);
+        assert_eq!(
+            timeout(
+                &attempt.deployment,
+                attempt.timeout,
+                streamed,
+                None,
+                request_timeout
+            ),
+            Some(Duration::from_millis(expected_millis)),
         );
     }
 
@@ -716,12 +726,15 @@ mod tests {
         #[case] streamed: bool,
         #[case] expected: Option<u64>,
     ) {
+        let attempt = attempt(params, router_timeout);
+        let request_timeout = numeric_request_timeout(&attempt.deployment.params);
         assert_eq!(
             timeout(
-                &attempt(params, router_timeout).deployment,
-                router_timeout.map(Duration::from_secs),
+                &attempt.deployment,
+                attempt.timeout,
                 streamed,
-                Some(Duration::from_secs(2))
+                Some(Duration::from_secs(2)),
+                request_timeout,
             ),
             expected.map(Duration::from_secs)
         );

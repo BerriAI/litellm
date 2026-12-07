@@ -843,6 +843,11 @@ async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, tru
     json!({"request_timeout": 5}),
     false
 )]
+#[case::the_deployments_quoted_request_timeout(
+    json!({"timeout": null, "request_timeout": "0.1", "num_retries": 0}),
+    json!({"request_timeout": 5}),
+    false
+)]
 #[case::the_deployments_request_timeout_before_the_configs(
     json!({"timeout": null, "request_timeout": 5, "num_retries": 0}),
     json!({"request_timeout": 0.1}),
@@ -1230,8 +1235,15 @@ async fn a_priced_answer_carries_its_cost(
 
 /// A `/v1/messages` call the provider fails carries the zero cost and the attempt's timeout the
 /// proxy's handler adds, and none of the provider's headers.
+#[rstest]
+#[case::numeric(json!(5), "5.0")]
+#[case::quoted(json!("2.5"), "2.5")]
 #[tokio::test]
-async fn a_provider_error_carries_the_proxys_error_headers() {
+async fn a_provider_error_carries_the_proxys_error_headers(
+    #[case] request_timeout: Value,
+    #[case] expected_timeout: &str,
+    #[values(false, true)] streamed: bool,
+) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -1242,9 +1254,13 @@ async fn a_provider_error_carries_the_proxys_error_headers() {
         .mount(&upstream)
         .await;
     let response = support::post(
-        support::app("anthropic/test-model", &upstream.uri()),
+        support::app_with_litellm_params(
+            "anthropic/test-model",
+            &upstream.uri(),
+            json!({"timeout": null, "request_timeout": request_timeout}),
+        ),
         "/v1/messages",
-        json!({"model": "public/model", "max_tokens": 16,
+        json!({"model": "public/model", "max_tokens": 16, "stream": streamed,
             "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
@@ -1261,7 +1277,12 @@ async fn a_provider_error_carries_the_proxys_error_headers() {
             sent("x-litellm-timeout"),
             sent("llm_provider-x-request-id"),
         ),
-        (400, Some("0".to_owned()), Some("5.0".to_owned()), None)
+        (
+            400,
+            Some("0".to_owned()),
+            Some(expected_timeout.to_owned()),
+            None
+        )
     );
 }
 

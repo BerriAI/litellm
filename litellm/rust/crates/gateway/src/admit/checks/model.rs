@@ -199,12 +199,12 @@ fn is_not_positive(timeout: &Option<Spelled<f64>>) -> bool {
     matches!(timeout, Some(Spelled::Value(seconds)) if *seconds <= 0.0)
 }
 
-/// A `request_timeout` other than a number of seconds above zero, which Python reads with
-/// `TypeAdapter(float)` and the Rust call does not read.
-fn is_no_seconds(request_timeout: Option<&Value>) -> bool {
-    request_timeout.is_some_and(|written| {
-        !written.is_null() && !written.as_f64().is_some_and(|seconds| seconds > 0.0)
-    })
+fn unsupported_request_timeout(params: &LitellmParams) -> bool {
+    match params.extra.get("request_timeout") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(_)) => litellm_config::quoted_request_timeout(params).is_none(),
+        Some(written) => !written.as_f64().is_some_and(|seconds| seconds > 0.0),
+    }
 }
 
 /// The providers whose Rust route signs or logs in from the deployment's own `aws_*` or
@@ -279,10 +279,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         ),
         ("timeout", is_not_positive(timeout)),
         ("stream_timeout", is_not_positive(stream_timeout)),
-        (
-            "request_timeout",
-            is_no_seconds(extra.get("request_timeout")),
-        ),
+        ("request_timeout", unsupported_request_timeout(params)),
     ]
     .into_iter()
     .filter(|(_, found)| *found)
@@ -560,8 +557,8 @@ mod tests {
         "      request_timeout: 0\n",
         "model_list.litellm_params.request_timeout"
     )]
-    #[case::a_request_timeout_as_text(
-        "      request_timeout: \"30\"\n",
+    #[case::an_invalid_request_timeout_as_text(
+        "      request_timeout: \"soon\"\n",
         "model_list.litellm_params.request_timeout"
     )]
     #[case::model_info_beyond_the_id(
@@ -580,8 +577,12 @@ mod tests {
     }
 
     #[rstest]
-    fn a_deployment_honoring_every_param_keeps_its_group() {
-        let written = "      api_base: https://api.anthropic.com\n      rpm: 300\n      weight: 2\n      timeout: 30\n      request_timeout: 2.5\n      additional_drop_params: [metadata.user_id]\n      tags: [paid]\n    model_info:\n      id: claude-a\n      access_groups: [haiku]\n";
+    #[case::numeric("2.5")]
+    #[case::quoted(r#""30""#)]
+    fn a_deployment_honoring_every_param_keeps_its_group(#[case] request_timeout: &str) {
+        let written = format!(
+            "      api_base: https://api.anthropic.com\n      rpm: 300\n      weight: 2\n      timeout: 30\n      request_timeout: {request_timeout}\n      additional_drop_params: [metadata.user_id]\n      tags: [paid]\n    model_info:\n      id: claude-a\n      access_groups: [haiku]\n"
+        );
 
         assert_eq!(
             one_deployment(&format!("{DEPLOYMENT}{written}"), anthropic(&["claude"])),

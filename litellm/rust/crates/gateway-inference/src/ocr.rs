@@ -136,6 +136,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                     attempt.timeout,
                     <Self as Endpoint>::is_streaming(&self.options),
                     None,
+                    Self::deployment_request_timeout(&deployment.params),
                 ),
                 ..Default::default()
             },
@@ -155,10 +156,27 @@ impl RouteAttempt for OcrAttempt<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use litellm_router_types::LitellmParams;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    #[case::numeric(json!(2.5), Some(Duration::from_millis(2500)))]
+    #[case::quoted(json!("2.5"), None)]
+    fn an_ocr_call_reads_a_numeric_deployment_request_timeout(
+        #[case] request_timeout: Value,
+        #[case] expected: Option<Duration>,
+    ) {
+        let params: LitellmParams =
+            serde_json::from_value(json!({"model": "ocr", "request_timeout": request_timeout}))
+                .unwrap();
+
+        assert_eq!(OcrAttempt::deployment_request_timeout(&params), expected);
+    }
 
     #[rstest]
     #[case::no_stream_flag(json!({"model": "ocr"}))]
