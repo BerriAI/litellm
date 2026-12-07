@@ -13887,7 +13887,8 @@ class TestStreamingDisconnectDrainsProviderUsage:
             async def arelease_max_parallel_requests(self, user_api_key_dict: UserAPIKeyAuth) -> None:
                 self.provider_had_finished_at_each_release.append(provider.tail_streamed)
 
-            arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
+            async def arelease_slot_before_logging(self, logging_obj: LiteLLMLoggingObj) -> None:
+                self.provider_had_finished_at_each_release.append(provider.tail_streamed)
 
         proxy_logging_obj: Final = RecordsWhetherTheProviderHadFinished(user_api_key_cache=DualCache())
 

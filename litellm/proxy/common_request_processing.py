@@ -6049,9 +6049,9 @@ class ProxyBaseLLMRequestProcessing:
                     if (
                         _serves_messages_from_a_chat_stream(response)
                         and proxy_logging_obj is not None
-                        and user_api_key_dict is not None
+                        and logging_obj is not None
                     ):
-                        await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+                        await proxy_logging_obj.arelease_slot_before_logging(logging_obj)
                     return
                 # A disconnect-time success event (the deferred-guardrail flush
                 # above, or the partial-spend billing below) releases the
