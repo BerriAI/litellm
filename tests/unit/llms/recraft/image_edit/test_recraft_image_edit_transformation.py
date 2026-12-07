@@ -6,11 +6,62 @@ from unittest.mock import MagicMock, mock_open, patch
 import httpx
 import pytest
 
-
+import litellm
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.recraft.image_edit.transformation import RecraftImageEditConfig
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ImageObject, ImageResponse
+
+
+def _multipart_text_fields(request: httpx.Request) -> dict[str, str]:
+    boundary = request.headers["content-type"].split("boundary=")[1].encode()
+    return {
+        part.split(b'name="')[1].split(b'"')[0].decode(): part.partition(b"\r\n\r\n")[2].rstrip(b"\r\n-").decode()
+        for part in request.content.split(b"--" + boundary)
+        if b'name="' in part and b"filename=" not in part
+    }
+
+
+def _recraft_edit_fields(**params: object) -> dict[str, str]:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"created": 1, "data": [{"url": "https://img.example/out.webp"}]})
+
+    litellm.image_edit(
+        model="recraft/recraftv3",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make it winter",
+        api_key="<API_KEY>",
+        api_base="https://recraft.example",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **params,
+    )
+    return _multipart_text_fields(requests[0])
+
+
+def test_image_edit_sends_the_callers_strength_negative_prompt_and_style_id_to_recraft():
+    fields = _recraft_edit_fields(strength=0.5, negative_prompt="people", style_id="style-1")
+
+    assert fields == {
+        "model": "recraftv3",
+        "prompt": "make it winter",
+        "strength": "0.5",
+        "negative_prompt": "people",
+        "style_id": "style-1",
+    }
+
+
+def test_image_edit_sends_the_default_strength_when_the_caller_gives_none():
+    fields = _recraft_edit_fields()
+
+    assert fields == {
+        "model": "recraftv3",
+        "prompt": "make it winter",
+        "strength": str(RecraftImageEditConfig.DEFAULT_STRENGTH),
+    }
 
 
 class TestRecraftImageEditTransformation:

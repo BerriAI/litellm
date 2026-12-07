@@ -58,6 +58,9 @@ class RecraftImageEditConfig(BaseImageEditConfig):
             "n",  # Maps to n (number of images)
             "response_format",  # Maps to response_format (url or b64_json)
             "style",  # Maps to style parameter
+            "strength",
+            "negative_prompt",
+            "style_id",
         ]
 
     def map_openai_params(
