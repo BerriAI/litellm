@@ -230,6 +230,9 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         base_url: Final = api_base or get_secret_str("RUNWAYML_API_BASE") or self.DEFAULT_BASE_URL
         return join_api_base(base_url, self.TTS_ENDPOINT_PATH)
 
+    def _api_base_the_task_was_created_on(self, raw_response: httpx.Response) -> str:
+        return str(raw_response.request.url).removesuffix(self.TTS_ENDPOINT_PATH)
+
     @staticmethod
     def _check_timeout(start_time: float, timeout_secs: float) -> None:
         """
@@ -479,7 +482,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         # Poll until task completes
         polled_response: Final = self._poll_task_sync(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._api_base_the_task_was_created_on(raw_response),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
@@ -548,7 +551,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         # Poll until task completes (async)
         polled_response: Final = await self._poll_task_async(
             task_id=task_id,
-            api_base=self.DEFAULT_BASE_URL,
+            api_base=self._api_base_the_task_was_created_on(raw_response),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )

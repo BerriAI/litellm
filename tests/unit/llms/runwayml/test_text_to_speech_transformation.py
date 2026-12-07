@@ -47,6 +47,49 @@ async def test_async_speech_polls_the_runwayml_task_with_the_caller_key_and_retu
     assert poll.calls.last.request.headers["authorization"] == "Bearer rw-key"
 
 
+def _mock_runwayml_task_on(respx_mock: respx.MockRouter, api_base: str) -> respx.Route:
+    respx_mock.post(f"{api_base}/v1/text_to_speech").mock(
+        return_value=httpx.Response(200, json={"id": "task_1", "status": "PENDING"})
+    )
+    respx_mock.get("https://storage.example.com/a1.mp3").mock(
+        return_value=httpx.Response(200, content=b"ID3runway-audio")
+    )
+    return respx_mock.get(f"{api_base}/v1/tasks/task_1").mock(
+        return_value=httpx.Response(
+            200, json={"id": "task_1", "status": "SUCCEEDED", "output": ["https://storage.example.com/a1.mp3"]}
+        )
+    )
+
+
+@pytest.mark.parametrize("api_base", ["https://gateway.example.com", "https://gateway.example.com/runway/"])
+def test_speech_polls_the_runwayml_task_on_the_configured_api_base(
+    respx_mock: respx.MockRouter, httpx_transport: None, api_base: str
+) -> None:
+    poll: Final = _mock_runwayml_task_on(respx_mock, api_base.rstrip("/"))
+
+    speech: Final = litellm.speech(
+        model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key", api_base=api_base
+    )
+
+    assert speech.content == b"ID3runway-audio"
+    assert poll.call_count == 1, "the task was not polled on the configured api_base"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_base", ["https://gateway.example.com", "https://gateway.example.com/runway/"])
+async def test_async_speech_polls_the_runwayml_task_on_the_configured_api_base(
+    respx_mock: respx.MockRouter, httpx_transport: None, api_base: str
+) -> None:
+    poll: Final = _mock_runwayml_task_on(respx_mock, api_base.rstrip("/"))
+
+    speech: Final = await litellm.aspeech(
+        model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key", api_base=api_base
+    )
+
+    assert speech.content == b"ID3runway-audio"
+    assert poll.call_count == 1, "the task was not polled on the configured api_base"
+
+
 def test_openai_voice_mapping_to_runwayml():
     """
     Test that OpenAI voice names are correctly mapped to RunwayML preset IDs
