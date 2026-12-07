@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Response
@@ -20,13 +21,14 @@ from litellm.cost.image.response import image_response_cost
 from litellm.cost.ocr.calculator import ocr_model_info
 from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
-    split_responses_ws_logging_object_by_service_tier,
+    responses_ws_cost_by_service_tier,
 )
 from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
 from litellm.cost.routes import (
     A2ARoute,
     ImageRoute,
     McpRoute,
+    RealtimeRoute,
     RerankRoute,
     SearchRoute,
     SpeechRoute,
@@ -37,7 +39,6 @@ from litellm.cost.routes import (
 )
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
-    AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
@@ -387,39 +388,39 @@ def completion_cost(
         if call_type == CallTypes.aresponses_websocket.value and isinstance(
             completion_response, LiteLLMRealtimeStreamLoggingObject
         ):
-            ws_tier_parts: Final = split_responses_ws_logging_object_by_service_tier(completion_response)
-            if ws_tier_parts is not None:
-                return sum(
-                    completion_cost(
-                        completion_response=part,
-                        model=model,
-                        prompt=prompt,
-                        messages=messages,
-                        completion=completion,
-                        total_time=total_time,
-                        call_type=call_type,
-                        custom_llm_provider=custom_llm_provider,
-                        region_name=region_name,
-                        size=size,
-                        quality=quality,
-                        n=n,
-                        custom_cost_per_token=custom_cost_per_token,
-                        requested_model_info_override=requested_model_info_override,
-                        custom_cost_per_second=custom_cost_per_second,
-                        optional_params=optional_params,
-                        custom_pricing=custom_pricing,
-                        base_model=base_model,
-                        pricing_provider=pricing_provider,
-                        standard_built_in_tools_params=standard_built_in_tools_params,
-                        litellm_model_name=litellm_model_name,
-                        router_model_id=router_model_id,
-                        litellm_logging_obj=litellm_logging_obj,
-                        service_tier=service_tier,
-                        data_residency=data_residency,
-                        vertex_location=vertex_location,
-                    )
-                    for part in ws_tier_parts
-                )
+            ws_tier_cost: Final = responses_ws_cost_by_service_tier(
+                completion_response,
+                partial(
+                    completion_cost,
+                    model=model,
+                    prompt=prompt,
+                    messages=messages,
+                    completion=completion,
+                    total_time=total_time,
+                    call_type=call_type,
+                    custom_llm_provider=custom_llm_provider,
+                    region_name=region_name,
+                    size=size,
+                    quality=quality,
+                    n=n,
+                    custom_cost_per_token=custom_cost_per_token,
+                    requested_model_info_override=requested_model_info_override,
+                    custom_cost_per_second=custom_cost_per_second,
+                    optional_params=optional_params,
+                    custom_pricing=custom_pricing,
+                    base_model=base_model,
+                    pricing_provider=pricing_provider,
+                    standard_built_in_tools_params=standard_built_in_tools_params,
+                    litellm_model_name=litellm_model_name,
+                    router_model_id=router_model_id,
+                    litellm_logging_obj=litellm_logging_obj,
+                    service_tier=service_tier,
+                    data_residency=data_residency,
+                    vertex_location=vertex_location,
+                ),
+            )
+            if ws_tier_cost is not None:
+                return ws_tier_cost
 
         # Handle Inputs to completion_cost
         prompt_tokens = 0
@@ -545,7 +546,15 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | ImageRoute() | VideoRoute() | UnroutedCall():
+            case (
+                RerankRoute()
+                | SpeechRoute()
+                | TranscriptionRoute()
+                | ImageRoute()
+                | VideoRoute()
+                | RealtimeRoute()
+                | UnroutedCall()
+            ):
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -710,7 +719,7 @@ def completion_cost(
                     )
                 elif isinstance(route, TranscriptionRoute):
                     audio_transcription_file_duration = transcription_duration_for_cost(completion_response)
-                elif call_type == AREALTIME_CALL_TYPE and isinstance(
+                elif isinstance(route, RealtimeRoute) and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
                 ):
                     if cost_per_token_usage_object is None or custom_llm_provider is None:

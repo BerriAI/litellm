@@ -5,6 +5,7 @@ from typing import Final, TypeAlias
 
 from litellm.cost.shared.constants import (
     A2A_CALL_TYPES,
+    AREALTIME_CALL_TYPE,
     IMAGE_CALL_TYPES,
     MCP_CALL_TYPE,
     RERANK_CALL_TYPES,
@@ -56,6 +57,11 @@ class VideoRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class RealtimeRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
@@ -69,6 +75,7 @@ CostRoute: TypeAlias = (
     | TranscriptionRoute
     | ImageRoute
     | VideoRoute
+    | RealtimeRoute
     | UnroutedCall
 )
 
@@ -80,6 +87,7 @@ _SPEECH: Final = SpeechRoute()
 _TRANSCRIPTION: Final = TranscriptionRoute()
 _IMAGE: Final = ImageRoute()
 _VIDEO: Final = VideoRoute()
+_REALTIME: Final = RealtimeRoute()
 _UNROUTED: Final = UnroutedCall()
 
 
@@ -100,4 +108,6 @@ def cost_route(call_type: str) -> CostRoute:
         return _IMAGE
     if call_type in VIDEO_CALL_TYPES:
         return _VIDEO
+    if call_type == AREALTIME_CALL_TYPE:
+        return _REALTIME
     return _UNROUTED
