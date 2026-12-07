@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, 
 
 from ...keys import KeysManagementClient
 from .auth import sized_len
+from .auto_sign_in import SignInOnUnauthorizedGroup
 
 
 class _CliContext(TypedDict):
@@ -52,7 +53,7 @@ def _cli_context(view: _CliContextView) -> _CliContext:
     return view.obj
 
 
-@click.group()
+@click.group(cls=SignInOnUnauthorizedGroup)
 def keys():
     """Manage API keys for the LiteLLM proxy server"""
 
@@ -352,7 +353,7 @@ def _import_keys_to_destination(source_keys: Sequence[object], dest_client: Keys
     return imported_count, failed_count
 
 
-@keys.command(name="import")
+@keys.command(name="import", cls=click.Command)
 @click.option(
     "--source-base-url",
     required=True,
