@@ -737,8 +737,8 @@ def test_region_path_invoke_with_a_model_id_arn_goes_to_and_signs_for_the_arn_re
         model="bedrock/invoke/us-west-2/us.anthropic.claude-sonnet-5-5",
         model_id=f"arn:{partition}:bedrock:{region}:123456789012:application-inference-profile/abc123",
         messages=[{"role": "user", "content": "hi"}],
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="region-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
     )
 

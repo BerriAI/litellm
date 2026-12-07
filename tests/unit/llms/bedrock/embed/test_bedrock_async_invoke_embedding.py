@@ -462,8 +462,8 @@ async def test_async_invoke_status_is_polled_and_signed_where_the_job_was_submit
         status = await BedrockEmbedding().get_async_invoke_status(
             invocation_arn=job_arn,
             aws_region_name="us-east-1",
-            aws_access_key_id="test-access-key-id",
-            aws_secret_access_key="test-secret-access-key",
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
             **poll_params,
         )
 

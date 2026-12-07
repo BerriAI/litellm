@@ -4299,7 +4299,7 @@ def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
     headers, _ = base_aws_llm._sign_request(
         service_name="bedrock",
         headers={},
-        optional_params={"aws_access_key_id": "test-access-key-id", "aws_secret_access_key": "host-secret"},
+        optional_params={"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"},
         request_data={"messages": []},
         api_base=api_base,
         model="us-west-2/us.anthropic.claude-sonnet-5-5",
@@ -4382,8 +4382,8 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         api_base=api_base,
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="host-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
         **region_params,
     )
@@ -4442,8 +4442,8 @@ def test_a_chat_call_is_priced_for_its_aws_host_region_only_when_it_overrides_aw
     response: Final = litellm.completion(
         model="bedrock/amazon.nova-pro-v1:0",
         messages=[{"role": "user", "content": "hi"}],
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="host-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
         **endpoint_params,
     )
@@ -4469,8 +4469,8 @@ def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_mod
         model=f"bedrock/{route}/eu-west-2/amazon.nova-pro-v1:0",
         model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
         messages=[{"role": "user", "content": "hi"}],
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="host-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
     )
     price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
@@ -4494,8 +4494,8 @@ def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_end
         aws_region_name="us-west-2",
         aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
         workspace_id="wrkspc_test",
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="host-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
     )
 
@@ -4531,8 +4531,8 @@ def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it_only_over_aws_
         model="bedrock/amazon.titan-embed-text-v2:0",
         input=["hi"],
         api_base="https://bedrock-runtime.us-gov-east-1.amazonaws.com",
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="host-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         client=HTTPHandler(),
         **region_params,
     )

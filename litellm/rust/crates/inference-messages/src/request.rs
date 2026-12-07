@@ -1803,8 +1803,8 @@ mod tests {
                 litellm_params: crate::litellm_params(Map::from_iter(
                     [
                         ("model".to_string(), json!(model)),
-                        ("aws_access_key_id".to_string(), json!("test-access-key-id")),
-                        ("aws_secret_access_key".to_string(), json!("secret")),
+                        ("aws_access_key_id".to_string(), json!("<AWS_ACCESS_KEY_ID>")),
+                        ("aws_secret_access_key".to_string(), json!("<AWS_SECRET_ACCESS_KEY>")),
                     ]
                     .into_iter()
                     .chain(params.iter().map(|(name, value)| (name.to_string(), json!(value)))),

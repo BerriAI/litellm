@@ -342,8 +342,8 @@ def test_retrieve__bedrock_async_invoke_arn_polls_api_base_only_when_it_is_a_bed
         batch_id=job_arn,
         custom_llm_provider=custom_llm_provider,
         api_base="https://bedrock-gateway.internal.example",
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="test-secret-access-key",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
     )
 
     assert batch.id == job_arn

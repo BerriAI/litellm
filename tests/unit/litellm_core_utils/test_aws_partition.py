@@ -140,8 +140,8 @@ ENDPOINT_BUILDERS: Final = {
     "bedrock_legacy_client": lambda region: (
         init_bedrock_client(
             region_name=region,
-            aws_access_key_id="test-key",
-            aws_secret_access_key="test-secret",
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         ).meta.endpoint_url
     ),
     "bedrock_batches": lambda region: BedrockBatchesConfig().get_complete_batch_url(

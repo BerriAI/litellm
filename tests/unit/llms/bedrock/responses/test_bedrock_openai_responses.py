@@ -158,8 +158,8 @@ class TestStoredResponseSigning:
             {},
             GenericLiteLLMParams(
                 aws_region_name="us-west-2",
-                aws_access_key_id="test-access-key-id",
-                aws_secret_access_key="stored-secret",
+                aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+                aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
             ),
         )
 
