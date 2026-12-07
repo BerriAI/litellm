@@ -75473,7 +75473,7 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
-        "deprecation_date": "2026-12-15",
+        "deprecation_date": "2027-03-06",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "source": "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/deepseek-v4-1-flash-is-coming-to-microsoft-foundry/4556431"
     },
@@ -96688,8 +96688,8 @@
     },
     "azure_ai/cohere-rerank-v5-pro": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-pro",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 5e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
@@ -96700,8 +96700,8 @@
     },
     "azure_ai/cohere-rerank-v5-fast": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-fast",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 2e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
