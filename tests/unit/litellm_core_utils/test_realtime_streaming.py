@@ -8608,6 +8608,28 @@ async def test_response_cancel_after_a_gemini_live_answer_finished_leaves_the_ne
 
 
 @pytest.mark.asyncio
+async def test_response_cancel_after_gemini_live_answered_a_question_with_nothing_leaves_the_next_answer_alone(
+    monkeypatch,
+):
+    """Gemini can end a turn without saying anything, and a cancel sent after that has nothing
+    to cancel, so it must not drop the answer to the next question."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
 async def test_response_cancel_naming_an_older_gemini_live_response_leaves_the_current_one_playing(monkeypatch):
     streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
     streaming.logging_obj = _mock_logging()

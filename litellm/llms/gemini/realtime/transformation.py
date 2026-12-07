@@ -1954,6 +1954,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
+            if (
+                current_response_id is None
+                and "turnComplete" in server_content
+                and "modelTurn" not in server_content
+                and server_content.get("interactionStatus") != "IN_PROGRESS"
+            ):
+                self._awaiting_response = False
             # Live Avatar video flows continuously, outside any turn: a video-only model
             # turn must not open a response; the spoken turn is opened by its transcript
             _avatar_parts: Final = self._model_turn_parts(
