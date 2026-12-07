@@ -1571,6 +1571,7 @@ model LiteLLM_ManagedVectorStoresTable {
 model LiteLLM_GuardrailsTable {
   guardrail_id String @id @default(uuid())
   guardrail_name String @unique
+  activated_mounted_class String?
   litellm_params Json
   guardrail_info Json?
   team_id String?
