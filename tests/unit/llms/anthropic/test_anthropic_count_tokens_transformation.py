@@ -87,6 +87,10 @@ COMPACTED_HISTORY = [
             "data:application/pdf;base64,JVBERi0=",
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
         ),
+        (
+            {"url": "data:image/png;base64,aW1hZ2U=", "audio_metadata": "bad", "video_metadata": 5},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}},
+        ),
     ),
 )
 def test_count_translates_openai_images_without_mutating_input(
