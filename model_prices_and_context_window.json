@@ -17950,7 +17950,7 @@
         },
         "supports_output_config": true,
         "supports_max_reasoning_effort": true,
-        "supports_speed": false,
+        "supports_speed": true,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
@@ -17992,7 +17992,7 @@
         },
         "supports_max_reasoning_effort": true,
         "supports_output_config": true,
-        "supports_speed": false,
+        "supports_speed": true,
         "prompt_cache_min_tokens": 4096
     },
     "claude-opus-4-7": {
@@ -131068,6 +131068,16 @@
         "output_cost_per_second_1080p": 0.1,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-14T00:00:00Z",
+                "output_cost_per_second": 0.2,
+                "output_cost_per_second_1080p": 0.2,
+                "output_cost_per_second_480p": 0.05,
+                "output_cost_per_second_720p": 0.1,
+                "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -131087,6 +131097,16 @@
         "output_cost_per_second_1080p": 0.1,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2026-12-14T00:00:00Z",
+                "output_cost_per_second": 0.2,
+                "output_cost_per_second_1080p": 0.2,
+                "output_cost_per_second_480p": 0.05,
+                "output_cost_per_second_720p": 0.1,
+                "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video"
+            }
+        ],
         "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video",
         "supported_endpoints": [
             "/v1/videos"

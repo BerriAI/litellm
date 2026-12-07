@@ -2463,8 +2463,9 @@ def test_anthropic_model_supports_effort_param_rejects_non_supporting_models(mod
 @pytest.mark.parametrize(
     "model",
     [
+        "claude-opus-4-6",
         "claude-opus-5-5",
-        "claude-opus-5",
+        "claude-opus-4-6-20260205",
     ],
 )
 def test_anthropic_model_supports_speed_param_recognizes_supporting_models(model):
@@ -2487,8 +2488,6 @@ def test_anthropic_model_supports_speed_param_recognizes_supporting_models(model
         # Anthropic removed Opus 4.8 fast mode on 2026-11-30 and errors for `speed: "fast"` on it
         # (platform.claude.com/docs/en/release-notes/overview, read 2026-11-30)
         "claude-opus-4-8",
-        "claude-opus-4-6",
-        "claude-opus-4-6-20260205",
     ],
 )
 def test_anthropic_model_supports_speed_param_rejects_non_supporting_models(model):
@@ -5463,7 +5462,7 @@ def test_fast_mode_parameter_mapping():
     result = config.map_openai_params(
         non_default_params=non_default_params,
         optional_params=optional_params,
-        model="claude-opus-5-5",
+        model="claude-opus-4-6",
         drop_params=False,
     )
 
@@ -5471,7 +5470,7 @@ def test_fast_mode_parameter_mapping():
     assert result["speed"] == "fast"
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-8"])
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-4-7"])
 def test_anthropic_drop_params_strips_speed_for_unsupported_models(model: str):
     """``drop_params=True`` strips ``speed`` for models without fast mode."""
     config = AnthropicConfig()
@@ -5502,7 +5501,7 @@ def test_anthropic_drop_params_keeps_speed_for_supporting_models():
     litellm.drop_params = True
     try:
         result = config.transform_request(
-            model="claude-opus-5-5",
+            model="claude-opus-4-6",
             messages=messages,
             optional_params={"speed": "fast", "max_tokens": 1024},
             litellm_params={},
