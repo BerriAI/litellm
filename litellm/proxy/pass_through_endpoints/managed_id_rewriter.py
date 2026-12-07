@@ -50,6 +50,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.azure_ai.common_utils import FOUNDRY_ROUTE_SUFFIX
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
@@ -948,13 +949,12 @@ class HostedResponseOwner:
     ) -> HostedResponseOwner | None:
         if not configured_alias or not is_dpop_session(caller):
             return None
-        segments: Final = url.path.rstrip("/").split("/")
-        if "responses" not in segments:
+        prefix, separator, tail = url.path.rstrip("/").partition("/responses")
+        if not separator or tail[:1] not in ("", "/") or FOUNDRY_ROUTE_SUFFIX.fullmatch(prefix) is None:
             return None
-        boundary: Final = segments.index("responses") + 1
-        collection: Final = "/".join(segments[:boundary])
-        subpath: Final = segments[boundary:]
-        collection_post: Final = method == "POST" and (not subpath or subpath in (["compact"], ["input_tokens"]))
+        collection: Final = prefix + separator
+        subpath: Final = tail.removeprefix("/")
+        collection_post: Final = method == "POST" and subpath in ("", "compact", "input_tokens")
         if not collection_post and not subpath:
             raise HTTPException(403, "This shared alias requires a response ID for ownership checks")
         from litellm.proxy.proxy_server import prisma_client
@@ -964,12 +964,12 @@ class HostedResponseOwner:
         target: Final = url.copy_with(path=collection, query=None, fragment=None)
         owner: Final = cls(hash_token(str(target)), caller, prisma_client)
         if not collection_post:
-            await owner._check_owner(subpath[0], record=False)
+            await owner._check_owner(subpath.partition("/")[0], record=False)
         options: Final = as_str_mapping(body.get("prompt_cache_options")) or {}
         for response_id in (body.get("previous_response_id"), options.get("comparison_response_id")):
             if isinstance(response_id, str) and response_id:
                 await owner._check_owner(response_id, record=False)
-        return owner if collection_post and subpath != ["input_tokens"] else None
+        return owner if collection_post and subpath != "input_tokens" else None
 
     async def _check_owner(self, response_id: str, *, record: bool) -> None:
         key: Final = "hosted-response:" + hash_token(self.target_digest + "/" + response_id)
