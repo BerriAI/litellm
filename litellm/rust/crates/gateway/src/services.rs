@@ -152,6 +152,7 @@ mod tests {
                 SeriesLimits::default(),
                 Box::new(ManualClock::default()),
                 None,
+                false,
             )
             .unwrap_or_else(|error| panic!("{error}")),
         )

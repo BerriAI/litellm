@@ -45,6 +45,11 @@ impl PyAuthObject {
     }
 
     #[staticmethod]
+    fn lens_user_privacy(user_id: String) -> Self {
+        Self(AuthObject::LensUserPrivacy(user_id))
+    }
+
+    #[staticmethod]
     fn team(team_id: String) -> Self {
         Self(AuthObject::Team(team_id))
     }
@@ -223,8 +228,9 @@ impl PyAuthObject {
     }
 
     #[staticmethod]
-    fn agent_identity(tenant_id: String, client_id: String) -> Self {
+    fn agent_identity(provider: String, tenant_id: String, client_id: String) -> Self {
         Self(AuthObject::AgentIdentity {
+            provider,
             tenant_id,
             client_id,
         })
@@ -474,10 +480,19 @@ impl PyAuthCache {
 
     /// One `MGET` of keys the caller found missing in memory, on the batch `send` picks; `None`
     /// without Redis.
-    fn get_many(&self, keys: Vec<PyAuthObject>, send: &RustSend) -> Option<RustPending> {
+    #[pyo3(signature = (keys, send, *, bool_ttl_seconds = None))]
+    fn get_many(
+        &self,
+        keys: Vec<PyAuthObject>,
+        send: &RustSend,
+        bool_ttl_seconds: Option<f64>,
+    ) -> PyResult<Option<RustPending>> {
         let keys: Vec<AuthObject> = keys.into_iter().map(|key| key.0).collect();
-        let read = self.0.get_many(send.send(), &keys)?;
-        Some(pending("async_batch_get_cache", kind_error, read, values))
+        let read = match ttl(bool_ttl_seconds)? {
+            Some(ttl) => self.0.get_many_cached_bools(send.send(), &keys, ttl),
+            None => self.0.get_many(send.send(), &keys),
+        };
+        Ok(read.map(|read| pending("async_batch_get_cache", kind_error, read, values)))
     }
 
     fn increment_if_present<'py>(
@@ -552,10 +567,8 @@ impl PyAuthCache {
         .map(|row| row.map(PyValue))
     }
 
-    fn add_local_team_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
-        self.0
-            .add_local_team_spend(&key.0, delta)
-            .map_err(kind_error)
+    fn add_local_spend(&self, key: PyRef<'_, PyAuthObject>, delta: f64) -> PyResult<bool> {
+        self.0.add_local_spend(&key.0, delta).map_err(kind_error)
     }
 
     fn get_local_by_key(&self, key: &str) -> PyResult<Option<PyValue>> {

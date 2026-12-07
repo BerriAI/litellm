@@ -5,7 +5,7 @@ import itertools
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,15 +18,14 @@ import pytest
 import respx
 from prisma.errors import DataError as PrismaDataError
 from prisma.errors import RawQueryError
-from pydantic import TypeAdapter
 from redis.exceptions import DataError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
@@ -38,7 +37,6 @@ from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
-    _write_ai_tool_spend,
 )
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
@@ -47,7 +45,6 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
-from litellm.proxy.spend_tracking.ai_tool_budget import ai_tool_spend_key, ai_tool_window_key
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
@@ -56,7 +53,6 @@ from litellm.proxy.spend_tracking.spend_event import (
     spend_event_callback_args,
 )
 from litellm.proxy.utils import ProxyLogging
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 from litellm.types.utils import ModelResponse
@@ -4105,29 +4101,6 @@ async def test_failed_window_spend_commit_from_redis_is_restored_to_redis():
 
 
 @pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
-def test_redis_recovery_keeps_ai_tool_increments_when_an_earlier_table_fails(
-    failure: Exception, safe_to_resend: bool
-) -> None:
-    tool_key: Final = '["team-1","user-1","cursor"]'
-    buffered: Final = SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
-        [
-            SpendUpdateQueueItem(
-                entity_type=Litellm_EntityType.TEAM_MEMBER_AI_TOOL, entity_id=tool_key, response_cost=0.25
-            )
-        ]
-    )
-    merged: Final = RedisUpdateBuffer._combine_list_of_transactions([buffered])
-    remaining: Final = _spend_tables_left_to_send(merged, (), failure)
-    assert remaining is not None
-    assert remaining.get("ai_tool_list_transactions") == {tool_key: 0.25}
-    committed: Final = _SPEND_TABLE_COMMIT_ORDER[: _SPEND_TABLE_COMMIT_ORDER.index("ai_tool_list_transactions")]
-    inflight: Final = _spend_tables_left_to_send(merged, committed, failure)
-    assert (None if inflight is None else inflight.get("ai_tool_list_transactions")) == (
-        {tool_key: 0.25} if safe_to_resend else None
-    )
-
-
-@pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
 @pytest.mark.asyncio
 async def test_failed_per_entity_increment_from_redis_restores_only_what_may_still_be_sent(
     failure: Exception, safe_to_resend: bool
@@ -4382,7 +4355,6 @@ async def test_commit_spend_updates_to_db_reports_each_completed_table():
         call("user_list_transactions"),
         call("end_user_list_transactions"),
         call("team_member_list_transactions"),
-        call("ai_tool_list_transactions"),
         call("key_list_transactions"),
         call("project_list_transactions"),
         call("tag_list_transactions"),
@@ -5639,11 +5611,12 @@ async def test_update_database_charges_each_deployments_video_though_their_provi
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_reports_no_cost():
+async def test_update_database_keeps_a_video_poll_that_reports_no_cost_off_the_create_row():
     """
     Built-in video providers charge at create and report nothing on the status poll, so those
-    polls keep the ordinary queued write under the create row's id and still count as requests
-    in the daily rollups, leaving the video with its one create row.
+    polls keep the ordinary queued write and still count as requests in the daily rollups. They
+    share one row of their own, since a poll written under the create's id drops the create row
+    whenever the poll is flushed first (#55740).
     """
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
@@ -5660,7 +5633,8 @@ async def test_update_database_writes_no_row_of_its_own_for_a_video_poll_that_re
     assert db_writer._batch_database_updates.await_count == 2
     rows = prisma.db.litellm_spendlogs.rows
     assert {request_id: (row["call_type"], row["spend"]) for request_id, row in rows.items()} == {
-        "video_abc": ("avideo_generation", 0.3)
+        "video_abc": ("avideo_generation", 0.3),
+        "video_abc_video_status": ("avideo_status", 0.0),
     }
 
 
@@ -6648,153 +6622,3 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
     assert await totals.read("hashed-key", "cc-session-1") is None
     assert await totals.read("hashed-key", "minted-1") is None
-
-
-def _ai_tool_spend_matches(row: Mapping[str, object], where: Mapping[str, object]) -> bool:
-    def condition(field: str, value: object) -> bool:
-        if field == "OR":
-            clauses: Final = TypeAdapter(tuple[Mapping[str, object], ...]).validate_python(value)
-            return any(_ai_tool_spend_matches(row, clause) for clause in clauses)
-        if isinstance(value, Mapping):
-            if "in" in value:
-                return row.get(field) in TypeAdapter(tuple[str, ...]).validate_python(value["in"])
-            bound: Final = TypeAdapter(datetime).validate_python(value["lt"])
-            current: Final = row.get(field)
-            return isinstance(current, datetime) and current < bound
-        return row.get(field) == value
-
-    return all(condition(field, value) for field, value in where.items())
-
-
-class _AIToolSpendTable:
-    def __init__(self, rows: tuple[Mapping[str, object], ...] = ()) -> None:
-        self.rows = rows
-
-    async def find_many(self, *, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
-        return tuple(SimpleNamespace(**row) for row in self.rows if _ai_tool_spend_matches(row, where))
-
-    async def create_many(self, *, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> int:
-        def identity(row: Mapping[str, object]) -> tuple[object, ...]:
-            return row.get("team_id"), row.get("user_id"), row.get("tool_id")
-
-        existing: Final = frozenset(identity(row) for row in self.rows)
-        added: Final = tuple(
-            {"spend": 0.0, "window_spend": 0.0, "window_end": None, **row}
-            for row in data
-            if not skip_duplicates or identity(row) not in existing
-        )
-        self.rows = (*self.rows, *added)
-        return len(added)
-
-    def update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None:
-        def updated(row: Mapping[str, object]) -> Mapping[str, object]:
-            if not _ai_tool_spend_matches(row, where):
-                return row
-            values: Final = {
-                field: (
-                    TypeAdapter(float).validate_python(row.get(field, 0))
-                    + TypeAdapter(float).validate_python(value["increment"])
-                    if isinstance(value, Mapping)
-                    else value
-                )
-                for field, value in data.items()
-            }
-            return {**row, **values}
-
-        self.rows = tuple(updated(row) for row in self.rows)
-
-
-def _ai_tool_spend_transaction(user_id: str | None, *, parent_exists: bool = True) -> MagicMock:
-    transaction: Final = MagicMock()
-    team_rows: Final = ({"team_id": "team-1"},) if parent_exists or user_id is not None else ()
-    member_rows: Final = ({"team_id": "team-1", "user_id": user_id},) if parent_exists and user_id else ()
-    transaction.litellm_teamtable = _AIToolSpendTable(team_rows)
-    transaction.litellm_teammembership = _AIToolSpendTable(member_rows)
-    transaction.litellm_teamaitoolspend = _AIToolSpendTable()
-    transaction.litellm_teammemberaitoolspend = _AIToolSpendTable()
-    transaction.batch_.return_value.__aenter__.return_value = transaction
-    return transaction
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("user_id", (None, "member-1"))
-@pytest.mark.parametrize("existing_budget", (False, True))
-async def test_ai_tool_spend_accumulates_without_replacing_an_existing_budget(
-    user_id: str | None, existing_budget: bool
-) -> None:
-    transaction: Final = _ai_tool_spend_transaction(user_id)
-    table: Final = transaction.litellm_teamaitoolspend if user_id is None else transaction.litellm_teammemberaitoolspend
-    table.rows = (
-        ({"team_id": "team-1", "user_id": user_id, "tool_id": "cursor", "spend": 1.0, "max_budget": 5.0},)
-        if existing_budget
-        else ()
-    )
-    key: Final = ai_tool_spend_key("team-1", user_id, "cursor")
-
-    await _write_ai_tool_spend(transaction, {key: 0.25})
-    await _write_ai_tool_spend(transaction, {key: 0.5})
-
-    assert len(table.rows) == 1
-    assert table.rows[0]["spend"] == pytest.approx(1.75 if existing_budget else 0.75)
-    assert table.rows[0].get("max_budget") == (5.0 if existing_budget else None)
-
-
-@pytest.mark.asyncio
-async def test_ai_tool_spend_chunks_team_lookups() -> None:
-    transaction: Final = _ai_tool_spend_transaction(None)
-    teams: Final = transaction.litellm_teamtable
-    team_ids: Final = tuple(f"team-{i:05}" for i in range(IN_LIST_CHUNK_SIZE + 1))
-    teams.rows = ({"team_id": team_ids[0]}, {"team_id": team_ids[-1]})
-    teams.find_many = AsyncMock(wraps=teams.find_many)
-
-    await _write_ai_tool_spend(transaction, {ai_tool_spend_key(team_id, None, "cursor"): 0.25 for team_id in team_ids})
-
-    assert teams.find_many.await_args_list == [
-        call(where={"team_id": {"in": list(team_ids[:-1])}}),
-        call(where={"team_id": {"in": [team_ids[-1]]}}),
-    ]
-    assert tuple((row["team_id"], row["spend"]) for row in transaction.litellm_teamaitoolspend.rows) == (
-        (team_ids[0], 0.25),
-        (team_ids[-1], 0.25),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("user_id", (None, "member-1"))
-async def test_ai_tool_window_spend_rolls_forward_without_replaying_an_old_period(user_id: str | None) -> None:
-    transaction: Final = _ai_tool_spend_transaction(user_id)
-    table: Final = transaction.litellm_teamaitoolspend if user_id is None else transaction.litellm_teammemberaitoolspend
-    first: Final = datetime(2026, 12, 2, tzinfo=timezone.utc)
-    following: Final = datetime(2026, 12, 3, tzinfo=timezone.utc)
-    table.rows = (
-        {
-            "team_id": "team-1",
-            "user_id": user_id,
-            "tool_id": "cursor",
-            "budget_duration": "1d",
-            "window_end": first,
-            "window_spend": 1.0,
-        },
-    )
-    old_key: Final = ai_tool_window_key("team-1", user_id, "cursor", "1d", first)
-    next_key: Final = ai_tool_window_key("team-1", user_id, "cursor", "1d", following)
-
-    await _write_ai_tool_spend(transaction, {old_key: 0.25})
-    assert table.rows[0]["window_spend"] == pytest.approx(1.25)
-    await _write_ai_tool_spend(transaction, {next_key: 0.5})
-    await _write_ai_tool_spend(transaction, {old_key: 2.0, next_key: 0.125})
-
-    assert len(table.rows) == 1
-    assert table.rows[0]["window_end"] == following
-    assert table.rows[0]["window_spend"] == pytest.approx(0.625)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("user_id", (None, "member-1"))
-async def test_ai_tool_spend_does_not_recreate_a_deleted_team_or_membership(user_id: str | None) -> None:
-    transaction: Final = _ai_tool_spend_transaction(user_id, parent_exists=False)
-
-    await _write_ai_tool_spend(transaction, {ai_tool_spend_key("team-1", user_id, "cursor"): 0.25})
-
-    assert transaction.litellm_teamaitoolspend.rows == ()
-    assert transaction.litellm_teammemberaitoolspend.rows == ()

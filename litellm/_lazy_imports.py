@@ -49,6 +49,12 @@ def get_messages_reach_token_count() -> "Callable[..., bool]":
 _get_messages_reach_token_count = get_messages_reach_token_count
 
 
+def get_message_has_media() -> "Callable[[object], bool]":
+    from litellm.litellm_core_utils.token_counter import message_has_media
+
+    return message_has_media
+
+
 _NOT_LOADED: Final = object()
 _LAZY_ATTRIBUTE: Final = TypeAdapter(object)
 
@@ -135,6 +141,18 @@ _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType
         "anthropic": _submodule("litellm.anthropic_interface"),
         "anthropic_interface": _submodule("litellm.anthropic_interface"),
         "messages": _submodule("litellm.messages"),
+        # Importing `litellm.router` used to set these submodules as attributes of `litellm` as a side effect, so
+        # they stay reachable as `litellm.router_utils` etc. after a bare `import litellm`
+        "router": _submodule("litellm.router"),
+        "router_api": _submodule("litellm.router_api"),
+        "router_config": _submodule("litellm.router_config"),
+        "router_core": _submodule("litellm.router_core"),
+        "router_deprecated": _submodule("litellm.router_deprecated"),
+        "router_host": _submodule("litellm.router_host"),
+        "router_python_host": _submodule("litellm.router_python_host"),
+        "router_rust": _submodule("litellm.router_rust"),
+        "router_strategy": _submodule("litellm.router_strategy"),
+        "router_utils": _submodule("litellm.router_utils"),
         "harness": _submodule("litellm.harness"),
         "_service_logger": _submodule("litellm._service_logger"),
     }

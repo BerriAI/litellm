@@ -872,7 +872,14 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def target_consumes_cache_control(cls, model: str) -> bool:
-        return cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model) or "gemini" in model.lower()
+        from litellm.llms.bedrock.common_utils import bedrock_model_known_to_accept_cache_points
+
+        return (
+            cls.is_anthropic_claude_model(model)
+            or cls.is_bedrock_arn_model(model)
+            or "gemini" in model.lower()
+            or bedrock_model_known_to_accept_cache_points(model)
+        )
 
     @staticmethod
     def translate_thinking_for_model(
@@ -1885,7 +1892,7 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
-        from litellm.litellm_core_utils.llm_cost_calc.utils import (
+        from litellm.cost.shared.utils import (
             get_web_search_requests_from_usage,
         )
 

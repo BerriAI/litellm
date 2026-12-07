@@ -13,6 +13,11 @@ use crate::{
 
 const FAMILIES: &str = include_str!("../families.json");
 
+/// The one metric `get_labels` adds the `stream` label to when `prometheus_emit_stream_label` is
+/// on.
+const STREAM_LABELLED: &str = "litellm_proxy_total_requests_metric";
+const STREAM: &str = "stream";
+
 #[derive(Deserialize)]
 pub(crate) struct Declared {
     pub(crate) declared: String,
@@ -48,18 +53,33 @@ pub enum FamiliesError {
     Store(#[from] StoreError),
 }
 
-/// Registers each of `families` in `store`, in order, unwrapped.
-pub(crate) fn register(store: &Store, families: Vec<Declared>) -> Result<(), FamiliesError> {
+/// `labels` with the `stream` label `get_labels` adds to `metric` when `emit_stream_label` is on.
+fn stream_labelled(metric: &str, labels: Vec<String>, emit_stream_label: bool) -> Vec<String> {
+    if !emit_stream_label || metric != STREAM_LABELLED || labels.iter().any(|label| label == STREAM)
+    {
+        return labels;
+    }
+    labels.into_iter().chain([STREAM.to_owned()]).collect()
+}
+
+/// Registers each of `families` in `store`, in order, unwrapped, with the `stream` label when
+/// `emit_stream_label` is on.
+pub(crate) fn register(
+    store: &Store,
+    families: Vec<Declared>,
+    emit_stream_label: bool,
+) -> Result<(), FamiliesError> {
     for family in families {
         let kind: Kind = family
             .kind
             .parse()
             .map_err(|_| FamiliesError::Kind(family.kind.clone()))?;
+        let labelnames = stream_labelled(&family.declared, family.labelnames, emit_stream_label);
         store.register(FamilySpec {
             declared: family.declared,
             documentation: family.documentation,
             kind,
-            labelnames: family.labelnames,
+            labelnames,
             excluded: Vec::new(),
             buckets: family.buckets,
             mode: family.multiprocess_mode,
@@ -71,21 +91,23 @@ pub(crate) fn register(store: &Store, families: Vec<Declared>) -> Result<(), Fam
 }
 
 /// A store holding every family the logger declares with its default settings, which has no
-/// series cap and no excluded label, so no family is wrapped. With `files`, every series is also
-/// written to this process's files in the multiprocess directory.
+/// series cap and no excluded label, so no family is wrapped, and with the `stream` label when
+/// `emit_stream_label` is on. With `files`, every series is also written to this process's files
+/// in the multiprocess directory.
 pub fn default_store(
     limits: SeriesLimits,
     clock: Box<dyn crate::Clock>,
     files: Option<Files>,
+    emit_stream_label: bool,
 ) -> Result<Store, FamiliesError> {
     let table: Table = serde_json::from_str(FAMILIES)?;
     let store = Store::new(limits, clock);
     if let Some(files) = files {
         store.share(files);
     }
-    register(&store, table.families)?;
+    register(&store, table.families, emit_stream_label)?;
     for (metric, labels) in table.metric_labels {
-        store.declare_labels(&metric, labels);
+        store.declare_labels(&metric, stream_labelled(&metric, labels, emit_stream_label));
     }
     Ok(store)
 }
@@ -101,12 +123,46 @@ mod tests {
     };
 
     fn store() -> Store {
+        stored(false)
+    }
+
+    fn stored(emit_stream_label: bool) -> Store {
         default_store(
             SeriesLimits::default(),
             Box::new(ManualClock::default()),
             None,
+            emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn is_stream_labelled(store: &Store, metric: &str) -> (bool, bool) {
+        let family = store
+            .family(metric)
+            .unwrap_or_else(|| panic!("{metric} is declared"));
+        (
+            store.labelnames(family).iter().any(|label| label == STREAM),
+            store
+                .metric_labels(metric)
+                .iter()
+                .any(|label| label == STREAM),
+        )
+    }
+
+    #[rstest]
+    #[case::on_for_proxy_total_requests(true, STREAM_LABELLED, (true, true))]
+    #[case::off_for_proxy_total_requests(false, STREAM_LABELLED, (false, false))]
+    #[case::on_for_proxy_failed_requests(true, "litellm_proxy_failed_requests_metric", (false, false))]
+    #[case::on_for_llm_requests(true, "litellm_requests_metric", (false, false))]
+    fn only_proxy_total_requests_is_labelled_with_the_stream_and_only_when_asked(
+        #[case] emit_stream_label: bool,
+        #[case] metric: &str,
+        #[case] expected: (bool, bool),
+    ) {
+        assert_eq!(
+            is_stream_labelled(&stored(emit_stream_label), metric),
+            expected
+        );
     }
 
     #[rstest]

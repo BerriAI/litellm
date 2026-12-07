@@ -77,7 +77,7 @@ impl Services {
     /// Registers every family `PrometheusServicesLogger` declares in `store`.
     pub fn register(store: Arc<Store>) -> Result<Self, FamiliesError> {
         let table: Table = serde_json::from_str(SERVICE_FAMILIES)?;
-        register(&store, table.families)?;
+        register(&store, table.families, false)?;
         let families = |service: Service| -> Result<Families, FamiliesError> {
             let name: &'static str = service.into();
             let id = |kind: &str| {
@@ -149,6 +149,7 @@ mod tests {
             SeriesLimits::default(),
             Box::new(ManualClock::default()),
             None,
+            false,
         )
         .unwrap_or_else(|error| panic!("{error}"));
         Services::register(Arc::new(store)).unwrap_or_else(|error| panic!("{error}"))

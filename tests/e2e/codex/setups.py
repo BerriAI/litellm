@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
 import pytest
@@ -174,3 +174,36 @@ def _expected_to_fail(setup: ParameterSet, reasons: Mapping[SetupId, str]) -> Pa
         return setup
     expected_failure: Final = pytest.mark.xfail(strict=True, raises=MissingFeature, reason=reason)
     return pytest.param(*setup.values, id=setup.id, marks=(*setup.marks, expected_failure))
+
+
+def with_fallbacks() -> tuple[ParameterSet, ...]:
+    by_id: Final = {setup.id: setup for setup in SETUPS}
+    return tuple(_with_fallback(setup, by_id["azure_openai" if setup.id == "openai" else "openai"]) for setup in SETUPS)
+
+
+def _with_fallback(setup: ParameterSet, fallback: ParameterSet) -> ParameterSet:
+    return pytest.param(
+        *setup.values,
+        *fallback.values,
+        id=setup.id,
+        marks=tuple(_widened(mark, fallback) for mark in setup.marks),
+    )
+
+
+def _widened(mark: pytest.MarkDecorator | pytest.Mark, fallback: ParameterSet) -> pytest.MarkDecorator | pytest.Mark:
+    subject: Final = _subject(mark)
+    added: Final = next((found for other in fallback.marks if (found := _subject(other)) is not None), None)
+    if subject is None or added is None:
+        return mark
+    return meta(
+        replace(
+            subject,
+            providers=(*subject.providers, *added.providers),
+            models=(*subject.models, *added.models),
+        )
+    )
+
+
+def _subject(mark: pytest.MarkDecorator | pytest.Mark) -> Subject | None:
+    subject: Final = mark.args[0] if mark.name == "meta" and mark.args else None
+    return subject if isinstance(subject, Subject) else None

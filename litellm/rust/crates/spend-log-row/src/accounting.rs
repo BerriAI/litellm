@@ -273,12 +273,14 @@ impl SpendLogRow {
                 optional_text(self.mcp_namespaced_tool_name.as_deref()),
             ),
         ];
+        let mut columns: Vec<_> = columns.into();
+        columns.extend(self.ai_tool.as_deref().map(|tool| ("ai_tool", text(tool))));
         debug_assert!(
             columns
                 .iter()
                 .all(|(name, _)| ACCOUNTING_FIELDS.contains(name))
         );
-        columns.into()
+        columns
     }
 
     /// The row as the writer stores it on the ledger path: spend set to the billable cost, a
