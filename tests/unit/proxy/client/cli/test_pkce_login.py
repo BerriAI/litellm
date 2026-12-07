@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from base64 import urlsafe_b64encode
-from http.server import HTTPServer
+from typing import Final
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -29,6 +29,7 @@ from litellm.proxy.client.cli.commands.pkce_login import (
     authorize_url,
     discover_cli_auth,
     fresh_api_key,
+    gateway_urls_match,
     pkce_pair,
     pkce_token_record,
     redeem_code,
@@ -634,43 +635,36 @@ def test_fresh_api_key_falls_back_to_the_old_key_only_while_it_is_still_valid():
     assert saved == []
 
 
-def test_fresh_api_key_does_not_return_a_key_that_expires_during_a_failed_refresh():
-    clock = [999_999.0]
+def test_fresh_api_key_does_not_return_a_key_that_expires_during_a_failed_refresh() -> None:
+    ticks: Final = iter((999_999.0, 1_000_001.0, 1_000_001.0))
 
-    def fail_after_expiry(_data, _json):
-        clock[0] = 1_000_001.0
-        return _FakeResponse(503, {"error": "temporarily_unavailable"})
-
-    http = _FakeHttp({("POST", f"{BASE}/token"): fail_after_expiry})
-    saved = []
-    assert _fresh(STORED, saved.append, http, now=lambda: clock[0]) is None
+    http: Final = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(503, {"error": "temporarily_unavailable"})})
+    saved: Final[list[object]] = []
+    assert _fresh(STORED, saved.append, http, now=lambda: next(ticks)) is None
     assert saved == []
 
 
+def test_gateway_resource_identity_normalizes_host_port_and_trailing_slash() -> None:
+    assert gateway_urls_match(
+        f"https://LLM.example.com:443{CLI_LOCAL_PROXY_RESOURCE_PATH}/", f"{BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
+    )
+
+
 @pytest.mark.parametrize(
-    ("resource", "reason"),
+    "resource",
     [
-        (f"https://LLM.example.com:443{CLI_LOCAL_PROXY_RESOURCE_PATH}", "registration failed"),
-        (f"https://llm.example.com:444{CLI_LOCAL_PROXY_RESOURCE_PATH}", "has not enabled"),
-        (f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH}?scope=extra", "has not enabled"),
-        (f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH};params", "has not enabled"),
+        f"https://llm.example.com:444{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH}?scope=extra",
+        f"https://llm.example.com{CLI_LOCAL_PROXY_RESOURCE_PATH};params",
     ],
 )
-def test_inference_only_login_checks_the_gateway_resource_identity(monkeypatch, resource, reason):
-    def server_init(self, _address, _handler):
-        self.server_address = ("127.0.0.1", 8766)
-
-    monkeypatch.setattr(HTTPServer, "__init__", server_init)
-    monkeypatch.setattr(HTTPServer, "server_close", lambda self: None)
-    http = _FakeHttp(
-        {
-            ("GET", DISCOVERY_URL): _FakeResponse(200, {**CONTRACT_DOC, "inference_resource": resource}),
-            ("POST", f"{BASE}/register"): _FakeResponse(503, {"error": "temporarily_unavailable"}),
-        }
+def test_inference_only_login_refuses_a_different_gateway_resource(resource: str) -> None:
+    http: Final = _FakeHttp(
+        {("GET", DISCOVERY_URL): _FakeResponse(200, {**CONTRACT_DOC, "inference_resource": resource})}
     )
-    outcome = run_pkce_login(BASE, http, inference_only=True)
-    assert isinstance(outcome, PkceFailure)
-    assert reason in outcome.reason
+    assert run_pkce_login(BASE, http, inference_only=True) == PkceFailure(
+        "the gateway has not enabled local proxy sign-in"
+    )
 
 
 def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_first():

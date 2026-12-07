@@ -7,7 +7,8 @@ import json
 import secrets
 import socket
 import ssl
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -142,7 +143,7 @@ def clear_local_proxy_login() -> None:
             marker.write_text(_SIGNED_OUT, encoding="ascii")
             record: Final = _read_login(_GATEWAY_LOGIN)
             if record is not None:
-                if not _valid_login(record):
+                if _login_client_id(record) is None:
                     raise click.ClickException("The local proxy is signed out, but its saved gateway login is invalid.")
                 with _oauth_session() as http:
                     if revoke_stored_credential(record.model_dump(), http) is not None:
@@ -151,6 +152,10 @@ def clear_local_proxy_login() -> None:
                         )
                 if not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
                     raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
+            if not isinstance(_LOCAL_KEY.erase(), SecretErased):
+                raise click.ClickException(
+                    "Could not remove the local proxy key from your OS keychain. Run lite logout again."
+                )
             marker.unlink(missing_ok=True)
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
@@ -158,14 +163,26 @@ def clear_local_proxy_login() -> None:
 
 class LocalProxyServer(ThreadingHTTPServer):
     def __init__(
-        self, port: int, base_url: str, local_key: str, client_id: str, vault: SecretVault, tls: ssl.SSLContext
+        self,
+        port: int,
+        base_url: str,
+        local_key: str,
+        client_id: str,
+        vault: SecretVault,
+        tls: ssl.SSLContext,
+        *,
+        now: Callable[[], float] = time.time,
+        upstream_transport: httpx.BaseTransport | None = None,
+        bind_and_activate: bool = True,
     ) -> None:
-        super().__init__(("127.0.0.1", port), _LocalProxyHandler)
+        super().__init__(("127.0.0.1", port), _LocalProxyHandler, bind_and_activate=bind_and_activate)
         self.base_url = base_url
         self.local_key = local_key.encode("ascii")
         self.client_id = client_id
         self.vault = vault
         self.tls = tls
+        self.now = now
+        self.upstream_transport = upstream_transport
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
@@ -183,18 +200,16 @@ class LocalProxyServer(ThreadingHTTPServer):
                 if not _login_active():
                     return None
                 record: Final = _read_login(self.vault)
-                if (
-                    record is None
-                    or not _valid_login(record)
-                    or not gateway_urls_match(record.base_url, self.base_url)
-                    or (record.model_extra or {}).get("client_id") != self.client_id
-                ):
+                if record is None or _login_client_id(record) != self.client_id:
+                    return None
+                if not gateway_urls_match(record.base_url, self.base_url):
                     return None
                 return fresh_api_key(
                     record.model_dump(),
                     lambda updated: _write_login(self.vault, updated),
                     http,
                     reload=lambda: None,
+                    now=self.now,
                 )
         except (click.ClickException, OSError, Timeout):
             return None
@@ -284,7 +299,11 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         }
         with (
             httpx.Client(
-                verify=self.relay.tls, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(120, connect=10)
+                verify=self.relay.tls,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(120, connect=10),
+                transport=self.relay.upstream_transport,
             ) as http,
             suppress(OSError),
         ):
@@ -338,17 +357,18 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
     running while you use it.
 
     The gateway uses the account and team you approve in the browser.
-    If the gateway login expires after inactivity, run lite logout and
-    restart the relay to sign in again. The local key stays the same.
+    The local key stays the same through token renewal and relay restarts.
+    If the gateway login expires after inactivity, run lite logout,
+    then restart with --show-key to sign in and update the key in your client.
     """
     options: Final = cli_context_obj(ctx)
     try:
         with _lock("run", 0):
             with _lock("state", 15):
-                local_key: Final = _key(_LOCAL_KEY)
                 saved: Final = _read_login(_GATEWAY_LOGIN)
-                if saved is not None and not _login_active():
+                if _state_marker().exists() and not _login_active():
                     raise click.ClickException(_RELOGIN)
+                local_key: Final = _key(_LOCAL_KEY)
                 if saved is None:
                     _state_marker().touch(mode=0o600)
                     _state_marker().write_text("", encoding="ascii")
@@ -359,9 +379,9 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
             ):
                 raise click.ClickException("Run lite logout before switching the local proxy to another gateway.")
             login: Final = _login(ctx) if saved is None else saved
-            if not _valid_login(login):
+            client_id: Final = _login_client_id(login)
+            if client_id is None:
                 raise click.ClickException(_RELOGIN)
-            client_id: Final = str((login.model_extra or {})["client_id"])
             with LocalProxyServer(
                 port, login.base_url.rstrip("/"), local_key, client_id, _GATEWAY_LOGIN, ssl.create_default_context()
             ) as server:
@@ -377,9 +397,9 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
         pass
 
 
-def _valid_login(login: CliTokenRecord) -> bool:
+def _login_client_id(login: CliTokenRecord) -> str | None:
     if not _secure_url(login.base_url) or not login.refresh_token or login.expires_at is None:
-        return False
+        return None
     extra: Final = login.model_extra or {}
     client_id: Final = extra.get("client_id")
     endpoints: Final = (
@@ -387,11 +407,11 @@ def _valid_login(login: CliTokenRecord) -> bool:
         ("token_endpoint", "/token"),
         ("revocation_endpoint", "/revoke"),
     )
-    return (
-        isinstance(client_id, str)
-        and bool(client_id)
-        and all(gateway_urls_match(extra.get(name), login.base_url.rstrip("/") + path) for name, path in endpoints)
-    )
+    if not isinstance(client_id, str) or not client_id:
+        return None
+    if not all(gateway_urls_match(extra.get(name), login.base_url.rstrip("/") + path) for name, path in endpoints):
+        return None
+    return client_id
 
 
 def _login(ctx: click.Context) -> CliTokenRecord:
