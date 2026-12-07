@@ -97,15 +97,15 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             model_info if _has_rerank_price(model_info) else _short_name_model_info(model) or model_info
         )
         price_per_token: Final = priced_model_info.get("input_cost_per_token") if priced_model_info else None
-        total_tokens: Final = billed_units.get("total_tokens") if billed_units else None
-        if not price_per_token or not total_tokens:
+        billed_tokens: Final = billed_units.get("search_units") if billed_units else None
+        if not price_per_token or not billed_tokens:
             return super().calculate_rerank_cost(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 billed_units=billed_units,
                 model_info=priced_model_info,
             )
-        return price_per_token * total_tokens, 0.0
+        return price_per_token * billed_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [
@@ -316,9 +316,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             rerank_results.append(rerank_result)
 
         usage_fields: Final = _FireworksAIUsageFields.model_validate(usage)
-        _billed_units: Final = RerankBilledUnits(
-            search_units=usage_fields.total_tokens, total_tokens=usage_fields.total_tokens
-        )
+        _billed_units: Final = RerankBilledUnits(search_units=usage_fields.total_tokens)
         _tokens: Final = RerankTokens(
             input_tokens=usage_fields.prompt_tokens,
             output_tokens=usage_fields.completion_tokens,
