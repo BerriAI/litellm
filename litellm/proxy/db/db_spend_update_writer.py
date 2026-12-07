@@ -103,6 +103,8 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
@@ -890,7 +892,9 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
-        self.redis_update_buffer = RedisUpdateBuffer(redis_cache=self.redis_cache)
+        self.redis_update_buffer = RedisUpdateBuffer(
+            buffer=None if redis_cache is None else TransactionBufferStore(connect(redis_cache).transaction_buffer())
+        )
         self.pod_lock_manager = PodLockManager()
         self.spend_update_queue = SpendUpdateQueue()
         self.tool_discovery_queue = ToolDiscoveryQueue()

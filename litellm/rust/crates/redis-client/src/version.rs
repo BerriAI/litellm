@@ -17,6 +17,10 @@ impl ServerVersion {
         &self.0
     }
 
+    pub(crate) fn supports(&self, feature: Feature) -> bool {
+        *self >= feature.since()
+    }
+
     /// The lowest version in an `INFO server` reply, which is one server's text or, on a cluster,
     /// each master's text under its address. None when a node reports no version this reads, since
     /// a command has to work on whichever node owns its key.
@@ -52,6 +56,22 @@ impl ServerVersion {
     }
 }
 
+/// What a server does only from some version on. Every branch on the server's version names one,
+/// so this is the list of what the Rust stack sends differently to an older server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    /// `LPOP key count`. Redis has it from 6.2, and `RedisCache` sends it from major version 7.
+    CountedListPop,
+}
+
+impl Feature {
+    const fn since(self) -> ServerVersion {
+        match self {
+            Self::CountedListPop => ServerVersion::new(7, 0, 0),
+        }
+    }
+}
+
 impl fmt::Display for ServerVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
@@ -63,7 +83,7 @@ mod tests {
     use redis::Value;
     use rstest::rstest;
 
-    use super::ServerVersion;
+    use super::{Feature, ServerVersion};
 
     fn info(version: &str) -> Value {
         Value::BulkString(
@@ -91,6 +111,17 @@ mod tests {
         #[case] expected: Option<ServerVersion>,
     ) {
         assert_eq!(ServerVersion::min_reported(&info(reported)), expected);
+    }
+
+    #[rstest]
+    #[case::the_last_line_before_seven(ServerVersion::new(6, 2, 14), false)]
+    #[case::the_first_seven(ServerVersion::new(7, 0, 0), true)]
+    #[case::a_later_major(ServerVersion::new(8, 1, 4), true)]
+    fn a_list_is_popped_by_count_from_major_version_seven(
+        #[case] server: ServerVersion,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(server.supports(Feature::CountedListPop), supported);
     }
 
     #[rstest]

@@ -1,0 +1,156 @@
+//! The Redis lists a proxy pod parks its pending database writes in until the pod holding the
+//! writer lock drains them, when `use_redis_transaction_buffer` is on: spend updates, daily spend
+//! rows, spend logs, tool discoveries, gateway request counts, and request errors. Each op sends
+//! what the `RedisCache` method the proxy called for it sent.
+
+mod keys;
+
+use std::time::Duration;
+
+use futures_util::future::try_join_all;
+use litellm_redis_client::{Declared, Feature, RedisBatch, RedisClient, commands};
+
+use crate::Error;
+pub use keys::Queue;
+
+fn texts(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<String> {
+    values
+        .into_iter()
+        .map(|value| String::from_utf8_lossy(&value).into_owned())
+        .collect()
+}
+
+/// The buffer's lists on the client, namespace, and circuit breaker of the Redis they live in.
+#[derive(Clone)]
+pub struct TransactionBuffer {
+    client: RedisClient,
+}
+
+impl TransactionBuffer {
+    pub fn new(client: RedisClient) -> Self {
+        Self { client }
+    }
+
+    /// `async_rpush`: appends `values` to `queue`, answering its length.
+    pub async fn push(&self, queue: Queue, values: &[String]) -> Result<usize, Error> {
+        Ok(self
+            .client
+            .send(commands::rpush(queue.into(), values))
+            .await?)
+    }
+
+    /// `async_rpush_and_trim`: appends `values` to `queue` and keeps its newest `max_len`,
+    /// answering its length before the trim.
+    pub async fn push_trimmed(
+        &self,
+        queue: Queue,
+        values: &[String],
+        max_len: usize,
+    ) -> Result<usize, Error> {
+        self.push_bounded(queue, values, max_len, Duration::ZERO)
+            .await
+    }
+
+    pub async fn push_bounded(
+        &self,
+        queue: Queue,
+        values: &[String],
+        max_len: usize,
+        ttl: Duration,
+    ) -> Result<usize, Error> {
+        Ok(self
+            .client
+            .send(commands::rpush_and_trim(queue.into(), values, max_len, ttl))
+            .await?)
+    }
+
+    /// `async_rpush_pipeline`: appends each queue's values in one pipeline, answering each
+    /// queue's length in the order given.
+    pub async fn push_all(&self, entries: &[(Queue, Vec<String>)]) -> Result<Vec<usize>, Error> {
+        self.push_all_bounded(entries, 0, Duration::ZERO).await
+    }
+
+    pub async fn push_all_bounded(
+        &self,
+        entries: &[(Queue, Vec<String>)],
+        max_len: usize,
+        ttl: Duration,
+    ) -> Result<Vec<usize>, Error> {
+        let batch = RedisBatch::pipelined(self.client.clone());
+        let declared: Vec<_> = entries
+            .iter()
+            .map(|(queue, values)| {
+                batch.add(commands::rpush_and_trim(
+                    (*queue).into(),
+                    values,
+                    max_len,
+                    ttl,
+                ))
+            })
+            .collect();
+        batch.flush().await;
+        Ok(try_join_all(declared.into_iter().map(Declared::resolve)).await?)
+    }
+
+    pub async fn lengths(&self, queues: &[Queue]) -> Result<Vec<usize>, Error> {
+        let batch = RedisBatch::pipelined(self.client.clone());
+        let declared: Vec<_> = queues
+            .iter()
+            .map(|queue| batch.add(commands::llen((*queue).into())))
+            .collect();
+        batch.flush().await;
+        Ok(try_join_all(declared.into_iter().map(Declared::resolve)).await?)
+    }
+
+    /// `async_lpop`: takes up to `count` of the oldest values of `queue`, in one `LPOP key count`
+    /// or, on a server without it, one `LPOP key` for each value asked for.
+    pub async fn pop(&self, queue: Queue, count: usize) -> Result<Vec<String>, Error> {
+        let key = queue.into();
+        match self.client.supports(Feature::CountedListPop).await? {
+            true => Ok(texts(
+                self.client.send(commands::lpop_count(key, count)).await?,
+            )),
+            false => {
+                let mut popped = Vec::new();
+                for _ in 0..count {
+                    popped.extend(self.client.send(commands::lpop(key)).await?);
+                }
+                Ok(texts(popped))
+            }
+        }
+    }
+
+    /// `async_lpop_pipeline`: takes up to each queue's count of its oldest values in one
+    /// pipeline, answered in the order given.
+    pub async fn pop_all(&self, takes: &[(Queue, usize)]) -> Result<Vec<Vec<String>>, Error> {
+        let by_count = self.client.supports(Feature::CountedListPop).await?;
+        let batch = RedisBatch::pipelined(self.client.clone());
+        match by_count {
+            true => {
+                let declared: Vec<_> = takes
+                    .iter()
+                    .map(|(queue, count)| batch.add(commands::lpop_count((*queue).into(), *count)))
+                    .collect();
+                batch.flush().await;
+                let popped = try_join_all(declared.into_iter().map(Declared::resolve)).await?;
+                Ok(popped.into_iter().map(texts).collect())
+            }
+            false => {
+                let declared: Vec<Vec<_>> = takes
+                    .iter()
+                    .map(|(queue, count)| {
+                        (0..(*count).max(1))
+                            .map(|_| batch.add(commands::lpop((*queue).into())))
+                            .collect()
+                    })
+                    .collect();
+                batch.flush().await;
+                try_join_all(declared.into_iter().map(|singles| async {
+                    let popped = try_join_all(singles.into_iter().map(Declared::resolve)).await?;
+                    Ok(texts(popped.into_iter().flatten()))
+                }))
+                .await
+            }
+        }
+    }
+}

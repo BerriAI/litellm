@@ -4,6 +4,7 @@ that exposes litellm_tooltable.upsert / find_many / find_unique.
 """
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -27,7 +28,6 @@ from litellm.proxy.db.tool_registry_writer import (
     list_tools,
     update_tool_policy,
 )
-from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 
 
 def _mock_row(**kwargs):
@@ -470,13 +470,13 @@ class _InMemoryRedis:
     async def async_delete_cache(self, key: str) -> int:
         return 1 if self.store.pop(key, None) is not None else 0
 
-    async def async_rpush_pipeline(self, rpush_list: list[RedisPipelineRpushOperation]) -> list[int]:
-        for op in rpush_list:
-            self.lists.setdefault(op["key"], []).extend(op["values"])
-        return [len(self.lists[op["key"]]) for op in rpush_list]
+    async def push_all(self, entries: Sequence[tuple[str, Sequence[str]]]) -> list[int]:
+        for queue, values in entries:
+            self.lists.setdefault(queue, []).extend(values)
+        return [len(self.lists[queue]) for queue, _values in entries]
 
-    async def async_lpop_pipeline(self, lpop_list: list[RedisPipelineLpopOperation]) -> list[list[object] | None]:
-        return [self.lists.pop(op["key"], None) for op in lpop_list]
+    async def pop_all(self, takes: Sequence[tuple[str, int]]) -> list[list[object]]:
+        return [self.lists.pop(queue, []) for queue, _count in takes]
 
 
 def _postgres_rejection(sqlstate: str) -> RawQueryError:
@@ -500,7 +500,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
     other_worker = ToolDiscoveryQueue()
     other_worker.add_update({"tool_name": "get_weather", "origin": "mcp_server"})
     other_worker.add_update({"tool_name": "search", "origin": "user_defined"})
-    await RedisUpdateBuffer(redis_cache=redis).store_tool_discoveries_in_redis(other_worker)
+    await RedisUpdateBuffer(buffer=redis).store_tool_discoveries_in_redis(other_worker)
 
     queue = ToolDiscoveryQueue()
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
@@ -512,7 +512,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=True,
     )
@@ -544,7 +544,7 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=False,
     )
@@ -581,7 +581,7 @@ async def test_failed_tool_table_write_requeues_the_rows_only_when_they_provably
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=True,
     )
@@ -642,7 +642,7 @@ async def test_redis_drain_continues_after_a_failed_chunk_without_replaying_succ
     prisma = _make_prisma()
     prisma.db.execute_raw.side_effect = (1, failure, 1, 1)
 
-    buffer: Final = RedisUpdateBuffer(redis_cache=redis)
+    buffer: Final = RedisUpdateBuffer(buffer=redis)
     lock: Final = PodLockManager(redis)
     await commit_tool_discoveries(prisma, queue, buffer, lock, True)
 
@@ -686,7 +686,7 @@ async def test_failed_write_without_redis_keeps_the_rows_in_the_queue_only_when_
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=_InMemoryRedis()),
+        redis_update_buffer=RedisUpdateBuffer(buffer=_InMemoryRedis()),
         pod_lock_manager=PodLockManager(redis_cache=_InMemoryRedis()),
         use_redis_buffer=False,
     )

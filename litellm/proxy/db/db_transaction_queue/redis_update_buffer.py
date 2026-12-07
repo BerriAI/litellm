@@ -4,7 +4,6 @@ Handles buffering database `UPDATE` transactions in Redis before committing them
 This is to prevent deadlocks and improve reliability
 """
 
-import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -16,7 +15,6 @@ from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching import RedisCache
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
@@ -35,7 +33,7 @@ from litellm.constants import (
     REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
 )
 from litellm.integrations.otel.runtime import background_job_span
-from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import (
     BaseDailySpendTransaction,
@@ -66,11 +64,8 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_wire_payload,
 )
 from litellm.proxy.db.spend_log_batching import SpendLogRow
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.secret_managers.main import str_to_bool
-from litellm.types.caching import (
-    RedisPipelineLpopOperation,
-    RedisPipelineRpushOperation,
-)
 from litellm.types.services import ServiceTypes
 
 SPEND_QUEUE_TARGET: Final = "spend_queue"
@@ -203,9 +198,9 @@ class RedisUpdateBuffer:
 
     def __init__(
         self,
-        redis_cache: RedisCache | None = None,
+        buffer: TransactionBufferStore | None = None,
     ):
-        self.redis_cache = redis_cache
+        self.buffer = buffer
         self._last_reported_queue_sizes: dict[ServiceTypes, int] = {}  # mutable-ok: idle gauge refresh
 
     @staticmethod
@@ -250,12 +245,12 @@ class RedisUpdateBuffer:
             return
 
         list_of_transactions: Final = [safe_dumps(transactions)]
-        if self.redis_cache is None:
+        if self.buffer is None:
             return
         try:
-            pre_trim_buffer_size: Final = await self.redis_cache.async_rpush_and_trim(
-                key=redis_key,
-                values=list_of_transactions,
+            pre_trim_buffer_size: Final = await self.buffer.push_trimmed(
+                redis_key,
+                list_of_transactions,
                 max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
                 ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
             )
@@ -339,8 +334,8 @@ class RedisUpdateBuffer:
                 ]
                 ```
         """
-        if self.redis_cache is None:
-            verbose_proxy_logger.debug("redis_cache is None, skipping store_in_memory_spend_updates_in_redis")
+        if self.buffer is None:
+            verbose_proxy_logger.debug("no Redis buffer, skipping store_in_memory_spend_updates_in_redis")
             return
 
         # Get all transactions
@@ -418,7 +413,7 @@ class RedisUpdateBuffer:
             ),
         ]
 
-        rpush_list: Final[list[RedisPipelineRpushOperation]] = []
+        rpush_list: Final[list[tuple[str, tuple[str, ...]]]] = []
         service_types: Final[list[ServiceTypes]] = []
         skipped_key_services: Final[list[tuple[str, ServiceTypes]]] = [  # mutable-ok: local idle-refresh accumulator
             (REDIS_SPEND_LOGS_BUFFER_KEY, ServiceTypes.REDIS_SPEND_LOGS_QUEUE),
@@ -427,14 +422,7 @@ class RedisUpdateBuffer:
             if transactions is None or len(transactions) == 0:
                 skipped_key_services.append((redis_key, service_type))
                 continue
-            rpush_list.append(
-                RedisPipelineRpushOperation(
-                    key=redis_key,
-                    values=[safe_dumps(transactions)],
-                    max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
-                    ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
-                )
-            )
+            rpush_list.append((redis_key, (safe_dumps(transactions),)))
             service_types.append(service_type)
 
         if skipped_key_services:
@@ -444,8 +432,8 @@ class RedisUpdateBuffer:
             return
 
         try:
-            result_lengths: Final = await self.redis_cache.async_rpush_pipeline(
-                rpush_list=rpush_list,
+            result_lengths: Final = await self.buffer.push_all(
+                rpush_list, max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN, ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS
             )
         except Exception as e:
             # The in-memory queues were already drained above. If we let the
@@ -482,7 +470,7 @@ class RedisUpdateBuffer:
         for i, pre_trim_size in enumerate(result_lengths):
             if i < len(service_types):
                 queue_size = _bounded_buffer_length(
-                    redis_key=rpush_list[i]["key"],
+                    redis_key=rpush_list[i][0],
                     pre_trim_len=pre_trim_size,
                     max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
                 )
@@ -645,7 +633,7 @@ class RedisUpdateBuffer:
         otherwise the aggregated spend is lost permanently. The re-pushed payloads use
         the same JSON encoding as the store path, so the next drain parses them normally.
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return
 
         restore_configs: Final = (
@@ -700,12 +688,7 @@ class RedisUpdateBuffer:
 
         restore_entries: Final = tuple(
             (
-                RedisPipelineRpushOperation(
-                    key=redis_key,
-                    values=(safe_dumps(transactions),),
-                    max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
-                    ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
-                ),
+                (redis_key, (safe_dumps(transactions),)),
                 service_type,
             )
             for transactions, redis_key, service_type in restore_configs
@@ -715,15 +698,17 @@ class RedisUpdateBuffer:
             return
         rpush_list: Final = tuple(op for op, _ in restore_entries)
         service_types: Final = tuple(svc for _, svc in restore_entries)
-        from redis.exceptions import RedisError
+        from litellm.rust_bridge._rust import RedisStoreError
 
         try:
-            result_lengths: Final = await self.redis_cache.async_rpush_pipeline(rpush_list=rpush_list)
+            result_lengths: Final = await self.buffer.push_all(
+                rpush_list, max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN, ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS
+            )
             for i, pre_trim_size in enumerate(result_lengths):
                 if i < len(service_types):
                     await self._emit_new_item_added_to_redis_buffer_event(
                         queue_size=_bounded_buffer_length(
-                            redis_key=rpush_list[i]["key"],
+                            redis_key=rpush_list[i][0],
                             pre_trim_len=pre_trim_size,
                             max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
                         ),
@@ -733,7 +718,7 @@ class RedisUpdateBuffer:
                 "Spend tracking - restored %d uncommitted transaction set(s) to Redis for retry on next tick.",
                 len(rpush_list),
             )
-        except RedisError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error(
                 "Spend tracking - failed to restore uncommitted transactions to Redis. "
                 "These spend updates are lost. Error: %s",
@@ -743,9 +728,9 @@ class RedisUpdateBuffer:
     @with_service_target(SPEND_QUEUE_TARGET)
     async def store_tool_discoveries_in_redis(self, tool_discovery_queue: ToolDiscoveryQueue) -> None:
         """Move this worker's pending tool rows to Redis so only the leader writes LiteLLM_ToolTable."""
-        if self.redis_cache is None:
+        if self.buffer is None:
             return
-        from redis.exceptions import RedisError
+        from litellm.rust_bridge._rust import RedisStoreError
 
         items: Final = tool_discovery_queue.flush()
         if not items:
@@ -754,17 +739,12 @@ class RedisUpdateBuffer:
             )
             return
         try:
-            result_lengths: Final = await self.redis_cache.async_rpush_pipeline(
-                rpush_list=[
-                    RedisPipelineRpushOperation(
-                        key=REDIS_TOOL_DISCOVERY_BUFFER_KEY,
-                        values=[safe_dumps(items)],
-                        max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
-                        ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
-                    )
-                ]
+            result_lengths: Final = await self.buffer.push_all(
+                ((REDIS_TOOL_DISCOVERY_BUFFER_KEY, (safe_dumps(items),)),),
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+                ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
             )
-        except (RedisError, OSError, asyncio.TimeoutError) as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error(
                 "Tool discovery - failed to push %d tool rows to Redis, restoring them for the next tick. Error: %s",
                 len(items),
@@ -787,17 +767,12 @@ class RedisUpdateBuffer:
     @with_service_target(SPEND_QUEUE_TARGET)
     async def restore_tool_discoveries_to_redis(self, items: Sequence[ToolDiscoveryQueueItem]) -> None:
         """Put drained tool rows back for the next drain after a write that provably did not apply."""
-        if self.redis_cache is None or not items:
+        if self.buffer is None or not items:
             return
-        result_lengths: Final = await self.redis_cache.async_rpush_pipeline(
-            rpush_list=[
-                RedisPipelineRpushOperation(
-                    key=REDIS_TOOL_DISCOVERY_BUFFER_KEY,
-                    values=[safe_dumps(list(items))],
-                    max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
-                    ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
-                )
-            ]
+        result_lengths: Final = await self.buffer.push_all(
+            ((REDIS_TOOL_DISCOVERY_BUFFER_KEY, (safe_dumps(list(items)),)),),
+            max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
         )
         if result_lengths:
             queue_size: Final = _bounded_buffer_length(
@@ -813,14 +788,9 @@ class RedisUpdateBuffer:
     @with_service_target(SPEND_QUEUE_TARGET)
     async def get_all_tool_discoveries_from_redis_buffer(self) -> tuple[ToolDiscoveryQueueItem, ...]:
         """Drain every worker's tool rows and fold them to one row per tool_name."""
-        if self.redis_cache is None:
+        if self.buffer is None:
             return ()
-        popped: Final = await self.redis_cache.async_lpop_pipeline(
-            lpop_list=[
-                RedisPipelineLpopOperation(key=REDIS_TOOL_DISCOVERY_BUFFER_KEY, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT)
-            ]
-        )
-        entries: Final = popped[0] if popped else None
+        (entries,) = await self.buffer.pop_all(((REDIS_TOOL_DISCOVERY_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),))
         if not entries or len(entries) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
@@ -838,7 +808,7 @@ class RedisUpdateBuffer:
         max_rows: int = REDIS_SPEND_LOGS_BUFFER_MAX_ROWS,
     ) -> bool:
         """Park spend-log rows in Redis so they outlive this pod, dropping the oldest past ``max_rows``."""
-        if self.redis_cache is None or not self.should_commit_spend_updates_to_redis():
+        if self.buffer is None or not self.should_commit_spend_updates_to_redis():
             return False
         if len(rows) == 0:
             await self._refresh_nonzero_queue_gauges(
@@ -846,9 +816,9 @@ class RedisUpdateBuffer:
             )
             return False
         try:
-            buffer_size: Final = await self.redis_cache.async_rpush_and_trim(
-                key=REDIS_SPEND_LOGS_BUFFER_KEY,
-                values=tuple(_encode_spend_log_row(row) for row in rows),
+            buffer_size: Final = await self.buffer.push_trimmed(
+                REDIS_SPEND_LOGS_BUFFER_KEY,
+                tuple(_encode_spend_log_row(row) for row in rows),
                 max_len=max_rows,
                 ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
             )
@@ -875,27 +845,16 @@ class RedisUpdateBuffer:
     @with_service_target(SPEND_QUEUE_TARGET)
     async def get_spend_logs_from_redis_buffer(self, limit: int) -> tuple[dict[str, object], ...]:
         """Atomically take up to ``limit`` parked spend-log rows out of Redis."""
-        if self.redis_cache is None or not self.should_commit_spend_updates_to_redis():
+        if self.buffer is None or not self.should_commit_spend_updates_to_redis():
             return ()
         with background_job_span("recover_parked_spend_logs"):
-            popped: Final = await self.redis_cache.async_lpop(
-                key=REDIS_SPEND_LOGS_BUFFER_KEY,
-                count=limit,
-            )
-        if popped is None:
+            popped: Final = await self.buffer.pop(REDIS_SPEND_LOGS_BUFFER_KEY, limit)
+        if len(popped) < limit:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
                 service=ServiceTypes.REDIS_SPEND_LOGS_QUEUE,
             )
-            return ()
-        listed_rows: Final = as_object_list(popped)
-        encoded_rows: Final = tuple(listed_rows) if listed_rows is not None else (popped,)
-        if len(encoded_rows) < limit:
-            await self._emit_new_item_added_to_redis_buffer_event(
-                queue_size=0,
-                service=ServiceTypes.REDIS_SPEND_LOGS_QUEUE,
-            )
-        decoded_rows: Final = (_decode_spend_log_row(encoded) for encoded in encoded_rows)
+        decoded_rows: Final = (_decode_spend_log_row(encoded) for encoded in popped)
         return tuple(row for row in decoded_rows if row is not None)
 
     @staticmethod
@@ -956,22 +915,17 @@ class RedisUpdateBuffer:
                     org_list_transactions={},
             ]
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
-        list_of_transactions: Final = await self.redis_cache.async_lpop(
-            key=REDIS_UPDATE_BUFFER_KEY,
-            count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-        )
-        if list_of_transactions is None:
+        list_of_transactions: Final = await self.buffer.pop(REDIS_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
+        if not list_of_transactions:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
                 service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
             )
             return None
 
-        listed_transactions: Final = as_object_list(list_of_transactions)
-        popped_count: Final = len(listed_transactions) if listed_transactions is not None else 1
-        if popped_count < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
+        if len(list_of_transactions) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
                 service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
@@ -979,7 +933,7 @@ class RedisUpdateBuffer:
         verbose_proxy_logger.info(
             "Spend tracking - popped %d spend update batches from Redis buffer (key=%s). "
             "These items are now removed from Redis and must be committed to DB.",
-            len(listed_transactions) if listed_transactions is not None else 1,
+            len(list_of_transactions),
             REDIS_UPDATE_BUFFER_KEY,
         )
 
@@ -1021,46 +975,21 @@ class RedisUpdateBuffer:
             6: budget window spend
             7: daily customer member spend
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None, None, None, None, None, None, None, None
 
-        lpop_list: Final[list[RedisPipelineLpopOperation]] = [
-            RedisPipelineLpopOperation(key=REDIS_UPDATE_BUFFER_KEY, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-            RedisPipelineLpopOperation(
-                key=REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_BUFFER_KEY,
-                count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-            ),
-        ]
-
-        raw_results: Final = await self.redis_cache.async_lpop_pipeline(lpop_list=lpop_list)
-
-        # Pad with None if pipeline returned fewer results than expected
-        while len(raw_results) < 8:
-            raw_results.append(None)
+        raw_results: Final = await self.buffer.pop_all(
+            (
+                (REDIS_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+                (REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_BUFFER_KEY, MAX_REDIS_BUFFER_DEQUEUE_COUNT),
+            )
+        )
 
         pipeline_services: Final = (
             ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
@@ -1082,7 +1011,7 @@ class RedisUpdateBuffer:
 
         # Slot 0: DBSpendUpdateTransactions
         db_spend: DBSpendUpdateTransactions | None = None
-        if raw_results[0] is not None:
+        if raw_results[0]:
             parsed: Final = self._parse_list_of_transactions(raw_results[0])
             if len(parsed) > 0:
                 db_spend = self._combine_list_of_transactions(parsed)
@@ -1091,7 +1020,7 @@ class RedisUpdateBuffer:
         daily_results: Final[list[dict[str, BaseDailySpendTransaction] | None]] = []
         for slot in (1, 2, 3, 4, 5, 7):
             slot_result = raw_results[slot]
-            if slot_result is None:
+            if not slot_result:
                 daily_results.append(None)
             else:
                 list_of_daily = [_load_buffered_transaction(t) for t in slot_result]
@@ -1102,7 +1031,7 @@ class RedisUpdateBuffer:
             WindowSpendUpdateQueue.get_aggregated_window_spend_transactions(
                 tuple(_load_buffered_transaction(transaction) for transaction in raw_results[6])
             )
-            if raw_results[6] is not None
+            if raw_results[6]
             else None
         )
 
@@ -1144,7 +1073,7 @@ class RedisUpdateBuffer:
         """
         Drains a daily spend buffer key and parses each popped item as JSON.
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         service_by_key: Final = {
             REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_SPEND_UPDATE_QUEUE,
@@ -1156,21 +1085,15 @@ class RedisUpdateBuffer:
             REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_BUFFER_KEY: ServiceTypes.REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_QUEUE,
         }
         service_type: Final = service_by_key.get(redis_key)
-        list_of_transactions: Final = await self.redis_cache.async_lpop(
-            key=redis_key,
-            count=MAX_REDIS_BUFFER_DEQUEUE_COUNT,
-        )
-        if list_of_transactions is None:
+        list_of_transactions: Final = await self.buffer.pop(redis_key, MAX_REDIS_BUFFER_DEQUEUE_COUNT)
+        if not list_of_transactions:
             if service_type is not None:
                 await self._emit_new_item_added_to_redis_buffer_event(
                     queue_size=0,
                     service=service_type,
                 )
             return None
-        parsed: Final = [
-            _load_buffered_transaction(transaction)  # pyright: ignore[reportArgumentType]  # loads raises
-            for transaction in iter_items(list_of_transactions)
-        ]
+        parsed: Final = [_load_buffered_transaction(transaction) for transaction in list_of_transactions]
         if service_type is not None and len(parsed) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
             await self._emit_new_item_added_to_redis_buffer_event(
                 queue_size=0,
@@ -1184,7 +1107,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY
@@ -1204,7 +1127,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily team spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY
@@ -1224,7 +1147,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily organization spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY
@@ -1244,7 +1167,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily end-user spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY
@@ -1264,7 +1187,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily agent spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY
@@ -1284,7 +1207,7 @@ class RedisUpdateBuffer:
         """
         Gets all the daily tag spend update transactions from Redis
         """
-        if self.redis_cache is None:
+        if self.buffer is None:
             return None
         list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
             REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
@@ -1375,7 +1298,7 @@ class RedisUpdateBuffer:
         self,
         key_services: Sequence[tuple[str, ServiceTypes]],
     ) -> None:
-        if self.redis_cache is None:
+        if self.buffer is None:
             return
         pending: Final = tuple(
             (redis_key, service_type)
@@ -1385,7 +1308,7 @@ class RedisUpdateBuffer:
         if not pending:
             return
         try:
-            lengths: Final = await self.redis_cache.async_llen_pipeline([key for key, _ in pending])
+            lengths: Final = await self.buffer.lengths(tuple(key for key, _ in pending))
         except Exception:  # noqa: BLE001 -- metric refresh must not disrupt idle flush ticks
             return
         for (_, service_type), queue_len in zip(pending, lengths):

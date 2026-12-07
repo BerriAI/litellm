@@ -7,10 +7,8 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from redis.exceptions import RedisError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_cache import RedisCache
 from litellm.constants import (
     REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
     REDIS_SPEND_LOGS_BUFFER_KEY,
@@ -27,7 +25,10 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
 from litellm.proxy.proxy_server import ProxyStartupEvent
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.services import ServiceTypes
+from tests.unit.redis.stores.transaction_buffer_double import MemoryTransactionBuffer
 
 
 def _daily_tag_spend_update_transactions() -> dict[str, DailyTagSpendTransaction]:
@@ -60,9 +61,9 @@ def _daily_tag_spend_update_transactions() -> dict[str, DailyTagSpendTransaction
 
 @pytest.mark.asyncio
 async def test_daily_tag_spend_restored_to_in_memory_queue_on_rpush_failure(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock
 ):
-    mock_redis_cache.async_rpush_and_trim = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_buffer.push_trimmed = AsyncMock(side_effect=RedisStoreError("transport", "redis went away"))
     queue: Final = DailySpendUpdateQueue()
     original_transactions: Final = _daily_tag_spend_update_transactions()
     await queue.add_update(original_transactions)
@@ -74,21 +75,20 @@ async def test_daily_tag_spend_restored_to_in_memory_queue_on_rpush_failure(
 
 @pytest.mark.asyncio
 async def test_daily_tag_spend_restored_after_rpush_failure_is_pushed_once_on_next_tick(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock
 ):
-    mock_redis_cache.async_rpush_and_trim = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_buffer.push_trimmed = AsyncMock(side_effect=RedisStoreError("transport", "redis went away"))
     queue: Final = DailySpendUpdateQueue()
     original_transactions: Final = _daily_tag_spend_update_transactions()
     await queue.add_update(original_transactions)
 
     await redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
-    mock_redis_cache.async_rpush_and_trim = AsyncMock(return_value=1)
+    mock_buffer.push_trimmed = AsyncMock(return_value=1)
 
     await redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
 
-    mock_redis_cache.async_rpush_and_trim.assert_called_once()
-    redis_key: Final = mock_redis_cache.async_rpush_and_trim.call_args.kwargs["key"]
-    values: Final = mock_redis_cache.async_rpush_and_trim.call_args.kwargs["values"]
+    mock_buffer.push_trimmed.assert_called_once()
+    redis_key, values = mock_buffer.push_trimmed.call_args.args
     assert redis_key == REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
     assert json.loads(values[0]) == json.loads(safe_dumps(original_transactions))
     assert await queue.flush_and_get_aggregated_daily_spend_update_transactions() == {}
@@ -123,11 +123,9 @@ async def _window_queue_with_one_update() -> WindowSpendUpdateQueue:
 
 
 @pytest.mark.asyncio
-async def test_draining_the_buffer_leaves_no_redis_key_behind_for_any_queue_a_flush_wrote(
-    router_redis: tuple[RedisCache, object],
-):
-    redis, _ = router_redis
-    buffer: Final = RedisUpdateBuffer(redis_cache=redis)
+async def test_draining_the_buffer_leaves_no_redis_key_behind_for_any_queue_a_flush_wrote():
+    redis: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
     await buffer.store_in_memory_spend_updates_in_redis(
         spend_update_queue=await _spend_queue_with_one_update(),
         daily_spend_update_queue=await _daily_queue_with_one_update(),
@@ -138,35 +136,75 @@ async def test_draining_the_buffer_leaves_no_redis_key_behind_for_any_queue_a_fl
         daily_customer_member_spend_update_queue=await _daily_queue_with_one_update(),
         window_spend_update_queue=await _window_queue_with_one_update(),
     )
-    buffered: Final = await redis.async_scan_iter(pattern="*")
+    buffered: Final = [queue for queue, values in redis.lists.items() if values]
     assert len(buffered) == 8, buffered
 
     await buffer.get_all_transactions_from_redis_buffer_pipeline()
 
-    left_behind: Final = await redis.async_scan_iter(pattern="*")
+    left_behind: Final = [queue for queue, values in redis.lists.items() if values]
     assert left_behind == [], f"buffer keys never drained, Redis grows by one list per flush: {left_behind}"
 
 
-@pytest.fixture
-def mock_redis_cache():
-    """Create a mock RedisCache instance"""
-    mock = AsyncMock()
-    return mock
-
-
-@pytest.fixture
-def redis_update_buffer(mock_redis_cache):
-    """Create a RedisUpdateBuffer with a mock RedisCache"""
-    return RedisUpdateBuffer(redis_cache=mock_redis_cache)
+async def _daily_queue_holding(transaction_key: str) -> DailySpendUpdateQueue:
+    queue: Final = DailySpendUpdateQueue()
+    (transaction,) = _daily_tag_spend_update_transactions().values()
+    await queue.add_update({transaction_key: transaction})
+    return queue
 
 
 @pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_uses_pipeline(redis_update_buffer, mock_redis_cache):
+async def test_the_pipeline_drain_gives_every_daily_queue_back_what_that_queue_flushed():
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(MemoryTransactionBuffer()))
+    await buffer.store_in_memory_spend_updates_in_redis(
+        spend_update_queue=await _spend_queue_with_one_update(),
+        daily_spend_update_queue=await _daily_queue_holding("user"),
+        daily_team_spend_update_queue=await _daily_queue_holding("team"),
+        daily_org_spend_update_queue=await _daily_queue_holding("org"),
+        daily_end_user_spend_update_queue=await _daily_queue_holding("end_user"),
+        daily_agent_spend_update_queue=await _daily_queue_holding("agent"),
+        daily_customer_member_spend_update_queue=await _daily_queue_holding("customer_member"),
+        window_spend_update_queue=await _window_queue_with_one_update(),
+    )
+
+    (
+        _,
+        user,
+        team,
+        org,
+        end_user,
+        agent,
+        _,
+        customer_member,
+    ) = await buffer.get_all_transactions_from_redis_buffer_pipeline()
+
+    drained: Final = (user, team, org, end_user, agent, customer_member)
+    assert [tuple(transactions or ()) for transactions in drained] == [
+        ("user",),
+        ("team",),
+        ("org",),
+        ("end_user",),
+        ("agent",),
+        ("customer_member",),
+    ]
+
+
+@pytest.fixture
+def mock_buffer() -> AsyncMock:
+    return AsyncMock()
+
+
+@pytest.fixture
+def redis_update_buffer(mock_buffer: AsyncMock) -> RedisUpdateBuffer:
+    return RedisUpdateBuffer(buffer=mock_buffer)
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_spend_updates_uses_pipeline(redis_update_buffer, mock_buffer):
     """
     Verify store_in_memory_spend_updates_in_redis calls async_rpush_pipeline once
     with the correct operations and skips empty queues.
     """
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[3, 5, 2])
+    mock_buffer.push_all = AsyncMock(return_value=[3, 5, 2])
 
     # Create mock queues - only 3 of 6 have data
     spend_update_queue = AsyncMock()
@@ -205,16 +243,16 @@ async def test_store_in_memory_spend_updates_uses_pipeline(redis_update_buffer, 
     )
 
     # Should be called exactly once (pipeline)
-    mock_redis_cache.async_rpush_pipeline.assert_called_once()
+    mock_buffer.push_all.assert_called_once()
 
     # Verify only 3 operations were included (empty ones skipped)
-    call_args = mock_redis_cache.async_rpush_pipeline.call_args
-    rpush_list = call_args.kwargs["rpush_list"]
+    call_args = mock_buffer.push_all.call_args
+    rpush_list = call_args.args[0]
     assert len(rpush_list) == 3
 
 
 @pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_restores_on_rpush_failure(redis_update_buffer, mock_redis_cache):
+async def test_store_in_memory_spend_updates_restores_on_rpush_failure(redis_update_buffer, mock_buffer):
     """
     If async_rpush_pipeline raises, the already-drained transactions must be
     put back into the in-memory queues so the next scheduler tick retries.
@@ -228,7 +266,7 @@ async def test_store_in_memory_spend_updates_restores_on_rpush_failure(redis_upd
         SpendUpdateQueue,
     )
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_buffer.push_all = AsyncMock(side_effect=RedisStoreError("transport", "redis went away"))
 
     spend_queue = SpendUpdateQueue()
     daily_user_queue = DailySpendUpdateQueue()
@@ -290,11 +328,11 @@ async def test_store_in_memory_spend_updates_restores_on_rpush_failure(redis_upd
 
 
 @pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_all_empty_returns_early(redis_update_buffer, mock_redis_cache):
+async def test_store_in_memory_spend_updates_all_empty_returns_early(redis_update_buffer, mock_buffer):
     """
     When all queues are empty, pipeline should never be called.
     """
-    mock_redis_cache.async_rpush_pipeline = AsyncMock()
+    mock_buffer.push_all = AsyncMock()
 
     # All queues return empty
     empty_queue = AsyncMock()
@@ -312,11 +350,11 @@ async def test_store_in_memory_spend_updates_all_empty_returns_early(redis_updat
         daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
     )
 
-    mock_redis_cache.async_rpush_pipeline.assert_not_called()
+    mock_buffer.push_all.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_get_all_transactions_from_redis_buffer_pipeline(redis_update_buffer, mock_redis_cache):
+async def test_get_all_transactions_from_redis_buffer_pipeline(redis_update_buffer, mock_buffer):
     """
     Verify get_all_transactions_from_redis_buffer_pipeline correctly parses
     and aggregates results from async_lpop_pipeline.
@@ -349,15 +387,16 @@ async def test_get_all_transactions_from_redis_buffer_pipeline(redis_update_buff
         ]
     )
 
-    mock_redis_cache.async_lpop_pipeline = AsyncMock(
+    mock_buffer.pop_all = AsyncMock(
         return_value=[
             [db_spend_json],  # slot 0: db spend updates
             [daily_user_json],  # slot 1: daily user
             [daily_team_json],  # slot 2: daily team
-            None,  # slot 3: daily org (empty)
-            None,  # slot 4: daily end-user (empty)
-            None,  # slot 5: daily agent (empty)
+            [],  # slot 3: daily org (empty)
+            [],  # slot 4: daily end-user (empty)
+            [],  # slot 5: daily agent (empty)
             [window_spend_json, window_spend_json],  # slot 6: budget window spend
+            [],  # slot 7: daily customer member (empty)
         ]
     )
 
@@ -401,16 +440,16 @@ async def test_get_all_transactions_from_redis_buffer_pipeline(redis_update_buff
     assert daily_agent is None
 
     # Verify pipeline was called once with correct keys
-    mock_redis_cache.async_lpop_pipeline.assert_called_once()
+    mock_buffer.pop_all.assert_called_once()
     from litellm.constants import REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY
 
-    popped_keys = [op["key"] for op in mock_redis_cache.async_lpop_pipeline.call_args.kwargs["lpop_list"]]
+    popped_keys = [queue for queue, _count in mock_buffer.pop_all.call_args.args[0]]
     assert popped_keys[6] == REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY
 
 
 @pytest.mark.asyncio
 async def test_org_member_spend_is_summed_across_pods_and_restored_on_rpush_failure(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock
 ):
     from litellm.proxy._types import Litellm_EntityType
     from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
@@ -422,16 +461,14 @@ async def test_org_member_spend_is_summed_across_pods_and_restored_on_rpush_fail
 
     member_key: Final = "organization_id::org-1::user_id::user-1"
     pod_json: Final = json.dumps({"org_member_list_transactions": {member_key: 0.25}})
-    mock_redis_cache.async_lpop_pipeline = AsyncMock(
-        return_value=[[pod_json, pod_json], None, None, None, None, None, None]
-    )
+    mock_buffer.pop_all = AsyncMock(return_value=[[pod_json, pod_json], [], [], [], [], [], [], []])
 
     (db_spend, *_rest) = await redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline()
 
     assert db_spend is not None
     assert db_spend["org_member_list_transactions"] == {member_key: 0.5}
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_buffer.push_all = AsyncMock(side_effect=RedisStoreError("transport", "redis went away"))
     spend_queue: Final = SpendUpdateQueue()
     await spend_queue.add_update(
         {
@@ -456,10 +493,10 @@ async def test_org_member_spend_is_summed_across_pods_and_restored_on_rpush_fail
 
 @pytest.mark.asyncio
 async def test_a_single_parked_batch_with_a_nan_spend_drains_as_zero(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock
 ):
-    mock_redis_cache.async_lpop = AsyncMock(
-        return_value=json.dumps({"key_list_transactions": {"nan-key": float("nan"), "ok-key": 0.5}}, allow_nan=True)
+    mock_buffer.pop = AsyncMock(
+        return_value=[json.dumps({"key_list_transactions": {"nan-key": float("nan"), "ok-key": 0.5}}, allow_nan=True)]
     )
 
     drained: Final = await redis_update_buffer.get_all_update_transactions_from_redis_buffer()
@@ -489,7 +526,7 @@ def _parked_daily_batch(spend: float) -> str:
 
 @pytest.mark.asyncio
 async def test_a_nan_spend_parked_by_an_older_version_drains_from_the_pipeline_as_zero(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock
 ):
     entity_batch: Final = json.dumps({"key_list_transactions": {"hashed-key": float("nan")}}, allow_nan=True)
     window_batches: Final = tuple(
@@ -508,15 +545,16 @@ async def test_a_nan_spend_parked_by_an_older_version_drains_from_the_pipeline_a
         )
         for spend in (float("nan"), 3.0)
     )
-    mock_redis_cache.async_lpop_pipeline = AsyncMock(
+    mock_buffer.pop_all = AsyncMock(
         return_value=[
             [entity_batch],
             [_parked_daily_batch(float("nan")), _parked_daily_batch(0.0042)],
-            None,
-            None,
-            None,
-            None,
+            [],
+            [],
+            [],
+            [],
             list(window_batches),
+            [],
         ]
     )
 
@@ -539,11 +577,9 @@ async def test_a_nan_spend_parked_by_an_older_version_drains_from_the_pipeline_a
 
 @pytest.mark.asyncio
 async def test_a_nan_spend_parked_by_an_older_version_drains_from_a_daily_key_as_zero(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock, caplog: pytest.LogCaptureFixture
+    redis_update_buffer: RedisUpdateBuffer, mock_buffer: AsyncMock, caplog: pytest.LogCaptureFixture
 ):
-    mock_redis_cache.async_lpop = AsyncMock(
-        return_value=[_parked_daily_batch(float("inf")), _parked_daily_batch(0.0042)]
-    )
+    mock_buffer.pop = AsyncMock(return_value=[_parked_daily_batch(float("inf")), _parked_daily_batch(0.0042)])
 
     with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
         daily_tag: Final = await redis_update_buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
@@ -555,14 +591,13 @@ async def test_a_nan_spend_parked_by_an_older_version_drains_from_a_daily_key_as
 
 @pytest.mark.asyncio
 async def test_get_all_transactions_from_redis_buffer_pipeline_no_redis():
-    """When redis_cache is None, should return all Nones"""
-    buffer = RedisUpdateBuffer(redis_cache=None)
+    buffer = RedisUpdateBuffer(buffer=None)
     result = await buffer.get_all_transactions_from_redis_buffer_pipeline()
     assert result == (None, None, None, None, None, None, None, None)
 
 
 @pytest.mark.asyncio
-async def test_restore_transactions_to_redis_pushes_only_provided(redis_update_buffer, mock_redis_cache):
+async def test_restore_transactions_to_redis_pushes_only_provided(redis_update_buffer, mock_buffer):
     """
     restore_transactions_to_redis re-pushes only the transaction sets it was
     given, to their matching buffer keys, so uncommitted spend can be retried.
@@ -572,7 +607,7 @@ async def test_restore_transactions_to_redis_pushes_only_provided(redis_update_b
         REDIS_UPDATE_BUFFER_KEY,
     )
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[1, 1])
+    mock_buffer.push_all = AsyncMock(return_value=[1, 1])
 
     db_spend = {"key_list_transactions": {"key1": 1.0}}
     daily_user = {"user_key1": {"spend": 1.0}}
@@ -582,22 +617,22 @@ async def test_restore_transactions_to_redis_pushes_only_provided(redis_update_b
         daily_spend_update_transactions=daily_user,
     )
 
-    mock_redis_cache.async_rpush_pipeline.assert_called_once()
-    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
-    pushed_keys = {op["key"] for op in rpush_list}
+    mock_buffer.push_all.assert_called_once()
+    rpush_list = mock_buffer.push_all.call_args.args[0]
+    pushed_keys = {queue for queue, _values in rpush_list}
     assert pushed_keys == {
         REDIS_UPDATE_BUFFER_KEY,
         REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY,
     }
     # Payloads round-trip through the same JSON encoding used on the store path
-    payloads = {op["key"]: json.loads(op["values"][0]) for op in rpush_list}
+    payloads = {queue: json.loads(values[0]) for queue, values in rpush_list}
     assert payloads[REDIS_UPDATE_BUFFER_KEY] == db_spend
     assert payloads[REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY] == daily_user
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reset_at", [None, "2026-08-31T00:00:00+00:00"])
-async def test_restored_window_spend_transactions_drain_back_unchanged(redis_update_buffer, mock_redis_cache, reset_at):
+async def test_restored_window_spend_transactions_drain_back_unchanged(redis_update_buffer, mock_buffer, reset_at):
     """A window commit that fails after the destructive lpop must be re-pushed
     in the store path's encoding, so the next drain returns the same increments."""
     from litellm.constants import REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY
@@ -616,40 +651,38 @@ async def test_restored_window_spend_transactions_drain_back_unchanged(redis_upd
             reset_at=reset_at,
         ),
     )
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[1])
+    mock_buffer.push_all = AsyncMock(return_value=[1])
 
     await redis_update_buffer.restore_transactions_to_redis(window_spend_update_transactions=window_transactions)
 
-    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
-    assert [op["key"] for op in rpush_list] == [REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY]
-    assert json.loads(rpush_list[0]["values"][0]) == [{**window_transactions[0], "request_ids": []}]
+    rpush_list = mock_buffer.push_all.call_args.args[0]
+    assert [queue for queue, _values in rpush_list] == [REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY]
+    assert json.loads(rpush_list[0][1][0]) == [{**window_transactions[0], "request_ids": []}]
 
-    mock_redis_cache.async_lpop_pipeline = AsyncMock(
-        return_value=[None, None, None, None, None, None, list(rpush_list[0]["values"])]
-    )
+    mock_buffer.pop_all = AsyncMock(return_value=[[], [], [], [], [], [], list(rpush_list[0][1]), []])
     drained = await redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline()
 
     assert drained[6] == window_transactions
 
 
 @pytest.mark.asyncio
-async def test_restore_transactions_to_redis_noop_when_empty(redis_update_buffer, mock_redis_cache):
+async def test_restore_transactions_to_redis_noop_when_empty(redis_update_buffer, mock_buffer):
     """Nothing to restore -> no Redis call."""
-    mock_redis_cache.async_rpush_pipeline = AsyncMock()
+    mock_buffer.push_all = AsyncMock()
     await redis_update_buffer.restore_transactions_to_redis()
-    mock_redis_cache.async_rpush_pipeline.assert_not_called()
+    mock_buffer.push_all.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_restore_transactions_to_redis_swallows_redis_error(redis_update_buffer, mock_redis_cache):
+async def test_restore_transactions_to_redis_swallows_redis_error(redis_update_buffer, mock_buffer):
     """A Redis failure during restore must not propagate to the caller's finally block."""
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(side_effect=RedisError("redis down"))
+    mock_buffer.push_all = AsyncMock(side_effect=RedisStoreError("transport", "redis down"))
 
     await redis_update_buffer.restore_transactions_to_redis(
         db_spend_update_transactions={"key_list_transactions": {"key1": 1.0}},
     )
 
-    mock_redis_cache.async_rpush_pipeline.assert_called_once()
+    mock_buffer.push_all.assert_called_once()
 
 
 def test_validate_redis_transaction_buffer_raises_without_redis():
@@ -759,7 +792,7 @@ def test_get_transaction_buffer_redis_cache_parses_string_flag(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_pushes_budget_window_spend(redis_update_buffer, mock_redis_cache):
+async def test_store_in_memory_spend_updates_pushes_budget_window_spend(redis_update_buffer, mock_buffer):
     """The budget window queue has to ride the same rpush as the daily queues,
     otherwise multi-pod deployments never persist per-window spend."""
     from datetime import datetime, timezone
@@ -770,7 +803,7 @@ async def test_store_in_memory_spend_updates_pushes_budget_window_spend(redis_up
         build_window_spend_transaction,
     )
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[1])
+    mock_buffer.push_all = AsyncMock(return_value=[1])
 
     empty_queue = AsyncMock()
     empty_queue.flush_and_get_aggregated_db_spend_update_transactions = AsyncMock(return_value={})
@@ -800,10 +833,10 @@ async def test_store_in_memory_spend_updates_pushes_budget_window_spend(redis_up
         daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
     )
 
-    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
+    rpush_list = mock_buffer.push_all.call_args.args[0]
     assert len(rpush_list) == 1
-    assert rpush_list[0]["key"] == REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY
-    pushed = json.loads(rpush_list[0]["values"][0])
+    assert rpush_list[0][0] == REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY
+    pushed = json.loads(rpush_list[0][1][0])
     assert pushed == [
         {
             "entity_type": "key",
@@ -818,7 +851,7 @@ async def test_store_in_memory_spend_updates_pushes_budget_window_spend(redis_up
 
 
 @pytest.mark.asyncio
-async def test_budget_window_payloads_keep_request_ids_for_older_workers(redis_update_buffer, mock_redis_cache):
+async def test_budget_window_payloads_keep_request_ids_for_older_workers(redis_update_buffer, mock_buffer):
     """A leader from before the field was dropped indexes request_ids while
     merging what it popped, and the pop is destructive, so a payload without
     the key would cost a rolling deploy those increments."""
@@ -829,7 +862,7 @@ async def test_budget_window_payloads_keep_request_ids_for_older_workers(redis_u
         build_window_spend_transaction,
     )
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[1])
+    mock_buffer.push_all = AsyncMock(return_value=[1])
     window_queue = WindowSpendUpdateQueue()
     await window_queue.add_update(
         build_window_spend_transaction(
@@ -845,14 +878,14 @@ async def test_budget_window_payloads_keep_request_ids_for_older_workers(redis_u
         window_spend_update_transactions=await window_queue.flush_and_get_aggregated_window_spend_transactions(),
     )
 
-    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
-    restored = json.loads(rpush_list[0]["values"][0])
+    rpush_list = mock_buffer.push_all.call_args.args[0]
+    restored = json.loads(rpush_list[0][1][0])
     assert [payload["request_ids"] for payload in restored] == [[]]
 
 
 @pytest.mark.asyncio
 async def test_store_in_memory_spend_updates_restores_budget_window_spend_on_rpush_failure(
-    redis_update_buffer, mock_redis_cache
+    redis_update_buffer, mock_buffer
 ):
     """The window queue is drained before the rpush, so a Redis hiccup would
     silently drop per-window spend without the restore."""
@@ -863,7 +896,7 @@ async def test_store_in_memory_spend_updates_restores_budget_window_spend_on_rpu
         build_window_spend_transaction,
     )
 
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_buffer.push_all = AsyncMock(side_effect=RedisStoreError("transport", "redis went away"))
 
     empty_queue = AsyncMock()
     empty_queue.flush_and_get_aggregated_db_spend_update_transactions = AsyncMock(return_value={})
@@ -897,35 +930,9 @@ async def test_store_in_memory_spend_updates_restores_budget_window_spend_on_rpu
     assert [payload["entity_id"] for payload in restored] == ["team-1"]
 
 
-class _ListRedis:
-    def __init__(self) -> None:
-        self.rows: list[str] = []
-        self.ttls: dict[str, int | None] = {}
-
-    async def async_rpush(self, key: str, values: list[str]) -> int:
-        self.rows.extend(values)
-        return len(self.rows)
-
-    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int, ttl: int | None = None) -> int:
-        self.rows.extend(values)
-        pushed_len = len(self.rows)
-        if max_len > 0:
-            del self.rows[:-max_len]
-        self.ttls[key] = ttl
-        return pushed_len
-
-    async def async_lpop(self, key: str, count: int | None = None, **kwargs: object) -> list[str] | None:
-        if not self.rows:
-            return None
-        popped = self.rows[:count]
-        del self.rows[:count]
-        return popped
-
-
 @pytest.mark.asyncio
 async def test_store_spend_logs_in_redis_drops_oldest_rows_past_the_cap():
-    redis = _ListRedis()
-    buffer = RedisUpdateBuffer(redis_cache=redis)
+    buffer = RedisUpdateBuffer(buffer=TransactionBufferStore(MemoryTransactionBuffer()))
     buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
 
     assert await buffer.store_spend_logs_in_redis([{"request_id": "old"}, {"request_id": "mid"}], max_rows=2) is True
@@ -939,7 +946,7 @@ async def test_store_spend_logs_in_redis_drops_oldest_rows_past_the_cap():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spend", [float("nan"), float("inf")])
 async def test_a_non_finite_daily_spend_buffered_in_redis_drains_as_zero(spend: float):
-    buffer: Final = RedisUpdateBuffer(redis_cache=_ListRedis())
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(MemoryTransactionBuffer()))
     queue: Final = DailySpendUpdateQueue()
     await queue.add_update(json.loads(_parked_daily_batch(spend)))
     await queue.add_update(json.loads(_parked_daily_batch(0.0042)))
@@ -954,7 +961,7 @@ async def test_a_non_finite_daily_spend_buffered_in_redis_drains_as_zero(spend: 
 
 @pytest.mark.asyncio
 async def test_a_spend_log_row_parked_with_a_nan_spend_is_read_back_with_zero_spend():
-    buffer: Final = RedisUpdateBuffer(redis_cache=_ListRedis())
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(MemoryTransactionBuffer()))
     buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
 
     assert await buffer.store_spend_logs_in_redis([{"request_id": "nan-row", "spend": float("nan")}]) is True
@@ -964,7 +971,7 @@ async def test_a_spend_log_row_parked_with_a_nan_spend_is_read_back_with_zero_sp
 
 @pytest.mark.asyncio
 async def test_store_spend_logs_in_redis_reports_failure_without_redis():
-    buffer = RedisUpdateBuffer(redis_cache=None)
+    buffer = RedisUpdateBuffer(buffer=None)
 
     assert await buffer.store_spend_logs_in_redis([{"request_id": "a"}]) is False
     assert await buffer.get_spend_logs_from_redis_buffer(limit=10) == ()
@@ -972,111 +979,24 @@ async def test_store_spend_logs_in_redis_reports_failure_without_redis():
 
 @pytest.mark.asyncio
 async def test_store_spend_logs_in_redis_is_off_unless_transaction_buffering_is_enabled():
-    redis = _ListRedis()
-    buffer = RedisUpdateBuffer(redis_cache=redis)
+    redis = MemoryTransactionBuffer()
+    buffer = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
     buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=False)
 
     assert await buffer.store_spend_logs_in_redis([{"request_id": "a"}]) is False
-    assert redis.rows == []
+    assert redis.lists == {}
 
 
 @pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_skips_all_empty_spend_payload(
-    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
-):
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[])
-    await redis_update_buffer.store_in_memory_spend_updates_in_redis(
-        spend_update_queue=SpendUpdateQueue(),
-        daily_spend_update_queue=DailySpendUpdateQueue(),
-        daily_team_spend_update_queue=DailySpendUpdateQueue(),
-        daily_org_spend_update_queue=DailySpendUpdateQueue(),
-        daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
-        daily_agent_spend_update_queue=DailySpendUpdateQueue(),
-        daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
-    )
-    mock_redis_cache.async_rpush_pipeline.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_store_in_memory_spend_updates_caps_expires_warns_and_bounds_gauge(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    redis_update_buffer: RedisUpdateBuffer,
-    mock_redis_cache: AsyncMock,
-):
-    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as buf_mod
-
-    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
-    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 3600)
-    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[4])
-    emitted: list[tuple[ServiceTypes, int]] = []
-
-    async def record_event(service: ServiceTypes, queue_size: int) -> None:
-        emitted.append((service, queue_size))
-
-    monkeypatch.setattr(redis_update_buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
-
-    spend_queue: Final = await _spend_queue_with_one_update()
-    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
-        await redis_update_buffer.store_in_memory_spend_updates_in_redis(
-            spend_update_queue=spend_queue,
-            daily_spend_update_queue=DailySpendUpdateQueue(),
-            daily_team_spend_update_queue=DailySpendUpdateQueue(),
-            daily_org_spend_update_queue=DailySpendUpdateQueue(),
-            daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
-            daily_agent_spend_update_queue=DailySpendUpdateQueue(),
-            daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
-        )
-
-    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
-    assert len(rpush_list) == 1
-    assert rpush_list[0]["max_len"] == 2
-    assert rpush_list[0]["ttl"] == 3600
-    assert emitted == [(ServiceTypes.REDIS_SPEND_UPDATE_QUEUE, 2)]
-    assert any(
-        REDIS_UPDATE_BUFFER_KEY in record.message and "dropped 2 oldest" in record.message
-        for record in caplog.records
-    )
-
-
-@pytest.mark.asyncio
-async def test_spend_logs_and_daily_tag_pass_positive_ttl_and_emit_gauges(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    redis = _ListRedis()
-    buffer = RedisUpdateBuffer(redis_cache=redis)
-    buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
-    emitted: list[tuple[ServiceTypes, int]] = []
-
-    async def record_event(service: ServiceTypes, queue_size: int) -> None:
-        emitted.append((service, queue_size))
-
-    monkeypatch.setattr(buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
-
-    assert await buffer.store_spend_logs_in_redis([{"request_id": "a"}, {"request_id": "b"}], max_rows=2) is True
-    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] is not None
-    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] > 0
-
-    tag_queue = await _daily_queue_with_one_update()
-    await buffer.store_in_memory_daily_tag_spend_updates_in_redis(tag_queue)
-    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] is not None
-    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] > 0
-    assert emitted == [
-        (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
-        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 3),
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ConnectionError("redis down"), RedisError("redis down")])
-async def test_tool_discoveries_go_back_on_the_queue_when_the_redis_push_fails(failure: Exception):
-    redis_cache = MagicMock()
-    redis_cache.async_rpush_pipeline = AsyncMock(side_effect=failure)
+@pytest.mark.parametrize("kind", ["transport", "timeout", "breaker_open", "rejected"])
+async def test_tool_discoveries_go_back_on_the_queue_when_the_redis_push_fails(kind: str):
+    buffer = AsyncMock()
+    buffer.push_all = AsyncMock(side_effect=RedisStoreError(kind, "redis down"))
     queue = ToolDiscoveryQueue()
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
 
-    await RedisUpdateBuffer(redis_cache=redis_cache).store_tool_discoveries_in_redis(queue)
+    await RedisUpdateBuffer(buffer=buffer).store_tool_discoveries_in_redis(queue)
 
     assert queue.flush() == [{"tool_name": "get_weather", "origin": "user_defined", "call_count": 2}]
 
@@ -1086,7 +1006,7 @@ async def test_buffer_without_redis_installed_skips_redis_work_when_no_cache_is_
     import_without_redis_installed: Callable[[str], ModuleType],
 ):
     module: Final = import_without_redis_installed("litellm.proxy.db.db_transaction_queue.redis_update_buffer")
-    buffer: Final[RedisUpdateBuffer] = module.RedisUpdateBuffer(redis_cache=None)
+    buffer: Final[RedisUpdateBuffer] = module.RedisUpdateBuffer(buffer=None)
     queue: Final = ToolDiscoveryQueue()
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
 
@@ -1111,8 +1031,8 @@ async def test_daily_tag_spend_drain_clears_queue_size_gauge(monkeypatch):
     monkeypatch.setattr(rub.service_logger_obj, "async_service_success_hook", fake_hook)
 
     redis_cache = MagicMock()
-    redis_cache.async_lpop = AsyncMock(side_effect=[[_parked_daily_batch(0.0042)], None])
-    buffer = RedisUpdateBuffer(redis_cache=redis_cache)
+    redis_cache.pop = AsyncMock(side_effect=[[_parked_daily_batch(0.0042)], []])
+    buffer = RedisUpdateBuffer(buffer=redis_cache)
 
     drained = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
     empty = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
@@ -1139,9 +1059,9 @@ async def test_spend_logs_gauge_refreshes_to_zero_on_non_draining_worker(monkeyp
     monkeypatch.setattr(rub.service_logger_obj, "async_service_success_hook", fake_hook)
 
     redis_cache = MagicMock()
-    redis_cache.async_rpush_and_trim = AsyncMock(return_value=2)
-    redis_cache.async_llen_pipeline = AsyncMock(return_value=(0,))
-    buffer = RedisUpdateBuffer(redis_cache=redis_cache)
+    redis_cache.push_trimmed = AsyncMock(return_value=2)
+    redis_cache.lengths = AsyncMock(return_value=(0,))
+    buffer = RedisUpdateBuffer(buffer=redis_cache)
     monkeypatch.setattr(buffer, "should_commit_spend_updates_to_redis", lambda: True)
 
     assert await buffer.store_spend_logs_in_redis(rows=[{"request_id": "r1"}, {"request_id": "r2"}]) is True
@@ -1152,4 +1072,72 @@ async def test_spend_logs_gauge_refreshes_to_zero_on_non_draining_worker(monkeyp
         (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
         (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 0),
     ]
-    redis_cache.async_llen_pipeline.assert_awaited_once_with([REDIS_SPEND_LOGS_BUFFER_KEY])
+    redis_cache.lengths.assert_awaited_once_with((REDIS_SPEND_LOGS_BUFFER_KEY,))
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_spend_updates_caps_expires_warns_and_bounds_gauge(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    redis_update_buffer: RedisUpdateBuffer,
+    mock_buffer: AsyncMock,
+):
+    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as buf_mod
+
+    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
+    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 3600)
+    mock_buffer.push_all = AsyncMock(return_value=[4])
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def record_event(service: ServiceTypes, queue_size: int) -> None:
+        emitted.append((service, queue_size))
+
+    monkeypatch.setattr(redis_update_buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
+
+    spend_queue: Final = await _spend_queue_with_one_update()
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await redis_update_buffer.store_in_memory_spend_updates_in_redis(
+            spend_update_queue=spend_queue,
+            daily_spend_update_queue=DailySpendUpdateQueue(),
+            daily_team_spend_update_queue=DailySpendUpdateQueue(),
+            daily_org_spend_update_queue=DailySpendUpdateQueue(),
+            daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
+            daily_agent_spend_update_queue=DailySpendUpdateQueue(),
+            daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
+        )
+
+    call = mock_buffer.push_all.call_args
+    assert len(call.args[0]) == 1
+    assert call.kwargs == {"max_len": 2, "ttl": 3600}
+    assert emitted == [(ServiceTypes.REDIS_SPEND_UPDATE_QUEUE, 2)]
+    assert any(
+        REDIS_UPDATE_BUFFER_KEY in record.message and "dropped 2 oldest" in record.message for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_and_daily_tag_pass_positive_ttl_and_emit_gauges(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    redis = MemoryTransactionBuffer()
+    buffer = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
+    buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def record_event(service: ServiceTypes, queue_size: int) -> None:
+        emitted.append((service, queue_size))
+
+    monkeypatch.setattr(buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
+
+    assert await buffer.store_spend_logs_in_redis([{"request_id": "a"}, {"request_id": "b"}], max_rows=2) is True
+    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] is not None
+    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] > 0
+
+    tag_queue = await _daily_queue_with_one_update()
+    await buffer.store_in_memory_daily_tag_spend_updates_in_redis(tag_queue)
+    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] is not None
+    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] > 0
+    assert emitted == [
+        (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
+        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 3),
+    ]
