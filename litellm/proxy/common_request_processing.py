@@ -725,7 +725,7 @@ async def _log_disconnect_before_provider_output(
     if not logging_obj.claim_stream_failure_report():
         return
     try:
-        await proxy_logging_obj.post_call_failure_hook(
+        await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
             user_api_key_dict=user_api_key_dict,
             original_exception=HTTPException(
                 status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
