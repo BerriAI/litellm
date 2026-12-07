@@ -1,4 +1,4 @@
-"""Resolve the attributes of `litellm` and `litellm.utils` that are imported on first access."""
+"""Resolve the attributes of the modules in `LAZY_ATTRIBUTES` that are imported on first access."""
 
 import importlib
 import sys
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
-from ._lazy_imports_registry import LITELLM_ATTRIBUTES, UTILS_ATTRIBUTES
+from ._lazy_imports_registry import LAZY_ATTRIBUTES
 
 if TYPE_CHECKING:
     import httpx
@@ -47,6 +47,12 @@ def get_messages_reach_token_count() -> "Callable[..., bool]":
 
 
 _get_messages_reach_token_count = get_messages_reach_token_count
+
+
+def get_message_has_media() -> "Callable[[object], bool]":
+    from litellm.litellm_core_utils.token_counter import message_has_media
+
+    return message_has_media
 
 
 _NOT_LOADED: Final = object()
@@ -130,23 +136,54 @@ _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType
         "logging_callback_manager": _instance_of("LoggingCallbackManager"),
         "provider_list": _provider_list,
         "proxy": _submodule("litellm.proxy"),
+        "fine_tuning": _submodule("litellm.fine_tuning"),
         "guardrails": _submodule("litellm.guardrails"),
+        "anthropic": _submodule("litellm.anthropic_interface"),
+        "anthropic_interface": _submodule("litellm.anthropic_interface"),
+        "messages": _submodule("litellm.messages"),
+        # Importing `litellm.router` used to set these submodules as attributes of `litellm` as a side effect, so
+        # they stay reachable as `litellm.router_utils` etc. after a bare `import litellm`
+        "router": _submodule("litellm.router"),
+        "router_api": _submodule("litellm.router_api"),
+        "router_config": _submodule("litellm.router_config"),
+        "router_core": _submodule("litellm.router_core"),
+        "router_deprecated": _submodule("litellm.router_deprecated"),
+        "router_host": _submodule("litellm.router_host"),
+        "router_python_host": _submodule("litellm.router_python_host"),
+        "router_rust": _submodule("litellm.router_rust"),
+        "router_strategy": _submodule("litellm.router_strategy"),
+        "router_utils": _submodule("litellm.router_utils"),
         "harness": _submodule("litellm.harness"),
         "_service_logger": _submodule("litellm._service_logger"),
     }
 )
 
 
+# Other hosts each module falls back to, cached on the host that owns the attribute. `litellm.utils` keeps resolving
+# every `litellm` attribute, as it has since `litellm.utils.__getattr__` was added
+_FALLBACK_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {"litellm": ("litellm.utils",), "litellm.utils": ("litellm",)}
+)
+
+
 def resolve_lazy_attribute(module_name: str, name: str) -> object:
     """Import, cache and return `name`, the way `module_name.__getattr__` would."""
-    litellm_location: Final = LITELLM_ATTRIBUTES.get(name)
-    if litellm_location is not None:
-        return _import("litellm", name, litellm_location)
-    utils_location: Final = UTILS_ATTRIBUTES.get(name)
-    if utils_location is not None:
-        return _import("litellm.utils", name, utils_location)
+    hosts: Final = (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
+    for host in hosts:
+        location = LAZY_ATTRIBUTES.get(host, {}).get(name)
+        if location is not None:
+            return _import(host, name, location)
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
         raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
     cached: Final = _cached("litellm", name)
     return cached if cached is not _NOT_LOADED else _cache("litellm", name, factory())
+
+
+def load_all() -> None:
+    """Resolve every lazy attribute and factory now, for LITELLM_DISABLE_LAZY_LOADING."""
+    for host, attributes in LAZY_ATTRIBUTES.items():
+        for name in attributes:
+            _ = resolve_lazy_attribute(host, name)
+    for name in _LITELLM_FACTORIES:
+        _ = resolve_lazy_attribute("litellm", name)

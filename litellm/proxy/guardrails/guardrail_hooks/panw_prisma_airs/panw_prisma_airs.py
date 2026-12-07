@@ -10,7 +10,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias
@@ -46,6 +46,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_slot_texts,
     role_out_of_guardrail_scope,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -173,7 +174,7 @@ def _mcp_tool_input(mcp_arguments: object) -> str | None:
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsGuardrailConfigModel
 
 
 def _parse_bool_setting(name: str, value: object) -> bool:
@@ -371,7 +372,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         Returns concatenated text for scanning.
         """
         try:
-            text_parts: Final = []
+            text_parts: Final[list[str]] = []
 
             if hasattr(response, "choices") and response.choices:
                 for choice in response.choices:
@@ -659,7 +660,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return None
 
     @staticmethod
-    def _mask_content_list(content_list: list, masked_text: str) -> list:
+    def _mask_content_list(content_list: Sequence[object], masked_text: str) -> list:
         """Replace text parts in a content list, preserving non-text parts (images, etc.)."""
         new_content: Final = []
         for part in content_list:
@@ -671,7 +672,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     @staticmethod
     def _apply_mcp_masking(
-        request_data: dict,
+        request_data: dict[str, object],
         original_args: object,
         masked_text: str,
         *,
@@ -1018,7 +1019,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         parts.append(text)
         return "".join(parts)
 
-    async def _scan_raw_streaming_text(self, text: str, request_data: dict, start_time: datetime) -> None:
+    async def _scan_raw_streaming_text(self, text: str, request_data: dict[str, object], start_time: datetime) -> None:
         """Scan text from non-ModelResponse streaming chunks. Raises HTTPException(400) on block.
 
         Note: response masking is not supported on raw streaming paths
@@ -1376,7 +1377,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     async def _scan_and_process_streaming_response(
         self,
         assembled_model_response: ModelResponse,
-        request_data: dict,
+        request_data: dict[str, object],
         start_time: datetime,
     ) -> tuple[bool, ModelResponse, Mapping[str, object]]:
         """
@@ -1442,7 +1443,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         user_api_key_dict: UserAPIKeyAuth,
         response: AsyncIterable[object],
         request_data: dict[str, object],
-    ):
+    ) -> AsyncGenerator[object, None]:
         """
         Process streaming response chunks and scan the assembled response.
         """
@@ -1562,11 +1563,11 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     async def _scan_tool_calls_for_guardrail(
         self,
-        tool_calls: list,
+        tool_calls: Sequence[ToolCallLike],
         is_response: bool,
         metadata: Mapping[str, object],
         call_id: object,
-        request_data: dict,
+        request_data: dict[str, object],
         start_time: datetime,
     ) -> None:
         """Scan tool calls with allow/block/mask treatment (in-place modification).
@@ -1710,12 +1711,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     @staticmethod
     def _message_texts(message: AllMessageValues) -> tuple[str, ...]:
         """Text entries the framework flattens out of one structured message."""
-        content: Final = message.get("content")
-        if isinstance(content, str):
-            return (content,)
-        if not isinstance(content, list):
-            return ()
-        return tuple(text for item in content if isinstance(item, dict) and isinstance(text := item.get("text"), str))
+        return message_slot_texts(message)
 
     @classmethod
     def _text_source_message_indices(
@@ -2098,7 +2094,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return inputs
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[PanwPrismaAirsGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
             PanwPrismaAirsGuardrailConfigModel,
         )

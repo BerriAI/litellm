@@ -67,9 +67,10 @@ from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
+from litellm.proxy.ui_crud_endpoints import wrapped_endpoints
 from litellm.runtime.backend.routes.allowlist import BACKEND_MOUNT_PATHS
 
 for _key, _previous in _PRE_EXISTING_ENV.items():
@@ -93,7 +94,7 @@ _PRE_COMPONENT_LIFESPAN = app.router.lifespan_context
 from gateway.main import _gateway_lifespan, _is_gateway_route
 
 app.router.lifespan_context = _PRE_COMPONENT_LIFESPAN
-from litellm.runtime.backend.main import _backend_lifespan
+from litellm.runtime.backend.main import _backend_lifespan, _is_backend_route
 
 app.router.lifespan_context = _PRE_COMPONENT_LIFESPAN
 for _key, _previous in _PRE_DB_ENV.items():
@@ -196,6 +197,20 @@ def test_composed_lifespan_propagates_lifecycle_failures(
     assert events == (["startup"] if phase == "startup" else ["startup", "serving", "shutdown"])
 
 
+def test_backend_serves_wrapped_summary_with_its_admin_check() -> None:
+    application: Final = FastAPI()
+    application.include_router(wrapped_endpoints.router)
+    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
+    application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER
+    )
+
+    with TestClient(application) as client:
+        response: Final = client.get("/wrapped/summary", params={"year": 2026})
+
+    assert (response.status_code, response.json()) == (403, {"detail": "Only proxy admins can view LiteLLM Wrapped"})
+
+
 @pytest.mark.parametrize("component_lifespan", (_gateway_lifespan, _backend_lifespan), ids=("gateway", "backend"))
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
 def test_otlp_upload_routes_authenticate_and_answer_on_each_component(
@@ -267,18 +282,8 @@ def test_backend_keeps_swagger_mount():
 
 def test_backend_drops_non_allowlisted_mounts():
     """Verify that Mounts NOT in BACKEND_MOUNT_PATHS would be dropped from backend."""
-    all_mounts = {
-        getattr(r, "path")
-        for r in app.router.routes
-        if isinstance(r, Mount) and getattr(r, "path", None) is not None
-    }
-    non_backend_mounts = all_mounts - BACKEND_MOUNT_PATHS
-
-    assert len(non_backend_mounts) > 0, \
-        "Expected at least one non-backend Mount (e.g., /ui, /_next) to verify filtering logic"
-    for mount_path in non_backend_mounts:
-        assert mount_path not in BACKEND_MOUNT_PATHS, \
-            f"Mount {mount_path} should not be in BACKEND_MOUNT_PATHS"
+    for path in ("/ui", "/_next", "/litellm-asset-prefix/_next"):
+        assert not _is_backend_route(Mount(path, app=make_asgi_app())), f"Mount {path} must not be served by the backend"
 
 
 def test_gateway_mount_paths_defined():
@@ -325,11 +330,60 @@ def test_backend_serves_metrics_after_startup_when_enabled(enabled: bool) -> Non
             assert "litellm_postgres_failed_requests_total 2.0\n" in response.text
 
 
-def test_gateway_drops_ui_and_swagger_mounts():
-    """UI static and swagger Mounts must still be trimmed from the gateway."""
-    for path in ("/ui", "/_next", "/litellm-asset-prefix/_next", "/swagger"):
+def test_gateway_drops_admin_ui_mounts():
+    for path in ("/ui", "/_next", "/litellm-asset-prefix/_next"):
         assert not _is_gateway_route(Mount(path, app=make_asgi_app())), \
             f"Mount {path} must not be served by the gateway"
+
+
+@pytest.mark.parametrize(
+    ("component_lifespan", "viewer_status"),
+    ((None, 200), (_backend_lifespan, 200), (_gateway_lifespan, 404)),
+    ids=("proxy", "backend", "gateway"),
+)
+@pytest.mark.parametrize(
+    ("docs_path", "swagger_path", "schema_path"),
+    (("/", "/swagger", "/openapi.json"), ("/v1/models/reference", "/v1/models/swagger", "/custom-schema.json")),
+    ids=("defaults", "custom"),
+)
+def test_component_serves_expected_documentation(
+    component_lifespan, viewer_status, docs_path, swagger_path, schema_path
+):
+    from litellm.proxy.scalar_reference import mount_api_references
+
+    @asynccontextmanager
+    async def lifespan(application: Starlette) -> AsyncGenerator[None, None]:
+        yield
+
+    application = FastAPI(
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=schema_path,
+        lifespan=lifespan if component_lifespan is None else partial(component_lifespan, lifespan=lifespan),
+    )
+    mount_api_references(application, docs_path, swagger_path)
+
+    @application.get("/")
+    async def status():
+        return "LiteLLM: RUNNING"
+
+    with TestClient(application) as client:
+        schema = client.get(schema_path)
+        assert schema.status_code == 200
+        assert "/" in schema.json()["paths"]
+        assert client.get(swagger_path).status_code == viewer_status
+        assert client.get("/docs/oauth2-redirect").status_code == viewer_status
+        assert client.get("/scalar/scalar-1.81.0.js").status_code == viewer_status
+        assert client.get("/swagger/swagger-ui-bundle.js").status_code == viewer_status
+
+        reference = client.get(docs_path)
+        if docs_path == "/" and viewer_status == 404:
+            assert reference.status_code == 200
+            assert reference.json() == "LiteLLM: RUNNING"
+        else:
+            assert reference.status_code == viewer_status
+            if viewer_status == 200:
+                assert "/scalar/reference.js" in reference.text
 
 
 def test_gateway_keeps_memory_summary_and_trims_the_other_debug_routes():

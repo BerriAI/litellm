@@ -17,7 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
@@ -71,6 +71,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
     ]
 )
 
@@ -118,6 +119,13 @@ _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "co
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 
+_PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
+
+
+def is_proxy_credential_pass_through_route(route: str) -> bool:
+    return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
+
+
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
 
@@ -157,12 +165,12 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks._password_reset_required(valid_token):
+        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
 
     @staticmethod
-    def _password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
+    def password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
@@ -275,7 +283,7 @@ class RouteChecks:
         if denied_auth_enforced_pass_through_route:
             raise RouteChecks._auth_pass_through_denied_exception(route=route)
 
-        if RouteChecks._password_reset_required(valid_token):
+        if RouteChecks.password_reset_required(valid_token):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
@@ -287,6 +295,7 @@ class RouteChecks:
 
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
+            headers={"x-litellm-error-code": "key_route_not_allowed"},
             detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
         )
 
@@ -350,7 +359,7 @@ class RouteChecks:
         route: str,
         request: Request,
         valid_token: UserAPIKeyAuth,
-        request_data: dict,
+        request_data: Mapping[str, object],
     ):
         """
         Checks if Non Proxy Admin User is allowed to access the route
@@ -786,6 +795,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if is_proxy_credential_pass_through_route(route):
+            return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
         if route_info is None:
             return False
@@ -961,6 +972,7 @@ class RouteChecks:
             "/key/block",
             "/key/unblock",
             "/team/key/bulk_update",
+            "/team/key/bulk_generate",
         ]
     )
 
@@ -968,7 +980,7 @@ class RouteChecks:
     def _check_proxy_admin_viewer_access(
         route: str,
         _user_role: str,
-        request_data: dict,
+        request_data: Mapping[str, object],
         request: Request | None = None,
     ) -> None:
         """
