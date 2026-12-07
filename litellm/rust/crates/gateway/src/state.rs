@@ -31,6 +31,7 @@ use crate::{
     },
     license::build_license,
     periodic::{self, PeriodicJob},
+    telemetry::GatewayTelemetry,
 };
 
 /// How long shutdown gives the calls still logging and the batching callbacks, together.
@@ -70,6 +71,8 @@ pub struct AppState {
     /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
     /// series.
     pub metrics: Arc<Metrics>,
+    /// The process's telemetry, `None` unless `LITELLM_TELEMETRY_GROUPS` turns groups on.
+    pub telemetry: Option<Arc<GatewayTelemetry>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -111,6 +114,14 @@ impl AppState {
         });
         let flushes = FlushSupervisor::default();
         let metrics = Metrics::new(&*resources.environment, &variables, config)?;
+        let telemetry = GatewayTelemetry::start(
+            resources,
+            config
+                .general_settings
+                .master_key
+                .as_ref()
+                .map(|key| key.expose()),
+        )?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -135,6 +146,7 @@ impl AppState {
             spend_logs.as_deref(),
             &flushes,
             Some(&metrics),
+            telemetry.as_ref(),
         )
         .await?;
         let (database, connected) = connected
@@ -178,6 +190,7 @@ impl AppState {
             flushes,
             mcp_servers,
             metrics,
+            telemetry,
         })
     }
 
@@ -207,6 +220,7 @@ impl AppState {
             self.spend_logs.as_deref(),
             &self.flushes,
             Some(&self.metrics),
+            self.telemetry.as_ref(),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
@@ -249,6 +263,9 @@ impl AppState {
         }
         if let Some(flush) = &self.gateway_requests_flush {
             flush.close().await;
+        }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.close().await;
         }
         self.mcp_servers.close().await;
         if let Some(database) = &self.database {

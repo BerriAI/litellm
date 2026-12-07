@@ -34,7 +34,7 @@ pub(super) fn layer() -> (
 }
 
 /// The call id [`layer`] resolved, `None` on a route that does not wear it.
-pub(super) struct CallId(pub(super) Option<String>);
+pub(crate) struct CallId(pub(crate) Option<String>);
 
 impl<S: Send + Sync> FromRequestParts<S> for CallId {
     type Rejection = Infallible;

@@ -4321,6 +4321,7 @@ dependencies = [
  "litellm-spend-log-row",
  "litellm-spend-log-writer",
  "litellm-standard-logging",
+ "litellm-telemetry",
  "litellm-token-counter",
  "litellm-tracing",
  "litellm-yaml",
@@ -5535,6 +5536,31 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "wiremock",
+]
+
+[[package]]
+name = "litellm-telemetry"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "indexmap 2.14.0",
+ "litellm-env",
+ "litellm-http",
+ "litellm-python-compat",
+ "parking_lot",
+ "rand 0.8.7",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strum",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
  "wiremock",
 ]
 

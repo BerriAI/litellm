@@ -27,9 +27,13 @@ use axum::{
 };
 use litellm_license::Entitlements;
 
-use crate::{callbacks::parallel_request_limiter::KeyLimiter, gateway_requests::GatewayRequests};
+use crate::{
+    GatewayTelemetry, callbacks::parallel_request_limiter::KeyLimiter,
+    gateway_requests::GatewayRequests,
+};
 use tower::ServiceBuilder;
 
+pub(crate) use call_id::CallId;
 pub use in_flight::InFlight;
 
 #[derive(Debug, Default)]
@@ -111,11 +115,14 @@ pub(crate) fn add_allowlist_layer(router: Router, settings: request_allowlist::S
 }
 
 /// Request logging skips UI routes because their bodies carry credentials, and Python resolves the
-/// call id per inference handler. The call id wraps the log so logged requests carry it.
-pub(crate) fn inference(router: Router) -> Router {
-    router
-        .layer(from_fn(request_log::log_request))
-        .layer(call_id::layer())
+/// call id per inference handler. The call id wraps the log and telemetry so both see it.
+pub(crate) fn inference(router: Router, telemetry: Option<Arc<GatewayTelemetry>>) -> Router {
+    let router = router.layer(from_fn(request_log::log_request));
+    let router = match telemetry {
+        Some(telemetry) => router.layer(from_fn_with_state(telemetry, crate::telemetry::record)),
+        None => router,
+    };
+    router.layer(call_id::layer())
 }
 
 #[cfg(test)]
