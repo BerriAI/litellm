@@ -48,8 +48,10 @@ def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, r
     qualified: Final = _ShutdownRow.model_validate(prices[f"deepseek/{retired_model}"])
     assert bare.deprecation_date is not None
     assert date.fromisoformat(bare.deprecation_date).isoformat() == qualified.deprecation_date
-    assert prices[retired_model]["successor_model"] == "deepseek-flash"
-    assert prices[f"deepseek/{retired_model}"]["successor_model"] == "deepseek/deepseek-flash"
+    assert bare.successor_model is not None
+    assert qualified.successor_model == f"deepseek/{bare.successor_model}"
+    assert _ShutdownRow.model_validate(prices[bare.successor_model]).deprecation_date is None
+    assert _ShutdownRow.model_validate(prices[qualified.successor_model]).deprecation_date is None
 
 
 @pytest.mark.parametrize(
