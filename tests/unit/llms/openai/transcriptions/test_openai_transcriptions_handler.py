@@ -247,6 +247,8 @@ _TIMESTAMP_GRANULARITIES_GROQ_REJECTS: Final = (
     {"timestamp_granularities": ["word"]},
     {"timestamp_granularities": ["word"], "response_format": "text"},
     {"timestamp_granularities": ["sentence"], "response_format": "verbose_json"},
+    {"timestamp_granularities": [], "response_format": "verbose_json"},
+    {"timestamp_granularities": {"word"}, "response_format": "verbose_json"},
 )
 
 

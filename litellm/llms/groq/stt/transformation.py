@@ -81,7 +81,7 @@ class GroqSTTConfig:
         return ["json", "verbose_json", "text"]
 
     def _groq_accepts_timestamp_granularities(self, value: object, response_format: object) -> bool:
-        if response_format != "verbose_json":
+        if response_format != "verbose_json" or not value or not isinstance(value, (str, list, tuple)):
             return False
         try:
             _TIMESTAMP_GRANULARITIES.validate_python([value] if isinstance(value, str) else value)
@@ -115,7 +115,13 @@ class GroqSTTConfig:
             ):
                 if not should_drop:
                     raise litellm.utils.UnsupportedParamsError(
-                        message=f"Groq only supports timestamp_granularities of 'word' and 'segment' with response_format=verbose_json, got timestamp_granularities={value}. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
+                        message=(
+                            "Groq only supports timestamp_granularities of 'word' and 'segment' "
+                            "with response_format=verbose_json, "
+                            f"got timestamp_granularities={value}. "
+                            "To drop unsupported openai params from the call, "
+                            "set `litellm.drop_params = True`"
+                        ),
                         status_code=400,
                     )
             else:
