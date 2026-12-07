@@ -800,6 +800,9 @@ def aggregate_authorize(
     return response
 
 
+MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
+
+
 async def _no_hosted_redirect_origin() -> str | None:
     return None
 
@@ -832,16 +835,17 @@ async def native_client_authorize(
     ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
     credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
-    into the per-flow cookie and its handle carried only in the form, never in a URL."""
+    into the per-flow cookie and its handle carried only in the form, never in a URL. Connecting
+    that hosted app was the admin's approval of its sign-in callback, so a user returning to exactly
+    that callback is not asked again: they go straight back, or first pick a team when they have several."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    if (
-        not is_loopback_redirect_host(urlparse(redirect_uri))
-        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
-    ):
+    hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
+    connected: Final = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) if hosted else None
+    if hosted and connected is None:
         return _oauth_error(
             400,
             "invalid_request",
@@ -853,7 +857,6 @@ async def native_client_authorize(
     teams: Final = await lookup_consent_teams(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
-    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -863,12 +866,18 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
+    admin_approved: Final = connected is not None and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
+    if admin_approved and len(teams) <= 1:
+        team_id: Final = teams[0].team_id if teams else None
+        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
+    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
+        team_choice_only=admin_approved,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
