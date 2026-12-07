@@ -411,6 +411,15 @@ def _with_stored_model_prefix(response: object, entry: Mapping[str, object]) -> 
     return {**fields, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}
 
 
+def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
+    prefixed: Final = _with_stored_model_prefix(response, entry)
+    requested_dimensions: Final = entry.get(REQUESTED_DIMENSIONS_FIELD)
+    fields: Final = as_str_mapping(prefixed)
+    if requested_dimensions is None or fields is None:
+        return prefixed
+    return {**fields, REQUESTED_DIMENSIONS_FIELD: requested_dimensions}
+
+
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     """Whether the call's ``extra_body`` holds a list its provider reads as one item per input."""
     model: Final = kwargs.get("model")
@@ -991,7 +1000,7 @@ class Cache:
                     )  # Convert string to dictionary
             except Exception:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return _with_stored_model_prefix(cached_response, cached_result)
+            return _with_stored_entry_fields(cached_response, cached_result)
         return cached_result
 
     _get_cache_logic = get_cache_logic
@@ -1138,10 +1147,12 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
+                requested_dimensions: Final = requested_embedding_dimensions(kwargs)
                 cached_data: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
+                    **({} if requested_dimensions is None else {REQUESTED_DIMENSIONS_FIELD: requested_dimensions}),
                 }
                 if ttl is not None:
                     if self.type == LiteLLMCacheType.LOCAL:

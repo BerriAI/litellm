@@ -2923,10 +2923,17 @@ def _forget_requested_dimensions(cache: Cache) -> None:
     """Rewrite every stored embedding the way a release that did not record the requested size stored it."""
     stored: Final = cache.cache.cache_dict
     for key, entry in tuple(stored.items()):
+        response = entry["response"]
         stored[key] = {
-            **entry,
-            "response": {name: value for name, value in entry["response"].items() if name != "requested_dimensions"},
+            **{name: value for name, value in entry.items() if name != "requested_dimensions"},
+            "response": {name: value for name, value in response.items() if name != "requested_dimensions"}
+            if isinstance(response, dict)
+            else response,
         }
+
+
+def _infinity_embedding(input: list[str], **params: object) -> EmbeddingResponse:
+    return litellm.embedding(model="infinity/m", input=input, api_base="http://infinity.test", api_key="k", **params)
 
 
 def _embedding_sizes(response: EmbeddingResponse) -> list[int]:
@@ -2971,6 +2978,37 @@ async def test_sync_embedding_does_not_reuse_entry_cached_before_provider_honore
 
     assert _embedding_sizes(response) == [2]
     assert len(infinity.inputs) == 2, infinity.inputs
+
+
+def test_sync_embedding_response_cached_before_provider_honored_dimensions_is_not_reused(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    cache: Final = _cache_infinity_embeddings(monkeypatch)
+    infinity: Final = _InfinityDouble(respx_mock, honors_dimensions=False)
+    _infinity_embedding(["old"], dimensions=2)
+    _forget_requested_dimensions(cache)
+    infinity.honors_dimensions = True
+
+    refreshed: Final = _infinity_embedding(["old"], dimensions=2)
+    repeat: Final = _infinity_embedding(["old"], dimensions=2)
+
+    assert _embedding_sizes(refreshed) == [2]
+    assert _embedding_sizes(repeat) == [2]
+    assert infinity.inputs == (("old",), ("old",)), "the refreshed response must be served from the cache"
+
+
+def test_sync_embedding_response_from_provider_that_ignores_dimensions_stays_cached(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _cache_infinity_embeddings(monkeypatch)
+    infinity: Final = _InfinityDouble(respx_mock, honors_dimensions=False)
+    first: Final = _infinity_embedding(["text"], dimensions=2)
+
+    repeat: Final = _infinity_embedding(["text"], dimensions=2)
+
+    assert _embedding_sizes(repeat) == [_INFINITY_FULL_SIZE]
+    assert repeat.model_dump(exclude={"_hidden_params"}) == first.model_dump(exclude={"_hidden_params"})
+    assert infinity.inputs == (("text",),), infinity.inputs
 
 
 @pytest.mark.asyncio

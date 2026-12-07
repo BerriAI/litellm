@@ -163,6 +163,7 @@ class CachedEmbedding(TypedDict):
     requested_dimensions: ReadOnly[int | None]
 
 
+REQUESTED_DIMENSIONS_FIELD: Final = "requested_dimensions"
 _REQUESTED_DIMENSIONS: Final = TypeAdapter(PositiveInt)
 
 

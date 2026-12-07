@@ -55,6 +55,7 @@ from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.caching import (
     CACHED_STREAM_EVENTS_KEY,
     EMBEDDING_CACHE_FORMAT_VERSION,
+    REQUESTED_DIMENSIONS_FIELD,
     CachedEmbedding,
     requested_embedding_dimensions,
 )
@@ -400,11 +401,14 @@ def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
     return result if model_prefix is None else SerializedResponse(response=entry, model_prefix=model_prefix)
 
 
-def _without_stored_model_prefix(cached_result: object) -> object:
+_STORED_ENTRY_FIELDS: Final = frozenset({LITELLM_MODEL_PREFIX_HIDDEN_PARAM, REQUESTED_DIMENSIONS_FIELD})
+
+
+def _without_stored_entry_fields(cached_result: object) -> object:
     entry: Final = as_str_mapping(cached_result)
-    if entry is None or LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in entry:
+    if entry is None or _STORED_ENTRY_FIELDS.isdisjoint(entry):
         return cached_result
-    return {key: value for key, value in entry.items() if key != LITELLM_MODEL_PREFIX_HIDDEN_PARAM}
+    return {key: value for key, value in entry.items() if key not in _STORED_ENTRY_FIELDS}
 
 
 class _CachedEmbeddingRecord(LiteLLMBaseModel):
@@ -424,15 +428,26 @@ class _CachedEmbeddingRecord(LiteLLMBaseModel):
 _FLOAT32_BYTES: Final = 4
 
 
-def _embedding_length(embedding: Sequence[float] | str | None) -> int | None:
-    if embedding is None:
-        return None
-    if not isinstance(embedding, str):
-        return len(embedding)
-    try:
-        return len(base64.b64decode(embedding, validate=True)) // _FLOAT32_BYTES
-    except ValueError:
-        return None
+def _embedding_length(embedding: object) -> int | None:
+    if isinstance(embedding, str):
+        try:
+            return len(base64.b64decode(embedding, validate=True)) // _FLOAT32_BYTES
+        except ValueError:
+            return None
+    values: Final = as_object_list(embedding)
+    return None if values is None else len(values)
+
+
+def _response_predates_requested_dimensions(cached: object, requested_dimensions: int | None) -> bool:
+    response: Final = as_str_mapping(cached)
+    if requested_dimensions is None or response is None or response.get(REQUESTED_DIMENSIONS_FIELD) is not None:
+        return False
+    lengths: Final = (
+        _embedding_length(item.get("embedding"))
+        for item in map(as_str_mapping, as_object_list(response.get("data")) or ())
+        if item is not None
+    )
+    return any(length is not None and length != requested_dimensions for length in lengths)
 
 
 def _predates_requested_dimensions(record: _CachedEmbeddingRecord, requested_dimensions: int | None) -> bool:
@@ -683,7 +698,7 @@ class LLMCachingHandler:
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
-        cached_result: Final = _without_stored_model_prefix(stored)
+        cached_result: Final = _without_stored_entry_fields(stored)
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
         provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -763,6 +778,13 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
+            if original_function.__name__ == CallTypes.embedding.value and _response_predates_requested_dimensions(
+                cached_result, requested_embedding_dimensions(new_kwargs)
+            ):
+                verbose_logger.debug(
+                    "LiteLLM Cache: embedding size predates the requested dimensions, treating as a miss"
+                )
+                return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
@@ -786,7 +808,7 @@ class LLMCachingHandler:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
                     converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=_without_stored_model_prefix(cached_result)
+                        cached_result=_without_stored_entry_fields(cached_result)
                         if expanded_entry is None
                         else expanded_entry,
                         call_type=call_type,
