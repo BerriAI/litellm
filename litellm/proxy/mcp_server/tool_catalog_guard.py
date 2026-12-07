@@ -12,8 +12,11 @@ from mcp.types import Tool as MCPTool
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
+    MCP_TOOL_CALL_EVENTS,
     CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
@@ -161,6 +164,40 @@ def _pinned_tool(tool: MCPTool, pinned: PinnedMCPTool) -> MCPTool:
     return _with_served_entry(tool, entry)
 
 
+_LOCAL_REGISTRY_CALL_EVENTS: Final = MCP_TOOL_CALL_EVENTS - {GuardrailEventHooks.during_mcp_call}
+
+
+# interface-ok: shared by the config-load warning and its tests
+def guardrails_skipped_on_openapi_tools(server: MCPServer) -> tuple[str, ...]:
+    """Listed guardrails that /mcp and REST skip on an OpenAPI server's tools, which have no during-call phase there."""
+    if not server.spec_path:
+        return ()
+    return _listed_guardrails_not_run_on(server, _LOCAL_REGISTRY_CALL_EVENTS)
+
+
+def _listed_guardrails_not_run_on(server: MCPServer, events: frozenset[GuardrailEventHooks]) -> tuple[str, ...]:
+    if not server.guardrails:
+        return ()
+    runnable: Final = frozenset(
+        callback.guardrail_name
+        for callback in litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
+        if isinstance(callback, CustomGuardrail) and callback.runs_on_mcp_events(events)
+    )
+    return tuple(name for name in server.guardrails or () if name not in runnable)
+
+
+# interface-ok: shared by the tools/list scan, the call-time refusal and the config-load warning
+def unresolved_guardrails_reason(server: MCPServer) -> str | None:
+    """Why a server's tools can't be served: a guardrail it lists is not loaded or has no MCP mode."""
+    unresolved: Final = _listed_guardrails_not_run_on(server, MCP_TOOL_CALL_EVENTS)
+    if not unresolved:
+        return None
+    return (
+        f"MCP server {server.name} lists guardrails that are not loaded or do not run on its tool calls: "
+        f"{', '.join(unresolved)}"
+    )
+
+
 async def scan_tool_descriptions(
     tools: Sequence[MCPTool],
     server: MCPServer,
@@ -171,9 +208,14 @@ async def scan_tool_descriptions(
     guardrail_context: Mapping[str, object] | None = None,
     litellm_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> ToolDescriptionScan:
+    unresolved_reason: Final = unresolved_guardrails_reason(server)
+    if unresolved_reason is not None:
+        return ToolDescriptionScan(
+            served=(), blocked=tuple(BlockedTool(name=tool.name, reason=unresolved_reason) for tool in tools)
+        )
     probe: Final = next((tool for tool in tools if _has_scannable_text(tool)), None)
     if probe is None or not _needs_catalog_scan(
-        probe, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
+        probe, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
     ):
         return ToolDescriptionScan(served=tuple(tools), blocked=())
     batches: Final = tuple(
@@ -221,6 +263,7 @@ def _needs_catalog_scan(
     user_api_key_auth: UserAPIKeyAuth | None,
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
+    litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> bool:
     from litellm.proxy.proxy_server import current_general_settings
 
@@ -230,6 +273,7 @@ def _needs_catalog_scan(
         if not (
             capabilities.has_guardrail
             or capabilities.has_content_enforcer
+            or server.guardrails
             or guardrail_context
             or reject_unknown
             or _has_catalog_guardrail_metadata(user_api_key_auth)
@@ -242,7 +286,7 @@ def _needs_catalog_scan(
         ):
             return True
         data: Final = _catalog_guardrail_payload(
-            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
+            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
         )
         if proxy_logging_obj.request_has_pre_call_guardrails(data, GuardrailEventHooks.pre_mcp_call):
             return True
@@ -281,6 +325,7 @@ def _catalog_guardrail_payload(
     user_api_key_auth: UserAPIKeyAuth | None,
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
+    litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> dict[str, object]:  # mutable-ok: matches the guardrail hook payload
     request: Final[_ScanRequest] = {"tool_name": tool.name, "arguments": {}, "server_name": server.name}
     request_obj: Final = MCPPreCallRequestObject.model_validate(request)
@@ -299,7 +344,11 @@ def _catalog_guardrail_payload(
         "mcp_tool_description": tool.description or "",
         "mcp_input_schema": tool.input_schema,
     }
-    return proxy_logging_obj.convert_mcp_to_llm_format(request_obj, kwargs)
+    return {
+        **proxy_logging_obj.convert_mcp_to_llm_format(request_obj, kwargs),
+        **({"litellm_logging_obj": litellm_logging_obj} if litellm_logging_obj is not None else {}),
+        MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
+    }
 
 
 async def _guarded_catalog_entry(
@@ -311,12 +360,9 @@ async def _guarded_catalog_entry(
     guardrail_context: Mapping[str, object] | None,
     litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> Mapping[str, object] | None:
-    data: Final = {
-        **_catalog_guardrail_payload(
-            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context
-        ),
-        **({"litellm_logging_obj": litellm_logging_obj} if litellm_logging_obj is not None else {}),
-    }
+    data: Final = _catalog_guardrail_payload(
+        tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
+    )
     try:
         return _OPTIONAL_GUARDED.validate_python(
             await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing

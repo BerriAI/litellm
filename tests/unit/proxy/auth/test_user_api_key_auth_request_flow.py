@@ -76,6 +76,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
     TeamNotFoundError,
@@ -12642,12 +12643,20 @@ class _FailureCallbackRequestRecorder(CustomLogger):
         self.seen["trace_id"] = (
             standard_logging_object.get("trace_id") if isinstance(standard_logging_object, Mapping) else None
         )
+        metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, Mapping) else None
+        self.seen["caller_trace_fields"] = (
+            {key: metadata.get(key) for key in ("trace_name", "trace_user_id", "tags")}
+            if isinstance(metadata, Mapping)
+            else None
+        )
+        self.seen["caller_session"] = caller_session_for_accounting(kwargs)
         self.failure_event_logged.set()
 
 
+@pytest.mark.parametrize("request_correlation_in_logs", [False, True])
 @pytest.mark.asyncio
 async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_headers_in_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, request_correlation_in_logs: bool
 ) -> None:
     from litellm.proxy.utils import ProxyLogging, hash_token
 
@@ -12671,6 +12680,13 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "model": "requested-model",
             "messages": [{"role": "user", "content": "hi"}],
             "proxy_server_request": {"headers": {"x-request-source": "forged-in-body"}},
+            "litellm_metadata": {
+                "trace_name": "caller-trace-name",
+                "trace_user_id": "caller-trace-user",
+                "tags": ["caller-tag"],
+                "session_id": "caller-session",
+                "litellm_caller_session_id": "forged-session",
+            },
         }
     ).encode()
 
@@ -12697,6 +12713,7 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
     )
     recorder: Final = _FailureCallbackRequestRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", request_correlation_in_logs)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=cache)
     proxy_logging.proxy_hook_mapping["parallel_request_limiter"] = limiter
     with (
@@ -12726,6 +12743,12 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
         "async_post_call_failure_hook": logged_request,
         "async_log_failure_event": logged_request,
         "trace_id": "caller-trace",
+        "caller_trace_fields": {
+            "trace_name": "caller-trace-name",
+            "trace_user_id": "caller-trace-user",
+            "tags": ["caller-tag"],
+        },
+        "caller_session": "caller-session",
     }
 
 
