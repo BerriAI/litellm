@@ -49,7 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
-from litellm.batches.batch_utils import handle_completed_batch
+from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
@@ -4707,6 +4707,15 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model = batch_models[0]
         self.model_call_details["model"] = batch_models[0]
 
+    def _recorded_batch_cost(self) -> RecordedBatchCost | None:
+        litellm_params: Final = _LITELLM_PARAMS.validate_python(
+            self.litellm_params or {}  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
+        )
+        recorded: Final = _METADATA_MAPPING.validate_python(litellm_params.get("litellm_metadata") or {}).get(
+            UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
+        )
+        return None if recorded is None else RecordedBatchCost.model_validate(recorded)
+
     def _is_batch_poll_without_logging(self, result: object) -> bool:
         return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
 
@@ -4714,7 +4723,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return (
             batch_cost_is_final(batch)
             and not self._is_batch_poll_without_logging(batch)
-            and not self._litellm_metadata_flag_is_set(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY)
+            and self._recorded_batch_cost() is None
         )
 
     def _success_handler_body(
@@ -5318,23 +5327,21 @@ class Logging(LiteLLMLoggingBaseClass):
             if self._is_batch_poll_without_logging(result):
                 return
 
-            batch_cost: Final = kwargs.get("batch_cost", None)
-            batch_usage = kwargs.get("batch_usage", None)
-            batch_models = kwargs.get("batch_models", None)
+            recorded_cost: Final = self._recorded_batch_cost()
+            batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
+            batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
+            batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
             batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
             batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
             has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
-            should_compute_batch_data: Final = (
-                not has_explicit_batch_data
-                and batch_cost_is_final(result)
-                and not self._litellm_metadata_flag_is_set(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY)
-            )
+            should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
             if has_explicit_batch_data:
                 set_hidden_param(result, "response_cost", batch_cost)
                 set_hidden_param(result, "batch_models", batch_models)
                 set_hidden_param(result, "batch_successful_requests", batch_successful_requests)
                 set_hidden_param(result, "batch_failed_requests", batch_failed_requests)
                 result.usage = batch_usage
+                self._attribute_batch_without_a_model(recorded_cost.models if recorded_cost else ())
                 batch_prompt_cost: Final = kwargs.get("batch_prompt_cost", None)
                 batch_completion_cost: Final = kwargs.get("batch_completion_cost", None)
                 if (

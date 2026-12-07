@@ -58,6 +58,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
 )
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import acreate_batch
 from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from litellm.router import Router
@@ -3621,17 +3622,26 @@ async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_record
     retrieve_harness: RetrieveHarness, cost_is_recorded: bool, priced_again: bool
 ):
     """A retrieve of an already billed raw batch must not read its output file again to price it."""
+    recorded_cost: Final = RecordedBatchCost(
+        cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+    )
     retrieve_harness.litellm_aretrieve.return_value = make_batch(
         id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
     )
     with (
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
-        patch.object(endpoints, "unmanaged_batch_cost_is_recorded", AsyncMock(return_value=cost_is_recorded)),
+        patch.object(
+            endpoints,
+            "recorded_unmanaged_batch_cost",
+            AsyncMock(return_value=recorded_cost if cost_is_recorded else None),
+        ),
     ):
         await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
     metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert (metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) is not True) is priced_again
+    assert metadata.get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY) == (
+        None if priced_again else recorded_cost.model_dump()
+    )
     assert metadata.get("batch_ignore_default_logging") is not True
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is None
 

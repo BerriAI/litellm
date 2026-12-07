@@ -6,7 +6,7 @@ from enum import Enum
 from itertools import groupby
 from typing import Any, Final, Literal, cast
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -40,6 +40,30 @@ class BatchCostUsageResult:
     failed_requests: int
     prompt_cost: float = 0.0
     completion_cost: float = 0.0
+
+
+class RecordedBatchCost(BaseModel):
+    """The charge an unmanaged batch's cost row already holds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    cost: float
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+    @property
+    def models(self) -> Sequence[str]:
+        return (self.model,) if self.model else ()
+
+    @property
+    def usage(self) -> Usage:
+        return Usage(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+        )
 
 
 _DECODED_BATCH_LINE: Final = TypeAdapter(object)

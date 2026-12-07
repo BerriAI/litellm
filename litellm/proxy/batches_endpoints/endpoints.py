@@ -74,7 +74,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
     prepare_data_with_credentials,
-    unmanaged_batch_cost_is_recorded,
+    recorded_unmanaged_batch_cost,
     update_batch_in_database,
     validate_managed_id_requirement,
 )
@@ -197,7 +197,7 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
 
 async def _batch_accounting_metadata(
     batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None
-) -> Mapping[str, bool]:
+) -> Mapping[str, object]:
     poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
         batch_id, prisma_client
     )
@@ -205,9 +205,10 @@ async def _batch_accounting_metadata(
         return {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
     if unified_batch_id:
         return {"batch_ignore_default_logging": True} if batch_cost_poller_is_active() else {}
-    if await unmanaged_batch_cost_is_recorded(batch_id, prisma_client):
-        return {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: True}
-    return {}
+    recorded_cost: Final = await recorded_unmanaged_batch_cost(batch_id, prisma_client)
+    if recorded_cost is None:
+        return {}
+    return {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: recorded_cost.model_dump()}
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -756,7 +757,7 @@ async def retrieve_batch(
         accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
         if accounting_metadata:
             _litellm_metadata_of(data).update(accounting_metadata)
-        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging", False)
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info

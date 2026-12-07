@@ -16989,7 +16989,7 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cost_already_recorded", "priced"), [(True, False), (False, True)])
-async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_without_pricing_it_again(
+async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_without_pricing_it_again(
     monkeypatch: pytest.MonkeyPatch, cost_already_recorded: bool, priced: bool
 ) -> None:
     from litellm.batches.batch_utils import BatchCostUsageResult
@@ -17002,12 +17002,14 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
             super().__init__()
             self.costs: tuple[object, ...] = ()
             self.models: tuple[object, ...] = ()
+            self.total_tokens: tuple[object, ...] = ()
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             self.costs = (*self.costs, kwargs.get("response_cost"))
             self.models = (*self.models, kwargs.get("model"))
+            self.total_tokens = (*self.total_tokens, getattr(getattr(response_obj, "usage", None), "total_tokens", None))
 
     handle_completed_batch: Final = AsyncMock(
         return_value=BatchCostUsageResult(
@@ -17035,7 +17037,19 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
     logging_obj.update_environment_variables(
         litellm_params={
             "metadata": {},
-            "litellm_metadata": {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: cost_already_recorded},
+            "litellm_metadata": (
+                {
+                    UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {
+                        "cost": 0.42,
+                        "model": "gpt-4o-mini",
+                        "prompt_tokens": 20,
+                        "completion_tokens": 18,
+                        "total_tokens": 38,
+                    }
+                }
+                if cost_already_recorded
+                else {}
+            ),
         },
         optional_params={},
         custom_llm_provider="openai",
@@ -17055,8 +17069,9 @@ async def test_a_retrieve_of_an_already_charged_batch_reaches_the_callbacks_with
     )
 
     assert handle_completed_batch.await_count == (1 if priced else 0)
-    assert recorder.costs == ((0.42 if priced else 0.0),)
-    assert recorder.models == (("gpt-4o-mini" if priced else None),)
+    assert recorder.costs == (0.42,)
+    assert recorder.models == ("gpt-4o-mini",)
+    assert recorder.total_tokens == (38,)
 
 
 @pytest.mark.asyncio

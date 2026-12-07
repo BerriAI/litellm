@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.constants import MAX_FILE_LIST_LIMIT
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
@@ -2102,9 +2103,11 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
-async def unmanaged_batch_cost_is_recorded(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+async def recorded_unmanaged_batch_cost(
+    batch_id: str, prisma_client: "PrismaClient | None"
+) -> RecordedBatchCost | None:
     if prisma_client is None:
-        return False
+        return None
     try:
         cost_row: Final = await SpendLogsRepository(prisma_client).table.find_unique(
             where={"request_id": f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}"}
@@ -2113,12 +2116,21 @@ async def unmanaged_batch_cost_is_recorded(batch_id: str, prisma_client: "Prisma
         verbose_proxy_logger.warning(
             "Could not read the cost row of batch %s, so its retrieve prices it: %s", batch_id, e
         )
-        return False
-    return (
+        return None
+    is_charged: Final = (
         cost_row is not None
         and cost_row.call_type == CallTypes.aretrieve_batch.value
         and cost_row.status == "success"
         and cost_row.spend > 0
+    )
+    if cost_row is None or not is_charged:
+        return None
+    return RecordedBatchCost(
+        cost=cost_row.spend,
+        model=cost_row.model,
+        prompt_tokens=cost_row.prompt_tokens,
+        completion_tokens=cost_row.completion_tokens,
+        total_tokens=cost_row.total_tokens,
     )
 
 

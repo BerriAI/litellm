@@ -1500,7 +1500,15 @@ def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respel
 
 
 def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve_batch") -> MagicMock:
-    return MagicMock(spend=spend, status=status, call_type=call_type)
+    return MagicMock(
+        spend=spend,
+        status=status,
+        call_type=call_type,
+        model="gemini-2.5-flash",
+        prompt_tokens=20,
+        completion_tokens=18,
+        total_tokens=38,
+    )
 
 
 @pytest.mark.asyncio
@@ -1526,11 +1534,17 @@ def _cost_row(spend: float, status: str = "success", call_type: str = "aretrieve
 async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carries_a_charge(
     find_unique: AsyncMock, is_recorded: bool
 ):
-    from litellm.proxy.openai_files_endpoints.common_utils import unmanaged_batch_cost_is_recorded
+    from litellm.batches.batch_utils import RecordedBatchCost
+    from litellm.proxy.openai_files_endpoints.common_utils import recorded_unmanaged_batch_cost
 
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.find_unique = find_unique
+    charge: Final = RecordedBatchCost(
+        cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+    )
 
-    assert await unmanaged_batch_cost_is_recorded("8823717160934178816", prisma_client) is is_recorded
+    assert await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client) == (
+        charge if is_recorded else None
+    )
     assert find_unique.await_args.kwargs == {"where": {"request_id": "8823717160934178816_batch_cost"}}
-    assert await unmanaged_batch_cost_is_recorded("8823717160934178816", None) is False
+    assert await recorded_unmanaged_batch_cost("8823717160934178816", None) is None
