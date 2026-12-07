@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.guardrails import LitellmParams
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardConfigModel
 
 DEFAULT_GUARDRAIL_TIMEOUT: Final = 5.0
@@ -163,6 +164,21 @@ class ZscalerAIGuard(CustomGuardrail):
 
         return None
 
+    async def apply_mcp_result_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: guardrails record their scan in the request data
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        return await self.apply_guardrail(
+            inputs=inputs,
+            request_data=request_data,
+            input_type="response",
+            logging_obj=logging_obj,
+            policy_auth=user_api_key_dict,
+        )
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -170,6 +186,8 @@ class ZscalerAIGuard(CustomGuardrail):
         request_data: dict,
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
+        *,
+        policy_auth: "UserAPIKeyAuth | None" = None,
     ) -> "GenericGuardrailAPIInputs":
         """
         Apply Zscaler AI Guard guardrail to batch of texts.
@@ -179,6 +197,7 @@ class ZscalerAIGuard(CustomGuardrail):
             request_data: Request data dictionary containing metadata
             input_type: Whether this is a "request" or "response"
             logging_obj: Optional logging object
+            policy_auth: Effective authenticated key and team for an MCP result
 
         Returns:
             GenericGuardrailAPIInputs - texts unchanged if passed, images unchanged
@@ -192,8 +211,17 @@ class ZscalerAIGuard(CustomGuardrail):
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
             metadata: Final = request_data.get("metadata", {})
 
-            user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
-            team_metadata: Final = metadata.get("team_metadata", {}) or {}
+            user_api_key_metadata: Final = (
+                policy_auth.metadata if policy_auth is not None else metadata.get("user_api_key_metadata", {})
+            ) or {}
+            team_metadata: Final = (
+                policy_auth.team_metadata
+                if policy_auth is not None
+                else (
+                    metadata.get("team_metadata", {})
+                    or (metadata.get("user_api_key_team_metadata", {}) if "mcp_tool_name" in request_data else {})
+                )
+            ) or {}
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
