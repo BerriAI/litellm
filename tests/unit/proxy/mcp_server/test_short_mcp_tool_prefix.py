@@ -274,6 +274,29 @@ def _stub_tools() -> List[MCPTool]:
 
 
 class TestManagerShortPrefix:
+    def test_list_batch_reuses_prefix_ownership_and_keeps_longest_prefix(self, monkeypatch):
+        manager = MCPServerManager()
+        shorter = _make_server(server_id="first", server_name="team", alias="team")
+        longer = _make_server(server_id="second", server_name="team-prod", alias="team-prod")
+        manager.registry.update({shorter.server_id: shorter, longer.server_id: longer})
+        manager._create_prefixed_tools([MCPTool(name="lookup", inputSchema={})], longer)
+        get_registry = manager.get_registry
+        registry_reads = 0
+
+        def counted_registry():
+            nonlocal registry_reads
+            registry_reads += 1
+            return get_registry()
+
+        monkeypatch.setattr(manager, "get_registry", counted_registry)
+        tools = [MCPTool(name="prod-lookup", inputSchema={}), *_stub_tools()]
+
+        manager._create_prefixed_tools(tools, shorter)
+
+        assert registry_reads == 1
+        assert manager.get_mcp_server_from_tool_name("team-prod-lookup") is longer
+        assert manager.get_mcp_server_from_tool_name("team-get_repo") is shorter
+
     def test_list_tools_uses_short_prefix_when_flag_on(self, monkeypatch):
         monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
         manager = MCPServerManager()
