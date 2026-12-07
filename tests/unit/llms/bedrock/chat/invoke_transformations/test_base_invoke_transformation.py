@@ -17,6 +17,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation
 )
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 from tests._support.stream_chunk_size import DEFAULT_CHUNKING_REQUESTS, ROUTER_CHUNK_SIZE_CASES, keys_at_every_depth
 
 
@@ -46,6 +47,23 @@ def test_completion_keeps_stream_chunk_size_out_of_invoke_bodies(model: str) -> 
 
     request: Final = send.call_args.args[0]
     assert "stream_chunk_size" not in keys_at_every_depth(json.loads(request.content)), request.content
+
+
+def test_transform_request_drops_internal_params() -> None:
+    """LiteLLM-internal MCP params (e.g. skip_mcp_handler) are control flags used
+    inside LiteLLM and are not valid Bedrock inference parameters. Leaking them
+    into the provider request body makes Bedrock reject the request. The Converse
+    path already filters them via filter_internal_params; the invoke path must do
+    the same."""
+    request_body: Final = AmazonInvokeConfig().transform_request(
+        model="mistral.mistral-7b-instruct-v0:2",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"skip_mcp_handler": True, "max_tokens": 10},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "skip_mcp_handler" not in json.dumps(request_body)
 
 
 def test_validate_environment_maps_guardrail_config_to_invoke_headers():
@@ -477,10 +495,10 @@ def test_transform_request_meta_llama(monkeypatch, respx_mock):
 @pytest.mark.respx(assert_all_called=True)
 def test_custom_prompt_roles_wrap_the_mistral_invoke_prompt(respx_mock: respx.Router) -> None:
     route: Final = respx_mock.post(
-        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.OpenOrca/invoke"
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-7b-instruct-v0:2/invoke"
     ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "ok", "stop_reason": "stop"}]}))
     response: Final = litellm.completion(
-        model="bedrock/mistral.OpenOrca",
+        model="bedrock/mistral.mistral-7b-instruct-v0:2",
         messages=[{"role": "user", "content": "What's AWS?"}],
         roles={
             "system": {"pre_message": "<|im_start|>system\n", "post_message": "<|im_end|>"},
@@ -651,6 +669,79 @@ def test_guarded_non_claude_invoke_stream_yields_only_the_text_and_stop_chunks(
 
     assert isinstance(stream, litellm.CustomStreamWrapper)
     assert [
-        ([(choice.delta.content, choice.finish_reason) for choice in chunk.choices], chunk.provider_specific_fields or {})
+        (
+            [(choice.delta.content, choice.finish_reason) for choice in chunk.choices],
+            chunk.provider_specific_fields or {},
+        )
         for chunk in stream
     ] == [([("hi", None)], {}), ([(None, "stop")], {})]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-sonnet-4-6",
+        "amazon.titan-text-express-v1",
+        "mistral.mistral-7b-instruct-v0:2",
+    ],
+)
+def test_a_native_service_tier_sends_no_tier_header_to_invoke_models_whose_replies_do_not_report_it(model: str) -> None:
+    send: Final = MagicMock(return_value=httpx.Response(200))
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(send)))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        max_tokens=10,
+        client=client,
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        serviceTier={"type": "priority"},
+    )
+
+    assert "X-Amzn-Bedrock-Service-Tier" not in send.call_args.args[0].headers
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            AmazonInvokeConfig()
+            .transform_response(
+                model="invoke/cohere.command-text-v14",
+                raw_response=httpx.Response(
+                    200,
+                    json={"generations": [{"text": "Silence", "finish_reason": "COMPLETE"}]},
+                    request=httpx.Request("POST", "https://bedrock"),
+                ),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+                api_key=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

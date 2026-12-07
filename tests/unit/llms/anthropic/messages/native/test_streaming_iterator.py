@@ -21,6 +21,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
     SafeguardedAnthropicSSEStream,
     _incomplete_stream_error_sse_event,
+    anthropic_first_output_detector,
     anthropic_messages_response_as_sse_events,
     is_anthropic_content_delta_chunk,
     is_anthropic_ping_chunk,
@@ -258,6 +259,75 @@ def test_decoded_sse_data_line_swallows_invalid_json():
     malformed_frame = b"event: error\ndata: {not valid json\n\n"
     assert parse_anthropic_error_event(malformed_frame) is None
     assert is_provider_error_chunk(malformed_frame) is False
+
+
+_TEXT_BLOCK_START: Final = b'event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"text"}}\n\n'
+
+
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"), ids=("lf", "crlf"))
+@pytest.mark.parametrize(
+    "first_output",
+    (
+        b'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n',
+        b'event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup"}}\n\n',
+    ),
+    ids=("delta", "tool-use-start"),
+)
+def test_first_output_detector_recognizes_every_transport_split(line_ending: bytes, first_output: bytes) -> None:
+    stream: Final = (b'event: message_start\ndata: {"type":"message_start"}\n\n' + _TEXT_BLOCK_START + first_output).replace(
+        b"\n", line_ending
+    )
+    for split in range(1, len(stream)):
+        detector: Final = anthropic_first_output_detector()
+        detected_before: Final = detector(stream[:split])
+        detected_after: Final = detector(stream[split:])
+        assert detected_before or detected_after, split
+
+
+def test_first_output_detector_ignores_a_block_start_without_a_tool_call() -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(_TEXT_BLOCK_START)
+    assert not detector({"type": "content_block_start", "content_block": {"type": "thinking"}})
+    assert detector({"type": "content_block_start", "content_block": {"type": "tool_use"}})
+
+
+@pytest.mark.parametrize("padding", (b"", b"x" * 100, b"x" * 70_000), ids=("empty", "carried", "past-carry-cap"))
+def test_first_output_detector_ignores_event_text_inside_data(padding: bytes) -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(b'data: {"text":"' + padding)
+    assert not detector(b"event: content_block_delta")
+    assert not detector(b'"}\n\n')
+    assert detector(b"event: content_block_delta\n")
+
+
+def test_first_output_detector_accepts_dict_and_resets_pending_bytes() -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(b"data: unfinished")
+    assert detector({"type": "content_block_delta"})
+    assert detector(bytearray(b"event: content_block_delta\r\n"))
+
+
+@pytest.mark.parametrize(
+    "deep_payload",
+    [b"[" * 100_000 + b"]" * 100_000, b'{"a": ' * 100_000 + b"1" + b"}" * 100_000],
+    ids=["array", "object"],
+)
+def test_a_deeply_nested_data_line_does_not_hide_the_error_event_after_it(deep_payload: bytes):
+    deep_array_frame: Final = b"data: " + deep_payload + b"\n\n"
+    error_frame: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "internal_server_error", "message": "boom"}}\n\n'
+    )
+
+    assert parse_anthropic_error_event(deep_array_frame + error_frame) == ("internal_server_error", "boom", 500)
+    assert is_provider_error_chunk(deep_array_frame) is False
+
+
+def test_parse_anthropic_error_event_from_sse_bytearray():
+    sse_chunk: Final = bytearray(
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
+
+    assert parse_anthropic_error_event(sse_chunk) == ("overloaded_error", "Overloaded", 503)
 
 
 class TestIsAnthropicContentDeltaChunk:
@@ -581,7 +651,7 @@ class _DetachedFailureRecorder:
     def __init__(self):
         self.exceptions = []
 
-    async def __call__(self, exc: Exception) -> None:
+    async def __call__(self, _logging_obj: object, exc: Exception) -> None:
         self.exceptions.append(exc)
 
 
@@ -1372,15 +1442,25 @@ def test_anthropic_messages_response_as_sse_events_thinking_block_emits_signatur
     ]
 
 
-def test_anthropic_messages_response_as_sse_events_thinking_block_without_signature_omits_delta():
-    response = {
-        "id": "msg_6",
-        "content": [{"type": "thinking", "thinking": "let me think", "signature": None}],
-        "stop_reason": "end_turn",
-    }
+@pytest.mark.parametrize(
+    "thinking_block",
+    [
+        {"type": "thinking", "thinking": "let me think", "signature": None},
+        {"type": "thinking", "thinking": "let me think", "signature": ""},
+        {"type": "thinking", "thinking": "let me think"},
+    ],
+    ids=["null", "empty", "missing"],
+)
+def test_anthropic_messages_response_as_sse_events_unsigned_thinking_block_closes_with_an_empty_signature(
+    thinking_block,
+):
+    response = {"id": "msg_6", "content": [thinking_block], "stop_reason": "end_turn"}
     decoded = _decode_sse_events(anthropic_messages_response_as_sse_events(response))
     deltas = [payload["delta"] for event_type, payload in decoded if event_type == "content_block_delta"]
-    assert deltas == [{"type": "thinking_delta", "thinking": "let me think"}]
+    assert deltas == [
+        {"type": "thinking_delta", "thinking": "let me think"},
+        {"type": "signature_delta", "signature": ""},
+    ]
 
 
 def test_anthropic_messages_response_as_sse_events_multiple_blocks_are_indexed():
@@ -1424,6 +1504,7 @@ def test_anthropic_messages_streaming_response_reports_withheld_output_of_its_st
 def test_anthropic_messages_response_as_sse_events_keeps_message_delta_fields_out_of_message_start():
     safeguard_results = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}]
     stop_details = {"type": "refusal", "category": "cyber", "explanation": "declined"}
+    container = {"id": "container_1", "expires_at": "2026-12-01T00:00:00Z"}
     response = {
         "id": "msg_1",
         "model": "claude-haiku",
@@ -1433,6 +1514,7 @@ def test_anthropic_messages_response_as_sse_events_keeps_message_delta_fields_ou
         "stop_sequence": None,
         "stop_details": stop_details,
         "safeguard_results": safeguard_results,
+        "container": container,
         "content": [{"type": "text", "text": "no"}],
         "usage": {"input_tokens": 3, "output_tokens": 1},
     }
@@ -1440,11 +1522,13 @@ def test_anthropic_messages_response_as_sse_events_keeps_message_delta_fields_ou
     message_start = decoded[0][1]["message"]
     assert message_start["stop_details"] is None
     assert "safeguard_results" not in message_start
+    assert "container" not in message_start
     assert decoded[-2][1]["delta"] == {
         "stop_reason": "refusal",
         "stop_sequence": None,
         "stop_details": stop_details,
         "safeguard_results": safeguard_results,
+        "container": container,
     }
 
 
