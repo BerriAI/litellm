@@ -78,7 +78,9 @@ class RecraftImageEditConfig(BaseImageEditConfig):
 
         # Filter to only supported Recraft parameters
         supported_params: Final = self.get_supported_openai_params(model)
-        filtered_params: Final = {k: v for k, v in all_params.items() if k in supported_params}
+        filtered_params: Final = {
+            k: v for k, v in all_params.items() if k in supported_params and not (k == "strength" and v == "")
+        }
 
         return filtered_params
 

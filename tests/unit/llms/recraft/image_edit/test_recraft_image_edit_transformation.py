@@ -58,6 +58,10 @@ def test_image_edit_sends_the_default_strength_when_the_caller_gives_none():
     }
 
 
+def test_image_edit_sends_the_default_strength_when_the_caller_sends_a_blank_strength():
+    assert _recraft_edit_fields(strength="")["strength"] == str(RecraftImageEditConfig.DEFAULT_STRENGTH)
+
+
 class TestRecraftImageEditTransformation:
     """
     Unit tests for Recraft image edit transformation functionality.
