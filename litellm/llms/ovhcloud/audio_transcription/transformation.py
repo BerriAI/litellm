@@ -131,10 +131,13 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             if value is not None:
                 form_fields[key] = value
 
-        for key in _OVHCLOUD_BOOLEAN_FORM_PARAMS:
-            value = optional_params.get(key)
-            if value is not None:
-                form_fields[key] = _as_form_boolean(value)
+        form_fields.update(
+            {
+                key: _as_form_boolean(optional_params[key])
+                for key in _OVHCLOUD_BOOLEAN_FORM_PARAMS
+                if optional_params.get(key) is not None
+            }
+        )
 
         files: Final = {
             "file": (
