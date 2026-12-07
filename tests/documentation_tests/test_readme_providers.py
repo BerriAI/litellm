@@ -8,6 +8,8 @@ from litellm.types.utils import LlmProviders
 
 # Define paths
 readme_path = "./README.md"
+provider_docs_dir = "./docs/my-website/docs/providers"
+PROVIDER_DOCS_LINK_PATTERN = re.compile(r"\]\(https://docs\.litellm\.ai/docs/providers/([^)#?\s]+?)/?[#?)]")
 
 # Providers that shouldn't be required in README
 # (specialized tools, observability, database providers that aren't LLM providers)
@@ -178,6 +180,33 @@ def test_providers_alphabetically_ordered():
         print(f"✓ All {len(provider_names)} providers are in alphabetical order")
 
 
+def get_readme_provider_docs_pages():
+    with open(readme_path, "r", encoding="utf-8") as f:
+        return sorted(set(PROVIDER_DOCS_LINK_PATTERN.findall(f.read())))
+
+
+def provider_docs_page_exists(page):
+    base = os.path.join(provider_docs_dir, page)
+    return os.path.isdir(base) or any(os.path.isfile(base + suffix) for suffix in (".md", ".mdx"))
+
+
+def test_provider_docs_links_point_to_existing_pages():
+    if not os.path.isdir(provider_docs_dir):
+        raise Exception(
+            f"No documentation found at {provider_docs_dir}; check out BerriAI/litellm-docs into docs/my-website"
+        )
+
+    pages = get_readme_provider_docs_pages()
+    assert pages, "No docs.litellm.ai provider links found in README.md"
+
+    missing = [page for page in pages if not provider_docs_page_exists(page)]
+    assert not missing, (
+        f"README.md links to provider docs pages that do not exist under {provider_docs_dir}: {missing}\n"
+        "Each of these returns 404 on docs.litellm.ai. Point the link at an existing page or remove the link."
+    )
+
+
 if __name__ == "__main__":
+    test_provider_docs_links_point_to_existing_pages()
     test_all_providers_documented()
     test_providers_alphabetically_ordered()
