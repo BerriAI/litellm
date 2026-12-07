@@ -227,6 +227,28 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
+async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hmac as hmac_mod
+    from litellm.proxy.moyai_endpoints import _sign_connect_code
+
+    await _exchange_env(monkeypatch)
+    real_digest: Final = hmac_mod.digest
+    digests: list[str] = []
+
+    def recording_digest(key: bytes, msg: bytes, digest: str) -> bytes:
+        digests.append(digest)
+        return real_digest(key, msg, digest)
+
+    monkeypatch.setattr(hmac_mod, "digest", recording_digest)
+    code = _sign_connect_code("sk-master", "https://moyai.example.com", "admin-user")
+
+    response = await _exchange_call(code, "https://moyai.example.com")
+
+    assert response.api_key == "sk-new-virtual-key"
+    assert digests == ["sha256", "sha256"]
+
+
+@pytest.mark.asyncio
 async def test_exchange_rejects_origin_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException
     from litellm.proxy.moyai_endpoints import _sign_connect_code
