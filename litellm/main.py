@@ -4840,7 +4840,9 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if ctx.kwargs.get("additional_drop_params") is not None
         else None
     )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
+    bedrock_route: Final = bedrock_route_for_request(
+        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
+    )
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,

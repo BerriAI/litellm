@@ -1361,14 +1361,16 @@ def bedrock_rejects_stop_sequences(model: str) -> bool:
     return _bedrock_runtime_chat_completions_default_family(model)
 
 
-def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
+def bedrock_runtime_chat_completions_serves_tools_with_reasoning(
+    model: str, model_info: Mapping[str, object] | None = None
+) -> bool:
     """Whether AWS's native Chat Completions serves this model's function tools with any ``reasoning_effort``.
 
-    Data-driven from the price-map ``supports_bedrock_runtime_chat_completions_tools_with_reasoning``
-    flag (gpt-oss, Grok). Without it AWS only takes tools with ``reasoning_effort="none"``
-    (the GPT-5.6 family), and Converse serves tools with any effort, so those requests fall back to it.
+    An explicit deployment flag takes precedence over the price map.
     """
-    return _bedrock_price_map_flag(model, "supports_bedrock_runtime_chat_completions_tools_with_reasoning")
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    declared: Final = (model_info or {}).get(flag)
+    return declared if isinstance(declared, bool) else _bedrock_price_map_flag(model, flag)
 
 
 def bedrock_runtime_chat_completions_enforces_response_format(model: str) -> bool:
@@ -1471,7 +1473,9 @@ def _response_format_needs_converse(model: str, response_format: object) -> bool
     return not (is_json_schema and bedrock_runtime_chat_completions_enforces_response_format(model))
 
 
-def bedrock_request_needs_converse(model: str, request_params: Mapping[str, object]) -> bool:
+def bedrock_request_needs_converse(
+    model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None = None
+) -> bool:
     """Whether a request on the native Chat Completions route must still be served by Converse.
 
     The route is the default for GPT 5.6 and newer (``bedrock_runtime_chat_completions_is_default``) and the
@@ -1509,21 +1513,24 @@ def bedrock_request_needs_converse(model: str, request_params: Mapping[str, obje
     if not (request_params.get("tools") or request_params.get("functions")):
         return False
     return (
-        not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
+        not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model, model_info)
         and request_params.get("reasoning_effort") != "none"
     )
 
 
 def _chat_completions_unless_converse_needed(
-    model: str, request_params: Mapping[str, object] | None
+    model: str, request_params: Mapping[str, object] | None, model_info: Mapping[str, object] | None
 ) -> Literal["converse", "chat_completions"]:
-    if request_params is not None and bedrock_request_needs_converse(model, request_params):
+    if request_params is not None and bedrock_request_needs_converse(model, request_params, model_info):
         return "converse"
     return "chat_completions"
 
 
 def bedrock_route_for_request(
-    model: str, request_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    request_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None = None,
 ) -> BedrockRoute:
     """The route for one request, decided from the caller's raw params before any provider mapping.
 
@@ -1532,7 +1539,7 @@ def bedrock_route_for_request(
     """
     dropped: Final = frozenset(additional_drop_params or ())
     return BedrockModelInfo.get_bedrock_route(
-        model, MappingProxyType({key: value for key, value in request_params.items() if key not in dropped})
+        model, MappingProxyType({key: value for key, value in request_params.items() if key not in dropped}), model_info
     )
 
 
@@ -2269,6 +2276,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def get_bedrock_route(
         model: str,
         request_params: Mapping[str, object] | None = None,
+        model_info: Mapping[str, object] | None = None,
     ) -> BedrockRoute:
         """
         Get the bedrock route for the given model.
@@ -2280,7 +2288,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         model stays on Converse without the prefix. A model the cost map does not list as Converse goes to
         Invoke only when its id names an Invoke provider, and to Converse otherwise.
         """
-        named_route: Final = BedrockModelInfo.named_bedrock_route(model, request_params)
+        named_route: Final = BedrockModelInfo.named_bedrock_route(model, request_params, model_info)
         if named_route is not None:
             return named_route
         return "converse" if _names_no_invoke_provider(model) else "invoke"
@@ -2289,6 +2297,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def named_bedrock_route(
         model: str,
         request_params: Mapping[str, object] | None,
+        model_info: Mapping[str, object] | None = None,
     ) -> BedrockRoute | None:
         route_mappings: dict[
             str,
@@ -2325,7 +2334,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
                 return route_type
 
         if BedrockModelInfo._model_has_route_prefix(model, "chat_completions/"):
-            return _chat_completions_unless_converse_needed(model, request_params)
+            return _chat_completions_unless_converse_needed(model, request_params, model_info)
 
         # Check for nova spec prefixes (nova/ and nova-2/)
         _model_after_bedrock: Final = model.replace("bedrock/", "", 1)
@@ -2336,7 +2345,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
             return "converse"
 
         if bedrock_runtime_chat_completions_is_default(model):
-            return _chat_completions_unless_converse_needed(model, request_params)
+            return _chat_completions_unless_converse_needed(model, request_params, model_info)
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         alt_model: Final = BedrockModelInfo.get_non_litellm_routing_model_name(model=model)

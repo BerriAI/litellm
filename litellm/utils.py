@@ -5110,11 +5110,14 @@ def _should_drop_param(k: object, additional_drop_params: object) -> bool:
 
 
 def _bedrock_route_for_request(
-    model: str, passed_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    passed_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(model, passed_params, additional_drop_params)
+    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
 
 
 def _get_non_default_params(
@@ -6453,7 +6456,7 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params)
+        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         if custom_llm_provider == "bedrock"
         else None
     )

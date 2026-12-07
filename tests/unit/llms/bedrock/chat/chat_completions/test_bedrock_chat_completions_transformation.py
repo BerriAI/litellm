@@ -1838,6 +1838,51 @@ def test_capability_flags_are_read_from_the_cost_map(monkeypatch, capability_fla
     assert (route == "chat_completions") is (not needs_converse)
 
 
+@pytest.mark.parametrize("provider_kwargs", [{}, {"custom_llm_provider": "bedrock"}])
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_tools_with_reasoning_controls_wire_route(
+    local_cost_map, fake_aws_env, monkeypatch, provider_kwargs, catalog_flag
+):
+    flag = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model = f"chat_completions/{model_id}" if provider_kwargs else f"bedrock/chat_completions/{model_id}"
+    openai_reply = _chat_completion_json("ok", model_id)
+    reply = {**CONVERSE_JSON, **openai_reply, "usage": {**CONVERSE_JSON["usage"], **openai_reply["usage"]}}
+    requests, client = _recording_client(json=reply)
+    for deployment, native in (({flag: True}, True), ({}, catalog_flag), ({flag: False}, False)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Weather?"}],
+            model_info=deployment,
+            reasoning_effort="high",
+            tools=[GET_WEATHER_TOOL],
+            client=client,
+            **provider_kwargs,
+        )
+        request = requests[-1]
+        body = json.loads(request.content)
+        assert "model_info" not in body
+        if native:
+            assert request.url.path == "/openai/v1/chat/completions"
+            assert body["reasoning_effort"] == "high"
+            assert body["tools"] == [GET_WEATHER_TOOL]
+        else:
+            assert request.url.path == f"/model/{model_id}/converse"
+            assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize(
+    "route, extra",
+    [("converse", {}), ("chat_completions", {"response_format": {"type": "json_object"}})],
+)
+def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(local_cost_map, route, extra):
+    model = f"{route}/us.moonshotai.kimi-k3.1"
+    params = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    model_info = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    assert bedrock_route_for_request(model, params, None, model_info) == "converse"
+
+
 def test_route_for_request_ignores_dropped_params(local_cost_map):
     params = {"response_format": RESPONSE_FORMAT_JSON_SCHEMA, "guardrailConfig": {"guardrailIdentifier": "gr-1"}}
     model = "chat_completions/openai.gpt-oss-20b-1:0"
