@@ -149,15 +149,26 @@ def _targets_openai_api(api_base: str | None) -> bool:
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
 
 
+def _catalog_candidates(name: str) -> tuple[str, ...]:
+    """The catalog keys a model name can be listed under: itself, or for a fine-tune (``ft:<base>:<org>:...``)
+    the fine-tune row of its base model and the base model."""
+    bare: Final = name.removeprefix("openai/")
+    parts: Final = bare.split(":")
+    return (f"ft:{parts[1]}", parts[1]) if parts[0].casefold() == "ft" and len(parts) > 1 else (bare,)
+
+
+def _is_listed_as_openai(name: str) -> bool:
+    """True when the loaded catalog lists the name as OpenAI's own, matched ignoring case as other catalog
+    lookups are."""
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in _catalog_candidates(name))
+    return any(key is not None and catalog[key].get("litellm_provider") == "openai" for key in keys)
+
+
 def _is_openai_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
     """True when the loaded catalog lists the model, or the deployment's ``base_model``, as OpenAI's own."""
-    catalog: Final = GetModelCostMap.loaded_model_cost_map()
     base_model: Final = (deployment_model_info or {}).get("base_model")
-    names: Final = (model, base_model) if isinstance(base_model, str) else (model,)
-    return any(
-        entry is not None and entry.get("litellm_provider") == "openai"
-        for entry in (catalog.get(name.removeprefix("openai/")) for name in names)
-    )
+    return _is_listed_as_openai(model) or (isinstance(base_model, str) and _is_listed_as_openai(base_model))
 
 
 def openai_compatible_backend_is_pinned_to_chat(

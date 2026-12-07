@@ -6908,6 +6908,16 @@ _CHAT_ONLY_MODEL: Final = "openai/chat-only-thinker"
             "responses",
             id="openai_base_model_behind_gateway_pinned_to_chat",
         ),
+        pytest.param(
+            "openai/GPT-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_in_other_case_behind_gateway"
+        ),
+        pytest.param(
+            "openai/ft:o4-mini-2025-04-16:acme::abc123",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_fine_tune_behind_gateway",
+        ),
     ],
 )
 async def test_openai_thinking_follows_the_mode_its_deployment_pins(
