@@ -215,13 +215,13 @@ async def test_groq_transcription_looks_up_the_catalog_rate(use_async: bool, mon
 
 
 def test_groq_transcription_forwards_timestamp_granularities() -> None:
-    sent_bodies: Final[list[bytes]] = []
+    words: Final = [{"word": "four", "start": 0.0, "end": 0.64}]
 
     def groq(request: httpx.Request) -> httpx.Response:
-        sent_bodies.append(request.read())
-        return httpx.Response(
-            200, json={"text": "four score", "duration": 1.12, "words": [{"word": "four", "start": 0.0, "end": 0.64}]}
-        )
+        granularities: Final = re.findall(rb'name="timestamp_granularities\[\]"\r\n\r\n(\w+)', request.read())
+        if granularities != [b"word", b"segment"]:
+            return httpx.Response(400, json={"error": {"message": f"groq received granularities {granularities}"}})
+        return httpx.Response(200, json={"text": "four score", "duration": 1.12, "words": words})
 
     with httpx.Client(transport=httpx.MockTransport(groq)) as http_client:
         response = litellm.transcription(
@@ -233,6 +233,4 @@ def test_groq_transcription_forwards_timestamp_granularities() -> None:
             api_key="transport-only",
         )
 
-    (body,) = sent_bodies
-    assert re.findall(rb'name="timestamp_granularities\[\]"\r\n\r\n(\w+)', body) == [b"word", b"segment"], body
-    assert response.model_dump()["words"] == [{"word": "four", "start": 0.0, "end": 0.64}]
+    assert response.model_dump()["words"] == words
