@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Final, Literal, Optional, Union
 
@@ -160,3 +160,9 @@ class CachedEmbedding(TypedDict):
     prompt_tokens_details: ReadOnly[dict | None]
     format_version: ReadOnly[int]
     litellm_model_prefix: ReadOnly[str | None]
+    requested_dimensions: ReadOnly[int | None]
+
+
+def requested_embedding_dimensions(kwargs: Mapping[str, object]) -> int | None:
+    dimensions: Final = kwargs.get("dimensions")
+    return dimensions if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0 else None

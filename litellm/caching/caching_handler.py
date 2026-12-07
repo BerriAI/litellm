@@ -15,6 +15,7 @@ In each method it will call the appropriate method from caching.py
 """
 
 import asyncio
+import base64
 import datetime
 import inspect
 import time
@@ -51,7 +52,12 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
+from litellm.types.caching import (
+    CACHED_STREAM_EVENTS_KEY,
+    EMBEDDING_CACHE_FORMAT_VERSION,
+    CachedEmbedding,
+    requested_embedding_dimensions,
+)
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionFileObject, ResponsesAPIResponse
@@ -412,14 +418,40 @@ class _CachedEmbeddingRecord(LiteLLMBaseModel):
     prompt_tokens_details: dict | None
     format_version: int
     litellm_model_prefix: str | None = None
+    requested_dimensions: int | None = None
 
 
-def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
+_FLOAT32_BYTES: Final = 4
+
+
+def _embedding_length(embedding: Sequence[float] | str | None) -> int | None:
+    if embedding is None:
+        return None
+    if not isinstance(embedding, str):
+        return len(embedding)
+    try:
+        return len(base64.b64decode(embedding, validate=True)) // _FLOAT32_BYTES
+    except ValueError:
+        return None
+
+
+def _predates_requested_dimensions(record: _CachedEmbeddingRecord, requested_dimensions: int | None) -> bool:
+    """An entry written before the cache recorded the requested size is only reusable when its vector has that size,
+    since the provider call behind it may not have honored ``dimensions``."""
+    if requested_dimensions is None or record.requested_dimensions is not None:
+        return False
+    length: Final = _embedding_length(record.embedding)
+    return length is not None and length != requested_dimensions
+
+
+def _current_format_embedding_entry(entry: object, requested_dimensions: int | None) -> CachedEmbedding | None:
     try:
         record: Final = _CachedEmbeddingRecord.model_validate(entry)
     except ValidationError:
         return None
     if record.format_version != EMBEDDING_CACHE_FORMAT_VERSION:
+        return None
+    if _predates_requested_dimensions(record, requested_dimensions):
         return None
     cached: Final[CachedEmbedding] = {
         "embedding": record.embedding,
@@ -430,6 +462,7 @@ def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
         "prompt_tokens_details": record.prompt_tokens_details,
         "format_version": record.format_version,
         "litellm_model_prefix": record.litellm_model_prefix,
+        "requested_dimensions": record.requested_dimensions,
     }
     return cached
 
@@ -460,10 +493,10 @@ def _cached_prompt_tokens_details(entry: CachedEmbedding) -> PromptTokensDetails
 
 
 def _per_input_embedding_response(
-    cached: object, request_input: object, fallback_model: str
+    cached: object, request_input: object, fallback_model: str, requested_dimensions: int | None
 ) -> EmbeddingResponse | None:
     """Expand the per-input entry aembedding stores under the key a single-input embedding request also uses."""
-    entry: Final = _current_format_embedding_entry(cached)
+    entry: Final = _current_format_embedding_entry(cached, requested_dimensions)
     if entry is None or entry["embedding"] is None or not _is_single_embedding_input(request_input):
         return None
     stored_tokens: Final = entry["prompt_tokens"]
@@ -741,7 +774,10 @@ class LLMCachingHandler:
                     )
                     expanded_entry: Final = (
                         _per_input_embedding_response(
-                            cached=cached_result, request_input=new_kwargs.get("input"), fallback_model=model
+                            cached=cached_result,
+                            request_input=new_kwargs.get("input"),
+                            fallback_model=model,
+                            requested_dimensions=requested_embedding_dimensions(new_kwargs),
                         )
                         if per_input_entry
                         else None
@@ -1226,7 +1262,8 @@ class LLMCachingHandler:
                 )
             with response_cache_phase("get"):
                 entries: Final = await asyncio.gather(*tasks)
-            cached_result = [_current_format_embedding_entry(entry) for entry in entries]
+            requested_dimensions: Final = requested_embedding_dimensions(new_kwargs)
+            cached_result = [_current_format_embedding_entry(entry, requested_dimensions) for entry in entries]
             ## check if cached result is None ##
             if cached_result is not None and isinstance(cached_result, list):
                 # set cached_result to None if all elements are None

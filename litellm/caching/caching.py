@@ -111,6 +111,7 @@ class _UnvalidatedCachedEmbedding(TypedDict):
     format_version: ReadOnly[int]
     object: ReadOnly[object]
     litellm_model_prefix: ReadOnly[str | None]
+    requested_dimensions: ReadOnly[int | None]
 
 
 def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
@@ -1217,6 +1218,7 @@ class Cache:
         prompt_tokens: int | None = None,
         prompt_tokens_details: Mapping[str, object] | None = None,
         model_prefix: str | None = None,
+        requested_dimensions: int | None = None,
     ) -> _UnvalidatedCachedEmbedding:
         """
         Convert any embedding response into the standardized CachedEmbedding TypedDict format.
@@ -1232,6 +1234,7 @@ class Cache:
                 "prompt_tokens_details": prompt_tokens_details,
                 "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
                 "litellm_model_prefix": model_prefix,
+                "requested_dimensions": requested_dimensions,
             }
             return cached
         except KeyError as e:
@@ -1345,6 +1348,7 @@ class Cache:
             prompt_tokens=prompt_tokens,
             prompt_tokens_details=prompt_tokens_details,
             model_prefix=recorded_model_prefix(result),
+            requested_dimensions=requested_embedding_dimensions(kwargs),
         )
 
         _, cached_data, kwargs = self._add_cache_logic(
