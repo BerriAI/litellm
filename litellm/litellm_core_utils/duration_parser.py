@@ -26,16 +26,48 @@ def normalize_duration(duration: str) -> str:
     return _BUDGET_DURATION_WORD_ALIASES.get(duration.strip().lower(), duration)
 
 
+_DURATION_UNITS: Final[dict[str, str]] = {
+    "s": "s",
+    "sec": "s",
+    "secs": "s",
+    "second": "s",
+    "seconds": "s",
+    "m": "m",
+    "min": "m",
+    "mins": "m",
+    "minute": "m",
+    "minutes": "m",
+    "h": "h",
+    "hr": "h",
+    "hrs": "h",
+    "hour": "h",
+    "hours": "h",
+    "d": "d",
+    "day": "d",
+    "days": "d",
+    "w": "w",
+    "week": "w",
+    "weeks": "w",
+    "mo": "mo",
+    "mos": "mo",
+    "month": "mo",
+    "months": "mo",
+}
+
+
 def _extract_from_regex(duration: str) -> tuple[int, str]:
-    match: Final = re.match(r"(\d+)(mo|[smhdw]?)", duration)
+    match: Final = re.fullmatch(r"(\d+)([a-z]+)", duration)
 
     if not match:
         raise ValueError("Invalid duration format")
 
     value, unit = match.groups()
-    value = int(value)
+    normalized_unit: Final = _DURATION_UNITS.get(unit)
 
-    return value, unit
+    if normalized_unit is None:
+        raise ValueError(f"Unsupported duration unit, passed duration: {duration}")
+
+    return int(value), normalized_unit
 
 
 def get_last_day_of_month(year: int, month: int) -> int:
@@ -291,13 +323,15 @@ def _setup_timezone(current_time: datetime, timezone_str: str = "UTC") -> tuple[
 
 def _parse_duration(duration: str) -> tuple[int | None, str | None]:
     """Parse the duration string into value and unit."""
-    match: Final = re.match(r"(\d+)([a-z]+)", duration)
+    match: Final = re.fullmatch(r"(\d+)([a-z]+)", duration)
     if not match:
         return None, None
 
     value: Final = int(match.group(1))
     spelled_unit: Final = match.group(2)
-    unit: Final = _extract_from_regex(duration)[1] or spelled_unit
+    unit: Final = _DURATION_UNITS.get(spelled_unit)
+    if unit is None:
+        return None, None
     if unit == "mo" and spelled_unit != "mo" and value not in (1, 12):
         return value, spelled_unit
     return value, unit

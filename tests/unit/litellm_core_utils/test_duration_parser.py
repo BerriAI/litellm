@@ -764,3 +764,24 @@ def test_zero_hours_still_expires_immediately() -> None:
     now: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
 
     assert get_next_standardized_reset_time("0h", now, "Asia/Tokyo") == now
+
+
+@pytest.mark.parametrize("duration", ["5dogs", "5meters", "5wolves"])
+def test_a_word_that_only_starts_with_a_unit_letter_is_not_a_duration(duration: str) -> None:
+    with pytest.raises(ValueError, match="Unsupported duration unit"):
+        duration_in_seconds(duration)
+
+
+@pytest.mark.parametrize("duration", ["7days late", "1month ago", "5d extra"])
+def test_text_after_a_valid_duration_is_not_ignored(duration: str) -> None:
+    with pytest.raises(ValueError, match="Invalid duration format"):
+        duration_in_seconds(duration)
+
+
+def test_an_unrecognized_duration_word_does_not_borrow_the_unit_it_starts_with() -> None:
+    now: Final = datetime(2026, 11, 13, 18, 0, tzinfo=timezone.utc)
+
+    with patch.object(duration_parser.verbose_logger, "warning"):
+        reset: Final = get_next_standardized_reset_time("5dogs", now, "UTC")
+
+    assert reset == datetime(2026, 11, 14, tzinfo=timezone.utc)
