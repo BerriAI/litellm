@@ -137,7 +137,7 @@ def test_mistral_audio_transcription_request_sends_lists_as_repeated_fields_and_
             model="voxtral-mini-latest",
             audio_file=audio_file,
             optional_params={
-                "context_bias": ["LiteLLM", "Gettysburg"],
+                "context_bias": ["LiteLLM", "Gettysburg", True],
                 "speaker_references": {"Alice": "UklGRg=="},
             },
             litellm_params={},
@@ -153,8 +153,21 @@ def test_mistral_audio_transcription_request_sends_lists_as_repeated_fields_and_
         if part.get_filename() is None
     ]
 
-    assert [value for name, value in fields if name == "context_bias"] == ["LiteLLM", "Gettysburg"]
+    assert [value for name, value in fields if name == "context_bias"] == ["LiteLLM", "Gettysburg", "true"]
     assert [json.loads(value) for name, value in fields if name == "speaker_references"] == [{"Alice": "UklGRg=="}]
+
+
+def test_mistral_audio_transcription_request_leaves_non_json_dict_values_for_mistral_to_reject():
+    wav_path = os.path.join(os.path.dirname(__file__), "../../../../..", "tests", "gettysburg.wav")
+    with open(wav_path, "rb") as audio_file:
+        result = MistralAudioTranscriptionConfig().transform_audio_transcription_request(
+            model="voxtral-mini-latest",
+            audio_file=audio_file,
+            optional_params={"speaker_references": {"Alice": b"raw audio"}},
+            litellm_params={},
+        )
+
+    assert list(json.loads(result.data["speaker_references"])) == ["Alice"]
 
 
 def test_mistral_audio_transcription_response_transform():

@@ -30,14 +30,18 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
 
 
-def _serialize_form_value(value: object) -> str | tuple[str, ...]:
+def _serialize_scalar(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (list, tuple)):
-        return tuple(str(item) for item in _OBJECT_TUPLE.validate_python(value))
     if isinstance(value, Mapping):
-        return json.dumps(value)
+        return json.dumps(value, default=str)
     return str(value)
+
+
+def _serialize_form_value(value: object) -> str | tuple[str, ...]:
+    if isinstance(value, (list, tuple)):
+        return tuple(_serialize_scalar(item) for item in _OBJECT_TUPLE.validate_python(value))
+    return _serialize_scalar(value)
 
 
 class MistralAudioTranscriptionException(BaseLLMException):
