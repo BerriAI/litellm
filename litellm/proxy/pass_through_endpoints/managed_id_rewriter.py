@@ -937,6 +937,9 @@ async def _stream_response_ids(
         yield tail
 
 
+_RESPONSES_COLLECTION: Final = re.compile(r"/responses(?=/|$)")
+
+
 @dataclass(frozen=True)
 class HostedResponseOwner:
     target_digest: str
@@ -949,11 +952,18 @@ class HostedResponseOwner:
     ) -> HostedResponseOwner | None:
         if not configured_alias or not is_dpop_session(caller):
             return None
-        prefix, separator, tail = url.path.rstrip("/").partition("/responses")
-        if not separator or tail[:1] not in ("", "/") or FOUNDRY_ROUTE_SUFFIX.fullmatch(prefix) is None:
+        path: Final = url.path.rstrip("/")
+        collection: Final = next(
+            (
+                path[: m.end()]
+                for m in _RESPONSES_COLLECTION.finditer(path)
+                if FOUNDRY_ROUTE_SUFFIX.fullmatch(path[: m.start()])
+            ),
+            None,
+        )
+        if collection is None:
             return None
-        collection: Final = prefix + separator
-        subpath: Final = tail.removeprefix("/")
+        subpath: Final = path[len(collection) :].removeprefix("/")
         collection_post: Final = method == "POST" and subpath in ("", "compact", "input_tokens")
         if not collection_post and not subpath:
             raise HTTPException(403, "This shared alias requires a response ID for ownership checks")

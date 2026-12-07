@@ -2238,7 +2238,7 @@ class TestListPassthroughIdsFromDb:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mount", ["/v1", "/api/projects/qa/openai/v1"])
+@pytest.mark.parametrize("mount", ["/v1", "/api/projects/responses-qa/openai/v1", "/api/projects/responses/openai/v1"])
 async def test_hosted_response_owner_keeps_the_creating_user_team_and_upstream(monkeypatch, mount) -> None:
     from types import SimpleNamespace
 
