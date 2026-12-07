@@ -36,6 +36,9 @@ export const isProxyAdminRole = (role: string): boolean => {
   return role === "proxy_admin" || role === "Admin";
 };
 
+export const canViewModelApiBase = (role: string, isViewOnly: boolean): boolean =>
+  isProxyAdminRole(role) && !isViewOnly;
+
 export const proxyAdminTierRoles = ["Admin", "Admin Viewer", "proxy_admin", "proxy_admin_viewer"];
 export const isProxyAdminTierRole = (role: string): boolean => proxyAdminTierRoles.includes(role);
 

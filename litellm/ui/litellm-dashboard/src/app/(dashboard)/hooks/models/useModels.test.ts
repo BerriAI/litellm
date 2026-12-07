@@ -4,6 +4,7 @@ import React, { ReactNode } from "react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   AUTO_ROUTER_LIST_STALE_MS,
+  countDeploymentsByModelName,
   isAutoRouterDeployment,
   selectAutoRouterModelGroups,
   selectPlainChatModelGroups,
@@ -56,6 +57,25 @@ const mockPaginatedModelInfoResponse: PaginatedModelInfoResponse = {
 const mockAllProxyModelsResponse: AllProxyModelsResponse = {
   data: [mockProxyModel],
 };
+
+describe("countDeploymentsByModelName", () => {
+  it("counts shared public names across providers and skips auto-routers and unnamed rows", () => {
+    const deployments = [
+      { model_name: "shared", litellm_params: { model: "openai/gpt-4.1" } },
+      { model_name: "solo", litellm_params: { model: "openai/gpt-4.1" } },
+      { model_name: "shared", litellm_params: { model: "anthropic/claude-sonnet-5" } },
+      { model_name: "shared", litellm_params: { model: "auto_router/shared" } },
+      { model_name: null },
+      { model_name: "" },
+    ];
+
+    expect(countDeploymentsByModelName(deployments)).toEqual(new Map([["shared", 2], ["solo", 1]]));
+  });
+
+  it("returns no counts when there are no deployments", () => {
+    expect(countDeploymentsByModelName([]).size).toBe(0);
+  });
+});
 
 describe("useModelsInfo", () => {
   let queryClient: QueryClient;
