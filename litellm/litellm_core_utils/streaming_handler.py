@@ -1610,6 +1610,12 @@ class CustomStreamWrapper:
         sibling_finish_reason: Final[str | None] = response_obj.get("sibling_finish_reason")
 
         if is_chunk_non_empty:  # cannot set content of an OpenAI Object to be an empty string
+            if self.sent_last_chunk and _response_choice_index(response_obj) in self.received_finish_reasons:
+                verbose_logger.debug(
+                    "Dropping chunk for choice %s after its finish_reason was sent",
+                    _response_choice_index(response_obj),
+                )
+                return
             self.raise_on_model_repetition()
             hold, model_response_str = self.check_special_tokens(
                 chunk=completion_obj["content"],

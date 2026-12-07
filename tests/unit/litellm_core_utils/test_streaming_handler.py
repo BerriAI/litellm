@@ -991,6 +991,38 @@ def test_streaming_handler_with_stop_chunk(
     assert returned_chunk is None
 
 
+def test_tool_call_deltas_after_finish_reason_are_dropped(logging_obj: Logging):
+    """
+    Regression test for #56865:
+    an OpenAI-compatible provider can emit tool-call deltas after an early
+    finish_reason chunk. Nothing may be emitted for a choice once its
+    finish_reason was sent, strict OpenAI clients reject later deltas.
+    """
+    late_arguments: Final = {
+        "index": 0,
+        "function": {"arguments": '{"city": "Paris"}'},
+    }
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                _stream_chunk({"content": "Hi"}),
+                _stream_chunk({}, "stop"),
+                _stream_chunk({"tool_calls": [_GET_WEATHER_CALL]}),
+                _stream_chunk({"tool_calls": [late_arguments]}),
+            ]
+        ),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = [chunk for chunk in response]
+
+    assert len(emitted) == 2
+    assert emitted[0].choices[0].delta.content == "Hi"
+    assert emitted[1].choices[0].finish_reason == "stop"
+    assert all(not chunk.choices[0].delta.tool_calls for chunk in emitted)
+
+
 def test_finish_reason_chunk_preserves_non_openai_attributes(
     initialized_custom_stream_wrapper: CustomStreamWrapper,
 ):
