@@ -94,7 +94,7 @@ SessionTokenKind = Literal["session", "session_refresh"]
 on open, so a signature-valid token of one kind cannot be replayed as the other even if its
 wire prefix is swapped (the prefix is not part of the signed payload; this claim is)."""
 
-SessionAudience = Literal["proxy_api"]
+SessionAudience: TypeAlias = Literal["proxy_api", "proxy_inference"]
 """The non-MCP audience a session REFRESH token can be minted for. ``None`` (the default and
 the only value ever on an MCP wire) means the aggregate MCP gateway; ``"proxy_api"`` means the
 refresh grant re-mints the proxy-API CLI credential instead of an MCP session pair. The audience

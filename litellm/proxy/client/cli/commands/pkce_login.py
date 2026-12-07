@@ -23,6 +23,7 @@ import requests
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
 from litellm.litellm_core_utils.cli_token_utils import CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
@@ -46,6 +47,7 @@ class CliAuthContract(LiteLLMBaseModel):
     registration_endpoint: str
     revocation_endpoint: str
     resource: str
+    inference_resource: str | None = None
     code_challenge_methods_supported: tuple[str, ...]
 
 
@@ -441,10 +443,17 @@ def run_pkce_login(
     open_browser: Callable[[str], object] = webbrowser.open,
     echo: Callable[[str], None] = print,
     timeout_seconds: float = LOGIN_TIMEOUT_SECONDS,
+    *,
+    inference_only: bool = False,
 ) -> PkceCredential | PkceFailure:
-    contract: Final = discover_cli_auth(base_url, http)
-    if isinstance(contract, PkceFailure):
-        return contract
+    discovered: Final = discover_cli_auth(base_url, http)
+    if isinstance(discovered, PkceFailure):
+        return discovered
+    if inference_only and discovered.inference_resource != f"{base_url.rstrip('/')}{CLI_LOCAL_PROXY_RESOURCE_PATH}":
+        return PkceFailure("the gateway has not enabled local proxy sign-in")
+    contract: Final = (
+        discovered.model_copy(update={"resource": discovered.inference_resource}) if inference_only else discovered
+    )
     state: Final = secrets.token_urlsafe(32)
     verifier, challenge = pkce_pair()
     with LoopbackServer(state) as server:

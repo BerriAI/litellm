@@ -1114,6 +1114,9 @@ def _revoke_the_login_or_keep_it(token_data: Mapping[str, object] | None, http: 
 @click.pass_context
 def logout(ctx: click.Context):
     """Logout and clear stored authentication"""
+    from .local_proxy import clear_local_proxy_login
+
+    clear_local_proxy_login()
     vault: Final = context_secret_vault(ctx)
     http: Final = requests.Session()
     left: Final = _login_left_in_keychain(vault)

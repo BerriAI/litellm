@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import os
 import secrets
 from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -58,6 +59,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTES, CLI_LOCAL_PROXY_TOKEN_TTL
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -179,6 +181,7 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+PROXY_INFERENCE_AUDIENCE: Final[SessionAudience] = "proxy_inference"
 HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
@@ -815,6 +818,7 @@ async def native_client_authorize(
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    audience: SessionAudience = PROXY_API_AUDIENCE,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
@@ -829,6 +833,11 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
+    if audience == PROXY_INFERENCE_AUDIENCE:
+        if not cli_local_proxy_enabled():
+            return _oauth_error(400, "invalid_target", "local proxy sign-in is disabled on this gateway")
+        if not is_loopback_redirect_host(urlparse(redirect_uri)):
+            return _oauth_error(400, "invalid_request", "a local proxy grant needs a loopback redirect")
     if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
         await lookup_hosted_redirect_origin() or ""
     ):
@@ -851,7 +860,7 @@ async def native_client_authorize(
         state=state,
         code_challenge=code_challenge or "",
         resource_server_ids=None,
-        audience=PROXY_API_AUDIENCE,
+        audience=audience,
     )
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
@@ -886,6 +895,7 @@ class NativeClientAuthContract(TypedDict):
     registration_endpoint: ReadOnly[str]
     revocation_endpoint: ReadOnly[str]
     resource: ReadOnly[str]
+    inference_resource: NotRequired[ReadOnly[str]]
     response_types_supported: ReadOnly[tuple[str, ...]]
     grant_types_supported: ReadOnly[tuple[str, ...]]
     code_challenge_methods_supported: ReadOnly[tuple[str, ...]]
@@ -917,7 +927,17 @@ def native_client_auth_contract(
         "revocation_endpoint_auth_methods_supported": ("none",),
         "dpop_signing_alg_values_supported": (DPOP_ALGORITHM,),
     }
+    if cli_local_proxy_enabled():
+        return {**contract, "inference_resource": f"{base_url}{CLI_LOCAL_PROXY_RESOURCE_PATH}"}
     return contract
+
+
+def cli_local_proxy_enabled() -> bool:
+    return os.getenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "").strip().lower() in ("1", "true")
+
+
+def is_proxy_inference_resource(request: Request, resource: str | None) -> bool:
+    return resource == f"{get_request_base_url(request)}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
 
 
 def is_proxy_api_resource(request: Request, resource: str | None) -> bool:
@@ -1389,7 +1409,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             exp=int(now.timestamp()) + code_ttl,
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
-            team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
+            team_id=(team_id or None) if flow.audience is not None else None,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
@@ -1805,17 +1825,9 @@ class _ProxyCredentialIssuer:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
             return ended
-        minted: Final = await (
-            self._mint_proxy_credential(
-                principal.user_id,
-                principal.team_id,
-                allowed_routes=HOSTED_CLIENT_ROUTES,
-                expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
-                dpop_jkt=principal.dpop_jkt,
-            )
-            if principal.dpop_jkt is not None
-            else self._mint_proxy_credential(principal.user_id, principal.team_id)
-        )
+        if principal.audience == PROXY_INFERENCE_AUDIENCE and not cli_local_proxy_enabled():
+            return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
+        minted: Final = await self._mint(principal)
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         refusal: Final = _claim_refusal(
@@ -1825,6 +1837,24 @@ class _ProxyCredentialIssuer:
         if refusal is not None:
             return refusal
         return proxy_credential_response(minted, principal, self._signing, family=family)
+
+    async def _mint(self, principal: SessionPrincipal) -> MintedProxyCredential | ProxyCredentialMintFailure:
+        if principal.audience == PROXY_INFERENCE_AUDIENCE:
+            return await self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                allowed_routes=CLI_LOCAL_PROXY_ROUTES,
+                expires_in=CLI_LOCAL_PROXY_TOKEN_TTL,
+            )
+        if principal.dpop_jkt is not None:
+            return await self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                allowed_routes=HOSTED_CLIENT_ROUTES,
+                expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
+                dpop_jkt=principal.dpop_jkt,
+            )
+        return await self._mint_proxy_credential(principal.user_id, principal.team_id)
 
 
 class _GrantIssuer:
@@ -1861,7 +1891,7 @@ class _GrantIssuer:
         match principal.audience:
             case None:
                 return await self._issue_session_pair(principal, claim_key, claim_ttl_seconds, replayed, family)
-            case "proxy_api":
+            case "proxy_api" | "proxy_inference":
                 return await self._issue_proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
             case _:
                 assert_never(principal.audience)
@@ -1896,6 +1926,10 @@ class _GrantIssuer:
     async def _issue_proxy_credential(
         self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
     ) -> Response:
+        if principal.audience == PROXY_INFERENCE_AUDIENCE:
+            if not is_proxy_inference_resource(self._request, self._resource):
+                return _oauth_error(400, "invalid_target", "resource does not match the local proxy grant")
+            return await self._proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
         target_refusal: Final = self._proxy_api_target_refusal()
         if target_refusal is not None:
             return target_refusal

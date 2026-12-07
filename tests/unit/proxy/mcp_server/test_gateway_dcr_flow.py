@@ -2094,6 +2094,40 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
 
 
 @pytest.mark.asyncio
+async def test_local_proxy_grant_keeps_inference_scope_during_refresh(monkeypatch):
+    from litellm.proxy.mcp_server.gateway_dcr_flow import PROXY_INFERENCE_AUDIENCE
+
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request("/.well-known/litellm-cli-auth"), False)["inference_resource"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    cache, minter = DualCache(), _Minter()
+    consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    code = _code_from(approved)
+    wrong_target = await _redeem_native(code, client_id, minter, cache=cache)
+    assert json.loads(wrong_target.body)["error"] == "invalid_target"
+    redeemed = await _redeem_native(code, client_id, minter, cache=cache, resource=resource)
+    assert redeemed.status_code == 200
+    renewal = json.loads(redeemed.body)["refresh_token"]
+    refreshed = await _refresh_native(renewal, client_id, minter, cache, resource=resource)
+    assert refreshed.status_code == 200
+    assert minter.calls == [("u1", "team-b")] * 2
+    assert (
+        minter.allowed_routes
+        == [("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/models", "/v1/embeddings")] * 2
+    )
+    assert minter.server_held == [(600, None)] * 2
+
+    monkeypatch.delenv("LITELLM_ENABLE_CLI_LOCAL_PROXY")
+    assert "inference_resource" not in native_client_auth_contract(_request(), False)
+    refused = await _refresh_native(
+        json.loads(refreshed.body)["refresh_token"], client_id, minter, cache, resource=resource
+    )
+    assert json.loads(refused.body)["error"] == "invalid_grant"
+    assert len(minter.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_loopback_login_still_mints_the_unrestricted_credential():
     client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
     cache, minter = DualCache(), _Minter()

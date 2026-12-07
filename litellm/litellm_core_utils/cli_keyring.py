@@ -162,6 +162,7 @@ class KeyringVault:
 
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
     stopped_answering: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
+    account: str = KEYRING_ACCOUNT
 
     def read(self) -> SecretRead:
         if self.stopped_answering.is_set():
@@ -170,7 +171,7 @@ class KeyringVault:
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
         try:
-            blob: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            blob: Final = api.get_password(KEYRING_SERVICE, self.account)
         except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
             return KeyringUnreachable()
         return SecretMissing() if blob is None else SecretFound(blob)
@@ -196,7 +197,7 @@ class KeyringVault:
             return KeyringUnreachable()
         _forget_the_preflight(api)
         try:
-            api.set_password(KEYRING_SERVICE, KEYRING_ACCOUNT, blob)
+            api.set_password(KEYRING_SERVICE, self.account, blob)
         except Exception:  # noqa: BLE001  # a keychain that refuses the write falls back to the token file
             return KeyringUnreachable()
         return SecretStored() if self.read() == SecretFound(blob) else KeyringDiscardsWrites()
@@ -222,7 +223,7 @@ class KeyringVault:
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
         try:
-            api.delete_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            api.delete_password(KEYRING_SERVICE, self.account)
         except Exception:  # noqa: BLE001  # report the failure as a value so `lite logout` can warn
             return SecretStranded()
         return SecretErased()
