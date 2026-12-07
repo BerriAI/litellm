@@ -6,6 +6,7 @@ import base64
 import datetime
 import json
 import struct
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -442,9 +443,11 @@ def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_to
     assert billed == pytest.approx(reported_cost)
 
 
-def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_default(monkeypatch):
+def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("PERPLEXITYAI_API_KEY", "test-key")
-    sent_bodies = []
+    sent_bodies: Final[list[object]] = []
 
     def perplexity_api(request: httpx.Request) -> httpx.Response:
         sent_bodies.append(json.loads(request.content))
@@ -458,7 +461,7 @@ def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_
             },
         )
 
-    response = litellm.embedding(
+    response: Final = litellm.embedding(
         model="perplexity/pplx-embed-v1-0.6b",
         input=["hi"],
         encoding_format="float",
