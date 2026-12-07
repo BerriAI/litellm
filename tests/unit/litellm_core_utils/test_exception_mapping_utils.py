@@ -805,6 +805,28 @@ def test_lemonade_context_window_error_mapping():
     assert excinfo.value.model == model
 
 
+def test_openai_compatible_422_echoing_a_rate_limit_phrase_is_not_a_rate_limit():
+    original_exception = OpenAIError(
+        status_code=422,
+        message=(
+            '{"detail":[{"type":"string_type","loc":["body","tools",0,"function","description"],'
+            '"msg":"Input should be a valid string","input":5}],'
+            '"echo":{"tools":[{"function":{"name":"get_rate_limit","description":5}}]}}'
+        ),
+        headers={},
+    )
+
+    with pytest.raises(litellm.BadRequestError) as excinfo:
+        exception_type(
+            model="mistral-small-latest",
+            original_exception=original_exception,
+            custom_llm_provider="litellm_proxy",
+        )
+
+    assert not isinstance(excinfo.value, litellm.RateLimitError)
+    assert excinfo.value.status_code == 422
+
+
 def test_openai_compatible_400_with_bare_429_in_body_maps_to_bad_request():
     """A provider 400 whose echoed body contains a 429 must stay a 400.
 

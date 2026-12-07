@@ -75,15 +75,17 @@ class ExceptionCheckers:
 
         Args:
             error_str: The error string to check
-            status_code: The HTTP status the provider returned, when known. Gates only the
-                bare-number branch: providers echo the request back in validation errors and
-                429 is an ordinary token id, so an echoed prompt can put a standalone 429 in
-                the body of a 400. The phrase branches stay ungated (#11455).
+            status_code: The HTTP status the provider returned, when known. A 422 is never a
+                rate limit: it rejects the request itself and echoes it back, so the phrases
+                below can come from the caller's own prompt or tool names. Any other status
+                gates only the bare-number branch, since 429 is an ordinary token id and an
+                echoed prompt can put a standalone 429 in the body of a 400. The phrase
+                branches stay ungated for those (#11455).
 
         Returns:
             True if the error indicates a rate limit, False otherwise
         """
-        if not isinstance(error_str, str):
+        if not isinstance(error_str, str) or status_code == 422:
             return False
 
         # A standalone 429 counts unless the provider's own status says otherwise. The
