@@ -4,7 +4,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.constants import RUNWAYML_DEFAULT_IMAGE_RATIO
+from litellm.constants import RUNWAYML_DEFAULT_IMAGE_RATIO, RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
 from litellm.cost.shared.utils import resolve_image_model_info
 from litellm.types.utils import ImageResponse, ModelInfo
 from litellm.utils import provider_matched_runtime_model_cost_registrations
@@ -63,6 +63,7 @@ def cost_calculator(
         custom_llm_provider=litellm.LlmProviders.RUNWAYML.value,
         model_info=model_info,
     )
-    ratio: Final = (optional_params or {}).get("ratio", RUNWAYML_DEFAULT_IMAGE_RATIO)
+    rendered_ratio: Final = image_response.hidden_params.get(RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM)
+    ratio: Final = (optional_params or {}).get("ratio") or rendered_ratio or RUNWAYML_DEFAULT_IMAGE_RATIO
     num_images: Final = len(image_response.data) if image_response.data else 0
     return _output_cost_per_image(_mapping(pricing), _flat_price_override(model, model_info), ratio) * num_images

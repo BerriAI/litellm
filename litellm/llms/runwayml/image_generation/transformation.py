@@ -12,6 +12,7 @@ from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
     RUNWAYML_DEFAULT_IMAGE_RATIO,
     RUNWAYML_POLLING_TIMEOUT,
+    RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -109,6 +110,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
     def _transform_runwayml_response_to_openai(
         response_data: _RunwayMLTask,
         model_response: ImageResponse,
+        ratio: object = None,
     ) -> ImageResponse:
         """
         Transform RunwayML response format to OpenAI ImageResponse format.
@@ -140,6 +142,8 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         """
         if not model_response.data:
             model_response.data = []
+        if isinstance(ratio, str):
+            model_response.hidden_params[RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM] = ratio
 
         # Handle RunwayML response format
         # Response contains task.output with image URL(s)
@@ -386,6 +390,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         return self._transform_runwayml_response_to_openai(
             response_data=response_data,
             model_response=model_response,
+            ratio=request_data.get("ratio"),
         )
 
     async def async_transform_image_generation_response(
@@ -447,6 +452,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         return self._transform_runwayml_response_to_openai(
             response_data=response_data,
             model_response=model_response,
+            ratio=request_data.get("ratio"),
         )
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:

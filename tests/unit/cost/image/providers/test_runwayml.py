@@ -118,10 +118,22 @@ def test_a_price_registered_for_another_provider_leaves_the_resolution_rates() -
     assert cost == _resolution_rate("gen4_image", "1080p")
 
 
-def test_the_listed_gen4_image_price_is_the_rate_of_a_request_with_no_ratio(respx_mock: respx.MockRouter) -> None:
-    listed_price: Final = litellm.get_model_info("runwayml/gen4_image")["output_cost_per_image"]
+@pytest.mark.respx()
+@pytest.mark.parametrize(("request_params", "resolution"), [({}, "1080p"), ({"ratio": "1280:720"}, "720p")])
+def test_recomputing_the_cost_from_the_response_alone_bills_the_resolution_it_was_rendered_at(
+    respx_mock: respx.MockRouter, request_params: Mapping[str, object], resolution: str
+) -> None:
+    respx_mock.post(f"{RUNWAY_API_BASE}/v1/text_to_image").respond(json=dict(TASK))
+    respx_mock.get(f"{RUNWAY_API_BASE}/v1/tasks/task_1").respond(json=dict(TASK))
+    response: Final = litellm.image_generation(
+        model="runwayml/gen4_image", prompt="a lighthouse", api_key="runway-test-key", **request_params
+    )
 
-    assert listed_price == _billed_cost(respx_mock, "gen4_image", {})
+    cost: Final = litellm.completion_cost(
+        completion_response=response, model="runwayml/gen4_image", call_type="image_generation"
+    )
+
+    assert cost == _resolution_rate("gen4_image", resolution), request_params
 
 
 def test_a_price_passed_as_the_third_positional_argument_is_still_the_price_billed() -> None:
