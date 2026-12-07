@@ -120,11 +120,22 @@ pub fn app_with_router_settings(
     )))
 }
 
-/// The app under `general_settings.forward_client_headers_to_llm_api`.
-pub fn app_forwarding_client_headers(model: &str, api_base: &str, forward: bool) -> Router {
+/// The app under `general_settings.forward_client_headers_to_llm_api`, its deployment called
+/// with `litellm_params`.
+pub fn app_forwarding_client_headers(
+    model: &str,
+    api_base: &str,
+    litellm_params: Value,
+    forward: bool,
+) -> Router {
     mounted(Arc::new(
         hosted_gateway(
-            public_model(test_params(model, api_base)),
+            public_model(
+                test_params(model, api_base)
+                    .into_iter()
+                    .chain(litellm_params.as_object().cloned().unwrap_or_default())
+                    .collect(),
+            ),
             MessagesSettings::default(),
             None,
             RustHost::default(),
