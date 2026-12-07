@@ -16,7 +16,6 @@ from litellm.cost.chat.providers.anthropic_refusal import (
 )
 from litellm.cost.chat.providers.replicate import get_replicate_completion_pricing
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.image.response import image_response_cost
 from litellm.cost.ocr.calculator import ocr_model_info
 from litellm.cost.realtime.calculator import (
@@ -26,6 +25,7 @@ from litellm.cost.realtime.calculator import (
 from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
 from litellm.cost.routes import (
     A2ARoute,
+    ImageRoute,
     McpRoute,
     RerankRoute,
     SearchRoute,
@@ -545,7 +545,7 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | UnroutedCall():
+            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | ImageRoute() | UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -677,9 +677,7 @@ def completion_cost(
                     rerank_billed_units = response_billed_units(completion_response)
                     if rerank_billed_units is not None:
                         completion_tokens = billed_search_units(rerank_billed_units)
-                elif CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
-                    completion_response, ImageResponse
-                ):
+                elif isinstance(route, ImageRoute) and isinstance(completion_response, ImageResponse):
                     return image_response_cost(
                         model=model,
                         custom_llm_provider=custom_llm_provider,
