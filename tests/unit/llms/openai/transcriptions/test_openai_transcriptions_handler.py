@@ -243,14 +243,23 @@ def test_groq_transcription_forwards_timestamp_granularities(granularities: list
     assert response["text"] == f"heard {len(expected)} granularities"
 
 
+_TIMESTAMP_GRANULARITIES_GROQ_REJECTS: Final = (
+    {"timestamp_granularities": ["word"]},
+    {"timestamp_granularities": ["word"], "response_format": "text"},
+    {"timestamp_granularities": ["sentence"], "response_format": "verbose_json"},
+)
+
+
+@pytest.mark.parametrize("params", _TIMESTAMP_GRANULARITIES_GROQ_REJECTS)
+def test_groq_transcription_refuses_timestamp_granularities_groq_would_reject_without_calling_groq(
+    params: dict[str, object],
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="timestamp_granularities"):
+        _transcribe_with_groq_stub([b"never sent"], **params)
+
+
 @pytest.mark.parametrize(
-    "params",
-    [
-        {"timestamp_granularities": ["word"]},
-        {"timestamp_granularities": ["word"], "response_format": "text"},
-        {"timestamp_granularities": ["word"], "response_format": "vtt"},
-        {"timestamp_granularities": ["sentence"], "response_format": "verbose_json"},
-    ],
+    "params", [*_TIMESTAMP_GRANULARITIES_GROQ_REJECTS, {"timestamp_granularities": ["word"], "response_format": "vtt"}]
 )
 def test_groq_transcription_drops_timestamp_granularities_groq_would_reject_when_drop_params_is_on(
     params: dict[str, object],
