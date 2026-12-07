@@ -3524,7 +3524,7 @@ def _scheduled_tiers_with_flat_prices(
     tiers: tuple[Mapping[str, object], ...],
     overridden_fields: tuple[str, ...],
     scheduled_rates: Mapping[str, object],
-) -> list[Mapping[str, object]]:
+) -> Sequence[Mapping[str, object]]:
     from litellm.litellm_core_utils.llm_cost_calc.utils import parse_scheduled_rate
 
     exact_output: Final = {rate: price for rate, price in scheduled_rates.items() if rate not in overridden_fields}
