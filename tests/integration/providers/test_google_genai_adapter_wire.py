@@ -139,7 +139,7 @@ _ANTHROPIC_REPLY: Final = {
 }
 
 
-def _expected_candidates(tool_call_id: str) -> list[dict]:
+def _expected_candidates(tool_call_id: str) -> list[dict[str, JsonValue]]:
     return [
         {
             "content": {
