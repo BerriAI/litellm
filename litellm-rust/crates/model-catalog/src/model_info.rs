@@ -479,6 +479,8 @@ pub struct ModelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_anthropic_thinking_payload: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_between_tools_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_assistant_prefill: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_audio_input: Option<bool>,
@@ -562,6 +564,8 @@ pub struct ModelInfo {
     pub supports_xhigh_reasoning_effort: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_always_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_on_by_default: Option<bool>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiered_pricing: Option<Vec<TieredRate>>,

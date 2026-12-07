@@ -150,6 +150,7 @@ class AnthropicResponsesStreamWrapper:
         self.model = model
         self.safeguards_evaluator: Final = safeguards_evaluator
         self._message_id: str = f"msg_{uuid.uuid4()}"
+        self.litellm_logging_obj: Final = litellm_logging_obj
         if litellm_logging_obj is not None:
             litellm_logging_obj.record_streamed_anthropic_message_id(self._message_id)
         self._current_block_index: int = -1
@@ -205,6 +206,20 @@ class AnthropicResponsesStreamWrapper:
             }
         )
         return block_idx
+
+    def _emit_mcp_call(self, item: object) -> None:
+        tool_use, result = LiteLLMAnthropicToResponsesAPIAdapter.mcp_blocks_from_call(item)
+        use_idx: Final = self._open_block(None, {**tool_use, "input": {}})
+        self._chunk_queue.append(
+            {
+                "type": "content_block_delta",
+                "index": use_idx,
+                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tool_use["input"])},
+            }
+        )
+        self._chunk_queue.append({"type": "content_block_stop", "index": use_idx})
+        result_idx: Final = self._open_block(None, result)
+        self._chunk_queue.append({"type": "content_block_stop", "index": result_idx})
 
     @staticmethod
     def _field(source: object, name: str) -> object:
@@ -431,6 +446,9 @@ class AnthropicResponsesStreamWrapper:
             item_id = done_item_id if isinstance(done_item_id, str) and done_item_id else None
             if self._field(item, "type") == "reasoning":
                 self._close_reasoning_item(item, item_id)
+                return
+            if self._field(item, "type") == "mcp_call":
+                self._emit_mcp_call(item)
                 return
             block_idx = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
             if block_idx < 0:
@@ -671,6 +689,10 @@ class AnthropicResponsesSSEByteStream:
     async def aclose(self) -> None:
         await self._frames.aclose()
         await self._wrapper.aclose_upstream()
+
+    @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObject | None":
+        return self._wrapper.litellm_logging_obj
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         return self._wrapper.partial_response_on_disconnect()

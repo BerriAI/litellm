@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -15,11 +15,13 @@ from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
     drop_params_env_flag,
     drop_params_flag,
+    filter_exceptions_from_params,
     filter_internal_params,
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     get_or_create_metadata_bucket,
     get_provider_response_headers_from_hidden_params,
+    get_recorded_rate_limit_headers,
     map_finish_reason,
     normalize_drop_params,
     process_response_headers,
@@ -168,6 +170,28 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     )
 
     assert filtered == rest_of_the_call
+
+
+def test_filter_exceptions_from_params_keeps_none_only_when_asked() -> None:
+    tool: Final = {"function": {"name": "file_ticket", "description": None, "parameters": {"enum": ["open", None]}}}
+    params: Final = {
+        "tools": [tool],
+        "metadata": None,
+        "leaked_error": ValueError("must not survive"),
+        "leaked_callback": print,
+        "nested": {"leaked_error": ValueError("must not survive"), "errors": [ValueError("must not survive"), None]},
+    }
+
+    kept: Final = filter_exceptions_from_params(params, keep_none=True)
+    dropped: Final = filter_exceptions_from_params(params)
+
+    assert kept == {"tools": [tool], "metadata": None, "nested": {"errors": [None]}}, (
+        f"keep_none must keep every null while still removing exceptions and callables, got {kept!r}"
+    )
+    assert dropped == {
+        "tools": [{"function": {"name": "file_ticket", "parameters": {"enum": ["open"]}}}],
+        "nested": {"errors": []},
+    }, f"callers that do not ask must keep dropping every null, got {dropped!r}"
 
 
 def test_reconstruct_model_name_prefers_deployment_value():
@@ -609,6 +633,33 @@ class TestProviderResponseHeadersInHiddenParams:
 
     def test_getter_returns_none_for_an_object_without_hidden_params(self):
         assert get_provider_response_headers_from_hidden_params(object()) is None
+
+    @pytest.mark.parametrize("as_recorded", [dict, httpx.Headers])
+    def test_recorded_rate_limit_headers_leave_every_other_header_out(
+        self, as_recorded: Callable[[Mapping[str, str]], Mapping[str, str]]
+    ) -> None:
+        recorded: Final = as_recorded(
+            {
+                "Anthropic-Ratelimit-Tokens-Remaining": "11999000",
+                "x-ratelimit-remaining-requests": "49",
+                "set-cookie": "session=secret",
+                "x-litellm-response-cost": "0.5",
+            }
+        )
+
+        kept: Final = get_recorded_rate_limit_headers({"response_headers": recorded})
+
+        assert kept is not None
+        assert dict(kept) == {
+            "anthropic-ratelimit-tokens-remaining": "11999000",
+            "x-ratelimit-remaining-requests": "49",
+        }
+
+    @pytest.mark.parametrize(
+        "call_details", [{}, {"response_headers": None}, {"response_headers": {"x-ratelimit-remaining-tokens": 7}}]
+    )
+    def test_recorded_headers_without_a_string_mapping_are_ignored(self, call_details: Mapping[str, object]) -> None:
+        assert get_recorded_rate_limit_headers(call_details) is None
 
     def test_headers_never_leak_into_a_sibling_response(self):
         recorded = TranscriptionResponse()

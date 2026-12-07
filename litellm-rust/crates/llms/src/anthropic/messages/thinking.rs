@@ -2,8 +2,8 @@ use litellm_llms_types::{
     formats::{
         chat_completions::ReasoningEffort,
         messages::{
-            EffortLevel, MessagesOptionalParams, MessagesRequest, OutputConfig, ThinkingConfig,
-            ThinkingDisplay,
+            ContextEdit, ContextManagement, DisabledThinking, EffortLevel, MessagesOptionalParams,
+            MessagesRequest, OutputConfig, ThinkingConfig, ThinkingDisplay,
         },
     },
     recognized::Recognized,
@@ -144,6 +144,163 @@ fn legacy_reasoning_effort(
     }
 }
 
+fn is_clear_thinking_edit(edit: &Recognized<ContextEdit>) -> bool {
+    match edit {
+        Recognized::Known(ContextEdit::ClearThinking { .. }) => true,
+        Recognized::Known(_) => false,
+        Recognized::Unrecognized(value) => value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_")),
+    }
+}
+
+fn without_clear_thinking_edits(
+    context_management: Option<Recognized<ContextManagement>>,
+) -> Option<Recognized<ContextManagement>> {
+    match context_management {
+        Some(Recognized::Known(ContextManagement {
+            edits: Some(edits),
+            extra,
+        })) if edits.iter().any(is_clear_thinking_edit) => {
+            let kept: Vec<_> = edits
+                .into_iter()
+                .filter(|edit| !is_clear_thinking_edit(edit))
+                .collect();
+            (!kept.is_empty() || !extra.is_empty()).then(|| {
+                Recognized::Known(ContextManagement {
+                    edits: Some(kept),
+                    extra,
+                })
+            })
+        }
+        other => other,
+    }
+}
+
+fn has_clear_thinking_edit(request: &MessagesRequest) -> bool {
+    matches!(
+        &request.params.context_management,
+        Some(Recognized::Known(ContextManagement {
+            edits: Some(edits),
+            ..
+        })) if edits.iter().any(is_clear_thinking_edit)
+    )
+}
+
+fn warn_removed_clear_thinking_edit(
+    had_edit: bool,
+    effort_decided: bool,
+    request: &MessagesRequest,
+) {
+    if !had_edit || has_clear_thinking_edit(request) {
+        return;
+    }
+    let hint = if request.params.thinking.is_none() && !effort_decided {
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+    } else {
+        ""
+    };
+    tracing::warn!(
+        "litellm removed the clear_thinking context-management edit for model {} because the request goes out with thinking off.{hint}",
+        request.model
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ThinkingOff {
+    RequestedByClient,
+    DroppedByLitellm,
+}
+
+fn edits_after_thinking_off(
+    context_management: Option<Recognized<ContextManagement>>,
+    off: ThinkingOff,
+    context: &ThinkingContext,
+) -> Option<Recognized<ContextManagement>> {
+    let drops_edits = match off {
+        ThinkingOff::RequestedByClient => context.drop_params,
+        ThinkingOff::DroppedByLitellm => true,
+    };
+    if drops_edits {
+        without_clear_thinking_edits(context_management)
+    } else {
+        context_management
+    }
+}
+
+fn with_thinking_off(
+    params: MessagesOptionalParams,
+    disabled: Option<DisabledThinking>,
+    off: ThinkingOff,
+    context: &ThinkingContext,
+) -> MessagesOptionalParams {
+    let capabilities = &context.capabilities;
+    let effort_turns_thinking_off = matches!(
+        params.reasoning_effort,
+        Some(Recognized::Known(ReasoningEffort::None))
+    );
+    let still_thinks = capabilities.thinking_always_on
+        || (disabled.is_none()
+            && !effort_turns_thinking_off
+            && capabilities.thinking_on_by_default);
+    let context_management = if still_thinks {
+        params.context_management
+    } else {
+        edits_after_thinking_off(params.context_management, off, context)
+    };
+    MessagesOptionalParams {
+        thinking: disabled.map(|disabled| Recognized::Known(ThinkingConfig::Disabled(disabled))),
+        context_management,
+        ..params
+    }
+}
+
+fn effort_none_thinking_off(thinking: Option<&Recognized<ThinkingConfig>>) -> ThinkingOff {
+    match thinking {
+        Some(Recognized::Known(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_))) => {
+            ThinkingOff::DroppedByLitellm
+        }
+        _ => ThinkingOff::RequestedByClient,
+    }
+}
+
+fn without_thinking(
+    params: MessagesOptionalParams,
+    context: &ThinkingContext,
+) -> MessagesOptionalParams {
+    with_thinking_off(params, None, ThinkingOff::DroppedByLitellm, context)
+}
+
+pub fn without_dropped_thinking(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> MessagesRequest {
+    if effort_decides_thinking(&request, &context.capabilities) {
+        return request;
+    }
+    let had_edit = has_clear_thinking_edit(&request);
+    let effort_decided = request.params.reasoning_effort.is_some();
+    let request = MessagesRequest {
+        params: without_thinking(request.params, context),
+        ..request
+    };
+    warn_removed_clear_thinking_edit(had_edit, effort_decided, &request);
+    request
+}
+
+fn effort_decides_thinking(
+    request: &MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> bool {
+    matches!(
+        request.params.reasoning_effort,
+        Some(Recognized::Known(effort)) if effort != ReasoningEffort::None
+    ) || (known_effort(request).is_some()
+        && !capabilities.supports_adaptive_thinking
+        && !supports_effort_param(capabilities))
+}
+
 fn translate_reasoning_effort(
     request: MessagesRequest,
     context: &ThinkingContext,
@@ -169,11 +326,43 @@ fn translate_reasoning_effort(
         output_effort(effort),
         budget_for_effort(&context.budgets, effort),
     ) else {
+        let off = effort_none_thinking_off(request.params.thinking.as_ref());
+        if context.capabilities.thinking_always_on
+            && context.capabilities.supports_between_tools_thinking
+        {
+            return Ok(MessagesRequest {
+                params: MessagesOptionalParams {
+                    thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                        DisabledThinking::default(),
+                    ))),
+                    output_config: None,
+                    context_management: edits_after_thinking_off(
+                        request.params.context_management,
+                        off,
+                        context,
+                    ),
+                    ..request.params
+                },
+                ..request
+            });
+        }
+        if context.capabilities.thinking_always_on && !context.drop_params {
+            return Err(Error::InvalidRequest(
+                crate::ErrorDetail::UnsupportedParameter {
+                    model: request.model.clone(),
+                    param: "reasoning_effort".into(),
+                    value: "none".into(),
+                    hint: "This model cannot disable thinking. ".into(),
+                },
+            ));
+        }
+        let disabled = (context.capabilities.thinking_on_by_default
+            && !context.capabilities.thinking_always_on)
+            .then(DisabledThinking::default);
         return Ok(MessagesRequest {
             params: MessagesOptionalParams {
-                thinking: None,
                 output_config: None,
-                ..request.params
+                ..with_thinking_off(request.params, disabled, off, context)
             },
             ..request
         });
@@ -199,7 +388,13 @@ fn translate_reasoning_effort(
         });
     }
     let Some(budget) = fit_budget_to_max_tokens(budget, request.params.max_tokens) else {
-        return Ok(request);
+        if request.params.thinking.is_some() {
+            return Ok(request);
+        }
+        return Ok(MessagesRequest {
+            params: without_thinking(request.params, context),
+            ..request
+        });
     };
     let enabled = ThinkingConfig::enabled(budget);
     Ok(MessagesRequest {
@@ -216,11 +411,52 @@ fn translate_reasoning_effort(
     })
 }
 
-fn drop_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
-    if !context.capabilities.thinking_always_on
-        || !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_)))
-    {
+fn disables_thinking(request: &MessagesRequest) -> bool {
+    matches!(known_thinking(request), Some(ThinkingConfig::Disabled(_)))
+}
+
+fn goes_out_thinking(request: &MessagesRequest, capabilities: &MessagesModelCapabilities) -> bool {
+    match known_thinking(request) {
+        Some(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_)) => true,
+        Some(ThinkingConfig::Disabled(_) | ThinkingConfig::BetweenTools(_)) => false,
+        None => capabilities.thinking_always_on || capabilities.thinking_on_by_default,
+    }
+}
+
+fn edits_after_client_disabled_thinking(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> MessagesRequest {
+    if goes_out_thinking(&request, &context.capabilities) {
         return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            context_management: edits_after_thinking_off(
+                request.params.context_management,
+                ThinkingOff::RequestedByClient,
+                context,
+            ),
+            ..request.params
+        },
+        ..request
+    }
+}
+
+fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
+    if !disables_thinking(&request) || !context.capabilities.thinking_always_on {
+        return request;
+    }
+    if context.capabilities.supports_between_tools_thinking {
+        return MessagesRequest {
+            params: MessagesOptionalParams {
+                thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                    DisabledThinking::default(),
+                ))),
+                ..request.params
+            },
+            ..request
+        };
     }
     MessagesRequest {
         params: MessagesOptionalParams {
@@ -277,15 +513,11 @@ fn translate_adaptive_effort_for_non_adaptive_model(
         _ => true,
     };
     if supports_effort_param(capabilities) && (!adaptive_thinking || level_accepted) {
+        if !adaptive_thinking {
+            return Ok(request);
+        }
         return Ok(MessagesRequest {
-            params: MessagesOptionalParams {
-                thinking: if adaptive_thinking {
-                    None
-                } else {
-                    request.params.thinking
-                },
-                ..request.params
-            },
+            params: without_thinking(request.params, context),
             ..request
         });
     }
@@ -294,13 +526,17 @@ fn translate_adaptive_effort_for_non_adaptive_model(
     } else {
         None
     };
+    let thinking = budget
+        .and_then(|budget| fit_budget_to_max_tokens(budget, request.params.max_tokens))
+        .map(|budget| Recognized::Known(ThinkingConfig::enabled(budget)));
+    let params = MessagesOptionalParams {
+        output_config: without_effort(request.params.output_config),
+        ..request.params
+    };
     Ok(MessagesRequest {
-        params: MessagesOptionalParams {
-            thinking: budget
-                .and_then(|budget| fit_budget_to_max_tokens(budget, request.params.max_tokens))
-                .map(|budget| Recognized::Known(ThinkingConfig::enabled(budget))),
-            output_config: without_effort(request.params.output_config),
-            ..request.params
+        params: match thinking {
+            Some(_) => MessagesOptionalParams { thinking, ..params },
+            None => without_thinking(params, context),
         },
         ..request
     })
@@ -335,11 +571,21 @@ pub fn translate_thinking(
     request: MessagesRequest,
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
+    let had_edit = has_clear_thinking_edit(&request);
+    let effort_decided = request.params.reasoning_effort.is_some();
     let request = translate_reasoning_effort(request, context)?;
-    let request = drop_disabled_thinking(request, context);
+    let client_disabled_thinking = disables_thinking(&request);
+    let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context);
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
-    Ok(drop_incompatible_temperature_for_thinking(request, context))
+    let request = drop_incompatible_temperature_for_thinking(request, context);
+    let request = if client_disabled_thinking {
+        edits_after_client_disabled_thinking(request, context)
+    } else {
+        request
+    };
+    warn_removed_clear_thinking_edit(had_edit, effort_decided, &request);
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -363,6 +609,7 @@ mod tests {
         ThinkingContext {
             capabilities,
             budgets: ThinkingBudgets::default(),
+            drop_params: false,
         }
     }
 
@@ -371,6 +618,17 @@ mod tests {
         fields: Value,
     ) -> Result<MessagesRequest, Error> {
         translate_thinking(request(fields), &context(capabilities))
+    }
+
+    fn translate_dropping_params(
+        capabilities: MessagesModelCapabilities,
+        fields: Value,
+    ) -> Result<MessagesRequest, Error> {
+        let context = ThinkingContext {
+            drop_params: true,
+            ..context(capabilities)
+        };
+        translate_thinking(request(fields), &context)
     }
 
     fn overridden_budgets(overrides: &[(&str, &str)]) -> ThinkingBudgets {
@@ -454,6 +712,14 @@ mod tests {
     fn fable_5_1() -> MessagesModelCapabilities {
         MessagesModelCapabilities {
             thinking_always_on: true,
+            ..opus_4_7()
+        }
+    }
+
+    #[fixture]
+    fn sonnet_5() -> MessagesModelCapabilities {
+        MessagesModelCapabilities {
+            thinking_on_by_default: true,
             ..opus_4_7()
         }
     }
@@ -626,6 +892,222 @@ mod tests {
     }
 
     #[rstest]
+    #[case::reasoning_effort_none(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"}),
+        false
+    )]
+    #[case::reasoning_effort_high(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "high"}),
+        true
+    )]
+    #[case::reasoning_effort_budget_cannot_fit(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 1024, "reasoning_effort": "high"}),
+        false
+    )]
+    #[case::caller_thinking_kept_when_budget_cannot_fit(
+        haiku_4_5(),
+        serde_json::json!({
+            "max_tokens": 1024,
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled", "budget_tokens": 1000}
+        }),
+        true
+    )]
+    #[case::effort_model_drops_adaptive(opus_4_5(), claude_code_payload("high", 8192), false)]
+    #[case::adaptive_model_keeps_adaptive(sonnet_4_6(), claude_code_payload("high", 8192), true)]
+    #[case::non_reasoning_model(haiku_3_5(), claude_code_payload("high", 8192), false)]
+    #[case::legacy_thinking_model(haiku_4_5(), claude_code_payload("high", 8192), true)]
+    #[case::always_on_model_keeps_edit(
+        fable_5_1(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"}),
+        true
+    )]
+    #[case::default_thinking_model_drops_edit_when_effort_none_disables_thinking(
+        sonnet_5(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"}),
+        false
+    )]
+    #[case::default_thinking_model_keeps_edit_when_budget_cannot_fit(
+        MessagesModelCapabilities { thinking_on_by_default: true, ..haiku_4_5() },
+        serde_json::json!({"max_tokens": 1024, "reasoning_effort": "high"}),
+        true
+    )]
+    #[case::adaptive_model_without_default_thinking_drops_edit(
+        opus_4_7(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"}),
+        false
+    )]
+    #[case::between_tools_model_drops_edit_when_effort_none_maps_to_between_tools(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"}),
+        false
+    )]
+    #[case::between_tools_model_drops_edit_when_disabled_thinking_maps_to_between_tools(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
+        false
+    )]
+    #[case::optional_thinking_model_drops_edit_for_client_disabled_thinking(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
+        false
+    )]
+    #[case::default_thinking_model_drops_edit_for_client_disabled_thinking(
+        sonnet_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
+        false
+    )]
+    #[case::optional_thinking_model_keeps_edit_when_effort_turns_disabled_thinking_back_on(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
+        true
+    )]
+    fn clear_thinking_edit_is_kept_exactly_when_the_request_still_thinks(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] fields: Value,
+        #[case] keeps_edit: bool,
+    ) {
+        let mut fields = fields;
+        fields.as_object_mut().unwrap().insert(
+            "context_management".into(),
+            serde_json::json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]}),
+        );
+        let always_on = capabilities.thinking_always_on;
+        let on_by_default = capabilities.thinking_on_by_default;
+        let translated =
+            serde_json::to_value(translate_dropping_params(capabilities, fields).unwrap()).unwrap();
+        let edit_types: Vec<&str> = translated["context_management"]["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|edit| edit["type"].as_str())
+            .collect();
+        let expected: &[&str] = if keeps_edit {
+            &["clear_thinking_20251015", "clear_tool_uses_20250919"]
+        } else {
+            &["clear_tool_uses_20250919"]
+        };
+        assert_eq!(edit_types, expected);
+        let still_thinks = match translated.get("thinking").map(|thinking| &thinking["type"]) {
+            Some(thinking_type) if thinking_type == "between_tools" => false,
+            Some(thinking_type) => always_on || thinking_type != "disabled",
+            None => always_on || on_by_default,
+        };
+        assert_eq!(still_thinks, keeps_edit);
+    }
+
+    #[rstest]
+    #[case::effort_none_on_default_thinking_model(
+        sonnet_5(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"})
+    )]
+    #[case::effort_none_on_optional_thinking_model(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"})
+    )]
+    #[case::effort_none_mapped_to_between_tools(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none"})
+    )]
+    #[case::disabled_thinking_mapped_to_between_tools(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}})
+    )]
+    #[case::disabled_thinking_on_optional_thinking_model(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}})
+    )]
+    fn client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_params(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] fields: Value,
+    ) {
+        let mut fields = fields;
+        let context_management =
+            serde_json::json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .insert("context_management".into(), context_management.clone());
+        let translated = serde_json::to_value(translate(capabilities, fields).unwrap()).unwrap();
+        assert_eq!(translated["context_management"], context_management);
+    }
+
+    #[rstest]
+    #[case::adaptive_on_default_thinking_model(sonnet_5(), serde_json::json!({"type": "adaptive"}))]
+    #[case::enabled_on_optional_thinking_model(
+        haiku_4_5(),
+        serde_json::json!({"type": "enabled", "budget_tokens": 2048})
+    )]
+    #[case::adaptive_mapped_to_between_tools(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"type": "adaptive"})
+    )]
+    fn effort_none_overriding_requested_thinking_drops_clear_thinking_edit_without_drop_params(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] thinking: Value,
+    ) {
+        let translated = translate(
+            capabilities,
+            serde_json::json!({
+                "max_tokens": 8192,
+                "thinking": thinking,
+                "reasoning_effort": "none",
+                "context_management": {"edits": [
+                    {"type": "clear_thinking_20251015", "keep": "all"},
+                    {"type": "clear_tool_uses_20250919"},
+                ]},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(translated).unwrap()["context_management"],
+            serde_json::json!({"edits": [{"type": "clear_tool_uses_20250919"}]})
+        );
+    }
+
+    #[rstest]
+    #[case::only_clear_thinking_is_removed_whole(
+        serde_json::json!({"edits": [{"type": "clear_thinking_20251015"}]}),
+        None
+    )]
+    #[case::any_clear_thinking_version(
+        serde_json::json!({"edits": [{"type": "clear_thinking_20990101"}, {"type": "compact_20260112"}]}),
+        Some(serde_json::json!({"edits": [{"type": "compact_20260112"}]}))
+    )]
+    #[case::other_keys_kept(
+        serde_json::json!({"edits": [{"type": "clear_thinking_20251015"}], "extra": 1}),
+        Some(serde_json::json!({"edits": [], "extra": 1}))
+    )]
+    #[case::no_clear_thinking_untouched(
+        serde_json::json!({"edits": []}),
+        Some(serde_json::json!({"edits": []}))
+    )]
+    #[case::openai_list_untouched(
+        serde_json::json!([{"type": "compaction"}]),
+        Some(serde_json::json!([{"type": "compaction"}]))
+    )]
+    fn clear_thinking_edits_are_removed(
+        #[case] context_management: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        let translated = translate_dropping_params(
+            haiku_4_5(),
+            serde_json::json!({"max_tokens": 8192, "reasoning_effort": "none", "context_management": context_management}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(translated)
+                .unwrap()
+                .get("context_management")
+                .cloned(),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::minimal_floors_at_min_budget("minimal", 1024)]
     #[case::low("low", 1024)]
     #[case::medium("medium", 2048)]
@@ -646,6 +1128,89 @@ mod tests {
                 "max_tokens": 32000,
                 "thinking": {"type": "enabled", "budget_tokens": expected_budget}
             })))
+        );
+    }
+
+    #[rstest]
+    #[case::default_thinking(true, false, Some(serde_json::json!({"type": "disabled"}))) ]
+    #[case::legacy(false, false, None)]
+    fn none_disables_only_optional_default_thinking(
+        #[case] thinking_on_by_default: bool,
+        #[case] thinking_always_on: bool,
+        #[case] thinking: Option<Value>,
+    ) {
+        let capabilities = MessagesModelCapabilities {
+            thinking_on_by_default,
+            thinking_always_on,
+            ..opus_4_7()
+        };
+        let expected = match thinking {
+            Some(thinking) => serde_json::json!({"max_tokens": 1024, "thinking": thinking}),
+            None => serde_json::json!({"max_tokens": 1024}),
+        };
+        assert_eq!(
+            translate(
+                capabilities,
+                serde_json::json!({"max_tokens": 1024, "reasoning_effort": "none"})
+            ),
+            Ok(request(expected))
+        );
+    }
+
+    #[rstest]
+    #[case::reject(false)]
+    #[case::drop(true)]
+    fn always_on_none_requires_drop_params(#[case] drop_params: bool) {
+        let context = ThinkingContext {
+            drop_params,
+            capabilities: MessagesModelCapabilities {
+                thinking_always_on: true,
+                thinking_on_by_default: true,
+                ..opus_4_7()
+            },
+            ..ThinkingContext::default()
+        };
+        let result = translate_thinking(
+            request(serde_json::json!({"max_tokens": 1024, "reasoning_effort": "none"})),
+            &context,
+        );
+        if drop_params {
+            assert_eq!(result, Ok(request(serde_json::json!({"max_tokens": 1024}))));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidRequest(
+                    crate::ErrorDetail::UnsupportedParameter { .. }
+                ))
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::without_dropping(false)]
+    #[case::with_dropping(true)]
+    fn none_uses_between_tools_without_effort(#[case] drop_params: bool) {
+        let context = ThinkingContext {
+            drop_params,
+            capabilities: MessagesModelCapabilities {
+                thinking_always_on: true,
+                supports_between_tools_thinking: true,
+                ..opus_4_7()
+            },
+            ..ThinkingContext::default()
+        };
+        let result = translate_thinking(
+            request(
+                serde_json::json!({"max_tokens": 64, "reasoning_effort": "none",
+                "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
+            ),
+            &context,
+        );
+        assert_eq!(
+            result,
+            Ok(request(
+                serde_json::json!({"max_tokens": 64, "thinking": {"type": "between_tools"}})
+            ))
         );
     }
 
@@ -739,6 +1304,11 @@ mod tests {
 
     #[rstest]
     #[case::omitted_on_always_on_model(fable_5_1(), serde_json::json!({"type": "disabled"}), None)]
+    #[case::between_tools_on_always_on_model_that_has_it(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"type": "disabled"}),
+        Some(serde_json::json!({"type": "between_tools"}))
+    )]
     #[case::kept_on_adaptive_model(opus_4_7(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::kept_on_budget_model(haiku_4_5(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::adaptive_kept_on_always_on_model(
@@ -746,7 +1316,7 @@ mod tests {
         serde_json::json!({"type": "adaptive"}),
         Some(serde_json::json!({"type": "adaptive"}))
     )]
-    fn disabled_thinking_is_omitted_only_for_always_on_models(
+    fn disabled_thinking_maps_only_on_always_on_models(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] thinking: Value,
         #[case] expected_thinking: Option<Value>,
@@ -1239,6 +1809,7 @@ mod tests {
         let context = ThinkingContext {
             capabilities,
             budgets: overridden_budgets(overrides),
+            drop_params: false,
         };
         assert_eq!(
             translate_thinking(request(input), &context),

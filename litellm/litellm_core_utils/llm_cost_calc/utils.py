@@ -1,12 +1,13 @@
 # What is this?
 ## Helper utilities for cost_per_token()
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from types import MappingProxyType
-from typing import Final, Literal, TypedDict, cast
+from typing import Final, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from typing_extensions import ReadOnly
@@ -356,27 +357,62 @@ def get_batch_cost_rates(model_info: ModelInfo, usage: Usage, custom_llm_provide
     )
 
 
-def _select_priced_tier(model_info: ModelInfo, usage: Usage) -> dict | None:
+def _select_priced_tier(
+    model_info: ModelInfo, usage: Usage
+) -> dict[str, object] | None:  # mutable-ok: tier_rate consumes the original tier dictionary
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if not isinstance(tiered_pricing, list) or not tiered_pricing:
         return None
 
-    tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    tier: Final = cast(  # cast-ok: price table keys are strings and values stay unchecked
+        dict[str, object] | None, select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=usage.prompt_tokens)
+    )
     if tier is None or "input_cost_per_token" not in tier:
         return None
     return tier
 
 
-def _get_tiered_reasoning_rate(model_info: ModelInfo, usage: Usage) -> float | None:
+def _get_tiered_reasoning_rate(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None, completion_base_cost: float
+) -> float | None:
     tier: Final = _select_priced_tier(model_info=model_info, usage=usage)
     if tier is None:
         return None
-    if "output_cost_per_reasoning_token" not in tier and "output_cost_per_token" not in tier:
+    reasoning_key: Final = get_service_tier_cost_key("output_cost_per_reasoning_token", service_tier)
+    output_key: Final = get_service_tier_cost_key("output_cost_per_token", service_tier)
+    exact_reasoning: Final = _registered_scheduled_tier_output_rate(tier, reasoning_key)
+    if exact_reasoning is not None:
+        return exact_reasoning
+    if _registered_scheduled_tier_output_rate(tier, output_key) is not None:
+        return completion_base_cost
+    if "output_cost_per_reasoning_token" not in tier and (
+        "output_cost_per_token" not in tier or _scheduled_image_output_rate(model_info, usage, tier) is not None
+    ):
         return None
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
 
 
-def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, float, float, float, float] | None:
+def _registered_scheduled_tier_output_rate(tier: Mapping[str, object], cost_key: str) -> float | None:
+    rates: Final = tier.get("_registered_output_by_tier")
+    if not isinstance(rates, Mapping):
+        return None
+    prices: Final = cast(Mapping[object, object], rates)  # cast-ok: runtime check leaves key and value types open
+    return parse_scheduled_rate(prices.get(cost_key))
+
+
+def _scheduled_image_output_rate(model_info: ModelInfo, usage: Usage, tier: Mapping[str, object]) -> float | None:
+    if tier.get("_scheduled_image_output") is not True:
+        return None
+    if usage.completion_tokens_details is not None:
+        details: Final = parse_completion_tokens_details(usage)
+        if any(details[kind] > 0 for kind in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")):
+            return None
+    return get_cost_per_unit(model_info, "output_cost_per_image_token", None)
+
+
+def _get_tiered_base_costs(
+    model_info: ModelInfo, usage: Usage, service_tier: str | None
+) -> tuple[float, float, float, float, float] | None:
     """
     Resolve the base rates from a model's ``tiered_pricing`` table, if it has one.
 
@@ -392,14 +428,23 @@ def _get_tiered_base_costs(model_info: ModelInfo, usage: Usage) -> tuple[float, 
         return None
 
     cache_creation_cost: Final = tier_rate(tier, "cache_creation_input_token_cost", "input_cost_per_token")
-    completion_cost: Final = (
+    standard_output: Final = (
         tier_rate(tier, "output_cost_per_token")
         if "output_cost_per_token" in tier
         else get_cost_per_unit(model_info, "output_cost_per_token") or 0.0
     )
+    exact_output: Final = _registered_scheduled_tier_output_rate(
+        tier, get_service_tier_cost_key("output_cost_per_token", service_tier)
+    )
+    output: Final = standard_output if exact_output is None else exact_output
+    image_output: Final = (
+        _scheduled_image_output_rate(model_info, usage, tier)
+        if exact_output is None and standard_output == 0.0
+        else None
+    )
     return (
         tier_rate(tier, "input_cost_per_token"),
-        completion_cost,
+        output if image_output is None else image_output,
         cache_creation_cost,
         tier_rate(tier, "cache_creation_input_token_cost_above_1hr")
         if "cache_creation_input_token_cost_above_1hr" in tier
@@ -545,21 +590,45 @@ class TokenRates:
         return self.output_rate if self.reasoning_rate is None else self.reasoning_rate
 
 
-def _parse_off_peak_rate(value: object) -> float | None:
+def parse_off_peak_rate(value: object) -> float | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
             return float(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     return None
 
 
+def _off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str | None) -> float | None:
+    standard: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    registered: Final = off_peak.get("_registered_reasoning_by_tier")
+    if standard is None or service_tier is None or not isinstance(registered, Mapping):
+        return standard
+    rates: Final = cast(Mapping[object, object], registered)  # cast-ok: runtime check leaves key and value types open
+    exact: Final = parse_off_peak_rate(rates.get(_SERVICE_TIER_TO_COST_KEY_SUFFIX.get(service_tier.lower())))
+    return standard if exact is None else exact
+
+
+def parse_scheduled_rate(value: object) -> float | None:
+    """Validate a per-unit price before using it in scheduled rate precedence."""
+    rate: Final = parse_off_peak_rate(value)
+    return rate if rate is not None and rate >= 0 and math.isfinite(rate) else None
+
+
+def is_active_scheduled_price_window(off_peak: object) -> bool:
+    """Identify a scheduled window that reservation should price using the billing resolver."""
+    if not isinstance(off_peak, Mapping):
+        return False
+    window: Final = cast(Mapping[str, object], off_peak)  # cast-ok: pricing keys are strings
+    return (
+        "_registered_reasoning_by_tier" in window or window.get("_validated_scheduled_rates") is True
+    ) and _is_off_peak(window)
+
+
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
-    parsed: Final = _parse_off_peak_rate(off_peak.get(key))
+    parsed: Final = parse_off_peak_rate(off_peak.get(key))
     return standard_rate if parsed is None else parsed
 
 
@@ -583,7 +652,7 @@ def apply_off_peak_pricing(model_info: ModelInfo, current_time: datetime | None,
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     if off_peak is None:
         return rates
-    off_peak_reasoning_rate: Final = _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    off_peak_reasoning_rate: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
     return TokenRates(
         input_rate=_off_peak_rate(off_peak, "input_cost_per_token", rates.input_rate),
         output_rate=_off_peak_rate(off_peak, "output_cost_per_token", rates.output_rate),
@@ -650,7 +719,7 @@ def _get_token_base_cost(
     Returns:
         Tuple[float, float, float, float] - (prompt_cost, completion_cost, cache_creation_cost, cache_read_cost)
     """
-    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage)
+    tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage, service_tier=service_tier)
     if tiered_base_costs is not None:
         return _apply_off_peak_to_base_costs(model_info, current_time, tiered_base_costs)
 
@@ -1374,12 +1443,12 @@ def _resolve_billed_reasoning_rate(
     current_time: datetime | None,
 ) -> float:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
-    off_peak_reasoning_rate: Final = (
-        None if off_peak is None else _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
-    )
+    off_peak_reasoning_rate: Final = None if off_peak is None else _off_peak_reasoning_rate(off_peak, service_tier)
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate
-    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(model_info=model_info, usage=usage)
+    tiered_reasoning_rate: Final = _get_tiered_reasoning_rate(
+        model_info=model_info, usage=usage, service_tier=service_tier, completion_base_cost=completion_base_cost
+    )
     if tiered_reasoning_rate is not None:
         return tiered_reasoning_rate
     return _resolve_reasoning_token_cost(
@@ -2000,6 +2069,58 @@ def calculate_image_response_web_search_cost(
     )
 
 
+class _ModelPricedImageCostCalculator(Protocol):
+    def __call__(self, model: str, image_response: ImageResponse, model_info: ModelInfo | None = None) -> float: ...
+
+
+_FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
+_VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
+    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
+)
+
+
+def _deployment_prices_images_without_an_output_price(
+    pricing: ModelInfo | None, output_prices: frozenset[str] = _FLAT_OUTPUT_IMAGE_PRICE
+) -> bool:
+    return pricing is not None and (
+        "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
+    )
+
+
+def _model_priced_image_cost_calculator(
+    custom_llm_provider: str | None, pricing: ModelInfo | None
+) -> _ModelPricedImageCostCalculator | None:
+    match custom_llm_provider:
+        case litellm.LlmProviders.RECRAFT.value:
+            from litellm.llms.recraft.cost_calculator import cost_calculator as recraft_image_cost_calculator
+
+            return recraft_image_cost_calculator
+        case litellm.LlmProviders.AIML.value:
+            from litellm.llms.aiml.image_generation.cost_calculator import cost_calculator as aiml_image_cost_calculator
+
+            return aiml_image_cost_calculator
+        case litellm.LlmProviders.COMETAPI.value:
+            from litellm.llms.cometapi.image_generation.cost_calculator import (
+                cost_calculator as cometapi_image_cost_calculator,
+            )
+
+            return cometapi_image_cost_calculator
+        case litellm.LlmProviders.RUNWAYML.value:
+            from litellm.llms.runwayml.cost_calculator import cost_calculator as runwayml_image_cost_calculator
+
+            return runwayml_image_cost_calculator
+        case litellm.LlmProviders.VOLCENGINE.value:
+            if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
+                return None
+            from litellm.llms.volcengine.image_generation.cost_calculator import (
+                cost_calculator as volcengine_image_cost_calculator,
+            )
+
+            return volcengine_image_cost_calculator
+        case _:
+            return None
+
+
 class CostCalculatorUtils:
     @staticmethod
     def call_type_has_image_response(call_type: str) -> bool:
@@ -2047,9 +2168,6 @@ class CostCalculatorUtils:
         from litellm.llms.gemini.image_generation.cost_calculator import (
             cost_calculator as gemini_image_cost_calculator,
         )
-        from litellm.llms.recraft.cost_calculator import (
-            cost_calculator as recraft_image_cost_calculator,
-        )
         from litellm.llms.vertex_ai.image_generation.cost_calculator import (
             cost_calculator as vertex_ai_image_cost_calculator,
         )
@@ -2062,7 +2180,10 @@ class CostCalculatorUtils:
         )
         resolved_n: Final = n if n is not None else (len(completion_response.data) if completion_response.data else 0)
         pricing: Final = deployment_pricing(model_info)
+        model_priced_calculator: Final = _model_priced_image_cost_calculator(custom_llm_provider, pricing)
 
+        if model_priced_calculator is not None:
+            return model_priced_calculator(model=model, image_response=completion_response, model_info=pricing)
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
                 return vertex_ai_image_cost_calculator(
@@ -2081,36 +2202,6 @@ class CostCalculatorUtils:
                     optional_params=optional_params,
                 )
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
-        elif custom_llm_provider == litellm.LlmProviders.RECRAFT.value:
-            from litellm.llms.recraft.cost_calculator import (
-                cost_calculator as recraft_image_cost_calculator,
-            )
-
-            return recraft_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
-        elif custom_llm_provider == litellm.LlmProviders.AIML.value:
-            from litellm.llms.aiml.image_generation.cost_calculator import (
-                cost_calculator as aiml_image_cost_calculator,
-            )
-
-            return aiml_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
-        elif custom_llm_provider == litellm.LlmProviders.COMETAPI.value:
-            from litellm.llms.cometapi.image_generation.cost_calculator import (
-                cost_calculator as cometapi_image_cost_calculator,
-            )
-
-            return cometapi_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-            )
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
             if call_type in (
                 CallTypes.image_edit.value,
@@ -2152,16 +2243,6 @@ class CostCalculatorUtils:
                 model=model,
                 image_response=completion_response,
                 optional_params=optional_params,
-                model_info=pricing,
-            )
-        elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
-            from litellm.llms.runwayml.cost_calculator import (
-                cost_calculator as runwayml_image_cost_calculator,
-            )
-
-            return runwayml_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
                 model_info=pricing,
             )
         elif custom_llm_provider in (
