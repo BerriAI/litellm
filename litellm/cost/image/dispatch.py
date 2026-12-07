@@ -267,6 +267,7 @@ class CostCalculatorUtils:
                 image_response=completion_response,
                 optional_params=optional_params,
                 model_info=pricing,
+                size=size or completion_response.size or _requested_image_size(optional_params),
             )
         elif (
             custom_llm_provider == litellm.LlmProviders.OPENAI.value

@@ -143,6 +143,18 @@ def test_a_response_with_no_known_ratio_bills_the_listed_price_per_image() -> No
     assert cost == _flat_rate("gen4_image")
 
 
+@pytest.mark.parametrize("size", ["1920x1080", "1024x1024", "512x512"])
+def test_a_saved_response_costed_with_the_requested_size_bills_the_resolution_that_size_renders_at(size: str) -> None:
+    cost: Final = litellm.completion_cost(
+        completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
+        model="runwayml/gen4_image",
+        call_type="image_generation",
+        size=size,
+    )
+
+    assert cost == _resolution_rate("gen4_image", "1080p")
+
+
 @pytest.mark.respx()
 @pytest.mark.parametrize(("request_params", "resolution"), [({}, "1080p"), ({"ratio": "1280:720"}, "720p")])
 def test_recomputing_the_cost_from_the_response_alone_bills_the_resolution_it_was_rendered_at(

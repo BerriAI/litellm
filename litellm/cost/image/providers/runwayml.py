@@ -6,6 +6,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.constants import RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
 from litellm.cost.shared.utils import resolve_image_model_info
+from litellm.llms.runwayml.image_generation.transformation import runwayml_ratio_for_size
 from litellm.types.utils import ImageResponse, ModelInfo
 from litellm.utils import provider_matched_runtime_model_cost_registrations
 
@@ -43,6 +44,7 @@ def cost_calculator(
     image_response: object,
     model_info: ModelInfo | None = None,
     optional_params: Mapping[str, object] | None = None,
+    size: str | None = None,
 ) -> float:
     if not isinstance(image_response, ImageResponse):
         raise ValueError(f"image_response must be of type ImageResponse, got type={type(image_response)}")
@@ -53,7 +55,8 @@ def cost_calculator(
     )
     registrations: Final = provider_matched_runtime_model_cost_registrations(model, litellm.LlmProviders.RUNWAYML.value)
     rendered_ratio: Final = image_response.hidden_params.get(RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM)
-    tier: Final = _resolution_tier((optional_params or {}).get("ratio") or rendered_ratio)
+    size_ratio: Final = None if size is None else runwayml_ratio_for_size(size)
+    tier: Final = _resolution_tier((optional_params or {}).get("ratio") or rendered_ratio or size_ratio)
     sources: Final = (_mapping(model_info), *(fields for _, fields in registrations), _mapping(pricing))
     prices: Final = (_price(source, tier) for source in sources)
     num_images: Final = len(image_response.data) if image_response.data else 0
