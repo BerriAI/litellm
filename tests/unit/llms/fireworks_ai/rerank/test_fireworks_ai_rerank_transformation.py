@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
+from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import RerankResponse
 
 
@@ -318,7 +319,8 @@ class TestFireworksAIRerankTransform:
         assert "documents" in supported_params
         assert "top_n" in supported_params
         assert "return_documents" in supported_params
-        assert len(supported_params) == 4
+        assert "instruction" in supported_params
+        assert len(supported_params) == 5
 
     def test_validate_environment_missing_api_key(self):
         """Test that validate_environment raises error when API key is missing."""
@@ -428,3 +430,44 @@ def test_transform_rerank_request_sends_full_resource_paths_unchanged(model: str
     )
 
     assert request_body == {"model": sent_model, "query": "capital of France", "documents": ["Berlin", "Paris"]}
+
+
+def _fireworks_request_body(instruction: str | None) -> dict[str, object]:
+    config: Final = FireworksAIRerankConfig()
+    model: Final = "fireworks/qwen3-reranker-8b"
+    optional_rerank_params: Final = get_optional_rerank_params(
+        rerank_provider_config=config,
+        model=model,
+        drop_params=False,
+        query="apple",
+        documents=["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        custom_llm_provider="fireworks_ai",
+        top_n=1,
+        return_documents=False,
+        instruction=instruction,
+    )
+    return config.transform_rerank_request(model=model, optional_rerank_params=optional_rerank_params, headers={})
+
+
+def test_rerank_instruction_is_sent_to_fireworks_as_task():
+    instruction: Final = "Given a query about food, retrieve passages about the edible fruit"
+
+    assert _fireworks_request_body(instruction) == {
+        "model": "fireworks/qwen3-reranker-8b",
+        "query": "apple",
+        "documents": ["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        "top_n": 1,
+        "return_documents": False,
+        "task": instruction,
+    }
+
+
+@pytest.mark.parametrize("instruction", [None, "", "   "])
+def test_rerank_with_missing_or_blank_instruction_sends_no_task_to_fireworks(instruction: str | None):
+    assert _fireworks_request_body(instruction) == {
+        "model": "fireworks/qwen3-reranker-8b",
+        "query": "apple",
+        "documents": ["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        "top_n": 1,
+        "return_documents": False,
+    }
