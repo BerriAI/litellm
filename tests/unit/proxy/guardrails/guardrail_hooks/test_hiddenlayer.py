@@ -1443,6 +1443,25 @@ async def test_v2_scans_a_clean_converse_reply_in_one_call(
     assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": _CARD}, {"note": "checkout done"})
 
 
+@pytest.mark.parametrize(
+    "evaluation",
+    ({}, {"choices": []}, {"choices": [{"message": {"content": [{"type": "text", "text": "x"}]}}]}),
+    ids=("no choices", "empty choices", "content not text"),
+)
+async def test_v2_leaves_a_converse_reply_as_it_was_when_the_evaluation_echoes_no_reply_text(
+    evaluation: Mapping[str, object], httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v2/response-evaluations").respond(
+        200, json=evaluation, headers={"hl-runtime-action": "allow"}
+    )
+    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+
+    reply: Final = await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    assert _tool_inputs(reply) == ({"email": "ana@example.com"}, {"card_number": _CARD}, {"note": "checkout done"})
+
 def _v1_masking(mask: Callable[[str], str]) -> Callable[[Request], Response]:
     def evaluate(request: Request) -> Response:
         content: Final = json.loads(request.content)["output"]["messages"][-1]["content"]

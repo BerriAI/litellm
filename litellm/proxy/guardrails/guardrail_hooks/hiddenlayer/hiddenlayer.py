@@ -223,8 +223,12 @@ class _V2EvaluationSource(Protocol):
     def json(self) -> _HiddenlayerV2Output: ...
 
 
-def _last_choice_content(response: _V2EvaluationSource) -> str:
-    return response.json().get("choices", [{}])[-1].get("message", {}).get("content", "")
+def _last_choice_content(response: _V2EvaluationSource) -> str | None:
+    choices: Final = response.json().get("choices")
+    if not choices:
+        return None
+    content: Final = choices[-1].get("message", {}).get("content")
+    return content if isinstance(content, str) else None
 
 
 def _assistant_reply(text: str) -> _HiddenlayerV2Payload:
@@ -649,7 +653,10 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
         whole: Final = await self._call_hiddenlayer(_assistant_reply(whole_text), "response", hl_headers)
         if _is_blocked(whole):
             raise _v2_block_exception()
-        masked_texts: Final = _masked_pieces(_last_choice_content(whole), texts)
+        reply: Final = _last_choice_content(whole)
+        if reply is None:
+            return inputs
+        masked_texts: Final = _masked_pieces(reply, texts)
         if masked_texts is None:
             raise _unmaskable_reply(_v2_block_exception())
         return {**inputs, "texts": list(masked_texts)}
