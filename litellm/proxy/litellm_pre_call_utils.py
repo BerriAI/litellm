@@ -2875,8 +2875,8 @@ class LiteLLMProxyRequestSetup:
             raise
         if not mapped:
             return
-        client_metadata: Final[object] = request_data.get("metadata")
         _detach_auth_metadata_from_client_body(request, request_data)
+        client_metadata: Final[object] = request_data.get("metadata")
         budgeted_tags: Final = tuple(tag for tag, require_budget in mapped if require_budget)
         unbudgeted_tag: Final = (
             await _unbudgeted_mapped_tag(budgeted_tags, prisma_client, user_api_key_cache) if budgeted_tags else None

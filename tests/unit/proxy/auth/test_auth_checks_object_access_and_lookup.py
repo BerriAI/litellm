@@ -12735,10 +12735,11 @@ def _client_tag_rejection(route, data, request):
 async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_it(
     route, client_tags, client_slot, baggage
 ):
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, strip_caller_system_tags
 
     unmapped_request = _client_tag_request(client_tags, baggage=False)
     unmapped = _client_tag_body(client_tags, client_slot)
+    strip_caller_system_tags(unmapped)
     LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(unmapped, route)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
         unmapped_request, unmapped, UserAPIKeyAuth(api_key="qa-key")
@@ -12754,6 +12755,7 @@ async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_
         None,
         MagicMock(),
     )
+    strip_caller_system_tags(mapped)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(mapped_request, mapped, UserAPIKeyAuth(api_key="qa-key"))
 
     assert _client_tag_rejection(route, mapped, mapped_request) == _client_tag_rejection(
