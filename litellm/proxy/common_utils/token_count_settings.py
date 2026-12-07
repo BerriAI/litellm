@@ -175,7 +175,9 @@ def _first_framing(source: Mapping[str, object], keys: tuple[str, ...]) -> int |
 
 
 def _configured_framing(configured: Mapping[str, object], default: Mapping[str, object], *keys: str) -> int | None:
-    operator_sets_one: Final = _first_framing(configured, (*keys, "token_count_framing")) is not None
+    operator_sets_one: Final = (
+        _first_framing(configured, (*keys, "token_count_framing", "token_count_non_thinking_framing")) is not None
+    )
     return _first_framing(configured if operator_sets_one else default, keys)
 
 

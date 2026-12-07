@@ -88,6 +88,10 @@ def test_a_native_responses_count_reads_thinking_from_the_body_the_host_receives
         ({"reasoning": {"effort": "none", "summary": "auto"}}, ["high"], True),
         ({"reasoning": {"effort": "none"}}, ["none", "high"], False),
         ({"reasoning": {"effort": "none"}}, None, False),
+        ({"reasoning_effort": {"effort": "none"}}, None, False),
+        ({"reasoning_effort": {"effort": "none", "summary": "auto"}}, ["none", "high"], False),
+        ({"reasoning_effort": {"effort": "none"}}, ["high"], True),
+        ({"reasoning_effort": {"effort": "high"}}, None, True),
     ],
 )
 def test_a_native_responses_count_reads_the_reasoning_level_the_deployment_lets_through(

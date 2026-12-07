@@ -6,6 +6,9 @@ from typing import Final
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypeAliasType, TypedDict
 
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    LiteLLMResponsesTransformationHandler,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -236,7 +239,14 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
         if (value := _last_set((deployment.params, request), name)) is not None
     }
     effort: Final = switches.get("reasoning_effort")
-    requested: Final = switches.get("reasoning", None if effort is None else {"effort": effort})
+    requested: Final = switches.get(
+        "reasoning",
+        None
+        if effort is None
+        else LiteLLMResponsesTransformationHandler().map_reasoning_effort(
+            effort, deployment.model, deployment.custom_llm_provider
+        ),
+    )
     reasoning: Final = resolve_deployment_reasoning_effort(
         _requested_effort(requested),
         model=deployment.model,
