@@ -229,9 +229,10 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.asyncio
 async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(monkeypatch: pytest.MonkeyPatch) -> None:
     import hmac as hmac_mod
+    from litellm.proxy import proxy_server
     from litellm.proxy.moyai_endpoints import _sign_connect_code
 
-    await _exchange_env(monkeypatch)
+    _, mint_calls, _ = await _exchange_env(monkeypatch)
     real_digest: Final = hmac_mod.digest
     digests: list[str] = []
 
@@ -240,11 +241,11 @@ async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(mo
         return real_digest(key, msg, digest)
 
     monkeypatch.setattr(hmac_mod, "digest", recording_digest)
-    code = _sign_connect_code("sk-master", "https://moyai.example.com", "admin-user")
+    code = _sign_connect_code(proxy_server.master_key, "https://moyai.example.com", "admin-user")
 
-    response = await _exchange_call(code, "https://moyai.example.com")
+    await _exchange_call(code, "https://moyai.example.com")
 
-    assert response.api_key == "sk-new-virtual-key"
+    assert len(mint_calls) == 1
     assert digests == ["sha256", "sha256"]
 
 
