@@ -6,7 +6,7 @@
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional
+from typing import TYPE_CHECKING, Final, Literal, Optional
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -167,7 +167,7 @@ class ZscalerAIGuard(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: "GenericGuardrailAPIInputs",
-        request_data: dict[str, Any],
+        request_data: dict,
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> "GenericGuardrailAPIInputs":
@@ -231,7 +231,13 @@ class ZscalerAIGuard(CustomGuardrail):
             zscaler_ai_guard_result = None
             direction: Final = "OUT" if input_type == "response" else "IN"
             verbose_proxy_logger.debug("direction: %s", direction)
-            content: Final = self._content_to_scan(inputs, request_data, input_type)
+            tool_name: Final[object] = request_data.get("mcp_tool_name")
+            arguments: Final[object] = (
+                request_data.get("mcp_arguments") or request_data.get("arguments")
+                if input_type == "request" and isinstance(tool_name, str) and tool_name
+                else None
+            )
+            content: Final = self._content_to_scan(inputs, input_type, tool_name, arguments)
             if content:
                 zscaler_ai_guard_result = await self.make_zscaler_ai_guard_api_call(
                     zscaler_ai_guard_url=self.zscaler_ai_guard_url,
@@ -259,8 +265,9 @@ class ZscalerAIGuard(CustomGuardrail):
     def _content_to_scan(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
+        tool_name: object,
+        arguments: object,
     ) -> str | None:
         structured_messages: Final = inputs.get("structured_messages") or []
         scans_last_user_turn: Final = (
@@ -271,9 +278,7 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = (
             self._last_user_turn_texts(structured_messages) if scans_last_user_turn else inputs.get("texts", [])
         )
-        tool_name: Final = request_data.get("mcp_tool_name")
         if input_type == "request" and isinstance(tool_name, str) and tool_name:
-            arguments: Final = request_data.get("mcp_arguments") or request_data.get("arguments")
             labels: Final = json_unrewritable_labels(arguments)
             return " ".join((*texts, tool_name, *(labels or ())))
         return " ".join(texts) if texts else None
