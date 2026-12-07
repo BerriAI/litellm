@@ -1233,7 +1233,7 @@ class InMemoryGuardrailHandler:
             for key in all_keys:
                 old_val = existing_dict.get(key)
                 new_val = new_dict.get(key)
-                if old_val != new_val:
+                if old_val != new_val or isinstance(old_val, bool) != isinstance(new_val, bool):
                     changed_fields[key] = {"old": old_val, "new": new_val}
         elif existing_dict != new_dict:
             changed_fields = {"litellm_params": {"old": existing_dict, "new": new_dict}}

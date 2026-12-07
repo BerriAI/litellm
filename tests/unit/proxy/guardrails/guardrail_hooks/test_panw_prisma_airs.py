@@ -33,6 +33,7 @@ from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
 )
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
+from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsGuardrailConfigModel
 from litellm.types.utils import (
     ChatCompletionCustomToolCallPayload,
     ChatCompletionMessageCustomToolCall,
@@ -6689,6 +6690,162 @@ class TestPanwAirsServerToolCalls:
             ]
         }
         assert message.tool_calls is None
+
+
+_OTHER_NAME: Final = {"profile_name": "other-profile"}
+_OTHER_ID: Final = {"profile_id": "other-profile-id"}
+_OTHER_BOTH: Final = {"profile_name": "other-profile", "profile_id": "other-profile-id"}
+_CONFIGURED: Final = {"profile_name": "test_profile"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "configured_profile", "request_metadata", "scanned_profile"),
+    [
+        (False, "test_profile", _OTHER_NAME, _CONFIGURED),
+        (False, "test_profile", _OTHER_ID, _CONFIGURED),
+        (False, "test_profile", _OTHER_BOTH, _CONFIGURED),
+        (False, "test_profile", {"requester_metadata": _OTHER_NAME}, _CONFIGURED),
+        (False, "test_profile", {"requester_metadata": _OTHER_ID}, _CONFIGURED),
+        (False, "test_profile", {}, _CONFIGURED),
+        (False, None, _OTHER_BOTH, None),
+        (False, None, {"requester_metadata": _OTHER_ID}, None),
+        (True, "test_profile", _OTHER_BOTH, _OTHER_BOTH),
+        ("true", "test_profile", _OTHER_BOTH, _OTHER_BOTH),
+        (True, "test_profile", {"requester_metadata": _OTHER_NAME}, _OTHER_NAME),
+        (True, "test_profile", _OTHER_ID, {"profile_id": "other-profile-id", "profile_name": "test_profile"}),
+        (True, "test_profile", {}, _CONFIGURED),
+        (True, None, _OTHER_ID, _OTHER_ID),
+    ],
+)
+async def test_scan_profile_comes_from_request_metadata_only_with_the_override_setting(
+    setting: object,
+    configured_profile: str | None,
+    request_metadata: Mapping[str, object],
+    scanned_profile: object,
+) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1", "report_id": "r1"})
+
+    transport: Final = MagicMock(side_effect=respond)
+    handler: Final = make_handler(
+        http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        profile_name=configured_profile,
+        allow_request_profile_override=setting,
+    )
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+        cache=DualCache(),
+        data=_simple_data(litellm_call_id="call-1", metadata=copy.deepcopy(dict(request_metadata))),
+        call_type="completion",
+    )
+
+    assert [json.loads(call.args[0].content).get("ai_profile") for call in transport.call_args_list] == [
+        scanned_profile
+    ]
+
+
+@pytest.mark.parametrize(("configured", "expected"), [({}, False), ({"allow_request_profile_override": True}, True)])
+def test_override_setting_is_declared_on_the_config_model(configured: Mapping[str, bool], expected: bool) -> None:
+    assert PanwPrismaAirsGuardrailConfigModel(**configured).allow_request_profile_override is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "request_metadata", "warnings"),
+    [
+        (False, _OTHER_NAME, 1),
+        (False, _OTHER_ID, 1),
+        (False, {"requester_metadata": _OTHER_NAME}, 1),
+        (False, {}, 0),
+        (True, _OTHER_BOTH, 0),
+    ],
+)
+async def test_ignored_request_profile_is_logged_once_per_guardrail(
+    setting: bool, request_metadata: Mapping[str, object], warnings: int
+) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1", "report_id": "r1"})
+
+    handler: Final = make_handler(
+        http_client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+        allow_request_profile_override=setting,
+    )
+
+    with patch("litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs.panw_prisma_airs.verbose_proxy_logger") as logger:
+        for call_id in ("call-1", "call-2"):
+            await handler.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+                cache=DualCache(),
+                data=_simple_data(litellm_call_id=call_id, metadata=copy.deepcopy(dict(request_metadata))),
+                call_type="completion",
+            )
+
+    ignored_warnings: Final = [
+        call for call in logger.warning.call_args_list if "allow_request_profile_override" in call.args[0]
+    ]
+    assert len(ignored_warnings) == warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "scanned_profile"),
+    [(False, _CONFIGURED), (True, _OTHER_NAME)],
+)
+async def test_apply_guardrail_scan_profile_follows_the_override_setting(
+    setting: bool, scanned_profile: Mapping[str, object]
+) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1", "report_id": "r1"})
+
+    transport: Final = MagicMock(side_effect=respond)
+    handler: Final = make_handler(
+        http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        allow_request_profile_override=setting,
+    )
+    logging_obj: Final = MagicMock()
+    logging_obj.litellm_call_id = "call-1"
+    logging_obj.model = "gpt-4"
+    logging_obj.model_call_details = {"litellm_params": {"metadata": dict(_OTHER_NAME)}}
+
+    await handler.apply_guardrail(
+        inputs={"texts": ["Hello world"]},
+        request_data={"response": MagicMock()},
+        input_type="response",
+        logging_obj=logging_obj,
+    )
+
+    assert [json.loads(call.args[0].content).get("ai_profile") for call in transport.call_args_list] == [
+        scanned_profile
+    ]
+
+
+@pytest.mark.parametrize(
+    ("configured", "parsed"),
+    [(False, False), ("false", False), (" False ", False), (True, True), ("true", True)],
+)
+def test_override_setting_is_parsed_as_a_boolean(configured: object, parsed: bool) -> None:
+    assert make_handler(allow_request_profile_override=configured).allow_request_profile_override is parsed
+
+
+def test_override_setting_rejects_a_value_that_is_not_a_boolean() -> None:
+    with pytest.raises(ValueError, match="allow_request_profile_override"):
+        make_handler(allow_request_profile_override="sometimes")
+
+
+@pytest.mark.parametrize(
+    "configured", [{}, {"allow_request_profile_override": False}, {"allow_request_profile_override": True}]
+)
+def test_override_setting_reaches_the_handler_from_config(configured: Mapping[str, bool]) -> None:
+    litellm_params: Final = LitellmParams(
+        guardrail="panw_prisma_airs", mode="pre_call", api_key="test_key", profile_name="test_profile", **configured
+    )
+
+    with patch("litellm.logging_callback_manager.add_litellm_callback"):
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test_guardrail"})
+
+    assert handler.allow_request_profile_override is configured.get("allow_request_profile_override", False)
 
 
 if __name__ == "__main__":
