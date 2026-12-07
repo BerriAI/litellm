@@ -21,17 +21,14 @@ use crate::{
     batch::{self, BatchFacts},
     builder::{AuthMetadata, BuildError, Lookups, Request, RequestFacts},
     descriptor::{Descriptor, ITPM_KEYS, OTPM_KEYS, PTU_TEAM},
-    engine::{
-        Ctx, Engine, Now, Op, Policy, ReservedIo, RpmCharge, Settlement, SlotAcquisition,
-        Unverifiable, WindowCheck,
-    },
+    engine::{Ctx, Engine, Now, Op, Policy, ReservedIo, Settlement, SlotAcquisition, Unverifiable},
     enqueued::{EnqueuedOutcome, EnqueuedTokens, process_monotonic},
     hosted::Reservation,
     ptu::{Ceiling, Usage, settlement_tokens},
     refusal,
     settings::{TokenRateLimitType, fail_closed_setting, force_grouping_setting},
     state::{CapDecision, IoReservation, LimiterState, RateLimitedModel, Stash},
-    status::{Code, LimitKind, Response, Status, WindowIdentity, header_map},
+    status::{Code, Response, Status, WindowIdentity, header_map},
 };
 
 pub const NAME: &str = "parallel_request_limiter_v3";
@@ -279,8 +276,6 @@ pub struct PreCallInputs {
     pub phase: Phase,
     pub call_id: Option<String>,
     pub nested: bool,
-    pub record_mcp_rpm: bool,
-    pub admitted_mcp_rpm: Vec<RpmCharge>,
     pub identity: Option<String>,
     pub policy: PolicyFacts,
     pub metadata: AuthMetadata,
@@ -342,38 +337,6 @@ impl Default for CapSettings {
             responses_min_output_tokens: 16,
         }
     }
-}
-
-fn apply_mcp_rpm_admission(
-    descriptors: &mut [Descriptor],
-    admitted: &[RpmCharge],
-) -> Option<Response> {
-    for descriptor in descriptors {
-        let Some(charge) = admitted
-            .iter()
-            .find(|charge| charge.key == descriptor.key && charge.value == descriptor.value)
-        else {
-            continue;
-        };
-        let Some(limit) = descriptor
-            .rate_limit
-            .as_mut()
-            .and_then(|limits| limits.requests_per_unit.take())
-        else {
-            continue;
-        };
-        if charge.used > limit {
-            return Some(Response::over(Status {
-                code: Code::OverLimit,
-                current_limit: limit,
-                limit_remaining: limit.saturating_sub(charge.used),
-                rate_limit_type: LimitKind::Requests,
-                descriptor_key: charge.key.clone(),
-                descriptor_value: Some(charge.value.clone()),
-            }));
-        }
-    }
-    None
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -677,7 +640,7 @@ impl ParallelRequestLimiter {
         facts: &PreCallFacts,
         ctx: Ctx<'_>,
     ) -> Result<Option<Abort>, Unverifiable> {
-        if let Some(abort) = self.first_pass(state, facts, ctx, None).await? {
+        if let Some(abort) = self.first_pass(state, facts, ctx).await? {
             return Ok(Some(abort));
         }
         if facts.phase == Phase::FirstPass || !state.stash().first_pass_admitted {
@@ -748,7 +711,6 @@ impl ParallelRequestLimiter {
         state: &LimiterState,
         facts: &PreCallFacts,
         ctx: Ctx<'_>,
-        rpm_charges: Option<&mut Vec<RpmCharge>>,
     ) -> Result<Option<Abort>, Unverifiable> {
         let descriptors = &facts.descriptors;
         let settings = self.engine.settings();
@@ -806,9 +768,9 @@ impl ParallelRequestLimiter {
         };
         let response = self
             .engine
-            .check_windows(
+            .should_rate_limit(
                 &first_pass,
-                WindowCheck::Increment(rpm_charges),
+                false,
                 settings.tpm_reservation_enabled,
                 slot_id.as_deref(),
                 reuse,
@@ -1942,7 +1904,6 @@ impl ParallelRequestLimiter {
         match input.hook {
             Hook::PreCall => {
                 let inputs: PreCallInputs = port_inputs(input.hook, inputs)?;
-                let record_mcp_rpm = inputs.record_mcp_rpm;
                 let held = LimiterState::default();
                 let facts = match self.pre_call_facts(state, &held, input, inputs)? {
                     Ok(Some(facts)) => facts,
@@ -1974,16 +1935,11 @@ impl ParallelRequestLimiter {
                         .as_ref()
                         .and_then(|limits| limits.estimated_output_tokens.as_ref()),
                 };
-                Ok(Box::pin(self.pre_call_hosted(
-                    state,
-                    &held,
-                    facts,
-                    ctx,
-                    reservation,
-                    record_mcp_rpm,
-                ))
-                .await?
-                .map(Verdict::Abort))
+                Ok(
+                    Box::pin(self.pre_call_hosted(state, &held, facts, ctx, reservation))
+                        .await?
+                        .map(Verdict::Abort),
+                )
             }
             Hook::PostCallSuccess => {
                 let inputs: PostCallSuccessInputs = port_inputs(input.hook, inputs)?;
@@ -2088,7 +2044,7 @@ impl ParallelRequestLimiter {
                 }
                 Err(error) => return Err(CallbackError::Failed(error.to_string())),
             };
-            let mut descriptors: Vec<Descriptor> =
+            let descriptors: Vec<Descriptor> =
                 match serde_json::from_value(Value::Array(built.descriptors)) {
                     Ok(descriptors) => descriptors,
                     Err(error) => {
@@ -2101,20 +2057,6 @@ impl ParallelRequestLimiter {
                         };
                     }
                 };
-            if call.kind.call_type == MCP_TOOL_CALL_TYPE
-                && !inputs.admitted_mcp_rpm.is_empty()
-                && let Some(over) =
-                    apply_mcp_rpm_admission(&mut descriptors, &inputs.admitted_mcp_rpm)
-                && let Some(abort) = refusal::rate_limited(
-                    &over,
-                    &descriptors,
-                    requested_model.as_deref(),
-                    self.engine.now(),
-                    self.engine.settings().window_size,
-                )
-            {
-                return Ok(Err(abort));
-            }
             (
                 PreCallFacts {
                     descriptors,

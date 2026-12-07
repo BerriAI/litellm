@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import sys
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
@@ -9,12 +8,12 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
 
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import TypedDict
 
 import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_cache import RedisCache, log_redis_failure, redis_unavailable_errors
 from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -33,7 +32,6 @@ from litellm.proxy.auth.budget_throttle import throttled_limit
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, socket_session_usage
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, RpmCharge, current_mcp_rpm_step
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -89,7 +87,7 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
-_CACHED_REQUEST_COUNT: Final = TypeAdapter(int | float | None)
+_CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -121,45 +119,15 @@ def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
 _RateLimitScopeType: TypeAlias = Literal["key", "model_per_key", "user", "customer", "team"]
 _Counter: TypeAlias = Literal["current_requests", "current_tpm", "current_rpm"]
 
-_RESERVE_BUCKET: Final = """
-local stored = redis.call('GET', KEYS[1])
-local row = stored and cjson.decode(stored) or {current_requests=0, current_tpm=0, current_rpm=tonumber(ARGV[1])}
-local arrival = tonumber(ARGV[4])
-local rpm_limit = tonumber(ARGV[5])
-local rpm = row.current_rpm
-local requests = row.current_requests
-local rpm_ok = (arrival < 0 and rpm < rpm_limit) or (arrival >= 0 and arrival <= rpm_limit)
-if rpm_ok and requests < tonumber(ARGV[2]) and row.current_tpm < tonumber(ARGV[3]) then
-    row.current_requests = requests + 1
-    row.current_rpm = rpm + (arrival < 0 and 1 or 0)
-    redis.call('SET', KEYS[1], cjson.encode(row), 'EX', 60)
-end
-return {requests, row.current_tpm, rpm}
-"""
-_SETTLE_BUCKET: Final = """
-local stored = redis.call('GET', KEYS[1])
-if not stored and tonumber(ARGV[3]) < 0 then return end
-local row = stored and cjson.decode(stored) or {current_requests=tonumber(ARGV[3]), current_tpm=0, current_rpm=tonumber(ARGV[4])}
-row.current_requests = math.max(0, row.current_requests - tonumber(ARGV[1]))
-row.current_tpm = row.current_tpm + tonumber(ARGV[2])
-row.current_rpm = math.max(0, row.current_rpm - tonumber(ARGV[5]))
-redis.call('SET', KEYS[1], cjson.encode(row), 'EX', 60)
-"""
-_COUNTERS: Final = TypeAdapter(tuple[int, int, int])
-_BUCKET_ROW: Final = TypeAdapter(CurrentItemRateLimit)
-
 
 @dataclass(frozen=True, slots=True)
 class _RateLimitScope:
     rate_limit_type: _RateLimitScopeType
     counter_key: str
+    current: Mapping[str, int] | None
     max_parallel_requests: int
     tpm_limit: int
     rpm_limit: int
-
-    @property
-    def owner(self) -> str:
-        return self.counter_key.rsplit("::", 2)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,25 +140,24 @@ def _limit_or_unlimited(limit: int | None) -> int:
     return sys.maxsize if limit is None else limit
 
 
-def _limit_reached(current: CurrentItemRateLimit | None, counter: _Counter, limit: int) -> bool:
+def _limit_reached(current: Mapping[str, int] | None, counter: _Counter, limit: int) -> bool:
     return limit == 0 if current is None else int(current[counter]) >= limit
 
 
-def _reached_limit(
-    scope: _RateLimitScope, current: CurrentItemRateLimit | None, admitted_rpm: int | None
-) -> RateLimitType | None:
+def _reached_limit(scope: _RateLimitScope) -> RateLimitType | None:
     dimensions: Final[tuple[tuple[RateLimitType, _Counter, int], ...]] = (
         (RateLimitType.CONCURRENT_REQUESTS, "current_requests", scope.max_parallel_requests),
         (RateLimitType.TOKENS, "current_tpm", scope.tpm_limit),
         (RateLimitType.REQUESTS, "current_rpm", scope.rpm_limit),
     )
-    for limit_type, counter, limit in dimensions:
-        if counter == "current_rpm" and admitted_rpm is not None:
-            if admitted_rpm > limit:
-                return limit_type
-        elif _limit_reached(current, counter, limit):
-            return limit_type
-    return None
+    return next(
+        (limit_type for limit_type, counter, limit in dimensions if _limit_reached(scope.current, counter, limit)),
+        None,
+    )
+
+
+def _token_limit_reached(scope: _RateLimitScope) -> bool:
+    return _limit_reached(scope.current, "current_tpm", scope.tpm_limit)
 
 
 def _model_limit(limits: Mapping[str, int] | None, model: str | None) -> int | None:
@@ -206,7 +173,7 @@ def _key_model_limits(user_api_key_dict: UserAPIKeyAuth, model: str | None) -> _
 
 
 def _remaining_model_limits(
-    model: str | None, limits: _KeyModelLimits, counted: CurrentItemRateLimit
+    model: str | None, limits: _KeyModelLimits, counted: Mapping[str, int]
 ) -> Mapping[str, int | None]:
     return MappingProxyType(
         {
@@ -220,7 +187,18 @@ def _remaining_model_limits(
     )
 
 
-_admitted_request: Final[ContextVar[bool]] = ContextVar("legacy_parallel_request_admitted", default=False)
+class CacheObject(TypedDict):
+    current_global_requests: dict | None
+    request_count_api_key: dict | None
+    request_count_api_key_model: dict | None
+    request_count_user_id: dict | None
+    request_count_team_id: dict | None
+    request_count_end_user_id: dict | None
+
+
+_admission_write: Final[ContextVar["asyncio.Task[None] | None"]] = ContextVar(
+    "legacy_parallel_request_admission_write", default=None
+)
 
 
 class _PROXY_MaxParallelRequestsHandler(CustomLogger):
@@ -237,119 +215,55 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         except Exception:
             pass
 
-    def _shared_store(self, key: str) -> RedisCache | None:
-        redis: Final = self.internal_usage_cache.dual_cache.redis_cache
-        if redis is not None and self.internal_usage_cache.get_cache(f"{key}::local_only", local_only=True):
-            return None
-        return redis
-
-    def _fall_back_to_local(self, key: str, error: Exception) -> None:
-        log_redis_failure(verbose_proxy_logger, logging.WARNING, "Using worker-local legacy rate limits", error)
-        # Keep this worker's admissions and releases together until the minute rolls over.
-        self.internal_usage_cache.set_cache(f"{key}::local_only", True, local_only=True, ttl=60)
-
-    def _local_bucket(self, key: str) -> CurrentItemRateLimit | None:
-        value: Final = self.internal_usage_cache.get_cache(key, local_only=True)
-        return _BUCKET_ROW.validate_python(value) if value is not None else None
-
-    async def _read_bucket(self, key: str, span: Span | None) -> CurrentItemRateLimit | None:
-        redis: Final = self._shared_store(key)
-        if redis is not None:
-            try:
-                value: Final = await redis.async_get_cache(key, parent_otel_span=span, raise_on_error=True)
-            except redis_unavailable_errors() as error:
-                log_redis_failure(verbose_proxy_logger, logging.WARNING, "Reading local legacy rate limits", error)
-            else:
-                return _BUCKET_ROW.validate_python(value) if value is not None else None
-        return self._local_bucket(key)
-
-    async def _reserve_bucket(
-        self, scopes: list[_RateLimitScope], charge: RpmCharge | None, model: str | None
-    ) -> tuple[CurrentItemRateLimit, bool]:
-        key: Final = scopes[0].counter_key
-        position: Final = charge["used"] if charge is not None else None
-        floor: Final = charge["used"] if charge is not None and charge.get("legacy_bucket") == key else 0
-        redis: Final = self._shared_store(key)
-        shared = False
-        previous: CurrentItemRateLimit | None = None
-        if redis is not None:
-            try:
-                requests, tokens, rpm = _COUNTERS.validate_python(
-                    await redis.async_register_script(_RESERVE_BUCKET)(
-                        keys=[key],
-                        args=[
-                            floor,
-                            min(s.max_parallel_requests for s in scopes),
-                            min(s.tpm_limit for s in scopes),
-                            -1 if position is None else position,
-                            min(s.rpm_limit for s in scopes),
-                        ],
-                    )
-                )
-                previous = CurrentItemRateLimit(current_requests=requests, current_tpm=tokens, current_rpm=rpm)
-                shared = True
-            except redis_unavailable_errors() as error:
-                self._fall_back_to_local(key, error)
-        if not shared:
-            previous = self._local_bucket(key)
-        for scope in scopes:
-            if (reached := _reached_limit(scope, previous, position)) is not None:
-                self._raise_limit_reached(scope, previous, reached, model)
-        counted: Final = CurrentItemRateLimit(
-            current_requests=(previous["current_requests"] if previous else 0) + 1,
-            current_tpm=previous["current_tpm"] if previous else 0,
-            current_rpm=(previous["current_rpm"] if previous else floor) + int(position is None),
-        )
-        if not shared:
-            self.internal_usage_cache.set_cache(key, counted, local_only=True, ttl=60)
-        return counted, shared
-
-    async def _settle_bucket(
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def check_key_in_limits(
         self,
-        key: str,
-        *,
-        released: int,
-        tokens: int,
-        initial_slots: int,
-        initial_rpm: int,
-        refund_rpm: int = 0,
-        use_redis: bool | None = None,
-    ) -> None:
-        redis: Final = (
-            self._shared_store(key) if use_redis is None else self.internal_usage_cache.dual_cache.redis_cache
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+        max_parallel_requests: int,
+        tpm_limit: int,
+        rpm_limit: int,
+        current: Mapping[str, int] | None,
+        request_count_api_key: str,
+        rate_limit_type: _RateLimitScopeType,
+        values_to_update_in_cache: list[tuple[str, object]],
+    ) -> dict:
+        verbose_proxy_logger.info("Current Usage of %s in this minute: %s", rate_limit_type, current)
+        scope: Final = _RateLimitScope(
+            rate_limit_type=rate_limit_type,
+            counter_key=request_count_api_key,
+            current=current,
+            max_parallel_requests=max_parallel_requests,
+            tpm_limit=tpm_limit,
+            rpm_limit=rpm_limit,
         )
-        if use_redis is not False and redis is not None:
-            try:
-                await redis.async_register_script(_SETTLE_BUCKET)(
-                    keys=[key], args=[released, tokens, initial_slots, initial_rpm, refund_rpm]
-                )
-            except redis_unavailable_errors() as error:
-                if initial_slots < 0:
-                    log_redis_failure(
-                        verbose_proxy_logger, logging.WARNING, "Could not refund legacy reservation", error
-                    )
-                    return
-                self._fall_back_to_local(key, error)
-            else:
-                return
-        current: Final = self._local_bucket(key)
-        if current is None and initial_slots < 0:
-            return
-        updated: Final = CurrentItemRateLimit(
-            current_requests=max(0, (current["current_requests"] if current else initial_slots) - released),
-            current_tpm=(current["current_tpm"] if current else 0) + tokens,
-            current_rpm=max(0, (current["current_rpm"] if current else initial_rpm) - refund_rpm),
+        reached: Final = _reached_limit(scope)
+        if reached is not None:
+            self._raise_limit_reached(scope, reached, data.get("model") if data else None)
+        new_val: Final = (
+            {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+            if current is None
+            else {
+                "current_requests": current["current_requests"] + 1,
+                "current_tpm": current["current_tpm"],
+                "current_rpm": current["current_rpm"] + 1,
+            }
         )
-        self.internal_usage_cache.set_cache(key, updated, local_only=True, ttl=60)
+        values_to_update_in_cache.append((request_count_api_key, new_val))
+        await self.internal_usage_cache.async_batch_set_cache(
+            cache_list=values_to_update_in_cache,
+            ttl=60,
+            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            local_only=True,
+        )
+        return new_val
 
     def _raise_limit_reached(
-        self,
-        scope: _RateLimitScope,
-        current: CurrentItemRateLimit | None,
-        reached: RateLimitType,
-        requested_model: str | None,
+        self, scope: _RateLimitScope, reached: RateLimitType, requested_model: str | None
     ) -> NoReturn:
-        if current is None:
+        if scope.current is None:
             self.raise_rate_limit_error(
                 additional_details=(
                     f"{CommonProxyErrors.max_parallel_request_limit_reached.value}. "
@@ -366,9 +280,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             detail=(
                 f"LiteLLM Rate Limit Handler for rate limit type = {scope.rate_limit_type}. "
                 f"{CommonProxyErrors.max_parallel_request_limit_reached.value}. "
-                f"current rpm: {current['current_rpm']}, rpm limit: {scope.rpm_limit}, "
-                f"current tpm: {current['current_tpm']}, tpm limit: {scope.tpm_limit}, "
-                f"current max_parallel_requests: {current['current_requests']}, "
+                f"current rpm: {scope.current['current_rpm']}, rpm limit: {scope.rpm_limit}, "
+                f"current tpm: {scope.current['current_tpm']}, tpm limit: {scope.tpm_limit}, "
+                f"current max_parallel_requests: {scope.current['current_requests']}, "
                 f"max_parallel_requests: {scope.max_parallel_requests}"
             ),
             headers={"retry-after": str(self.time_to_next_minute())},
@@ -410,7 +324,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         ``rate_limit_type`` defaults to ``CONCURRENT_REQUESTS`` because every
         existing internal caller of this helper hits the parallel-request cap
         (the global-limit branch in ``async_pre_call_hook`` and the
-        empty-bucket check). Callers that know
+        all-zeros base case in ``check_key_in_limits``). Callers that know
         the dimension exactly should pass it explicitly.
 
         ``requested_model`` is resolved via :func:`get_llm_provider` so the
@@ -436,7 +350,51 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             descriptor_key=descriptor_key,
         )
 
-    def _rate_limit_scopes(
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def get_all_cache_objects(
+        self,
+        current_global_requests: str | None,
+        request_count_api_key: str | None,
+        request_count_api_key_model: str | None,
+        request_count_user_id: str | None,
+        request_count_team_id: str | None,
+        request_count_end_user_id: str | None,
+        parent_otel_span: Span | None = None,
+    ) -> CacheObject:
+        keys: Final = [
+            current_global_requests,
+            request_count_api_key,
+            request_count_api_key_model,
+            request_count_user_id,
+            request_count_team_id,
+            request_count_end_user_id,
+        ]
+        results: Final = await self.internal_usage_cache.async_batch_get_cache(
+            keys=keys,
+            parent_otel_span=parent_otel_span,
+        )
+
+        if results is None:
+            return CacheObject(
+                current_global_requests=None,
+                request_count_api_key=None,
+                request_count_api_key_model=None,
+                request_count_user_id=None,
+                request_count_team_id=None,
+                request_count_end_user_id=None,
+            )
+
+        return CacheObject(
+            current_global_requests=results[0],
+            request_count_api_key=results[1],
+            request_count_api_key_model=results[2],
+            request_count_user_id=results[3],
+            request_count_team_id=results[4],
+            request_count_end_user_id=results[5],
+        )
+
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def _rate_limit_scopes(
         self, user_api_key_dict: UserAPIKeyAuth, model: str | None, model_limits: _KeyModelLimits | None
     ) -> tuple[_RateLimitScope, ...]:
         api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
@@ -446,11 +404,21 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         user_counter: Final = f"{user_api_key_dict.user_id}::{precise_minute}::request_count"
         team_counter: Final = f"{user_api_key_dict.team_id}::{precise_minute}::request_count"
         end_user_counter: Final = f"{user_api_key_dict.end_user_id}::{precise_minute}::request_count"
+        cache_objects: Final = await self.get_all_cache_objects(
+            current_global_requests=None,
+            request_count_api_key=key_counter if api_key is not None else None,
+            request_count_api_key_model=key_model_counter if api_key is not None and model is not None else None,
+            request_count_user_id=user_counter if user_api_key_dict.user_id is not None else None,
+            request_count_team_id=team_counter if user_api_key_dict.team_id is not None else None,
+            request_count_end_user_id=end_user_counter if user_api_key_dict.end_user_id is not None else None,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+        )
         throttle_pct: Final = user_api_key_dict.budget_throttle_pct
         scopes: Final = (
             _RateLimitScope(
                 rate_limit_type="key",
                 counter_key=key_counter,
+                current=cache_objects["request_count_api_key"],
                 max_parallel_requests=_limit_or_unlimited(user_api_key_dict.max_parallel_requests),
                 tpm_limit=_limit_or_unlimited(throttled_limit(user_api_key_dict.tpm_limit, throttle_pct)),
                 rpm_limit=_limit_or_unlimited(throttled_limit(user_api_key_dict.rpm_limit, throttle_pct)),
@@ -460,6 +428,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _RateLimitScope(
                 rate_limit_type="model_per_key",
                 counter_key=key_model_counter,
+                current=cache_objects["request_count_api_key_model"],
                 max_parallel_requests=sys.maxsize,
                 tpm_limit=model_limits.tpm_limit or sys.maxsize,
                 rpm_limit=model_limits.rpm_limit or sys.maxsize,
@@ -469,6 +438,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _RateLimitScope(
                 rate_limit_type="user",
                 counter_key=user_counter,
+                current=cache_objects["request_count_user_id"],
                 max_parallel_requests=sys.maxsize,
                 tpm_limit=_limit_or_unlimited(user_api_key_dict.user_tpm_limit),
                 rpm_limit=_limit_or_unlimited(user_api_key_dict.user_rpm_limit),
@@ -478,6 +448,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _RateLimitScope(
                 rate_limit_type="team",
                 counter_key=team_counter,
+                current=cache_objects["request_count_team_id"],
                 max_parallel_requests=sys.maxsize,
                 tpm_limit=_limit_or_unlimited(user_api_key_dict.team_tpm_limit),
                 rpm_limit=_limit_or_unlimited(user_api_key_dict.team_rpm_limit),
@@ -487,6 +458,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _RateLimitScope(
                 rate_limit_type="customer",
                 counter_key=end_user_counter,
+                current=cache_objects["request_count_end_user_id"],
                 max_parallel_requests=sys.maxsize,
                 tpm_limit=_limit_or_unlimited(user_api_key_dict.end_user_tpm_limit),
                 rpm_limit=_limit_or_unlimited(user_api_key_dict.end_user_rpm_limit),
@@ -501,30 +473,17 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict[str, object] | None,
+        data: dict,
         call_type: str,
     ) -> None:
         self.print_verbose("Inside Max Parallel Request Pre-Call Hook")
         if data is None:
             data = {}
-        input_metadata: Final = as_str_mapping(data.get("metadata"))
-        metadata: Final = input_metadata if isinstance(input_metadata, dict) else dict(input_metadata or {})
-        global_limit: Final = metadata.get("global_max_parallel_requests")
-        global_max_parallel_requests: Final = global_limit if isinstance(global_limit, int) else None
-        model: Final = data.get("model")
-        requested_model: Final = model if isinstance(model, str) else None
+        global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
 
-        _admitted_request.set(False)
-
-        model_limits: Final = _key_model_limits(user_api_key_dict, requested_model)
-
-        step: Final = current_mcp_rpm_step() if call_type == CallTypes.call_mcp_tool.value else None
-        admitted: Final = (
-            {(charge["key"], charge["value"]): charge for charge in step} if isinstance(step, tuple) else {}
-        )
-        buckets: Final[dict[str, list[_RateLimitScope]]] = {}
-        for scope in self._rate_limit_scopes(user_api_key_dict, requested_model, model_limits):
-            buckets.setdefault(scope.counter_key, []).append(scope)
+        values_to_update_in_cache: list[
+            tuple[str, object]
+        ] = []  # values that need to get updated in cache, will run a batch_set_cache after this function
 
         if global_max_parallel_requests is not None:
             # get value from cache
@@ -543,7 +502,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             if current_global_requests >= global_max_parallel_requests:
                 self.raise_rate_limit_error(
                     additional_details=f"Hit Global Limit: Limit={global_max_parallel_requests}, current: {current_global_requests}",
-                    requested_model=requested_model,
+                    requested_model=data.get("model") if data else None,
                 )
             # if below -> increment
             else:
@@ -553,49 +512,52 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     local_only=True,
                     litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                 )
-        reservations: Final[list[tuple[str, bool, bool]]] = []
-        charges: Final[list[RpmCharge]] = []
-        try:
-            for key, scopes in buckets.items():
-                receipt = next(
-                    (
-                        admitted[identity]
-                        for scope in scopes
-                        if (identity := (scope.rate_limit_type, scope.owner)) in admitted
-                    ),
-                    None,
-                )
-                counted, shared = await self._reserve_bucket(scopes, receipt, requested_model)
-                reservations.append((key, shared, receipt is None))
-                for scope in scopes:
-                    if isinstance(step, McpRpmAdmission):
-                        charges.append(
-                            RpmCharge(
-                                key=scope.rate_limit_type,
-                                value=scope.owner,
-                                used=counted["current_rpm"],
-                                legacy_bucket=key,
-                            )
-                        )
-                    if scope.rate_limit_type == "model_per_key" and model_limits is not None:
-                        metadata.update(_remaining_model_limits(requested_model, model_limits, counted))
-                        data["metadata"] = metadata
-        except (Exception, asyncio.CancelledError):
-            for key, shared, fresh in reservations:
-                await self._settle_bucket(
-                    key, released=1, tokens=0, initial_slots=-1, initial_rpm=0, refund_rpm=int(fresh), use_redis=shared
-                )
-            if global_max_parallel_requests is not None:
-                await self.internal_usage_cache.async_increment_cache(
-                    key="global_max_parallel_requests",
-                    value=-1,
-                    local_only=True,
+        _model: Final = data.get("model", None)
+        model_limits: Final = _key_model_limits(user_api_key_dict, _model)
+
+        for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+            await self._admit_scope(
+                user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
+            )
+
+        _admission_write.set(
+            asyncio.create_task(
+                self.internal_usage_cache.async_batch_set_cache(
+                    cache_list=values_to_update_in_cache,
+                    ttl=60,
                     litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                )
-            raise
-        if isinstance(step, McpRpmAdmission):
-            step.charges = tuple(charges)
-        _admitted_request.set(True)
+                )  # don't block execution for cache updates
+            )
+        )
+
+    async def _admit_scope(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+        scope: _RateLimitScope,
+        model_limits: _KeyModelLimits | None,
+        values_to_update_in_cache: list[tuple[str, object]],
+    ) -> None:
+        counted: Final = await self.check_key_in_limits(
+            user_api_key_dict=user_api_key_dict,
+            cache=cache,
+            data=data,
+            call_type=call_type,
+            max_parallel_requests=scope.max_parallel_requests,
+            current=scope.current,
+            request_count_api_key=scope.counter_key,
+            tpm_limit=scope.tpm_limit,
+            rpm_limit=scope.rpm_limit,
+            rate_limit_type=scope.rate_limit_type,
+            values_to_update_in_cache=values_to_update_in_cache,
+        )
+        if scope.rate_limit_type != "model_per_key" or model_limits is None:
+            return
+        if "metadata" not in data:
+            data["metadata"] = {}
+        data["metadata"].update(_remaining_model_limits(data.get("model"), model_limits, counted))
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def enforce_token_limits_for_frame(
@@ -604,14 +566,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         requested_model: str | None,
         call_type: str = CallTypes.aresponses_websocket.value,
     ) -> None:
-        for scope in self._rate_limit_scopes(
+        scopes: Final = await self._rate_limit_scopes(
             user_api_key_dict, requested_model, _key_model_limits(user_api_key_dict, requested_model)
-        ):
-            if scope.tpm_limit == sys.maxsize:
-                continue
-            current = await self._read_bucket(scope.counter_key, user_api_key_dict.parent_otel_span)
-            if _limit_reached(current, "current_tpm", scope.tpm_limit):
-                self._raise_limit_reached(scope, current, RateLimitType.TOKENS, requested_model)
+        )
+        refused: Final = next((scope for scope in scopes if _token_limit_reached(scope)), None)
+        if refused is not None:
+            self._raise_limit_reached(refused, RateLimitType.TOKENS, requested_model)
 
     async def charge_realtime_turn_usage(
         self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
@@ -639,9 +599,13 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         )
 
     async def async_release_admitted_max_parallel_requests(self, user_api_key_dict: UserAPIKeyAuth) -> None:
-        if not _admitted_request.get():
+        """Release the slot this request's ``async_pre_call_hook`` took, once its counter write has landed, and
+        nothing when it never admitted."""
+        admission_write: Final = _admission_write.get()
+        if admission_write is None:
             return
-        _admitted_request.set(False)
+        _admission_write.set(None)
+        await admission_write
         await self.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
 
     @with_service_target(RATE_LIMITS_TARGET)
@@ -701,9 +665,36 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 response_obj,
             )
 
-            buckets: Final[dict[str, int]] = {}
+            # ------------
+            # Update usage - API Key
+            # ------------
+
+            values_to_update_in_cache: Final[list[tuple[str, object]]] = []
+
             if user_api_key is not None:
-                buckets[f"{user_api_key}::{precise_minute}::request_count"] = 0
+                request_count_api_key = f"{user_api_key}::{precise_minute}::request_count"
+
+                current: dict[str, int] = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": uncounted_minute_requests,
+                    "current_tpm": 0,
+                    "current_rpm": 0,
+                }
+
+                new_val = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"] + total_tokens,
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
+                values_to_update_in_cache.append((request_count_api_key, new_val))
+
+            # ------------
+            # Update usage - model group + API Key
+            # ------------
             routed_model_group: Final = key_metadata.get("model_group")
             model_group: Final = get_model_group_from_litellm_kwargs(kwargs) or (
                 routed_model_group if isinstance(routed_model_group, str) else None
@@ -725,18 +716,103 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     or _success_rpm_limit is not None
                 )
             ):
-                buckets[f"{user_api_key}::{model_group}::{precise_minute}::request_count"] = 0
-            for owner in (user_api_key_user_id, user_api_key_team_id, user_api_key_end_user_id):
-                if owner is not None:
-                    buckets.setdefault(f"{owner}::{precise_minute}::request_count", uncounted_minute_requests)
-            for key, initial_rpm in buckets.items():
-                await self._settle_bucket(
-                    key,
-                    released=released,
-                    tokens=total_tokens,
-                    initial_slots=uncounted_minute_requests,
-                    initial_rpm=initial_rpm,
-                )
+                request_count_api_key = f"{user_api_key}::{model_group}::{precise_minute}::request_count"
+
+                current = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": uncounted_minute_requests,
+                    "current_tpm": 0,
+                    "current_rpm": 0,
+                }
+
+                new_val = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"] + total_tokens,
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
+                values_to_update_in_cache.append((request_count_api_key, new_val))
+
+            # ------------
+            # Update usage - User
+            # ------------
+            if user_api_key_user_id is not None:
+                request_count_api_key = f"{user_api_key_user_id}::{precise_minute}::request_count"
+
+                current = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": uncounted_minute_requests,
+                    "current_tpm": 0,
+                    "current_rpm": uncounted_minute_requests,
+                }
+
+                new_val = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"] + total_tokens,
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
+                values_to_update_in_cache.append((request_count_api_key, new_val))
+
+            # ------------
+            # Update usage - Team
+            # ------------
+            if user_api_key_team_id is not None:
+                request_count_api_key = f"{user_api_key_team_id}::{precise_minute}::request_count"
+
+                current = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": uncounted_minute_requests,
+                    "current_tpm": 0,
+                    "current_rpm": uncounted_minute_requests,
+                }
+
+                new_val = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"] + total_tokens,
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
+                values_to_update_in_cache.append((request_count_api_key, new_val))
+
+            # ------------
+            # Update usage - End User
+            # ------------
+            if user_api_key_end_user_id is not None:
+                request_count_api_key = f"{user_api_key_end_user_id}::{precise_minute}::request_count"
+
+                current = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": uncounted_minute_requests,
+                    "current_tpm": 0,
+                    "current_rpm": uncounted_minute_requests,
+                }
+
+                new_val = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"] + total_tokens,
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
+                values_to_update_in_cache.append((request_count_api_key, new_val))
+
+            await self.internal_usage_cache.async_batch_set_cache(
+                cache_list=values_to_update_in_cache,
+                ttl=60,
+                litellm_parent_otel_span=litellm_parent_otel_span,
+            )
         except Exception as e:
             self.print_verbose(e)
 
@@ -785,15 +861,33 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
                 request_count_api_key: Final = f"{user_api_key}::{precise_minute}::request_count"
 
-                await self._settle_bucket(
-                    request_count_api_key,
-                    released=released,
-                    tokens=0,
-                    initial_slots=_request_count_for_an_uncounted_minute(
+                # ------------
+                # Update usage
+                # ------------
+                current: Final = await self.internal_usage_cache.async_get_cache(
+                    key=request_count_api_key,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                ) or {
+                    "current_requests": _request_count_for_an_uncounted_minute(
                         kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
                     ),
-                    initial_rpm=0,
-                )
+                    "current_tpm": 0,
+                    "current_rpm": 0,
+                }
+
+                new_val: Final = {
+                    "current_requests": max(current["current_requests"] - released, 0),
+                    "current_tpm": current["current_tpm"],
+                    "current_rpm": current["current_rpm"],
+                }
+
+                self.print_verbose(f"updated_value in failure call: {new_val}")
+                await self.internal_usage_cache.async_set_cache(
+                    request_count_api_key,
+                    new_val,
+                    ttl=60,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                )  # save in cache for up to 1 min.
         except Exception as e:
             verbose_proxy_logger.exception("Inside Parallel Request Limiter: An exception occurred - %s", e)
 
@@ -882,7 +976,10 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         precise_minute: Final = _precise_minute(self._clock())
         request_count_api_key: Final = f"{api_key}::{precise_minute}::request_count"
-        current: Final = await self._read_bucket(request_count_api_key, user_api_key_dict.parent_otel_span)
+        current: Final[CurrentItemRateLimit | None] = await self.internal_usage_cache.async_get_cache(
+            key=request_count_api_key,
+            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+        )
 
         key_remaining_rpm_limit: int | None = None
         key_rpm_limit: int | None = None

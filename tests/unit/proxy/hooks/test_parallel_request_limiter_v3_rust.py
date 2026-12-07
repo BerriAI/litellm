@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -59,7 +59,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     _merge_ratelimit_statuses_into_additional_headers,  # pyright: ignore[reportPrivateUsage]  # the header merge has no public entry point
     _request_stash,
     atomic_check_and_increment_by_n,
-    claim_request_stash_for_data,
     current_time,
     enforce_mcp_server_rate_limits,
     estimate_input_and_output_tokens,
@@ -74,7 +73,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     should_rate_limit,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3_native import limiter_policy
-from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, mcp_rpm_step
 from litellm.proxy.spend_tracking.input_tokens import models_counted_for
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
@@ -744,125 +742,6 @@ async def test_latest_alias_project_io_frame_reservations_charge_both_names() ->
         for model in (alias, target):
             counter: Final = _counter(scope, f"{auth.project_id}:{model}", "tokens")
             assert await handler.rate_limits.get(counter) == expected
-
-
-@pytest.mark.asyncio
-async def test_mcp_dispatch_charges_the_resolved_team_and_reuses_the_key_charge_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    monkeypatch.setattr(litellm, "callbacks", [handler])
-    key: Final = hash_token("mcp-dispatch")
-    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=2, team_id="first", team_rpm_limit=2)
-    team: Final = caller.model_copy(update={"team_id": "tools"})
-    admission: Final = McpRpmAdmission()
-    data: Final = {"litellm_call_id": "shared-call-id"}
-    with mcp_rpm_step(admission, data):
-        await proxy.pre_call_hook(user_api_key_dict=caller, data=data, call_type="call_mcp_tool")
-    with mcp_rpm_step(admission.take(), data):
-        await proxy.pre_call_hook(user_api_key_dict=team, data=data, call_type="call_mcp_tool")
-    assert _local(handler, _counter("api_key", key, "requests")) == 1
-    assert _local(handler, _counter("team", "first", "requests")) == 1
-    assert _local(handler, _counter("team", "tools", "requests")) == 1
-
-    with mcp_rpm_step(admission.take(), data):
-        await proxy.pre_call_hook(user_api_key_dict=team, data=data, call_type="call_mcp_tool")
-    assert _local(handler, _counter("api_key", key, "requests")) == 2
-    with pytest.raises(ProxyRateLimitError):
-        await proxy.pre_call_hook(user_api_key_dict=team, data=data, call_type="call_mcp_tool")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("first_at_arrival", [True, False], ids=["at-the-limit", "above-the-limit"])
-async def test_mcp_dispatch_applies_a_tighter_limit_to_the_requests_position_at_arrival(
-    monkeypatch: pytest.MonkeyPatch,
-    first_at_arrival: bool,
-) -> None:
-    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    monkeypatch.setattr(litellm, "callbacks", [handler])
-    key: Final = hash_token("mcp-resolved-quota")
-    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=2)
-    admission: Final = McpRpmAdmission()
-    data: Final = {"litellm_call_id": "shared-call-id"}
-
-    async def other_request() -> None:
-        hook_data: Final = data.copy()
-        with mcp_rpm_step(McpRpmAdmission(), hook_data):
-            await proxy.pre_call_hook(user_api_key_dict=caller, data=hook_data, call_type="call_mcp_tool")
-
-    if not first_at_arrival:
-        await asyncio.create_task(other_request())
-    with mcp_rpm_step(admission, data):
-        await proxy.pre_call_hook(user_api_key_dict=caller, data=data, call_type="call_mcp_tool")
-    if first_at_arrival:
-        await asyncio.create_task(other_request())
-    resolved: Final = caller.model_copy(update={"rpm_limit": 1})
-    dispatch: Final[dict[str, object]] = {}
-    expected: Final = nullcontext() if first_at_arrival else pytest.raises(ProxyRateLimitError, match="api_key")
-    with expected, mcp_rpm_step(admission.take(), dispatch):
-        await proxy.pre_call_hook(user_api_key_dict=resolved, data=dispatch, call_type="call_mcp_tool")
-    assert _local(handler, _counter("api_key", key, "requests")) == 2
-
-
-@pytest.mark.asyncio
-async def test_mcp_dispatch_across_windows_charges_only_the_new_team_in_its_window(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    clock: Final = TimeController()
-    handler: Final = _PROXY_MaxParallelRequestsHandler(
-        internal_usage_cache=InternalUsageCache(DualCache()), time_provider=clock.now
-    )
-    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    monkeypatch.setattr(litellm, "callbacks", [handler])
-    key: Final = hash_token("window-crossing-tool")
-    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=1)
-    resolved: Final = caller.model_copy(update={"team_id": "resolved", "team_rpm_limit": 1})
-    admission: Final = McpRpmAdmission()
-    envelope: Final[dict[str, object]] = {}
-    with mcp_rpm_step(admission, envelope):
-        await proxy.pre_call_hook(user_api_key_dict=caller, data=envelope, call_type="call_mcp_tool")
-    clock.advance(handler.window_size + 1)
-    await proxy.pre_call_hook(user_api_key_dict=caller, data={}, call_type="call_mcp_tool")
-    dispatch: Final[dict[str, object]] = {}
-    with mcp_rpm_step(admission.take(), dispatch):
-        await proxy.pre_call_hook(user_api_key_dict=resolved, data=dispatch, call_type="call_mcp_tool")
-    with pytest.raises(ProxyRateLimitError, match="team"):
-        await proxy.pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(team_id="resolved", team_rpm_limit=1), data={}, call_type="call_mcp_tool"
-        )
-
-
-@pytest.mark.asyncio
-async def test_a_reported_rpm_status_does_not_pay_for_a_newly_resolved_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    monkeypatch.setattr(litellm, "callbacks", [handler])
-    data: Final = {"litellm_call_id": "report-only"}
-    key: Final = hash_token("newly-limited-key")
-    claim_request_stash_for_data(data).rate_limit_response = {
-        "overall_code": "OK",
-        "statuses": [
-            {
-                "code": "OK",
-                "current_limit": 5,
-                "limit_remaining": 4,
-                "rate_limit_type": "requests",
-                "descriptor_key": "api_key",
-                "descriptor_value": key,
-            }
-        ],
-    }
-    admission: Final = McpRpmAdmission()
-    with mcp_rpm_step(admission, data):
-        await proxy.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(api_key=key), data=data, call_type="call_mcp_tool")
-    hook_data: Final[dict[str, object]] = {}
-    with mcp_rpm_step(admission.take(), hook_data):
-        await proxy.pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key=key, rpm_limit=1), data=hook_data, call_type="call_mcp_tool"
-        )
-    assert _local(handler, _counter("api_key", key, "requests")) == 1
 
 
 @pytest.mark.asyncio
@@ -2899,9 +2778,7 @@ async def test_post_call_failure_hook_settles_reservation_at_a_billed_image_refu
     ("first_hop_error", "first_hop_usage", "first_hop_tokens"),
     [
         (
-            litellm.InternalServerError(
-                message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"
-            ),
+            litellm.InternalServerError(message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"),
             None,
             0,
         ),
@@ -4559,11 +4436,7 @@ async def test_failed_mcp_tool_calls_keep_their_requests_parallel_slot_and_reser
     for tool_call_id in ("call_1", "call_2"):
         if tools_reached_their_pre_calls:
             await pre_call(
-                {
-                    "model": "MCP: add",
-                    "messages": [{"role": "user", "content": "Tool: add"}],
-                    "mcp_server_name": "math",
-                },
+                {"model": "MCP: add", "messages": [{"role": "user", "content": "Tool: add"}], "mcp_server_name": "math"},
                 CallTypes.call_mcp_tool.value,
             )
         with nested_tool_call_failure():

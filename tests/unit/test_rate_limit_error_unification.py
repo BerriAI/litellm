@@ -18,9 +18,6 @@ the new behavior:
    internal modules.
 """
 
-from datetime import datetime
-from typing import Final
-
 import pytest
 from fastapi import HTTPException
 
@@ -30,21 +27,6 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ProxyRateLimitError,
     map_v3_rate_limit_type,
 )
-
-
-async def _admit_legacy_key(current: dict[str, int] | None, limits: dict[str, int]) -> None:
-    from litellm.caching.caching import DualCache
-    from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
-    from litellm.proxy.utils import InternalUsageCache, hash_token
-
-    now: Final = datetime(2026, 1, 1)
-    cache: Final = DualCache()
-    key: Final = hash_token("legacy-key")
-    if current is not None:
-        cache.set_cache(f"{key}::{now:%Y-%m-%d-%H-%M}::request_count", current)
-    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=lambda: now)
-    await handler.async_pre_call_hook(UserAPIKeyAuth(api_key=key, **limits), cache, {}, "completion")
 
 
 class TestRateLimitErrorCategory:
@@ -534,13 +516,38 @@ class TestProxyHooksActuallyRaiseProxyRateLimitError:
         assert "TPM" in e.detail.get("error", "")
 
     @pytest.mark.asyncio
-    async def test_parallel_request_limiter_v1_rejection_is_a_typed_429(
+    async def test_parallel_request_limiter_v1_check_key_in_limits_inline_raise(
         self,
     ):
+        """Cover the second raise site in v1 parallel_request_limiter
+        (`check_key_in_limits` else-branch) — fires when current usage already
+        meets the limits."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.caching.caching import DualCache
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import (
+            PROXY_MaxParallelRequestsHandler,
+        )
+
+        cache = MagicMock()
+        cache.async_batch_set_cache = AsyncMock(return_value=None)
+        handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=cache)
         with pytest.raises(ProxyRateLimitError) as exc_info:
-            await _admit_legacy_key(
-                {"current_requests": 1, "current_tpm": 10, "current_rpm": 10},
-                {"max_parallel_requests": 1, "tpm_limit": 10, "rpm_limit": 10},
+            await handler.check_key_in_limits(
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-key"),
+                cache=DualCache(),
+                data={},
+                call_type="completion",
+                max_parallel_requests=1,
+                tpm_limit=10,
+                rpm_limit=10,
+                # current already at the limit on every dimension → forces
+                # the inline `raise ProxyRateLimitError(...)` else-branch.
+                current={"current_requests": 1, "current_tpm": 10, "current_rpm": 10},
+                request_count_api_key="x",
+                rate_limit_type="key",
+                values_to_update_in_cache=[],
             )
         e = exc_info.value
         assert e.status_code == 429
@@ -571,9 +578,39 @@ class TestProxyHooksActuallyRaiseProxyRateLimitError:
         ],
     )
     @pytest.mark.asyncio
-    async def test_parallel_request_limiter_v1_inline_raise_dimension_detection(self, current, limits, expected_type):
+    async def test_parallel_request_limiter_v1_inline_raise_dimension_detection(
+        self, current, limits, expected_type
+    ):
+        """
+        v1 parallel_request_limiter's `check_key_in_limits` else-branch must
+        attribute the raise to the dimension that actually tripped — not the
+        first dimension in declaration order.
+        """
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.caching.caching import DualCache
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import (
+            PROXY_MaxParallelRequestsHandler,
+        )
+
+        cache = MagicMock()
+        cache.async_batch_set_cache = AsyncMock(return_value=None)
+        handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=cache)
         with pytest.raises(ProxyRateLimitError) as exc_info:
-            await _admit_legacy_key(current, limits)
+            await handler.check_key_in_limits(
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-key"),
+                cache=DualCache(),
+                data={},
+                call_type="completion",
+                max_parallel_requests=limits["max_parallel_requests"],
+                tpm_limit=limits["tpm_limit"],
+                rpm_limit=limits["rpm_limit"],
+                current=current,
+                request_count_api_key="x",
+                rate_limit_type="key",
+                values_to_update_in_cache=[],
+            )
         assert exc_info.value.rate_limit_type == expected_type
 
     @pytest.mark.parametrize(
@@ -598,9 +635,40 @@ class TestProxyHooksActuallyRaiseProxyRateLimitError:
         ],
     )
     @pytest.mark.asyncio
-    async def test_parallel_request_limiter_v1_base_case_dimension_detection(self, limits, expected_type):
+    async def test_parallel_request_limiter_v1_base_case_dimension_detection(
+        self, limits, expected_type
+    ):
+        """
+        v1 parallel_request_limiter's `check_key_in_limits` base case
+        (``current is None`` and any limit set to 0) must attribute the raise
+        to the most-specific zero. This exercises the new dimension-detection
+        block that was missing patch coverage.
+        """
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.caching.caching import DualCache
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter import (
+            PROXY_MaxParallelRequestsHandler,
+        )
+
+        cache = MagicMock()
+        cache.async_batch_set_cache = AsyncMock(return_value=None)
+        handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=cache)
         with pytest.raises(ProxyRateLimitError) as exc_info:
-            await _admit_legacy_key(None, limits)
+            await handler.check_key_in_limits(
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-key"),
+                cache=DualCache(),
+                data={},
+                call_type="completion",
+                max_parallel_requests=limits["max_parallel_requests"],
+                tpm_limit=limits["tpm_limit"],
+                rpm_limit=limits["rpm_limit"],
+                current=None,  # base case
+                request_count_api_key="x",
+                rate_limit_type="key",
+                values_to_update_in_cache=[],
+            )
         assert exc_info.value.rate_limit_type == expected_type
 
     @pytest.mark.asyncio

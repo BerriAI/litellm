@@ -25,6 +25,7 @@ from litellm.exceptions import (
     GuardrailRaisedException,
     ModifyResponseException,
 )
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
 from litellm.proxy._types import (
     LitellmUserRoles,
@@ -53,7 +54,6 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
     redact_mcp_resource_url,
 )
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
-from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission
 from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
@@ -402,7 +402,6 @@ if MCP_AVAILABLE:
             )
         # MCP_TOOL_CALL_TOOL_NAME: run the same pre-call pipeline as the normal path so the tool
         # execution is spend-logged and guardrail-checked.
-        admission: Final = McpRpmAdmission()
         virtual_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         _request_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the tool start time below
         try:
@@ -413,7 +412,6 @@ if MCP_AVAILABLE:
                 route_type=CallTypes.call_mcp_tool.value,
                 proxy_logging_obj=proxy_logging_obj,
                 general_settings=general_settings,
-                mcp_rpm_admission=admission,
             )
             _tool_start_time: Final = datetime.now()
             result: Final = await handle_mcp_tool_call(
@@ -426,7 +424,6 @@ if MCP_AVAILABLE:
                 oauth2_headers=virtual_oauth2_headers,
                 raw_headers=virtual_raw_headers,
                 litellm_logging_obj=virtual_logging_obj,
-                mcp_rpm_admission=admission,
                 guardrail_context=MCPRequestContext.resolve_guardrail_context(virtual_data),
                 incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, user_api_key_dict),
                 flatten_url_elicitation=True,
@@ -1246,7 +1243,6 @@ if MCP_AVAILABLE:
         data: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
         guardrail_auth: UserAPIKeyAuth,
-        mcp_rpm_admission: McpRpmAdmission,
     ) -> "tuple[CallToolResult | InputRequiredResult, datetime]":
         (
             mcp_auth_header,
@@ -1294,7 +1290,6 @@ if MCP_AVAILABLE:
             raw_headers=TypeAdapter(dict[str, str] | None).validate_python(execution_data.get("raw_headers")),
             client_ip=IPAddressUtils.get_mcp_client_ip(request),
             litellm_logging_obj=logging_obj,
-            mcp_rpm_admission=mcp_rpm_admission,
             guardrail_context=MCPRequestContext.resolve_guardrail_context(execution_data),
             requested_server_id=canonical_server_id,
             incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, user_api_key_dict),
@@ -1368,7 +1363,12 @@ if MCP_AVAILABLE:
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
             if tool_name in VIRTUAL_TOOL_NAMES:
-                return await _handle_virtual_mcp_tool(request, data, tool_name, user_api_key_dict)
+                body_without_server_guardrails: Final = {
+                    key: value for key, value in data.items() if key != MCP_SERVER_GUARDRAILS_KEY
+                }
+                return await _handle_virtual_mcp_tool(
+                    request, body_without_server_guardrails, tool_name, user_api_key_dict
+                )
 
             # Validate required parameters early
             server_id: Final[str | None] = body.get("server_id")
@@ -1440,7 +1440,6 @@ if MCP_AVAILABLE:
                 canonical_server_id,
                 tool_name,
             )
-            admission: Final = McpRpmAdmission()
             try:
                 pre_call_result: Final = await proxy_base_llm_response_processor.common_processing_pre_call_logic(
                     request=request,
@@ -1451,7 +1450,6 @@ if MCP_AVAILABLE:
                     general_settings=general_settings,
                     skip_guardrails=True,
                     logging_auth=guardrail_auth,
-                    mcp_rpm_admission=admission,
                 )
                 data, logging_candidate = TypeAdapter(tuple[dict[str, object], object]).validate_python(pre_call_result)
                 logging_obj: Final[LiteLLMLoggingObj | None] = (
@@ -1470,7 +1468,6 @@ if MCP_AVAILABLE:
                     user_api_key_dict=user_api_key_dict,
                     data=data,
                     logging_obj=logging_obj,
-                    mcp_rpm_admission=admission,
                     guardrail_auth=guardrail_auth,
                 )
                 result: Final = complete_call_tool_result(executed, WireCompat.LEGACY)

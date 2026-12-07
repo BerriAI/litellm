@@ -58,6 +58,7 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
 )
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
@@ -149,7 +150,6 @@ from litellm.proxy.mcp_server.result_conversion import (
     to_call_tool_result,
     url_elicitation_as_error_result,
 )
-from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
@@ -436,7 +436,6 @@ async def _build_virtual_call_logging_obj(
     logging_auth: UserAPIKeyAuth | None = None,
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
-    mcp_rpm_admission: McpRpmAdmission | None = None,
 ) -> LiteLLMLoggingObj | None:
     """Run the pre-call pipeline (guardrails + logging setup) for a virtual
     mcp_tool_call so the SSE path spend-logs like the REST path."""
@@ -464,7 +463,6 @@ async def _build_virtual_call_logging_obj(
         proxy_logging_obj=proxy_logging_obj,
         general_settings=general_settings,
         logging_auth=logging_auth,
-        mcp_rpm_admission=mcp_rpm_admission,
     )
     _, logging_candidate = TypeAdapter(tuple[dict[str, object], object]).validate_python(pre_call_result)
     if not isinstance(logging_candidate, LiteLLMLoggingObj):
@@ -608,14 +606,12 @@ async def _dispatch_virtual_mcp_tool(
                 client_ip=client_ip,
             )
             raise
-        admission: Final = McpRpmAdmission()
         proxy_logging_obj: Final = (
             await _build_virtual_call_logging_obj(
                 name=name,
                 arguments=proxy_arguments,
                 user_api_key_auth=user_api_key_auth,
                 logging_auth=proxy_guardrail_auth,
-                mcp_rpm_admission=admission,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
             )
@@ -634,7 +630,6 @@ async def _dispatch_virtual_mcp_tool(
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 litellm_logging_obj=proxy_logging_obj,
-                mcp_rpm_admission=admission,
                 incoming_bearer_token=incoming_bearer_token,
                 guardrail_auth=proxy_guardrail_auth,
                 resolved_tool=proxy_target_tool if name == MCP_PROXY_CALL_TOOL_NAME else ...,
@@ -716,13 +711,11 @@ async def _dispatch_virtual_mcp_tool(
         tool_name=tool_request.name,
         mcp_servers=mcp_servers,
     )
-    tool_admission: Final = McpRpmAdmission()
     virtual_logging_obj: Final = await _build_virtual_call_logging_obj(
         name=tool_request.name,
         arguments=tool_request.arguments or {},
         user_api_key_auth=user_api_key_auth,
         logging_auth=tool_guardrail_auth,
-        mcp_rpm_admission=tool_admission,
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
@@ -737,7 +730,6 @@ async def _dispatch_virtual_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         litellm_logging_obj=virtual_logging_obj,
-        mcp_rpm_admission=tool_admission,
         incoming_bearer_token=incoming_bearer_token,
         guardrail_auth=tool_guardrail_auth,
     )
@@ -2226,7 +2218,6 @@ async def execute_mcp_tool(
     request_state: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     flatten_url_elicitation: bool = False,
-    mcp_rpm_admission: McpRpmAdmission | None = None,
     **kwargs: Unpack[ToolCallLoggingData],  # kwargs-ok: preserves the existing REST and decorated logging call contract
 ) -> CallToolResult | InputRequiredResult:
     context: Final = prepare_context(
@@ -2248,7 +2239,6 @@ async def execute_mcp_tool(
         guardrail_context=guardrail_context,
         guardrail_auth=guardrail_auth,
         logging_data=kwargs,
-        mcp_rpm_admission=mcp_rpm_admission,
         input_responses=input_responses,
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
@@ -2275,7 +2265,6 @@ async def _execute_mcp_tool(
     request_state: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     flatten_url_elicitation: bool = False,
-    mcp_rpm_admission: McpRpmAdmission | None = None,
     **kwargs: Unpack[ToolCallLoggingData],
 ) -> CallToolResult | InputRequiredResult:
     """
@@ -2468,6 +2457,14 @@ async def _execute_mcp_tool(
     # These tools are registered with their prefixed names
     #########################################################
     local_tool: Final = global_mcp_tool_registry.get_tool(name)
+    checked_server: Final = mcp_server or _server_named(allowed_mcp_servers, server_name)
+    call_guardrails: Final = (
+        global_mcp_server_manager.guardrails_for_tool_call(server_name, original_tool_name)
+        if mcp_server and not local_tool
+        else tuple(checked_server.guardrails or ())
+        if checked_server is not None
+        else ()
+    )
     if local_tool:
         # OpenAPI-backed tools used to bypass `pre_call_tool_check` —
         # only the managed path ran allowed/banned-tool checks, key/team
@@ -2508,7 +2505,6 @@ async def _execute_mcp_tool(
             server=mcp_server,
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
-            mcp_rpm_admission=mcp_rpm_admission,
             guardrail_context=guardrail_context,
             tool=global_mcp_server_manager.get_listed_tool(
                 mcp_server,
@@ -2584,7 +2580,6 @@ async def _execute_mcp_tool(
             raw_headers=raw_headers,
             client_ip=client_ip,
             litellm_logging_obj=litellm_logging_obj,
-            mcp_rpm_admission=mcp_rpm_admission,
             guardrail_context=guardrail_context,
             host_progress_callback=_guarded_progress_callback(
                 callback=host_progress_callback,
@@ -2592,6 +2587,7 @@ async def _execute_mcp_tool(
                 original_auth=user_api_key_auth,
                 guardrail_auth=effective_guardrail_auth,
                 request_data=kwargs,
+                server_guardrails=call_guardrails,
             ),
             wire_compat=wire_compat,
             input_responses=input_responses,
@@ -2608,6 +2604,7 @@ async def _execute_mcp_tool(
                 guardrail_auth=effective_guardrail_auth,
                 request_data=kwargs,
                 start_time=start_time,
+                server_guardrails=call_guardrails,
             )
         )
 
@@ -2632,10 +2629,7 @@ async def _execute_mcp_tool(
             # would happily return a server the caller holds no grant for,
             # and matching anything other than `name` would accept a server
             # the check never validated.
-            prefix_server: Final = next(
-                (candidate for candidate in allowed_mcp_servers if candidate.name == server_name),
-                None,
-            )
+            prefix_server: Final = _server_named(allowed_mcp_servers, server_name)
             if prefix_server is None:
                 # A non-empty prefix that passed the server-level check
                 # always matches here, so this arm only fires when the
@@ -2668,7 +2662,6 @@ async def _execute_mcp_tool(
                 server=prefix_server,
                 raw_headers=raw_headers,
                 litellm_logging_obj=litellm_logging_obj,
-                mcp_rpm_admission=mcp_rpm_admission,
                 guardrail_context=guardrail_context,
                 tool=global_mcp_server_manager.get_listed_tool(
                     prefix_server,
@@ -2703,6 +2696,7 @@ async def _execute_mcp_tool(
         original_auth=user_api_key_auth,
         guardrail_auth=effective_guardrail_auth,
         request_data=kwargs,
+        server_guardrails=call_guardrails,
     )
 
 
@@ -2713,6 +2707,10 @@ class _CarriesData(Protocol):
 
 def _error_data(error: _CarriesData) -> object:
     return error.data
+
+
+def _server_named(servers: Sequence[MCPServer], name: str) -> MCPServer | None:
+    return next((candidate for candidate in servers if candidate.name == name), None)
 
 
 def _json_object(value: object) -> Mapping[str, JsonValue] | None:
@@ -2742,6 +2740,7 @@ async def _relay_guarded_url_elicitation(
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
     start_time: datetime,
+    server_guardrails: tuple[str, ...],
 ) -> CallToolResult | InputRequiredResult:
     elicitation_error: Final = await _result_or_url_elicitation(execution)
     if not isinstance(elicitation_error, MCPError):
@@ -2764,6 +2763,7 @@ async def _relay_guarded_url_elicitation(
         original_auth=original_auth,
         guardrail_auth=guardrail_auth,
         request_data=request_data,
+        server_guardrails=server_guardrails,
     )
     checked: Final = (
         await logging_obj.async_post_mcp_tool_call_hook(  # pyright: ignore[reportUnknownMemberType]  # hook takes the logger's untyped call details
@@ -2798,6 +2798,7 @@ def _guarded_progress_callback(
     original_auth: UserAPIKeyAuth | None,
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
+    server_guardrails: tuple[str, ...],
 ) -> ProgressCallback | None:
     if callback is None:
         return None
@@ -2813,6 +2814,7 @@ def _guarded_progress_callback(
                 original_auth=original_auth,
                 guardrail_auth=guardrail_auth,
                 request_data=request_data,
+                server_guardrails=server_guardrails,
             )
             filtered: Final = TextContent.model_validate(checked.content[0]).text
         except Exception:  # noqa: BLE001  # any guardrail failure must withhold unverified progress text
@@ -2830,6 +2832,7 @@ async def _run_post_mcp_call_guardrails(
     original_auth: UserAPIKeyAuth | None,
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
+    server_guardrails: tuple[str, ...],
 ) -> CallToolResult:
     """Run ``post_mcp_call`` guardrails over an executed tool result.
 
@@ -2841,12 +2844,18 @@ async def _run_post_mcp_call_guardrails(
     """
     from litellm.proxy.proxy_server import proxy_logging_obj
 
+    if litellm_logging_obj is not None:
+        litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = list(  # rebind-ok: native hooks read it
+            server_guardrails
+        )
     if proxy_logging_obj is None:
         return result
     post_auth: Final = guardrail_auth if guardrail_auth is not None else original_auth
     if post_auth is original_auth:
         request_data_for_hook: Final = (
-            litellm_logging_obj.model_call_details if litellm_logging_obj is not None else dict(request_data)
+            litellm_logging_obj.model_call_details
+            if litellm_logging_obj is not None
+            else {**request_data, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}
         )
         return await proxy_logging_obj.post_mcp_call_hook(
             response=result,
@@ -2918,6 +2927,7 @@ async def _run_post_mcp_call_guardrails(
             **resolved_auth_metadata,
             "guardrails": list(merged_guardrails),
         },
+        MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
     }
     return await proxy_logging_obj.post_mcp_call_hook(
         response=result,
@@ -3495,7 +3505,6 @@ async def _handle_managed_mcp_tool(
     request_state: str | None = None,
     *,
     catalog_auth_header: str | None,
-    mcp_rpm_admission: McpRpmAdmission | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
 ) -> CallToolResult | InputRequiredResult:
     """Handle tool execution for managed server tools. ``catalog_auth_header`` is the header the client
@@ -3518,7 +3527,6 @@ async def _handle_managed_mcp_tool(
         proxy_logging_obj=proxy_logging_obj,
         host_progress_callback=host_progress_callback,
         litellm_logging_obj=litellm_logging_obj,
-        mcp_rpm_admission=mcp_rpm_admission,
         guardrail_context=guardrail_context,
         guardrail_auth=guardrail_auth,
         wire_compat=wire_compat,
@@ -4239,7 +4247,6 @@ class GatewayOperations:
                     request_state=operation.request_state,
                     incoming_bearer_token=context.incoming_bearer_token,
                     flatten_url_elicitation=operation.flatten_url_elicitation,
-                    mcp_rpm_admission=operation.mcp_rpm_admission,
                     **operation.logging_data,
                 )
             case ListToolsRequest(params=params):
