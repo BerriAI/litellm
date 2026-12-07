@@ -113,6 +113,7 @@ from litellm.types.utils import (
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
+    LiteLLMBatch,
     LiteLLMCommonStrings,
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
@@ -1973,6 +1974,28 @@ class TestZeroCostDiagnostic:
             logging_obj._process_hidden_params_and_response_cost(
                 response, start_time=datetime.datetime.now(), end_time=datetime.datetime.now()
             )
+
+        assert logging_obj.model_call_details["standard_logging_object"]["zero_cost_diagnostic"] is None
+        assert self._zero_cost_warnings(caplog) == []
+
+    def test_in_progress_batch_with_usage_stays_silent(
+        self, deployment_pricing: Mapping[str, float], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        logging_obj: Final = self._logging_obj(deployment_pricing, call_type="aretrieve_batch")
+        batch: Final = LiteLLMBatch(
+            id="batch-in-progress",
+            completion_window="24h",
+            created_at=1,
+            endpoint="/v1/chat/completions",
+            input_file_id="file-in",
+            status="in_progress",
+            usage=litellm.Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+        )
+        batch.hidden_params = {"response_cost": 0.0, "model_id": self.DEPLOYMENT_ID}
+        now: Final = datetime.datetime(2026, 10, 29, tzinfo=datetime.timezone.utc)
+
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            logging_obj._process_hidden_params_and_response_cost(batch, start_time=now, end_time=now)
 
         assert logging_obj.model_call_details["standard_logging_object"]["zero_cost_diagnostic"] is None
         assert self._zero_cost_warnings(caplog) == []

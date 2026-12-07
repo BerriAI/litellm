@@ -3759,9 +3759,17 @@ def _assistant_with_image(url: str) -> Message:
         (_assistant_with_image("gs://litellm-test-bucket/cat"), True),
         (_assistant_with_image("gs://litellm-test-bucket/cat.png"), False),
         ("gs://litellm-test-bucket/cat", False),
+        (
+            {
+                "role": "user",
+                "content": "Describe the scene",
+                "images": [{"type": "image_url", "image_url": {"url": "gs://litellm-test-bucket/cat"}}],
+            },
+            False,
+        ),
     ],
 )
-def test_sync_media_fetch_check_reads_pydantic_messages_and_skips_other_objects(
+def test_sync_media_fetch_check_only_checks_images_used_by_gemini(
     message: object, needs_fetch: bool
 ) -> None:
     from litellm.llms.vertex_ai.gemini.transformation import openai_messages_may_need_sync_media_fetch

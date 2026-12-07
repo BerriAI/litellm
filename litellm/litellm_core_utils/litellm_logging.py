@@ -3070,6 +3070,8 @@ class Logging(LiteLLMLoggingBaseClass):
         metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params)
         if response_cost or is_unbilled_non_inference_call(self.call_type, metadata, result):
             return None
+        if isinstance(result, LiteLLMBatch) and not batch_cost_is_final(result):
+            return None
         usage: Final = get_usage_object(completion_response=result)
         if usage is None:
             return None
