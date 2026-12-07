@@ -3318,25 +3318,39 @@ def _bodiless_key_info_request() -> StarletteRequest:
     return StarletteRequest({"type": "http", "method": "GET", "path": "/key/info", "headers": []}, receive)
 
 
+def _chat_request(model: str) -> StarletteRequest:
+    async def receive() -> Message:
+        return {"type": "http.request", "body": json.dumps({"model": model, "messages": []}).encode()}
+
+    return StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-async def test_personal_key_of_an_admin_owner_is_served_as_an_internal_user_beside_the_owners_unscoped_key(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, owner_role: LitellmUserRoles
+async def test_personal_key_of_a_proxy_admin_calls_only_the_owners_models_beside_the_owners_unscoped_key(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> None:
     server: Final = litellm.proxy.proxy_server
     tokens: Final = {scope: server.hash_token(f"sk-owned-{scope}") for scope in (None, "personal")}
     rust_auth_stores.key.rows.update(
-        {token: {"token": token, "user_id": "scoped-key-owner", "allowed_scope": scope} for scope, token in tokens.items()}
+        {
+            token: {"token": token, "user_id": "scoped-key-owner", "allowed_scope": scope}
+            for scope, token in tokens.items()
+        }
     )
     rust_auth_stores.user.rows["scoped-key-owner"] = {
         "user_id": "scoped-key-owner",
-        "user_role": owner_role.value,
-        "teams": ["owner-team"],
+        "user_role": "proxy_admin",
         "models": ["owner-model"],
-        "max_budget": 5.0,
     }
-    checks: Final = AsyncMock(return_value=True)
-    monkeypatch.setattr(auth_module, "common_checks", checks)
     monkeypatch.setattr(server, "master_key", MASTER_KEY)
     monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
@@ -3344,27 +3358,55 @@ async def test_personal_key_of_an_admin_owner_is_served_as_an_internal_user_besi
     monkeypatch.setattr(server, "llm_router", None)
     monkeypatch.setattr(server, "user_custom_auth", None)
 
-    async def served(scope: str | None) -> tuple[UserAPIKeyAuth, LiteLLM_UserTable]:
-        checks.reset_mock()
-        key: Final = await user_api_key_auth(
-            request=_bodiless_key_info_request(),
-            api_key=f"Bearer sk-owned-{scope}",
-        )
-        return key, checks.await_args.kwargs["user_object"]
+    async def outcome(scope: str | None, model: str) -> tuple[object, ...]:
+        try:
+            key: Final = await user_api_key_auth(request=_chat_request(model), api_key=f"Bearer sk-owned-{scope}")
+        except ProxyException as refused:
+            return (refused.code,)
+        return (key.user_role, key.user_id, key.token)
 
-    async def identity(scope: str | None) -> tuple[object, ...]:
-        key, owner = await served(scope)
-        return (key.user_role, key.user_id, key.token, owner.user_role, owner.user_id, owner.teams, owner.models)
+    as_internal_user: Final = (LitellmUserRoles.INTERNAL_USER, "scoped-key-owner", tokens["personal"])
+    as_admin: Final = (LitellmUserRoles.PROXY_ADMIN, "scoped-key-owner", tokens[None])
+    assert [
+        await outcome("personal", "owner-model"),
+        await outcome("personal", "other-model"),
+        await outcome(None, "other-model"),
+        await outcome("personal", "other-model"),
+        await outcome("personal", "owner-model"),
+    ] == [as_internal_user, ("403",), as_admin, ("403",), as_internal_user]
 
-    owner_grants: Final = ("scoped-key-owner", ["owner-team"], ["owner-model"])
-    as_internal_user: Final = (LitellmUserRoles.INTERNAL_USER, "scoped-key-owner", tokens["personal"], "internal_user")
-    assert await identity("personal") == (*as_internal_user, *owner_grants)
-    unscoped: Final = await identity(None)
-    assert unscoped[:3] == (owner_role, "scoped-key-owner", tokens[None])
-    assert (unscoped[3], unscoped[4]) == (owner_role.value, "scoped-key-owner")
-    assert await identity("personal") == (*as_internal_user, *owner_grants)
-    scoped_owner_budget: Final = (await served("personal"))[1].max_budget
-    assert scoped_owner_budget == 5.0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
+async def test_personal_key_of_an_admin_owner_is_held_to_the_owners_budget_as_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, owner_role: LitellmUserRoles
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    token: Final = server.hash_token("sk-owned-budget")
+    owner_id: Final = f"budgeted-{owner_role.value}"
+    rust_auth_stores.key.rows[token] = {"token": token, "user_id": owner_id, "allowed_scope": "personal"}
+    rust_auth_stores.user.rows[owner_id] = {"user_id": owner_id, "user_role": owner_role.value, "max_budget": 5.0}
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+
+    within_budget: Final = await user_api_key_auth(request=_chat_request("any-model"), api_key="Bearer sk-owned-budget")
+    rust_auth_stores.user.rows[owner_id] = {**rust_auth_stores.user.rows[owner_id], "spend": 9.0}
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    with pytest.raises(ProxyException) as over_budget:
+        await user_api_key_auth(request=_chat_request("any-model"), api_key="Bearer sk-owned-budget")
+
+    assert (within_budget.user_role, within_budget.user_id, within_budget.token, within_budget.user_max_budget) == (
+        LitellmUserRoles.INTERNAL_USER,
+        owner_id,
+        token,
+        5.0,
+    )
+    assert over_budget.value.type == ProxyErrorTypes.budget_exceeded
+    assert f"User={owner_id} over budget" in over_budget.value.message
 
 
 @pytest.mark.asyncio

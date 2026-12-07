@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException
@@ -217,9 +219,9 @@ def _owned(role: LitellmUserRoles, allowed_scope: str | None, is_session_token: 
 @pytest.mark.parametrize("allowed_scope", ["personal", "unknown"])
 def test_scoped_key_of_an_admin_owner_acts_as_an_internal_user_and_stays_the_owners(
     role: LitellmUserRoles, allowed_scope: str
-):
-    key = _owned(role, allowed_scope)
-    acting = with_scope_permissions(key)
+) -> None:
+    key: Final = _owned(role, allowed_scope)
+    acting: Final = with_scope_permissions(key)
     assert acting.model_dump(exclude={"user_role"}) == key.model_dump(exclude={"user_role"})
     assert (acting.user_role, key.user_role) == (LitellmUserRoles.INTERNAL_USER, role)
 
@@ -233,15 +235,17 @@ def test_scoped_key_of_an_admin_owner_acts_as_an_internal_user_and_stays_the_own
         _owned(LitellmUserRoles.PROXY_ADMIN, "personal", is_session_token=True),
     ],
 )
-def test_unscoped_keys_and_owners_below_admin_keep_their_role(key: UserAPIKeyAuth):
+def test_unscoped_keys_and_owners_below_admin_keep_their_role(key: UserAPIKeyAuth) -> None:
     assert with_scope_permissions(key) is key
 
 
 @pytest.mark.parametrize(
     "role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.ORG_ADMIN]
 )
-def test_owner_row_of_a_scoped_key_is_checked_as_an_internal_user_with_its_own_grants(role: LitellmUserRoles):
-    owner = LiteLLM_UserTable(
+def test_owner_row_of_a_scoped_key_is_checked_as_an_internal_user_with_its_own_grants(
+    role: LitellmUserRoles,
+) -> None:
+    owner: Final = LiteLLM_UserTable(
         user_id="owner",
         user_role=role.value,
         teams=["owner-team"],
@@ -250,7 +254,7 @@ def test_owner_row_of_a_scoped_key_is_checked_as_an_internal_user_with_its_own_g
         spend=2.0,
         object_permission_id="owner-permission",
     )
-    checked = owner_with_scope_permissions(_owned(role, "personal"), owner)
+    checked: Final = owner_with_scope_permissions(_owned(role, "personal"), owner)
     assert checked is not None
     assert checked.model_dump(exclude={"user_role"}) == owner.model_dump(exclude={"user_role"})
     assert (checked.user_role, owner.user_role) == ("internal_user", role.value)
