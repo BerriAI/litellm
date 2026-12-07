@@ -69,6 +69,42 @@ async def test_legacy_mcp_dispatch_preserves_the_shared_bucket_on_a_batch_miss(
         assert pending_writes == []
 
 
+@pytest.mark.asyncio
+async def test_overlapping_legacy_dispatches_publish_every_shared_reservation(tmp_path: Path) -> None:
+    with owned_redis(tmp_path) as server:
+        shared: Final = RedisCache(host=server.host, port=server.port)
+        cache: Final = DualCache(redis_cache=shared)
+        handler: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+        bucket: Final = "tools::2026-01-31-23-59::request_count"
+        await shared.async_set_cache(bucket, {"current_requests": 0, "current_tpm": 75, "current_rpm": 8}, ttl=60)
+        pending_writes: Final[list[tuple[str, object]]] = []
+        receipt: Final = RpmCharge(key="key", value="tools", used=2, legacy_bucket=bucket)
+
+        async def admit(charge: RpmCharge | None) -> None:
+            await handler.check_key_in_limits(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=cache,
+                data={},
+                call_type="call_mcp_tool",
+                max_parallel_requests=3,
+                tpm_limit=100,
+                rpm_limit=9,
+                current=await cache.async_get_cache(bucket, local_only=True),
+                request_count_api_key=bucket,
+                rate_limit_type="key",
+                values_to_update_in_cache=pending_writes,
+                charge=charge,
+            )
+
+        await asyncio.gather(admit(receipt), admit(receipt), admit(None))
+        expected: Final = {"current_requests": 3, "current_tpm": 75, "current_rpm": 9}
+        assert await cache.async_get_cache(bucket, local_only=True) == expected
+        assert await shared.async_get_cache(bucket) == expected
+        assert pending_writes == []
+        with pytest.raises(ProxyRateLimitError):
+            await admit(None)
+
+
 @asynccontextmanager
 async def _catalog_session(gateway: Gateway) -> AsyncIterator[ClientSession]:
     async with httpx.AsyncClient(

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
@@ -127,12 +128,16 @@ _RESERVE_MCP_SLOT: Final = """
 local stored = redis.call('GET', KEYS[1])
 local row = stored and cjson.decode(stored) or {current_requests=0, current_tpm=0, current_rpm=0}
 local requests = row.current_requests
-row.current_rpm = math.max(row.current_rpm, tonumber(ARGV[1]))
-if requests < tonumber(ARGV[2]) and row.current_tpm < tonumber(ARGV[3]) then
+local rpm = math.max(row.current_rpm, tonumber(ARGV[1]))
+local arrival = tonumber(ARGV[4])
+local rpm_limit = tonumber(ARGV[5])
+local rpm_ok = (arrival < 0 and rpm < rpm_limit) or (arrival >= 0 and arrival <= rpm_limit)
+if rpm_ok and requests < tonumber(ARGV[2]) and row.current_tpm < tonumber(ARGV[3]) then
     row.current_requests = requests + 1
+    row.current_rpm = rpm + (arrival < 0 and 1 or 0)
     redis.call('SET', KEYS[1], cjson.encode(row), 'EX', 60)
 end
-return {requests, row.current_tpm, row.current_rpm}
+return {requests, row.current_tpm, rpm}
 """
 _MCP_COUNTERS: Final = TypeAdapter(tuple[int, int, int])
 
@@ -230,6 +235,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     def __init__(self, internal_usage_cache: InternalUsageCache, *, clock: Callable[[], datetime] = datetime.now):
         self.internal_usage_cache = internal_usage_cache
         self._clock: Final = clock
+        self._mcp_recoveries: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock]] = (
+            WeakValueDictionary()
+        )
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -267,19 +275,32 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         admitted_rpm: Final = charge["used"] if charge is not None else None
         model: Final = data.get("model") if data else None
         requested_model: Final = model if isinstance(model, str) else None
-        reached: Final = _reached_limit(scope, admitted_rpm)
-        if reached is not None:
-            self._raise_limit_reached(scope, reached, requested_model)
         rpm_increment: Final = int(charge is None)
         # An evicted arrival bucket still contains at least the receipted charge.
         # A dispatch in a later minute contributes no RPM to that minute.
         rpm_floor: Final = (
             charge["used"] if charge is not None and charge.get("legacy_bucket") == request_count_api_key else 0
         )
-        if current is None and charge is not None:
+        cold_dispatch: Final = current is None and charge is not None
+        if cold_dispatch or self._mcp_recoveries:
             redis: Final = self.internal_usage_cache.dual_cache.redis_cache
             if redis is not None:
-                return await self._reserve_mcp_slot_on_redis(redis, scope, charge["used"], rpm_floor, requested_model)
+                identity: Final = (asyncio.get_running_loop(), scope.counter_key)
+                recovery: Final = (
+                    self._mcp_recoveries.setdefault(identity, asyncio.Lock())
+                    if cold_dispatch
+                    else self._mcp_recoveries.get(identity)
+                )
+                if recovery is not None:
+                    # Order the Redis operation and its local publication together.
+                    # An overlapping fresh admission must also read the shared row.
+                    async with recovery:
+                        return await self._reserve_mcp_slot_on_redis(
+                            redis, scope, admitted_rpm, rpm_floor, requested_model
+                        )
+        reached: Final = _reached_limit(scope, admitted_rpm)
+        if reached is not None:
+            self._raise_limit_reached(scope, reached, requested_model)
         new_val: Final = (
             {"current_requests": 1, "current_tpm": 0, "current_rpm": rpm_floor + rpm_increment}
             if current is None
@@ -299,22 +320,33 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         return new_val
 
     async def _reserve_mcp_slot_on_redis(
-        self, redis: RedisCache, scope: _RateLimitScope, admitted_rpm: int, rpm_floor: int, model: str | None
+        self, redis: RedisCache, scope: _RateLimitScope, admitted_rpm: int | None, rpm_floor: int, model: str | None
     ) -> Mapping[str, int]:
         reserve: Final = redis.async_register_script(_RESERVE_MCP_SLOT)
         requests, tokens, rpm = _MCP_COUNTERS.validate_python(
-            await reserve(keys=[scope.counter_key], args=[rpm_floor, scope.max_parallel_requests, scope.tpm_limit])
+            await reserve(
+                keys=[scope.counter_key],
+                args=[
+                    rpm_floor,
+                    scope.max_parallel_requests,
+                    scope.tpm_limit,
+                    -1 if admitted_rpm is None else admitted_rpm,
+                    scope.rpm_limit,
+                ],
+            )
         )
         previous: Final = {"current_requests": requests, "current_tpm": tokens, "current_rpm": rpm}
         shared_scope: Final = replace(scope, current=previous)
         denied: Final = _reached_limit(shared_scope, admitted_rpm)
         if denied is not None:
             self._raise_limit_reached(shared_scope, denied, model)
-        reserved: Final = {**previous, "current_requests": requests + 1}
-        # Another local admission may have populated the cache while Redis was running.
-        if self.internal_usage_cache.get_cache(scope.counter_key, local_only=True) is None:
-            self.internal_usage_cache.set_cache(scope.counter_key, reserved, local_only=True, ttl=60)
-        return reserved
+        published: Final = {
+            **previous,
+            "current_requests": requests + 1,
+            "current_rpm": rpm + int(admitted_rpm is None),
+        }
+        self.internal_usage_cache.set_cache(scope.counter_key, published, local_only=True, ttl=60)
+        return published
 
     def _raise_limit_reached(
         self, scope: _RateLimitScope, reached: RateLimitType, requested_model: str | None
