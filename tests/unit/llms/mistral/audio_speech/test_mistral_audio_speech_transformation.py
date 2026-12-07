@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 import litellm
@@ -307,3 +308,62 @@ def test_transform_response_rejects_a_request_body_that_is_not_a_json_object(
             raw_response=raw_response,
             logging_obj=MagicMock(),
         )
+
+
+def _mistral_speech_route(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(SPEECH_URL).mock(
+        return_value=httpx.Response(status_code=200, json={"audio_data": base64.b64encode(b"audio").decode()})
+    )
+
+
+def test_speech_sends_the_documented_mistral_fields_in_the_request_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
+    route: Final = _mistral_speech_route(respx_mock)
+    conversation_history: Final = [{"role": "user", "audio": {"data": "dXNlci10dXJu"}}]
+    phoneme_hints: Final = {"LiteLLM": ["l", "aɪ", "t"]}
+
+    litellm.speech(
+        model="mistral/voxtral-mini-tts-3-0",
+        input="hello from litellm",
+        voice="en_paul_neutral",
+        conversation_history=conversation_history,
+        expressiveness=2.0,
+        phoneme_hints=phoneme_hints,
+        prompt_cache_key="greeting",
+        watermarking=False,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "voxtral-mini-tts-3-0",
+        "input": "hello from litellm",
+        "voice_id": "en_paul_neutral",
+        "conversation_history": conversation_history,
+        "expressiveness": 2.0,
+        "phoneme_hints": phoneme_hints,
+        "prompt_cache_key": "greeting",
+        "watermarking": False,
+    }
+
+
+def test_speech_keeps_undocumented_and_internal_kwargs_out_of_the_mistral_request_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
+    route: Final = _mistral_speech_route(respx_mock)
+
+    litellm.speech(
+        model="mistral/voxtral-mini-tts-3-0",
+        input="hello from litellm",
+        voice="en_paul_neutral",
+        metadata={"internal": "value"},
+        watermarking=None,
+        not_a_mistral_field="value",
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "voxtral-mini-tts-3-0",
+        "input": "hello from litellm",
+        "voice_id": "en_paul_neutral",
+    }

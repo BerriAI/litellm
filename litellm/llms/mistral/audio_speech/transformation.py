@@ -56,6 +56,13 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             "shimmer": "gb_jane_sarcasm",
         }
     )
+    FORWARDED_REQUEST_FIELDS: Final[tuple[str, ...]] = (
+        "conversation_history",
+        "expressiveness",
+        "phoneme_hints",
+        "prompt_cache_key",
+        "watermarking",
+    )
 
     def get_supported_openai_params(
         self, model: str
@@ -84,17 +91,21 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         voice: object = None,
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
-    ) -> tuple[str | None, dict[str, str]]:  # mutable-ok: base class contract returns a plain dict
-        response_format: Final = optional_params.get("response_format")
-        ref_audio: Final = kwargs.get("ref_audio") if kwargs else None
-        voice_id_kwarg: Final = kwargs.get("voice_id") if kwargs else None
-        mapped_voice: Final = self._resolve_voice_id(voice) or self._resolve_voice_id(voice_id_kwarg)
-        mapped_params: Final = {
+    ) -> tuple[str | None, dict[str, object]]:  # mutable-ok: base class contract returns a plain dict
+        request_kwargs: Final = kwargs or {}
+        mapped_voice: Final = self._resolve_voice_id(voice) or self._resolve_voice_id(request_kwargs.get("voice_id"))
+        string_params: Final = {
             key: value
-            for key, value in (("response_format", response_format), ("ref_audio", ref_audio))
+            for key, value in (
+                ("response_format", optional_params.get("response_format")),
+                ("ref_audio", request_kwargs.get("ref_audio")),
+            )
             if isinstance(value, str)
         }
-        return mapped_voice, mapped_params
+        forwarded_params: Final = {
+            key: request_kwargs[key] for key in self.FORWARDED_REQUEST_FIELDS if request_kwargs.get(key) is not None
+        }
+        return mapped_voice, {**string_params, **forwarded_params}
 
     def validate_environment(
         self,
@@ -141,6 +152,11 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
                 **({"voice_id": voice} if voice else {}),
                 **({"response_format": response_format} if isinstance(response_format, str) else {}),
                 **({"ref_audio": ref_audio} if isinstance(ref_audio, str) else {}),
+                **{
+                    key: optional_params[key]
+                    for key in self.FORWARDED_REQUEST_FIELDS
+                    if optional_params.get(key) is not None
+                },
             },
             "headers": {"Content-Type": "application/json"},
         }
