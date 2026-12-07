@@ -622,9 +622,9 @@ def is_active_scheduled_price_window(off_peak: object) -> bool:
     if not isinstance(off_peak, Mapping):
         return False
     window: Final = cast(Mapping[str, object], off_peak)  # cast-ok: pricing keys are strings
-    return ("_registered_reasoning_by_tier" in window or window.get("_validated_scheduled_rates") is True) and _is_off_peak(
-        window
-    )
+    return (
+        "_registered_reasoning_by_tier" in window or window.get("_validated_scheduled_rates") is True
+    ) and _is_off_peak(window)
 
 
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
