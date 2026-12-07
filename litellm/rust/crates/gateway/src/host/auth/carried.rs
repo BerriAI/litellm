@@ -1,4 +1,4 @@
-//! Whether a field of a cached row holds something. The native host takes each row apart by name,
+//! Whether a field of a cached row holds something. The Rust host takes each row apart by name,
 //! and a field it neither honors nor leaves to a host step declines the row when it is carried.
 
 use std::collections::BTreeMap;

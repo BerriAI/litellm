@@ -81,4 +81,4 @@ CI runs `cargo sqlx prepare --check` in this crate and fails when the metadata i
 1. `src/<object>/` with `mod.rs`, `repository.rs`, `queries.rs` and `queries/*.sql`, following the rules above
 2. `mod <object>;` and the `pub use` of the repository in `lib.rs`
 3. `make rust-sqlx-prepare`, and commit the new `.sqlx` files
-4. When Python calls it: a pyclass in `crates/python-bridge/src/db_repository/<object>.rs`, its stub in `litellm/rust_bridge/_native.pyi`, and a Python repository in `litellm/repositories/<object>_repository.py` that owns every call to it. Ruff's TID251 rule rejects importing the `Rust*Repository` classes anywhere else in `litellm/`
+4. When Python calls it: a pyclass in `crates/python-bridge/src/db_repository/<object>.rs`, its stub in `litellm/rust_bridge/_rust.pyi`, and a Python repository in `litellm/repositories/<object>_repository.py` that owns every call to it. Ruff's TID251 rule rejects importing the `Rust*Repository` classes anywhere else in `litellm/`

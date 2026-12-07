@@ -39,6 +39,8 @@ _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", de
 
 _mirrored_call: Final[ContextVar[bool]] = ContextVar("mirrored_call", default=False)
 
+_unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
 _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
@@ -149,6 +151,20 @@ def mirrored_call() -> Generator[None]:
 
 def in_mirrored_call() -> bool:
     return _mirrored_call.get()
+
+
+@contextmanager
+def unsent_transform() -> Generator[None]:
+    """A request transform whose messages are never sent, so a drop it makes in them is not reported."""
+    token: Final = _unsent_transform.set(True)
+    try:
+        yield
+    finally:
+        _restore(_unsent_transform, token)
+
+
+def in_unsent_transform() -> bool:
+    return _unsent_transform.get()
 
 
 @contextmanager

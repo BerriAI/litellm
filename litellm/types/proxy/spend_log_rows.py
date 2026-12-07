@@ -1,13 +1,13 @@
-"""What ``_native.RustSpendLogRowBuilder`` hands back to Python."""
+"""What ``_rust.RustSpendLogRowBuilder`` hands back to Python."""
 
 from collections.abc import Mapping
 from typing import Literal
 
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 
 class NativeSpendLogRow(TypedDict):
-    """``SpendLogRow`` in ``callbacks-spend-log/src/row.rs``, field for field and in its order.
+    """``SpendLogRow`` in ``spend-log-row/src/row.rs``, field for field and in its order.
 
     The timestamps are the UTC ``isoformat()`` text the builder writes; ``spend`` is the request's
     ``response_cost``, ``None`` when it had none, as Python's builder passed it through.
@@ -31,6 +31,7 @@ class NativeSpendLogRow(TypedDict):
     prompt_tokens: ReadOnly[int]
     completion_tokens: ReadOnly[int]
     request_tags: ReadOnly[str]
+    ai_tool: NotRequired[ReadOnly[str]]
     end_user: ReadOnly[str]
     api_base: ReadOnly[str]
     model_group: ReadOnly[str]

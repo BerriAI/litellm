@@ -15,6 +15,8 @@ class EmailParams(LiteLLMBaseModel):
     recipient_email: str
     subject: str
     signature: str
+    message: str | None = None
+    instructions: str | None = None
 
 
 class SendKeyCreatedEmailEvent(WebhookEvent):

@@ -846,21 +846,21 @@ class TestDefaultCachedClientTimeoutHonorsRequestTimeout:
     def test_default_when_request_timeout_unset(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
             _DEFAULT_TIMEOUT,
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", litellm.constants.DEFAULT_REQUEST_TIMEOUT_SECONDS)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
-        assert _default_cached_client_timeout() is _DEFAULT_TIMEOUT
+        assert default_cached_client_timeout() is _DEFAULT_TIMEOUT
 
     def test_uses_explicit_request_timeout(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", 300)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
-        resolved = _default_cached_client_timeout()
+        resolved: Final = default_cached_client_timeout()
         assert resolved.read == 300.0
         assert resolved.connect == 5.0
 

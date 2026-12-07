@@ -169,7 +169,7 @@ pub async fn log_in_to_vertex(
         .await?;
     // Deliberately keeps Python's exact-key behaviour: a caller's `authorization` header in another
     // casing is not replaced, so both tokens reach the provider joined as "Bearer <caller>, Bearer
-    // <google>", as they do on main.
+    // <google>", as they do in Python.
     Ok((
         ValidatedEnvironment {
             headers: with_python_authorization_bearer(headers, login.token.expose()),

@@ -74,7 +74,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// no exact caller `api-key` and no `azure_ad_token` param, and `AZURE_API_BASE`, which it
     /// reads only when the call's base is empty
     /// (`api_base or get_secret_str("AZURE_API_BASE")`). Without a Python host the call never
-    /// reaches Entra ID auth, so the token is not read, as on main.
+    /// reaches Entra ID auth, so the token is not read, as in Python.
     fn deferred_secret_names(
         &self,
         python_host: bool,
@@ -106,7 +106,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// `api-key` stops it, otherwise the Azure key is added as `api-key` or, without one, an
     /// Entra ID token as `Authorization`, beside or over the caller's headers as that dict would
     /// hold them. `api-key` is then renamed to `x-api-key` unless `x-api-key` is already there, and
-    /// the client joins names that differ only in case. Without a key or a Python host, main's
+    /// the client joins names that differ only in case. Without a key or a Python host, Python's
     /// key-only check stands: a caller `x-api-key` or bearer is forwarded, else the key is missing.
     fn validate_environment(
         &self,
@@ -162,6 +162,14 @@ impl MessagesAuth for AzureAiMessagesConfig {
 }
 
 impl MessagesDialect for AzureAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -220,6 +228,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::AzureAi,
         );
         let request = normalize_system_role_messages(
@@ -1549,7 +1558,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(litellm_llms_types::recognized::Recognized::known)
+                .and_then(litellm_llms_types::recognized::Recognized::as_known)
                 .copied(),
             temperature
         );

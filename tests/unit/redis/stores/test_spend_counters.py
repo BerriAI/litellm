@@ -26,7 +26,7 @@ from litellm.redis.stores.spend_counters import (
     team_window_counter,
     user_counter,
 )
-from litellm.rust_bridge._native import NativeRedisClient, NativeRedisStoreError, NativeSpendCounters, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError, SpendCounters, SpendRead
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
 from .spend_counters_double import FakeSpendCounters
@@ -63,7 +63,7 @@ _KEYS: Final = (
 
 @pytest.mark.parametrize(("built", "key"), _KEYS, ids=[key for _, key in _KEYS])
 def test_python_builds_every_key_the_native_store_formats(built: str, key: str) -> None:
-    store: Final = NativeSpendCounters(None)
+    store: Final = SpendCounters(None)
 
     store.set_local(built, 1.5)
 
@@ -106,7 +106,7 @@ def test_a_read_decodes_what_redis_cache_decodes(wire: str, spend: float) -> Non
 )
 def test_the_native_store_refuses_keys_outside_the_spend_counter_keyspace(key: str) -> None:
     with pytest.raises(ValueError, match="a spend counter is a spend:\* key"):
-        NativeSpendCounters(None).get_local(key)
+        SpendCounters(None).get_local(key)
 
 
 @pytest.mark.asyncio
@@ -130,12 +130,12 @@ async def test_without_redis_the_native_store_counts_and_answers_from_memory() -
     [("timeout", True), ("breaker_open", True), ("transport", False), ("rejected", False), ("memory", False)],
 )
 def test_only_a_timeout_or_an_open_breaker_lets_a_post_call_increment_drop(kind: str, dropped: bool) -> None:
-    assert is_unavailable(NativeRedisStoreError(kind, "message")) is dropped
+    assert is_unavailable(RedisStoreError(kind, "message")) is dropped
     assert not is_unavailable(TimeoutError(kind))
 
 
 def _connection(host: str, *, ttl: int) -> RedisStores:
-    client: Final = NativeRedisClient.connect(
+    client: Final = RedisClient.connect(
         RedisStoreSettings(redis_kwargs={"host": host, "port": 1}, namespace=None, default_ttl=ttl, breaker=None)
     )
     assert client is not None
@@ -181,8 +181,8 @@ async def test_post_call_increments_go_on_the_requests_native_post_call_batch_un
 
 @pytest.mark.asyncio
 async def test_an_unreachable_redis_fails_writes_as_transport_and_serves_reads_from_memory() -> None:
-    store: Final = NativeSpendCounters(
-        NativeRedisClient.connect(
+    store: Final = SpendCounters(
+        RedisClient.connect(
             RedisStoreSettings(
                 redis_kwargs={"host": "127.0.0.1", "port": 1, "socket_timeout": 0.2},
                 namespace=None,
@@ -193,7 +193,7 @@ async def test_an_unreachable_redis_fails_writes_as_transport_and_serves_reads_f
     )
     store.set_local("spend:key:k", 4.0)
 
-    with pytest.raises(NativeRedisStoreError) as failure:
+    with pytest.raises(RedisStoreError) as failure:
         await store.increment("spend:key:k", 1.0)
 
     assert failure.value.args[0] == "transport"

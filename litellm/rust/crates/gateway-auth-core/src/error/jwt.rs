@@ -176,7 +176,15 @@ pub enum KeyError {
     Malformed { reason: String },
     #[error("{algorithm} keys cannot be verified by the gateway")]
     Unverifiable { algorithm: &'static str },
+    #[error("RSA key is {bits} bits, and FIPS mode accepts only an even number of bits")]
+    OddRsaKeySize { bits: usize },
 }
+
+/// Why `install_crypto_provider` failed: a JWT crypto provider other than the FIPS module's was installed first, so
+/// JWT signatures would be verified outside the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("another JWT crypto provider was installed before the FIPS module's")]
+pub struct OtherJwtCryptoProvider;
 
 /// The URLs a kid was looked up in, as `NoMatchingJWTPublicKeyError` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
