@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING, Final, Optional, cast
 import anyio
 
 from litellm.files.types import FileContentProvider
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCleanup,
+    AsyncStreamCloser,
+    SyncStreamCleanup,
+    close_async_stream,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
@@ -28,6 +34,9 @@ class FileContentStreamingResponse:
         custom_llm_provider: FileContentProvider | str | None,
         logging_obj: Optional["LiteLLMLoggingObj"],
     ) -> None:
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
+        self._async_closer: Final = AsyncStreamCloser()
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self.stream_iterator = stream_iterator
         self.file_id = file_id
         self.model = model
@@ -50,6 +59,10 @@ class FileContentStreamingResponse:
         return self
 
     def __next__(self) -> bytes:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk_sync()
+
+    def _next_chunk_sync(self) -> bytes:
         if not hasattr(self.stream_iterator, "__next__"):
             raise TypeError("File content stream does not support sync iteration")
 
@@ -68,6 +81,10 @@ class FileContentStreamingResponse:
         return self
 
     async def __anext__(self) -> bytes:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_chunk()
+
+    async def _next_chunk(self) -> bytes:
         if not hasattr(self.stream_iterator, "__anext__"):
             raise TypeError("File content stream does not support async iteration")
 
@@ -81,6 +98,18 @@ class FileContentStreamingResponse:
             raise
 
     async def aclose(self) -> None:
+        await self._async_closer.aclose(self._close_stream)
+
+    async def _close_stream(self) -> None:
+        try:
+            await self._close_async_iterator()
+        finally:
+            try:
+                await self.async_stream_cleanup.aclose()
+            finally:
+                await self.sync_stream_cleanup.aclose()
+
+    async def _close_async_iterator(self) -> None:
         if self._close_completed:
             return
 
@@ -100,6 +129,15 @@ class FileContentStreamingResponse:
                     await result
 
     def close(self) -> None:
+        if isinstance(self.stream_iterator, AsyncIterator) or self.async_stream_cleanup.has_callback:
+            close_async_stream(self.aclose)
+            return
+        try:
+            self._close_sync_iterator()
+        finally:
+            self.sync_stream_cleanup.close()
+
+    def _close_sync_iterator(self) -> None:
         if self._close_completed:
             return
 

@@ -157,7 +157,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -1026,6 +1026,31 @@ async def _cancel_pending_gather_tasks(tasks: Sequence["asyncio.Task[object]"]) 
             await task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
+
+
+_UNCLAIMED_STREAM_CLOSES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs until cleanup finishes
+
+
+def _close_completed_llm_stream_in_background(task: "asyncio.Task[object]") -> None:
+    if not task.done() or task.cancelled() or task.exception() is not None:
+        return
+    stream: Final = _unwrapped_stream(task.result())
+    if not isinstance(stream, (AsyncIterator, Iterator)):
+        return
+
+    async def close_stream() -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                if isinstance(stream, SupportsAclose):
+                    await stream.aclose()
+                elif isinstance(stream, SupportsClose):
+                    await asyncio.to_thread(stream.close)
+            except (asyncio.CancelledError, Exception) as error:  # noqa: BLE001  # best-effort stream cleanup
+                verbose_proxy_logger.debug("Closing an unclaimed LLM stream failed: %s", type(error).__name__)
+
+    closing: Final = asyncio.create_task(close_stream())
+    _UNCLAIMED_STREAM_CLOSES.add(closing)
+    closing.add_done_callback(_UNCLAIMED_STREAM_CLOSES.discard)
 
 
 _UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
@@ -4582,9 +4607,12 @@ class ProxyBaseLLMRequestProcessing:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
-                    except asyncio.CancelledError:
-                        if _total_timeout_expired():
-                            await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                    except BaseException as error:
+                        try:
+                            if isinstance(error, asyncio.CancelledError) and _total_timeout_expired():
+                                await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                        finally:
+                            _close_completed_llm_stream_in_background(llm_call_task)
                         raise
                 finally:
                     del llm_responses

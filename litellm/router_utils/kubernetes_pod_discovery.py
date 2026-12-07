@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Final,
     Literal,
     ParamSpec,
@@ -33,13 +34,21 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
+from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
+
+if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
 
 _SocketAddress: TypeAlias = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
 _AddressInfo: TypeAlias = tuple[socket.AddressFamily, socket.SocketKind, int, str, _SocketAddress]
 _SyncLookup: TypeAlias = Future[list[_AddressInfo]]
 _AsyncLookup: TypeAlias = asyncio.Future[list[_AddressInfo]]
 _CacheKey: TypeAlias = tuple[str, int | None]
-_PodSelection: TypeAlias = tuple[str, int, Literal["round_robin", "session_affinity", "session_affinity_retry"]]
+_PodSelectionKind: TypeAlias = Literal["round_robin", "session_affinity", "session_affinity_retry"]
+_PodSelection: TypeAlias = tuple[str, int, _PodSelectionKind]
 _DeploymentT = TypeVar("_DeploymentT")
 
 
@@ -123,6 +132,7 @@ class KubernetesPodDiscovery:
         self._https_warning_hosts: frozenset[str] = frozenset()
         self._proxy_warning_hosts: frozenset[str] = frozenset()
         self._lock = threading.Lock()
+        self.pod_sessions: Final = RouterPodSessionStore(clock)
 
     def _begin_refresh(self, key: _CacheKey, now: float) -> tuple[_PodSet | None, bool]:
         with self._lock:
@@ -223,6 +233,101 @@ class KubernetesPodDiscovery:
                 return KubernetesPodLookup(service_host=host, port=port, pod_ips=(), error=None)
             return KubernetesPodLookup(service_host=host, port=port, pod_ips=(), error=str(result))
         return KubernetesPodLookup(service_host=host, port=port, pod_ips=self._pod_ips(result), error=None)
+
+    def _attempt_candidates(
+        self, deployment: object, resolved: object, request: Mapping[str, object]
+    ) -> tuple[httpx.URL, _CacheKey, Mapping[str, object], str | None, tuple[str, ...], int] | None:
+        resolved_mapping: Final = as_str_mapping(resolved)
+        if resolved is deployment or resolved_mapping is None:
+            return None
+        eligible: Final = self._eligible(deployment)
+        routing: Final = as_str_mapping(resolved_mapping.get(KUBERNETES_POD_ROUTING_KEY))
+        if eligible is None or routing is None:
+            return None
+        url, key, mapping = eligible
+        ip: Final = routing.get("pod_ip")
+        if not isinstance(ip, str):
+            return None
+        session: Final = self._session_id(request)
+        if session is None:
+            return url, key, mapping, None, (ip,), 0
+        with self._lock:
+            cached: Final = self._cache.get(key)
+        if cached is None:
+            return None
+        ips: Final = tuple(
+            address for address in cached.ips if not self._proxy_bypasses_only_service_host(key, address)
+        )
+        if not ips:
+            return None
+        caller: Final = DeploymentAffinityCheck.get_user_key_from_request_kwargs(request)
+        scoped_session: Final = f"{len(caller or '')}:{caller or ''}{session}"
+        return url, key, mapping, scoped_session, _rank_ips(ips, session), self._request_retry_count(request)
+
+    def resolve_attempt(
+        self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
+    ) -> tuple[_DeploymentT, PodReservation | None]:
+        resolved: Final = self.resolve_deployment(deployment, request)
+        candidates: Final = self._attempt_candidates(deployment, resolved, request)
+        if candidates is None:
+            return resolved, None
+        url, key, mapping, session, ips, retry = candidates
+        try:
+            reservation: Final = self.pod_sessions.reserve(str(key), session, ips, retry, attempt, redis)
+        except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
+            verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], type(error).__name__)
+            return resolved, None
+        if isinstance(reservation, PodReservationFailure):
+            verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], reservation.reason)
+            return resolved, None
+        return (
+            resolved
+            if session is None
+            else self._with_pod(resolved, mapping, key, url, reservation.ip, len(ips), _selection_kind(session, retry)),
+            reservation,
+        )
+
+    async def async_resolve_attempt(
+        self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
+    ) -> tuple[_DeploymentT, PodReservation | None]:
+        resolved: Final = await self.async_resolve_deployment(deployment, request)
+        candidates: Final = self._attempt_candidates(deployment, resolved, request)
+        if candidates is None:
+            return resolved, None
+        url, key, mapping, session, ips, retry = candidates
+        pending: Final = (
+            asyncio.create_task(self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt, redis))
+            if redis is not None
+            else None
+        )
+        try:
+            reservation: Final = (
+                await self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt)
+                if pending is None
+                else await asyncio.shield(pending)
+            )
+        except asyncio.CancelledError:
+            if pending is not None:
+                pending.add_done_callback(self._release_cancelled_reservation)
+            raise
+        except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
+            verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], type(error).__name__)
+            return resolved, None
+        if isinstance(reservation, PodReservationFailure):
+            verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], reservation.reason)
+            return resolved, None
+        return (
+            resolved
+            if session is None
+            else self._with_pod(resolved, mapping, key, url, reservation.ip, len(ips), _selection_kind(session, retry)),
+            reservation,
+        )
+
+    def _release_cancelled_reservation(self, pending: asyncio.Task[PodReservation | PodReservationFailure]) -> None:
+        if not pending.cancelled() and pending.exception() is None:
+            reservation: Final = pending.result()
+            if isinstance(reservation, PodReservation):
+                _ = release_in_background(self.pod_sessions.async_release(reservation))
 
     @staticmethod
     def _session_id(request_kwargs: Mapping[str, object] | None) -> str | None:
@@ -451,46 +556,21 @@ class KubernetesPodDiscovery:
         session_id: str | None,
         retry_count: int,
     ) -> _PodSelection | None:
-        session_hash_prefix: Final = _session_hash_prefix(session_id) if session_id is not None else None
-
-        def session_rank(address: str) -> int:
-            if session_hash_prefix is None:
-                return 0
-            h: Final = session_hash_prefix.copy()
-            h.update(address.encode())
-            return int.from_bytes(h.digest(), "big")
-
         with self._lock:
             cached: Final = self._cache.get(key)
             if cached is None or not cached.ips:
                 return None
             pod_count: Final = len(cached.ips)
-            ranked_ips: Final = (
-                tuple(
-                    sorted(
-                        cached.ips,
-                        key=lambda address: (-session_rank(address), address),
-                    )
-                )
-                if session_id is not None
-                else ()
-            )
+            ranked_ips: Final = _rank_ips(cached.ips, session_id) if session_id is not None else ()
             ip: Final = cached.ips[cached.cursor] if session_id is None else ranked_ips[retry_count % pod_count]
             next_cursor: Final = (cached.cursor + 1) % len(cached.ips) if session_id is None else cached.cursor
-            selection: Final = (
-                "round_robin"
-                if session_id is None
-                else "session_affinity_retry"
-                if retry_count > 0
-                else "session_affinity"
-            )
             self._cache = MappingProxyType(
                 {
                     **self._cache,
                     key: replace(cached, cursor=next_cursor, last_used_at=max(cached.last_used_at, now)),
                 }
             )
-            return ip, pod_count, selection
+            return ip, pod_count, _selection_kind(session_id, retry_count)
 
     def _deployment_with_cached_ip(
         self,
@@ -509,6 +589,18 @@ class KubernetesPodDiscovery:
         if self._proxy_bypasses_only_service_host(key, ip):
             self._warn_proxy_once(key[0])
             return deployment
+        return self._with_pod(deployment, deployment_mapping, key, url, ip, pod_count, selection_kind)
+
+    @staticmethod
+    def _with_pod(
+        deployment: _DeploymentT,
+        deployment_mapping: Mapping[str, object],
+        key: _CacheKey,
+        url: httpx.URL,
+        ip: str,
+        pod_count: int,
+        selection_kind: _PodSelectionKind,
+    ) -> _DeploymentT:
         params: Final = deployment_mapping.get("litellm_params")
         if not isinstance(params, Mapping):
             return deployment
@@ -572,6 +664,23 @@ class KubernetesPodDiscovery:
                 "Kubernetes pod discovery keeps the service hostname %s: NO_PROXY exempts it but not its pod IPs",
                 host,
             )
+
+
+def _rank_ips(ips: tuple[str, ...], session: str) -> tuple[str, ...]:
+    prefix: Final = _session_hash_prefix(session)
+
+    def rank(address: str) -> tuple[int, str]:
+        candidate: Final = prefix.copy()
+        candidate.update(address.encode())
+        return -int.from_bytes(candidate.digest(), "big"), address
+
+    return tuple(sorted(ips, key=rank))
+
+
+def _selection_kind(session: str | None, retry: int) -> _PodSelectionKind:
+    if session is None:
+        return "round_robin"
+    return "session_affinity_retry" if retry > 0 else "session_affinity"
 
 
 class _HasPodDiscovery(Protocol):

@@ -1,15 +1,48 @@
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import replace
+from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, cast
 
 import anyio
+import httpx
 import pytest
 import pytest_asyncio
+from openai import AsyncOpenAI, AsyncStream
+from openai.types import ImageGenCompletedEvent
+from openai.types.audio import TranscriptionStreamEvent
 
 import litellm
+from litellm.caching.redis_cache import RedisCache
 from litellm.exceptions import MidStreamFallbackError
+from litellm.files.streaming import FileContentStreamingResponse
+from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import (
+    AsyncGoogleGenAIGenerateContentStreamingIterator,
+    GoogleGenAIGenerateContentStreamingIterator,
+)
+from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.interactions.streaming_iterator import (
+    InteractionsAPIStreamingIterator,
+    SyncInteractionsAPIStreamingIterator,
+)
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamThatClosesItsResponse,
+    SupportsAclose,
+    SupportsClose,
+    SyncStreamThatClosesItsResponse,
+    aclose_if_supported,
+)
+from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
+from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
@@ -17,14 +50,22 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     _chat_cache_read_tokens,
     _chat_total_tokens,
+    _FirstChunk,
     _logged_cache_read_tokens,
     _responses_usage,
     _until_first_output,
     _usage_cache_read_tokens,
     _usage_total_tokens,
+    close_unclaimed_attempt_stream,
+    close_unclaimed_attempt_stream_sync,
+    open_attempt_stream,
+    open_attempt_stream_sync,
     wrap_anthropic_stream,
+    wrap_chat_stream_sync,
 )
-from litellm.types.utils import GenericStreamingChunk
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+from litellm.types.llms.openai import HttpxBinaryResponseContent
+from litellm.types.utils import Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices
 
 
 class _ManualClock:
@@ -135,6 +176,577 @@ def stream_attempt() -> Iterator[StreamAttempt]:
         attempted_retries=0,
     )
     core.retire()
+
+
+def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = store.reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), iter(("frame",)))
+    assert lease.transferred
+    assert isinstance(stream, Iterator)
+    assert tuple(stream) == ("frame",)
+    after: Final = store.reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ("close", "exhaustion", "failure", "cancellation"))
+async def test_generic_async_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt, end: str) -> None:
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = await store.async_reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    source_closed: Final = anyio.Event()
+
+    async def source() -> AsyncIterator[str]:
+        try:
+            yield "frame"
+            if end == "failure":
+                raise RuntimeError("provider failed")
+            if end == "cancellation":
+                await anyio.sleep_forever()
+        finally:
+            source_closed.set()
+
+    attempt: Final = replace(stream_attempt, op="test_stream", kwargs=MappingProxyType({}), pod_lease=lease)
+    stream: Final = await open_attempt_stream(attempt, source(), None)
+    assert lease.transferred
+    assert isinstance(stream, AsyncIterator)
+    assert await anext(stream) == "frame"
+    if end == "close":
+        await aclose_if_supported(stream)
+    elif end == "exhaustion":
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+    elif end == "failure":
+        with pytest.raises(RuntimeError, match="provider failed"):
+            await anext(stream)
+    else:
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await anext(stream)
+        assert scope.cancelled_caught
+    assert source_closed.is_set()
+    after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+@pytest.mark.asyncio
+async def test_sync_close_on_generic_async_stream_releases_its_pod_lease(stream_attempt: StreamAttempt) -> None:
+    closed: Final = anyio.Event()
+
+    class Source:
+        async def __aiter__(self) -> AsyncIterator[str]:
+            yield "frame"
+
+        def close(self) -> None:
+            closed.set()
+
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = await store.async_reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    attempt: Final = replace(stream_attempt, op="test_stream", kwargs=MappingProxyType({}), pod_lease=lease)
+    stream: Final = await open_attempt_stream(attempt, Source(), None)
+    assert lease.transferred
+    cast(SupportsClose, stream).close()
+    await aclose_if_supported(stream)
+    assert closed.is_set()
+    after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+@pytest.mark.asyncio
+async def test_sync_close_on_async_only_stream_releases_its_pod_lease(stream_attempt: StreamAttempt) -> None:
+    closed: Final = anyio.Event()
+
+    async def source() -> AsyncIterator[str]:
+        try:
+            yield "frame"
+        finally:
+            closed.set()
+
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = await store.async_reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    attempt: Final = replace(
+        stream_attempt, op="test_stream", kwargs=MappingProxyType({}), pod_lease=PodAttemptLease(store, held)
+    )
+    stream: Final = await open_attempt_stream(attempt, source(), None)
+    assert isinstance(stream, AsyncIterator)
+    assert await anext(stream) == "frame"
+    cast(SupportsClose, stream).close()
+    await aclose_if_supported(stream)
+    after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+    with anyio.fail_after(1):
+        await closed.wait()
+
+
+@pytest.mark.asyncio
+async def test_async_close_on_generic_sync_stream_releases_its_pod_lease(stream_attempt: StreamAttempt) -> None:
+    closed: Final = anyio.Event()
+
+    class Source:
+        def __iter__(self) -> Iterator[str]:
+            return self
+
+        def __next__(self) -> str:
+            return "frame"
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = store.reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), Source())
+    assert lease.transferred
+    await cast(SupportsAclose, stream).aclose()
+    assert closed.is_set()
+    after: Final = store.reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ("exhaustion", "close"))
+async def test_async_file_content_envelope_keeps_its_iterator_lease(stream_attempt: StreamAttempt, end: str) -> None:
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = await store.async_reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"file data"
+
+    stream: Final = FileContentStreamingResponse(chunks(), "file-id", None, "openai", None)
+    result: Final = FileContentStreamingResult(stream, {"content-type": "application/octet-stream"})
+    attempt: Final = replace(stream_attempt, op="afile_content", pod_lease=lease)
+    assert await open_attempt_stream(attempt, result, None) is result
+    assert lease.transferred
+    if end == "exhaustion":
+        assert [chunk async for chunk in stream] == [b"file data"]
+    else:
+        stream.close()
+        await stream.aclose()
+    after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+class _PodReleaseRedis:
+    def __init__(self, events: list[str]) -> None:
+        self.redis_client: Final = self
+        self.events: Final = events
+        self.released: Final = asyncio.Event()
+
+    def check_and_fix_namespace(self, key: str) -> str:
+        return key
+
+    def run_sync_script(self, script: str, keys: tuple[str, ...], args: tuple[str | int, ...]) -> int:
+        self.events.append("sync Redis")
+        return 1
+
+    def async_register_script(self, script: str) -> Callable[[tuple[str, ...], tuple[str, ...]], Awaitable[int]]:
+        async def release(keys: tuple[str, ...], args: tuple[str, ...]) -> int:
+            await asyncio.sleep(0)
+            self.events.append("async Redis")
+            self.released.set()
+            return 1
+
+        return release
+
+
+class _LifecycleBody(httpx.AsyncByteStream, httpx.SyncByteStream):
+    def __init__(self, events: list[str], fails: bool) -> None:
+        self.events: Final = events
+        self.fails: Final = fails
+        self.payload: bytes = b"frame"
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.payload
+        self.after_first_frame()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.payload
+        self.after_first_frame()
+
+    def after_first_frame(self) -> None:
+        if self.fails:
+            raise RuntimeError("scripted provider failure")
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.events.append("upstream closed")
+
+    async def aclose(self) -> None:
+        self.close()
+
+
+def _matrix_chat_chunks(body: _LifecycleBody) -> Iterator[ModelResponseStream]:
+    yield ModelResponseStream(
+        model="gpt-4o", choices=[StreamingChoices(index=0, delta=Delta(content="part"), finish_reason="stop")]
+    )
+    body.after_first_frame()
+
+
+async def _matrix_async_chat_chunks(body: _LifecycleBody) -> AsyncIterator[ModelResponseStream]:
+    for chunk in _matrix_chat_chunks(body):
+        yield chunk
+
+
+def test_sync_chat_closes_failed_source_before_releasing_its_pod(stream_attempt: StreamAttempt) -> None:
+    events: Final[list[str]] = []  # mutable-ok: records close and release order
+    redis: Final = cast(RedisCache, _PodReleaseRedis(events))  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", redis))
+    request: Final = MappingProxyType({"stream": True, "model": "claude"})
+    attempt: Final = replace(stream_attempt, op="completion", kwargs=request, request=request, pod_lease=lease)
+    body: Final = _LifecycleBody(events, fails=False)
+    raw: Final = httpx.Response(200, stream=body, request=httpx.Request("POST", "https://example.invalid"))
+    logging: Final = Logging(
+        model="claude",
+        messages=[],
+        stream=True,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback",
+        function_id="fallback",
+        supports_correlation_logging=False,
+    )
+    source: Final = CustomStreamWrapper(
+        completion_stream=SyncStreamThatClosesItsResponse(iter(()), raw),
+        model="claude",
+        custom_llm_provider="cached_response",
+        logging_obj=logging,
+    )
+
+    def fail() -> Iterator[object]:
+        yield "preamble"
+        raise _expired()
+
+    stream: Final = wrap_chat_stream_sync(attempt, source, _FirstChunk("first", fail()))
+    assert next(stream) == "first"
+    assert next(stream) == "preamble"
+    assert events == []
+    with pytest.raises(litellm.Timeout):
+        next(stream)
+    assert events == ["upstream closed", "sync Redis"]
+
+
+def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenCompletedEvent]:
+    body.after_first_frame()
+    yield ImageGenCompletedEvent.model_validate(
+        {
+            "type": "image_generation.completed",
+            "created_at": 1,
+            "b64_json": "AA==",
+            "background": "opaque",
+            "output_format": "png",
+            "quality": "low",
+            "size": "1024x1024",
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "total_tokens": 2,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 1},
+            },
+        }
+    )
+
+
+async def _matrix_async_image_events(body: _LifecycleBody) -> AsyncIterator[ImageGenCompletedEvent]:
+    for event in _matrix_image_events(body):
+        yield event
+
+
+def _lifecycle_source(op: str, body: _LifecycleBody, client: AsyncOpenAI, asynchronous: bool) -> object:
+    logging: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=True,
+        call_type=op,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="matrix",
+        function_id="matrix",
+        supports_correlation_logging=False,
+    )
+    raw: Final = httpx.Response(200, stream=body, request=httpx.Request("POST", "https://example.invalid"))
+    match op:
+        case "completion" | "acompletion" | "text_completion" | "atext_completion":
+            chunks: Final = (
+                AsyncStreamThatClosesItsResponse(_matrix_async_chat_chunks(body), raw)
+                if asynchronous
+                else SyncStreamThatClosesItsResponse(_matrix_chat_chunks(body), raw)
+            )
+            chat: Final = CustomStreamWrapper(
+                completion_stream=chunks, model="gpt-4o", custom_llm_provider="cached_response", logging_obj=logging
+            )
+            if op in ("text_completion", "atext_completion"):
+                return TextCompletionStreamWrapper(chat, "gpt-4o")
+            return chat
+        case "file_content" | "afile_content":
+            iterator: Final = _MatrixAsyncSource(raw) if asynchronous else _MatrixSyncSource(raw)
+            return FileContentStreamingResult(FileContentStreamingResponse(iterator, "file", None, "openai", None), {})
+        case "image_generation" | "aimage_generation":
+            if asynchronous:
+                return AsyncImageStream(_matrix_async_image_events(body), body.aclose, {}, logging, lambda error: error)
+            return ImageStream(_matrix_image_events(body), body.close, {}, logging, lambda error: error)
+        case "generate_content_stream" | "agenerate_content_stream":
+            body.payload = b'data: {"candidates":[]}\n\n'
+            genai_iterator_type: Final = (
+                AsyncGoogleGenAIGenerateContentStreamingIterator
+                if asynchronous
+                else GoogleGenAIGenerateContentStreamingIterator
+            )
+            return genai_iterator_type(raw, "gemini", logging, GoogleGenAIConfig(), {}, "gemini")
+        case "responses" | "aresponses":
+            body.payload = (
+                b'data: {"type":"response.completed","sequence_number":0,"response":'
+                b'{"id":"resp-1","object":"response","created_at":1,"model":"gpt-4o","output":[]}}\n\n'
+                if not body.fails
+                else b": ping\n\n"
+            )
+            return (
+                ResponsesAPIStreamingIterator(raw, "gpt-4o", OpenAIResponsesAPIConfig(), logging)
+                if asynchronous
+                else SyncResponsesAPIStreamingIterator(raw, "gpt-4o", OpenAIResponsesAPIConfig(), logging)
+            )
+        case "atranscription":
+            body.payload = b'data: {"type":"transcript.text.delta","delta":"part"}\n\n'
+            source: Final = AsyncStream[TranscriptionStreamEvent](
+                cast_to=TranscriptionStreamEvent, response=raw, client=client
+            )
+            return LoggingAsyncTranscriptionStream(source, logging, logging.start_time, lambda error: error)
+        case "create_interaction" | "acreate_interaction":
+            body.payload = b": ping\n\n" if body.fails else b"data: [DONE]\n\n"
+            interaction_iterator_type: Final = (
+                InteractionsAPIStreamingIterator if asynchronous else SyncInteractionsAPIStreamingIterator
+            )
+            return interaction_iterator_type(raw, "gemini", GoogleAIStudioInteractionsConfig(), logging)
+        case "aspeech":
+            return HttpxBinaryResponseContent(raw)
+        case "aanthropic_messages":
+            body.payload = (
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"hi"}}\n\n'
+            )
+            return _MatrixAsyncSource(raw)
+        case "async_generic":
+            return _MatrixAsyncSource(raw)
+        case "sync_generic":
+            return _MatrixSyncSource(raw)
+        case _:
+            raise AssertionError(op)
+
+
+class _MatrixSyncSource:
+    def __init__(self, raw: httpx.Response) -> None:
+        self._raw: Final = raw
+        self._iterator: Final = raw.iter_bytes()
+
+    def __iter__(self) -> "_MatrixSyncSource":
+        return self
+
+    def __next__(self) -> bytes:
+        return next(self._iterator)
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+class _MatrixAsyncSource:
+    def __init__(self, raw: httpx.Response) -> None:
+        self._raw: Final = raw
+        self._iterator: Final = raw.aiter_bytes()
+
+    def __aiter__(self) -> "_MatrixAsyncSource":
+        return self
+
+    async def __anext__(self) -> bytes:
+        return await anext(self._iterator)
+
+    async def aclose(self) -> None:
+        await self._raw.aclose()
+
+
+@pytest.mark.parametrize(
+    "op,asynchronous",
+    (
+        ("completion", False),
+        ("acompletion", True),
+        ("text_completion", False),
+        ("atext_completion", True),
+        ("file_content", False),
+        ("afile_content", True),
+        ("image_generation", False),
+        ("aimage_generation", True),
+        ("generate_content_stream", False),
+        ("agenerate_content_stream", True),
+        ("responses", False),
+        ("aresponses", True),
+        ("atranscription", True),
+        ("create_interaction", False),
+        ("acreate_interaction", True),
+        ("aspeech", True),
+        ("aanthropic_messages", True),
+        ("sync_generic", False),
+        ("async_generic", True),
+    ),
+)
+@pytest.mark.parametrize("end", ("exhaustion", "close", "cross_mode", "error", "failed_handoff"))
+@pytest.mark.asyncio
+async def test_routed_stream_lease_lifecycle(
+    stream_attempt: StreamAttempt, op: str, asynchronous: bool, end: str
+) -> None:
+    events: Final[list[str]] = []  # mutable-ok: records close and release order
+    body: Final = _LifecycleBody(events, fails=end == "error")
+    redis: Final = _PodReleaseRedis(events)
+    cache: Final = cast(RedisCache, redis)  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", cache))
+    request: Final = MappingProxyType({"stream": True, "model": "gpt-4o"})
+    attempt: Final = replace(stream_attempt, op=op, kwargs=request, request=request, pod_lease=lease)
+    async with AsyncOpenAI(api_key="<API_KEY>") as client:
+        source: Final = _lifecycle_source(op, body, client, asynchronous)
+        opened: Final = (
+            await open_attempt_stream(attempt, source, None)
+            if asynchronous
+            else open_attempt_stream_sync(attempt, source)
+        )
+        assert lease.transferred
+        assert events == []
+        stream: Final = opened.stream_iterator if isinstance(opened, FileContentStreamingResult) else opened
+
+        async def consume() -> None:
+            if isinstance(stream, HttpxBinaryResponseContent):
+                await stream.aread()
+            elif asynchronous:
+                async for _ in cast(AsyncIterator[object], stream):
+                    pass
+            else:
+                tuple(cast(Iterator[object], stream))
+
+        if end == "failed_handoff":
+            if asynchronous:
+                await close_unclaimed_attempt_stream(opened, attempt)
+            else:
+                await asyncio.to_thread(close_unclaimed_attempt_stream_sync, opened, attempt)
+        elif end == "exhaustion":
+            await consume()
+        elif end == "error":
+            with pytest.raises(Exception, match="scripted provider failure"):
+                await consume()
+        elif (end == "close") == asynchronous:
+            assert isinstance(stream, SupportsAclose)
+            await stream.aclose()
+            assert events in (["upstream closed", "async Redis"], ["upstream closed", "sync Redis"])
+        elif isinstance(stream, LoggingAsyncTranscriptionStream):
+            await stream.close()
+        else:
+            assert isinstance(stream, SupportsClose)
+            await asyncio.to_thread(stream.close)
+        if "sync Redis" not in events:
+            with anyio.fail_after(1):
+                await redis.released.wait()
+    assert events in (["upstream closed", "async Redis"], ["upstream closed", "sync Redis"])
+
+
+@pytest.mark.asyncio
+async def test_routed_transcription_keeps_lease_for_cached_httpx_body(stream_attempt: StreamAttempt) -> None:
+    events: Final[list[str]] = []  # mutable-ok: records close and release order
+    redis: Final = _PodReleaseRedis(events)
+    cache: Final = cast(RedisCache, redis)  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", cache))
+    request: Final = MappingProxyType({"stream": True, "model": "gpt-4o-transcribe"})
+    attempt: Final = replace(stream_attempt, op="atranscription", kwargs=request, request=request, pod_lease=lease)
+    async with AsyncOpenAI(api_key="<API_KEY>") as client:
+        body: Final = _LifecycleBody(events, fails=False)
+        stream: Final = _lifecycle_source("atranscription", body, client, True)
+        assert isinstance(stream, LoggingAsyncTranscriptionStream)
+        _ = await stream.response.aread()
+        assert stream.response.is_stream_consumed
+        assert await open_attempt_stream(attempt, stream, None) is stream
+        assert lease.transferred
+        assert events == ["upstream closed"]
+        await stream.aclose()
+        await stream.aclose()
+    assert events == ["upstream closed", "async Redis"]
+
+
+@pytest.mark.asyncio
+async def test_sync_close_joins_async_iterator_and_source_before_redis_release(stream_attempt: StreamAttempt) -> None:
+    events: Final[list[str]] = []  # mutable-ok: records close and release order
+    closing: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    class Source:
+        async def __aiter__(self) -> AsyncIterator[str]:
+            try:
+                yield "frame"
+            finally:
+                events.append("iterator")
+                closing.set()
+                await finish.wait()
+
+        async def aclose(self) -> None:
+            events.append("source")
+
+        def close(self) -> None:
+            events.append("sync source")
+
+    redis: Final = cast(RedisCache, _PodReleaseRedis(events))  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", redis))
+    attempt: Final = replace(stream_attempt, op="test_stream", kwargs=MappingProxyType({}), pod_lease=lease)
+    stream: Final = await open_attempt_stream(attempt, Source(), None)
+    assert isinstance(stream, AsyncIterator)
+    assert await anext(stream) == "frame"
+    assert isinstance(stream, SupportsClose)
+    stream.close()
+    try:
+        assert "sync Redis" not in events
+        with anyio.fail_after(1):
+            await closing.wait()
+        stream.close()
+        assert events == ["iterator"]
+    finally:
+        finish.set()
+        await aclose_if_supported(stream)
+    assert events == ["iterator", "source", "async Redis"]
+
+
+def test_sync_close_of_routed_async_text_stream_without_a_running_loop(stream_attempt: StreamAttempt) -> None:
+    events: Final[list[str]] = []  # mutable-ok: records close and release order
+
+    class Source:
+        async def __aiter__(self) -> AsyncIterator[object]:
+            yield object()
+
+        async def aclose(self) -> None:
+            events.append("source")
+
+    redis: Final = cast(RedisCache, _PodReleaseRedis(events))  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", redis))
+    attempt: Final = replace(stream_attempt, op="atext_completion", pod_lease=lease)
+    stream: Final = TextCompletionStreamWrapper(Source(), "model")
+    assert asyncio.run(open_attempt_stream(attempt, stream, None)) is stream
+    stream.close()
+    stream.close()
+    assert events == ["source", "async Redis"]
 
 
 @pytest.mark.asyncio
@@ -358,3 +970,156 @@ def test_a_sync_router_stream_closed_before_its_first_read_releases_the_provider
 
     assert released.is_set()
     assert list(stream) == []
+
+
+def test_hold_sync_text_stream_lease_skips_cached_replies() -> None:
+    from litellm.router_rust.invoke.streaming import hold_sync_text_stream_lease
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    events: Final[list[str]] = []
+    redis: Final = _PodReleaseRedis(events)
+    cache: Final = cast(RedisCache, redis)  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", cache))
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=True,
+        call_type="text_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="cached-text-stream",
+        function_id="cached-text-stream",
+        supports_correlation_logging=False,
+    )
+    inner: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model="gpt-4o",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    inner._hidden_params = {"cache_hit": True}
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=inner,
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+
+    assert not hold_sync_text_stream_lease(wrapper, lease)
+    assert not lease.transferred
+    assert wrapper.on_close is None
+    assert wrapper.on_aclose is None
+
+
+def test_reported_text_completion_stream_skips_cached_replies(stream_attempt: StreamAttempt) -> None:
+    from litellm.router_rust.invoke.streaming import _reported_text_completion_stream
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    events: Final[list[str]] = []
+    redis: Final = _PodReleaseRedis(events)
+    cache: Final = cast(RedisCache, redis)  # cast-ok: in-process Redis client double
+    lease: Final = PodAttemptLease(RouterPodSessionStore(), PodReservation("pod", "key", "attempt", cache))
+    stream_attempt.pod_lease = lease
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=True,
+        call_type="text_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="cached-async-text-stream",
+        function_id="cached-async-text-stream",
+        supports_correlation_logging=False,
+    )
+
+    async def empty() -> AsyncIterator[object]:
+        if False:
+            yield None
+
+    inner: Final = CustomStreamWrapper(
+        completion_stream=empty(),
+        model="gpt-4o",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    inner._hidden_params = {"cache_hit": True}
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=inner,
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+
+    returned: Final = _reported_text_completion_stream(stream_attempt, wrapper)
+    assert returned is wrapper
+    assert not lease.transferred
+    assert wrapper.on_aclose is None
+
+
+@pytest.mark.asyncio
+async def test_leased_async_stream_cancellation_closes_upstream_before_lease_release() -> None:
+    from litellm.router_rust.invoke.streaming import _LeasedAsyncStream
+
+    events: Final[list[str]] = []
+    blocked: Final = asyncio.Event()
+    gate: Final = asyncio.Event()
+
+    class _SourceWithAsyncGen:
+        def __init__(self) -> None:
+            self.gen: AsyncGenerator[object, None] | None = None
+
+        def __aiter__(self) -> AsyncIterator[object]:
+            async def _gen() -> AsyncGenerator[object, None]:
+                try:
+                    yield "chunk-1"
+                    blocked.set()
+                    await gate.wait()
+                    yield "chunk-2"
+                finally:
+                    events.append("upstream_finally")
+
+            self.gen = _gen()
+            return self.gen
+
+        async def aclose(self) -> None:
+            assert self.gen is not None
+            events.append(f"source_aclose:running={self.gen.ag_running}")
+            await self.gen.aclose()
+
+    source: Final = _SourceWithAsyncGen()
+    stream: Final = _LeasedAsyncStream(source)
+
+    async def release_lease() -> None:
+        events.append("lease_released")
+
+    stream.async_stream_cleanup.set_async_stream_close_callback(release_lease)
+
+    assert await anext(stream) == "chunk-1"
+    reader: Final = asyncio.create_task(anext(stream))
+    await blocked.wait()
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+
+    assert events == ["upstream_finally", "source_aclose:running=False", "lease_released"]
+
+
+def test_leased_async_stream_second_sync_close_without_running_loop_is_idempotent() -> None:
+    from litellm.router_rust.invoke.streaming import _LeasedAsyncStream
+
+    events: Final[list[str]] = []
+
+    class _Source:
+        async def __aiter__(self) -> AsyncIterator[object]:
+            yield "chunk-1"
+
+        async def aclose(self) -> None:
+            events.append("source_aclose")
+
+    stream: Final = _LeasedAsyncStream(_Source())
+
+    async def release_lease() -> None:
+        events.append("lease_released")
+
+    stream.async_stream_cleanup.set_async_stream_close_callback(release_lease)
+    stream.close()
+    stream.close()
+    assert events == ["source_aclose", "lease_released"]
+
+

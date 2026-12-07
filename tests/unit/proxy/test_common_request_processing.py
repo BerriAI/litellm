@@ -6864,6 +6864,77 @@ class TestDisconnectGatherCleanup:
         assert task.done()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("close_fails", (False, True))
+    @pytest.mark.parametrize("cancelled", (False, True))
+    async def test_guardrail_abort_closes_completed_llm_stream(
+        self, monkeypatch: pytest.MonkeyPatch, close_fails: bool, cancelled: bool
+    ) -> None:
+        completed: Final = asyncio.Event()
+        closed: Final = asyncio.Event()
+        rejection: Final = (
+            asyncio.CancelledError("request cancelled")
+            if cancelled
+            else HTTPException(status_code=400, detail="guardrail rejected the request")
+        )
+
+        class Stream:
+            def __aiter__(self) -> "Stream":
+                return self
+
+            async def __anext__(self) -> object:
+                raise AssertionError("a rejected stream must not be consumed")
+
+            async def aclose(self) -> None:
+                await asyncio.sleep(0)
+                closed.set()
+                if close_fails:
+                    raise RuntimeError("provider close failed")
+
+        async def provider() -> Stream:
+            task: Final = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: completed.set())
+            return Stream()
+
+        async def reject(**_kwargs: object) -> None:
+            await completed.wait()
+            raise rejection
+
+        hooks: Final = MagicMock(spec=ProxyLogging)
+        hooks.during_call_hook = reject
+        hooks._callback_capabilities_cache = {}
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "fake-model", "stream": True, "litellm_logging_obj": MagicMock()}
+        )
+        monkeypatch.setattr(
+            litellm.proxy.common_request_processing, "route_request", AsyncMock(return_value=provider())
+        )
+        async def connected_receive() -> dict[str, object]:
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        connected_request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+            receive=connected_receive,
+        )
+        with pytest.raises(type(rejection)) as caught:
+            await processor.base_process_llm_request(
+                request=connected_request,
+                fastapi_response=Response(),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                proxy_logging_obj=hooks,
+                general_settings={},
+                proxy_config=MagicMock(spec=ProxyConfig),
+                route_type="acompletion",
+                skip_pre_call_logic=True,
+            )
+        assert caught.value is rejection
+        assert not closed.is_set(), "the request must return without waiting for the upstream close"
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
     async def test_base_process_llm_request_preserves_llm_error_after_gather(self, monkeypatch):
         import litellm.proxy.common_request_processing as cpr
         from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -19130,15 +19201,29 @@ class TestTotalTimeout:
         assert expired.param == "total_timeout"
         assert upstream_cancelled
 
-    def test_a_moderation_check_outlasting_the_budget_after_the_provider_answered_prepares_its_cost(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("upstream_streams", (False, True))
+    def test_a_moderation_check_outlasting_the_budget_costs_and_closes_the_upstream_answer(
+        self, monkeypatch: pytest.MonkeyPatch, upstream_streams: bool
     ) -> None:
-        answer: Final = litellm.ModelResponse()
-
-        async def moderation_outlasts_the_budget() -> tuple[ProxyException, MagicMock]:
+        async def moderation_outlasts_the_budget() -> ProxyException:
             answered: Final = asyncio.Event()
             moderating: Final = asyncio.Event()
             logging_objs: Final[list[MagicMock]] = []
+            closed: Final = asyncio.Event()
+
+            class Stream:
+                def __aiter__(self) -> "Stream":
+                    return self
+
+                async def __anext__(self) -> object:
+                    raise AssertionError("a timed out stream must not be consumed")
+
+                async def aclose(self) -> None:
+                    await asyncio.sleep(0)
+                    if logging_objs[0].prepared_cost is self:
+                        closed.set()
+
+            answer: Final = Stream() if upstream_streams else litellm.ModelResponse()
 
             async def provider(data: Mapping[str, object]) -> object:
                 logging_objs.append(data["litellm_logging_obj"])  # pyright: ignore[reportArgumentType]  # the harness's logging double
@@ -19156,14 +19241,17 @@ class TestTotalTimeout:
             await moderating.wait()
             with pytest.raises(ProxyException) as raised:
                 await processing
-            return raised.value, logging_objs[0]
+            costed: Final = [call.args[0] for call in logging_objs[0].prepare_response_cost.call_args_list]
+            assert costed
+            assert all(response is answer for response in costed)
+            if upstream_streams:
+                await asyncio.sleep(0)
+                assert closed.is_set(), "the upstream stream must close after cost preparation"
+            return raised.value
 
-        expired, logging_obj = _run_on_autojump_clock(moderation_outlasts_the_budget())
+        expired: Final = _run_on_autojump_clock(moderation_outlasts_the_budget())
 
-        costed: Final = [call.args[0] for call in logging_obj.prepare_response_cost.call_args_list]
         assert expired.code == "408"
-        assert costed
-        assert all(response is answer for response in costed)
 
     async def test_a_provider_timeout_inside_the_budget_is_not_turned_into_a_408(
         self, monkeypatch: pytest.MonkeyPatch

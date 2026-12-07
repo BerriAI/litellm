@@ -1,0 +1,109 @@
+from typing import Final
+
+from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
+from litellm.redis.stores.router_pod_sessions import PodReservation, RouterPodSessionStore, _LOCAL_PIN_LIMIT
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self._now = 1.0
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
+def _reserve(
+    store: RouterPodSessionStore, session: str | None, pods: tuple[str, ...], retry: int, attempt: str, *, pool: str = "pool"
+) -> PodReservation:
+    result: Final = store.reserve(pool, session, pods, retry, attempt)
+    assert isinstance(result, PodReservation), result
+    return result
+
+
+def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
+    clock: Final = _Clock()
+    store: Final = RouterPodSessionStore(clock)
+    pods: Final = ("a", "b", "c")
+    assert _reserve(store, "session", pods, 0, "first").ip == "a"
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
+    assert _reserve(store, "session", pods, 1, "retry").ip == "b"
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2 + 1)
+    assert _reserve(store, "session", ("b", "a", "c"), 0, "followup").ip == "a"
+    assert _reserve(store, "session", ("b", "c"), 0, "removed").ip == "c"
+
+
+def test_abandoned_attempt_expires_even_if_the_pod_remains_busy() -> None:
+    clock: Final = _Clock()
+    store: Final = RouterPodSessionStore(clock)
+    pods: Final = ("a", "b")
+    crashed: Final = _reserve(store, None, ("a",), 0, "crashed")
+    assert _reserve(store, "new", pods, 0, "other").ip == "b"
+    clock.advance(KUBERNETES_POD_ATTEMPT_TTL_SECONDS - 1)
+    still_running: Final = _reserve(store, None, ("b",), 0, "still-running")
+    clock.advance(2)
+    assert _reserve(store, "after-expiry", pods, 0, "after-expiry").ip == "a"
+    _ = store.release(crashed)
+    assert _reserve(store, "after-late-release", tuple(reversed(pods)), 0, "after-late-release").ip == "b"
+    _ = store.release(still_running)
+
+
+def test_local_placement_ignores_expired_candidate_leases_behind_unrelated_leases() -> None:
+    clock: Final = _Clock()
+    store: Final = RouterPodSessionStore(clock)
+    _ = _reserve(store, None, ("removed",), 0, "unrelated")
+    _ = _reserve(store, None, ("a",), 0, "crashed-one")
+    _ = _reserve(store, None, ("a",), 0, "crashed-two")
+    clock.advance(KUBERNETES_POD_ATTEMPT_TTL_SECONDS)
+    assert _reserve(store, "new", ("a", "b"), 0, "arriving").ip == "a"
+
+
+def test_full_local_store_routes_overflow_without_evicting_or_pinning_it() -> None:
+    clock: Final = _Clock()
+    store: Final = RouterPodSessionStore(clock)
+    for index in range(_LOCAL_PIN_LIMIT):
+        assert store.release(_reserve(store, str(index), ("a",), 0, "fill")) is None
+
+    busy: Final = _reserve(store, None, ("a",), 0, "busy", pool="other")
+    overflow: Final = _reserve(store, "overflow", ("a", "b"), 0, "overflow", pool="other")
+    assert overflow.ip == "a"
+    assert store.release(busy) is None
+    assert store.release(overflow) is None
+
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
+    refreshed: Final = _reserve(store, "0", ("b", "a"), 0, "refresh")
+    assert refreshed.ip == "a"
+    assert store.release(refreshed) is None
+    retry: Final = _reserve(store, "overflow", ("a", "b"), 1, "retry", pool="other")
+    assert retry.ip == "b"
+    assert store.release(retry) is None
+    reconsidered: Final = _reserve(store, "overflow", ("a", "b"), 0, "reconsidered", pool="other")
+    assert reconsidered.ip == "a"
+    assert store.release(reconsidered) is None
+    assert len(store._pins) == _LOCAL_PIN_LIMIT
+
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
+    assert _reserve(store, "0", ("b", "a"), 0, "retained").ip == "a"
+
+    busy_after_expiry: Final = _reserve(store, None, ("a",), 0, "busy-after-expiry", pool="other")
+    admitted: Final = _reserve(store, "overflow", ("a", "b"), 0, "admitted", pool="other")
+    assert admitted.ip == "b"
+    assert store.release(busy_after_expiry) is None
+    assert store.release(admitted) is None
+    assert _reserve(store, "overflow", ("a", "b"), 0, "now-pinned", pool="other").ip == "b"
+
+
+def test_local_reservation_prunes_multiple_expired_pins_without_evicting_live_pins() -> None:
+    clock: Final = _Clock()
+    store: Final = RouterPodSessionStore(clock)
+    for session in ("old-a", "old-b", "old-c"):
+        _ = _reserve(store, session, ("a",), 0, session)
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
+    _ = _reserve(store, "live", ("a",), 0, "live")
+
+    clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
+    _ = _reserve(store, None, ("b",), 0, "prune")
+    assert len(store._pins) == 1
+    assert _reserve(store, "live", ("b", "a"), 0, "reuse").ip == "a"
