@@ -16423,6 +16423,33 @@ class TestDetachedStreamFailureHook:
         assert failures_reported_when_budget_released == [1]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response", "reported_statuses"),
+        [
+            pytest.param(SimpleNamespace(chunks=[]), [499], id="translated stream that recorded no provider chunk"),
+            pytest.param(SimpleNamespace(), [], id="stream that keeps no chunk list and bills itself"),
+        ],
+    )
+    async def test_client_leaving_after_only_a_litellm_written_opening_frame_reports_a_499_failure(
+        self, response: SimpleNamespace, reported_statuses: list[int]
+    ):
+        recorder = _FailureHookRecorder()
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(**_kwargs):
+                yield b"event: message_start\n\n"
+                await asyncio.Event().wait()
+
+            return iterator_hook
+
+        _, stream = self._armed_stream(recorder, iterator_hook_for, response)
+
+        assert await stream.__anext__() == "data: chunk\n\n"
+        await stream.aclose()
+
+        assert [call["original_exception"].status_code for call in recorder.calls] == reported_statuses
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("failure_before_disconnect", [True, False])
     async def test_detached_failure_reports_the_latest_request_fields(self, failure_before_disconnect: bool):
         recorder = _FailureHookRecorder()

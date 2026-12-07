@@ -440,6 +440,13 @@ def withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
 
 
+def _recorded_no_provider_chunk(response: object) -> bool:
+    """A stream translated to another API opens with frames litellm writes itself, so a frame reaching the
+    caller does not show the provider answered. The translated stream's own chunk list does."""
+    chunks: Final[object] = getattr(response, "chunks", None)
+    return isinstance(chunks, list) and not chunks
+
+
 async def close_guarded_stream(stream: object) -> None:
     if not isinstance(stream, AsyncGenerator):
         return
@@ -6258,7 +6265,9 @@ class ProxyBaseLLMRequestProcessing:
                 )
             finally:
                 left_before_provider_output: Final = (
-                    client_disconnected and not delivered_chunk and not withheld_provider_output(response)
+                    client_disconnected
+                    and (not delivered_chunk or _recorded_no_provider_chunk(response))
+                    and not withheld_provider_output(response)
                 )
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,
