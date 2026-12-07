@@ -66,7 +66,7 @@ class OVHCloudEmbeddingConfig(BaseEmbeddingConfig):
         return {**default_headers, **headers}
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        return []
+        return ["dimensions"]
 
     def map_openai_params(
         self,
