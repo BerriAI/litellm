@@ -10,6 +10,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
+    RUNWAYML_DEFAULT_IMAGE_RATIO,
     RUNWAYML_POLLING_TIMEOUT,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
@@ -42,8 +43,6 @@ class _RunwayMLTask(TypedDict, total=False):
     failure: ReadOnly[str | None]
     failureCode: ReadOnly[str | None]
 
-
-RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
 
 _JSON_VALUE: Final = TypeAdapter(object)
 

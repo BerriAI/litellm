@@ -6,6 +6,7 @@ import litellm
 from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.runwayml.image_generation.transformation import RunwayMLImageGenerationConfig
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 _PRICE_PER_720P_IMAGE: Final = 0.25
 _PRICE_PER_1080P_IMAGE: Final = 0.75
@@ -91,3 +92,8 @@ def test_a_model_with_one_price_bills_it_at_every_resolution() -> None:
     )
     assert _cost(model, {}) == 0.5
     assert _cost(model, {"ratio": "1280:720"}) == 0.5
+
+
+def test_the_cost_calculator_loads_before_any_other_runway_module() -> None:
+    loaded: Final = run_child_interpreter("import litellm.cost.image.providers.runwayml", timeout=120)
+    assert loaded.returncode == 0, loaded.stderr

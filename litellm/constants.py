@@ -388,6 +388,7 @@ MAX_TOKEN_TRIMMING_ATTEMPTS: Final = get_env_int(
 )  # Maximum number of attempts to trim the message
 
 RUNWAYML_DEFAULT_API_VERSION: Final = str(os.getenv("RUNWAYML_DEFAULT_API_VERSION", "2024-11-06"))
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
 ########## Networking constants ##############################################################

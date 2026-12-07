@@ -4,8 +4,8 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import RUNWAYML_DEFAULT_IMAGE_RATIO
 from litellm.cost.shared.utils import get_cost_per_unit, resolve_image_model_info
-from litellm.llms.runwayml.image_generation.transformation import RUNWAYML_DEFAULT_IMAGE_RATIO
 from litellm.types.utils import ImageResponse, ModelInfo
 
 _PROVIDER_ENTRY_KEY: Final = "runwayml_image"
