@@ -38,6 +38,7 @@ from .pkce_login import PkceFailure, fresh_api_key, pkce_token_record, revoke_st
 _LOCAL_KEY: Final = KeyringVault(account="local-proxy-key")
 _GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login")
 _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in again."
+_SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta")
 _RESPONSE_HEADERS: Final = ("content-encoding", "content-type", "retry-after", "x-request-id")
@@ -114,6 +115,7 @@ def clear_local_proxy_login() -> None:
         return
     try:
         with _lock("state", 15):
+            _state_marker().write_text(_SIGNED_OUT, encoding="ascii")
             result: Final = _GATEWAY_LOGIN.read()
             if not isinstance(result, SecretMissing) and not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
                 raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
@@ -157,7 +159,7 @@ class LocalProxyServer(ThreadingHTTPServer):
     def gateway_key(self) -> str | None:
         try:
             with _lock("state", 15), _oauth_session() as http:
-                if self.disabled:
+                if self.disabled or not _login_active():
                     return None
                 record: Final = _read_login(self.vault)
                 if (
@@ -325,8 +327,12 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
         with _lock("run", 0):
             with _lock("state", 15):
                 local_key: Final = _key(_LOCAL_KEY)
-                _state_marker().touch(mode=0o600)
                 saved: Final = _read_login(_GATEWAY_LOGIN)
+                if saved is not None and not _login_active():
+                    raise click.ClickException(_RELOGIN)
+                if saved is None:
+                    _state_marker().touch(mode=0o600)
+                    _state_marker().write_text("", encoding="ascii")
             if saved is not None and options.get("base_url_explicit") and options["base_url"] != saved.base_url:
                 raise click.ClickException("Run lite logout before switching the local proxy to another gateway.")
             login: Final = _login(ctx) if saved is None else saved
@@ -374,8 +380,15 @@ def _login(ctx: click.Context) -> CliTokenRecord:
             raise click.ClickException("Gateway sign-in failed. Check the URL and local proxy setting.")
         token: Final = pkce_token_record(base_url, grant)
         with _lock("state", 15):
-            if _state_marker().exists():
+            if _login_active():
                 _write_login(_GATEWAY_LOGIN, token)
                 return CliTokenRecord.model_validate(token)
         revoke_stored_credential(token, http)
     raise click.ClickException("Local proxy sign-in was canceled by lite logout.")
+
+
+def _login_active() -> bool:
+    try:
+        return _state_marker().read_text(encoding="ascii") == ""
+    except FileNotFoundError:
+        return False
