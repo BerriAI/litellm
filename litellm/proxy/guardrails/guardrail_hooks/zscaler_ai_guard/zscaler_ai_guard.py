@@ -6,8 +6,7 @@
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Final, Literal, Optional
-from typing import cast  # noqa: TID251  # Keep the legacy request data unchecked at runtime.
+from typing import TYPE_CHECKING, Final, Literal, Optional, cast  # noqa: TID251  # Preserve unchecked metadata.
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
