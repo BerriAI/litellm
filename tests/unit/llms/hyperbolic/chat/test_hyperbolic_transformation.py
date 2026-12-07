@@ -1,5 +1,7 @@
 import asyncio
 import importlib
+from collections.abc import Iterator
+from typing import Final
 
 import pytest
 
@@ -48,7 +50,7 @@ def test_hyperbolic_get_openai_compatible_provider_info():
     assert api_key == "test-key"
 
 
-def test_hyperbolic_default_api_base_is_the_live_inference_endpoint(monkeypatch):
+def test_hyperbolic_default_api_base_is_the_live_inference_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
 
     _, _, _, api_base = get_llm_provider(model="hyperbolic/deepseek-v3")
@@ -57,7 +59,7 @@ def test_hyperbolic_default_api_base_is_the_live_inference_endpoint(monkeypatch)
     assert api_base == "https://api.hyperbolic.ai/inference/v1"
 
 
-def test_hyperbolic_default_api_base_resolves_back_to_hyperbolic(monkeypatch):
+def test_hyperbolic_default_api_base_resolves_back_to_hyperbolic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
     _, _, _, default_api_base = get_llm_provider(model="hyperbolic/deepseek-v3")
 
@@ -160,14 +162,14 @@ _SCALAR_DEFAULTS = {
 }
 
 
-def test_hyperbolic_retired_api_base_still_resolves_to_hyperbolic():
+def test_hyperbolic_retired_api_base_still_resolves_to_hyperbolic() -> None:
     model, provider, _, api_base = get_llm_provider(model="deepseek-v3", api_base="https://api.hyperbolic.xyz/v1")
 
     assert (model, provider, api_base) == ("deepseek-v3", "hyperbolic", "https://api.hyperbolic.xyz/v1")
 
 
 @pytest.fixture
-def local_model_cost_map(monkeypatch):
+def local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.get_model_info.cache_clear()
@@ -175,9 +177,9 @@ def local_model_cost_map(monkeypatch):
     litellm.get_model_info.cache_clear()
 
 
-def test_hyperbolic_current_model_is_priced_with_cheaper_cached_input(local_model_cost_map):
+def test_hyperbolic_current_model_is_priced_with_cheaper_cached_input(local_model_cost_map: None) -> None:
     # https://hyperbolic.ai/docs/inference/overview.md, read 2026-12-07: glm-5.3-flash is a current model ID
-    model = "hyperbolic/glm-5.3-flash"
+    model: Final = "hyperbolic/glm-5.3-flash"
 
     uncached_cost, output_cost = litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000)
     cached_cost, _ = litellm.cost_per_token(
