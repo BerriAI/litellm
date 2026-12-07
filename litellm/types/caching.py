@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Final, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -163,6 +163,15 @@ class CachedEmbedding(TypedDict):
     requested_dimensions: ReadOnly[int | None]
 
 
+_REQUESTED_DIMENSIONS: Final = TypeAdapter(PositiveInt)
+
+
 def requested_embedding_dimensions(kwargs: Mapping[str, object]) -> int | None:
+    """The vector size a provider that coerces ``dimensions`` to an integer would return, e.g. ``"128"`` as 128."""
     dimensions: Final = kwargs.get("dimensions")
-    return dimensions if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0 else None
+    if isinstance(dimensions, bool):
+        return None
+    try:
+        return _REQUESTED_DIMENSIONS.validate_python(dimensions)
+    except ValidationError:
+        return None

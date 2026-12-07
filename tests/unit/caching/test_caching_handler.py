@@ -2885,7 +2885,7 @@ class _InfinityDouble:
         inputs: Final = (body["input"],) if isinstance(body["input"], str) else tuple(body["input"])
         self.inputs = (*self.inputs, inputs)
         values: Final = [0.5] * (
-            body.get("dimensions", _INFINITY_FULL_SIZE) if self.honors_dimensions else _INFINITY_FULL_SIZE
+            int(body.get("dimensions", _INFINITY_FULL_SIZE)) if self.honors_dimensions else _INFINITY_FULL_SIZE
         )
         vector: Final = (
             base64.b64encode(struct.pack(f"<{len(values)}f", *values)).decode()
@@ -2937,18 +2937,18 @@ def _embedding_sizes(response: EmbeddingResponse) -> list[int]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("encoding_format", ["float", "base64"])
+@pytest.mark.parametrize(("dimensions", "encoding_format"), [(2, "float"), (2, "base64"), ("2", "float")])
 async def test_embedding_cached_before_provider_honored_dimensions_is_not_reused(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, encoding_format: str
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, dimensions: int | str, encoding_format: str
 ) -> None:
     cache: Final = _cache_infinity_embeddings(monkeypatch)
     infinity: Final = _InfinityDouble(respx_mock, honors_dimensions=False)
-    await _infinity_aembedding(["old"], dimensions=2, encoding_format=encoding_format)
+    await _infinity_aembedding(["old"], dimensions=dimensions, encoding_format=encoding_format)
     _forget_requested_dimensions(cache)
     infinity.honors_dimensions = True
 
-    mixed: Final = await _infinity_aembedding(["old", "new"], dimensions=2, encoding_format=encoding_format)
-    repeat: Final = await _infinity_aembedding(["old", "new"], dimensions=2, encoding_format=encoding_format)
+    mixed: Final = await _infinity_aembedding(["old", "new"], dimensions=dimensions, encoding_format=encoding_format)
+    repeat: Final = await _infinity_aembedding(["old", "new"], dimensions=dimensions, encoding_format=encoding_format)
 
     assert _embedding_sizes(mixed) == [2, 2]
     assert _embedding_sizes(repeat) == [2, 2]
