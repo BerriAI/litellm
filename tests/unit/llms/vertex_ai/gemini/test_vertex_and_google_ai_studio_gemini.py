@@ -14698,11 +14698,18 @@ async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
 
 
 @pytest.mark.asyncio
-async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_googles_ids_on_the_error() -> None:
+@pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE"])
+async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_googles_ids_on_the_error(
+    finish_reason: str,
+) -> None:
     reply: Final = httpx.Response(
         200,
         headers={"x-goog-request-id": "request-1", "retry-after": "7"},
-        json={"responseId": "response-1", "candidates": [_EMPTY_MALFORMED], "usageMetadata": _MALFORMED_USAGE},
+        json={
+            "responseId": "response-1",
+            "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": finish_reason}],
+            "usageMetadata": _MALFORMED_USAGE,
+        },
     )
 
     with pytest.raises(litellm.InternalServerError) as raised:
@@ -14716,14 +14723,12 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
     assert raised.value.status_code == 500
     assert raised.value.code is None
     assert raised.value.body == {
-        "message": "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output",
-        "finish_reason": "MALFORMED_FUNCTION_CALL",
+        "message": f"Gemini finished with {finish_reason} and returned no output",
+        "finish_reason": finish_reason,
         "response_id": "response-1",
+        "request_id": "request-1",
     }
-    assert dict(raised.value.response.headers) == {
-        "x-goog-request-id": "request-1",
-        "content-length": str(len(raised.value.response.content)),
-    }
+    assert dict(raised.value.response.headers) == {"content-length": str(len(raised.value.response.content))}
 
 
 @pytest.mark.asyncio

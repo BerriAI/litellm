@@ -1695,10 +1695,6 @@ def _map_vertex_exception(
                 ),
             )
         if original_exception.status_code == 500:
-            upstream_headers: Final[object] = getattr(original_exception, "headers", None)
-            google_request_id: Final = (
-                upstream_headers.get("x-goog-request-id") if isinstance(upstream_headers, httpx.Headers) else None
-            )
             raise litellm.InternalServerError(
                 message=f"{custom_llm_provider.capitalize()}Exception InternalServerError - {error_str}",
                 model=model,
@@ -1706,7 +1702,6 @@ def _map_vertex_exception(
                 litellm_debug_info=extra_information,
                 response=httpx.Response(
                     status_code=500,
-                    headers={"x-goog-request-id": google_request_id} if google_request_id else None,
                     content=str(original_exception),
                     request=httpx.Request(method="completion", url="https://github.com/BerriAI/litellm"),
                 ),

@@ -459,6 +459,7 @@ def _malformed_without_output_error(
     message: Final = malformed_without_output_message(response)
     if message is None:
         return None
+    request_id: Final = headers.get("x-goog-request-id")
     return VertexAIError(
         status_code=500,
         message=message,
@@ -467,6 +468,7 @@ def _malformed_without_output_error(
             "message": message,
             "finish_reason": _native_finish_reason(response.choices[0]),
             **({"response_id": response_id} if isinstance(response_id, str) else {}),
+            **({"request_id": request_id} if request_id else {}),
         },
     )
 
