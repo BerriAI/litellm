@@ -5993,6 +5993,7 @@ async def test_catalog_scans_tools_only_when_the_team_guardrail_applies(
 ) -> None:
     import litellm
     from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
     from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
     from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
     from litellm.proxy.utils import ProxyLogging
@@ -6005,6 +6006,7 @@ async def test_catalog_scans_tools_only_when_the_team_guardrail_applies(
         default_on=False,
     )
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     caller = UserAPIKeyAuth(team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selected else {})
     logging = ProxyLogging(user_api_key_cache=DualCache())
     hook = AsyncMock(wraps=logging.pre_call_hook)
