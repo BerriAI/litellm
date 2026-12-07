@@ -2264,22 +2264,28 @@ async def test_hosted_response_owner_keeps_the_creating_user_team_and_upstream(m
         proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(litellm_managedobjecttable=table))
     )
     target = httpx.URL("https://gateway.example/v1/responses")
-    human = _user()
-    owner = await HostedResponseOwner.for_request(target, "POST", {}, human)
+    human = _user().model_copy(update={"is_session_token": True, "metadata": {"dpop_jkt": "test-key"}})
+    owner = await HostedResponseOwner.for_request(target, "POST", {}, human, configured_alias=True)
     assert owner is not None
     events = _response_stream_bytes()
     assert await _collect(owner.observe_stream(_chunks(events, 13))) == events
-    assert await owner.record(RAW_RESPONSE_ID, {}) == RAW_RESPONSE_ID
+    await HostedResponseOwner.observe_body(owner, httpx.Response(200), {"object": "response", "id": RAW_RESPONSE_ID})
     addressed = target.join("responses/" + RAW_RESPONSE_ID)
-    assert await HostedResponseOwner.for_request(addressed, "GET", {}, human) is None
+    assert await HostedResponseOwner.for_request(addressed, "GET", {}, human, configured_alias=True) is None
     for other in (human.model_copy(update={"user_id": "other"}), human.model_copy(update={"team_id": None})):
-        duplicate = await HostedResponseOwner.for_request(target, "POST", {}, other)
+        duplicate = await HostedResponseOwner.for_request(target, "POST", {}, other, configured_alias=True)
         assert duplicate is not None
         with pytest.raises(HTTPException, match="does not belong"):
             await duplicate.record(RAW_RESPONSE_ID, {})
         with pytest.raises(HTTPException, match="does not belong"):
             await HostedResponseOwner.for_request(
-                target.join("responses/compact"), "POST", {"previous_response_id": RAW_RESPONSE_ID}, other
+                target.join("responses/compact"),
+                "POST",
+                {"previous_response_id": RAW_RESPONSE_ID},
+                other,
+                configured_alias=True,
             )
     with pytest.raises(HTTPException, match="does not belong"):
-        await HostedResponseOwner.for_request(addressed.copy_with(host="other.example"), "GET", {}, human)
+        await HostedResponseOwner.for_request(
+            addressed.copy_with(host="other.example"), "GET", {}, human, configured_alias=True
+        )
