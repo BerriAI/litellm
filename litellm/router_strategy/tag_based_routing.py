@@ -21,6 +21,7 @@ from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
+    SYSTEM_TAG_PREFIX,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
 from litellm.router_deprecated import renamed_router_param
@@ -516,6 +517,13 @@ def without_baggage_mapped_tags(
     return tuple(tag for tag in request_tags if tag not in stamp.tags or tag in asked_for_tags) or None
 
 
+def _without_system_tags(request_tags: Sequence[str] | None) -> Sequence[str] | None:
+    """Drop the tags the proxy stamps on a request for its own bookkeeping: they describe it, they do not route it."""
+    if request_tags is None or not any(tag.startswith(SYSTEM_TAG_PREFIX) for tag in request_tags):
+        return request_tags
+    return [tag for tag in request_tags if not tag.startswith(SYSTEM_TAG_PREFIX)] or None
+
+
 def baggage_stamp_for_serving_deployment(metadata: object, deployment_tags: object) -> BaggageMappedTagsStamp | None:
     typed_metadata: Final = as_str_mapping(metadata)
     if typed_metadata is None:
@@ -597,8 +605,8 @@ async def get_deployments_for_tag(
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
     if metadata_variable_name in request_kwargs:
         metadata: Final = request_kwargs[metadata_variable_name]
-        request_tags: Final = without_baggage_mapped_tags(
-            _request_tags_after_router_consumption(metadata, model), metadata
+        request_tags: Final = _without_system_tags(
+            without_baggage_mapped_tags(_request_tags_after_router_consumption(metadata, model), metadata)
         )
         match_any: Final = ctx.settings().tag_filtering_match_any
         routing_prefix: Final = ctx.settings().tag_routing_prefix or ""
@@ -816,6 +824,8 @@ def _request_metadata(request_kwargs: Mapping[str, object]) -> object:
 
 def get_routing_tags_from_request_kwargs(request_kwargs: Mapping[str, object]) -> Sequence[str]:
     return (
-        without_baggage_mapped_tags(get_tags_from_request_kwargs(request_kwargs), _request_metadata(request_kwargs))
+        _without_system_tags(
+            without_baggage_mapped_tags(get_tags_from_request_kwargs(request_kwargs), _request_metadata(request_kwargs))
+        )
         or ()
     )
