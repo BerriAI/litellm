@@ -716,13 +716,15 @@ def _served_stream(response: object) -> object:
     return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
 
-def _serves_messages_from_a_chat_stream(response: object) -> bool:
-    return isinstance(_served_stream(response), (AnthropicSSEStream, FallbackAwareAnthropicMessagesStream))
-
-
 def _unwrapped_stream(response: object) -> object:
     stream: Final = _served_stream(response)
-    return stream.chat_stream if _serves_messages_from_a_chat_stream(response) else stream
+    return (
+        stream.chat_stream if isinstance(stream, (AnthropicSSEStream, FallbackAwareAnthropicMessagesStream)) else stream
+    )
+
+
+def _serves_messages_from_a_chat_stream(response: object) -> bool:
+    return _unwrapped_stream(response) is not _served_stream(response)
 
 
 def arm_disconnect_drain(response: object) -> None:
