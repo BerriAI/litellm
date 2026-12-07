@@ -509,6 +509,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         callbacks: _,
         success_callback: _,
         failure_callback: _,
+        service_callback,
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
@@ -520,6 +521,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             num_retries,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
+            service_callback,
         ],
         on: [modify_params, enable_anthropic_prompt_caching],
         by: [

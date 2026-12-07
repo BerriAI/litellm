@@ -19,8 +19,8 @@ const STREAM_LABELLED: &str = "litellm_proxy_total_requests_metric";
 const STREAM: &str = "stream";
 
 #[derive(Deserialize)]
-struct Declared {
-    declared: String,
+pub(crate) struct Declared {
+    pub(crate) declared: String,
     documentation: String,
     kind: String,
     labelnames: Vec<String>,
@@ -45,6 +45,9 @@ pub enum FamiliesError {
     /// A family's kind is no metric type.
     #[error("families.json: {0} is no metric kind")]
     Kind(String),
+    /// A family the table was expected to declare is not in it.
+    #[error("{0} is not declared")]
+    Undeclared(String),
     /// The store refused a family.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -59,22 +62,14 @@ fn stream_labelled(metric: &str, labels: Vec<String>, emit_stream_label: bool) -
     labels.into_iter().chain([STREAM.to_owned()]).collect()
 }
 
-/// A store holding every family the logger declares with its default settings, which has no
-/// series cap and no excluded label, so no family is wrapped, and with the `stream` label when
-/// `emit_stream_label` is on. With `files`, every series is also written to this process's files
-/// in the multiprocess directory.
-pub fn default_store(
-    limits: SeriesLimits,
-    clock: Box<dyn crate::Clock>,
-    files: Option<Files>,
+/// Registers each of `families` in `store`, in order, unwrapped, with the `stream` label when
+/// `emit_stream_label` is on.
+pub(crate) fn register(
+    store: &Store,
+    families: Vec<Declared>,
     emit_stream_label: bool,
-) -> Result<Store, FamiliesError> {
-    let table: Table = serde_json::from_str(FAMILIES)?;
-    let store = Store::new(limits, clock);
-    if let Some(files) = files {
-        store.share(files);
-    }
-    for family in table.families {
+) -> Result<(), FamiliesError> {
+    for family in families {
         let kind: Kind = family
             .kind
             .parse()
@@ -92,6 +87,25 @@ pub fn default_store(
             is_overflow_shared: kind != Kind::Gauge,
         })?;
     }
+    Ok(())
+}
+
+/// A store holding every family the logger declares with its default settings, which has no
+/// series cap and no excluded label, so no family is wrapped, and with the `stream` label when
+/// `emit_stream_label` is on. With `files`, every series is also written to this process's files
+/// in the multiprocess directory.
+pub fn default_store(
+    limits: SeriesLimits,
+    clock: Box<dyn crate::Clock>,
+    files: Option<Files>,
+    emit_stream_label: bool,
+) -> Result<Store, FamiliesError> {
+    let table: Table = serde_json::from_str(FAMILIES)?;
+    let store = Store::new(limits, clock);
+    if let Some(files) = files {
+        store.share(files);
+    }
+    register(&store, table.families, emit_stream_label)?;
     for (metric, labels) in table.metric_labels {
         store.declare_labels(&metric, stream_labelled(&metric, labels, emit_stream_label));
     }

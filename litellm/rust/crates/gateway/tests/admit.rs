@@ -325,6 +325,7 @@ impl Sent {
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
+#[case::service_callback("service_callback")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
 #[case::response_cache_redis("response_cache_redis")]
 #[case::response_cache_redis_unread("response_cache_redis_unread")]
