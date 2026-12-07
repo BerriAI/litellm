@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import uuid
+import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -1295,15 +1296,19 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "required": ["model"],
             },
             "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
+            "token_count_tool_template": {"type": "string", "enum": ["grok-4.1", "grok-4.3"]},
             "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "supports_bedrock_invoke_messages": {"type": "boolean"},
+            "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
             "supports_continuation": {"type": "boolean"},
             "supports_multimodal": {"type": "boolean"},
             "uses_embed_content": {"type": "boolean"},
             "supports_logprobs": {"type": "boolean"},
+            "supports_logit_bias": {"type": "boolean"},
             "supports_reasoning": {"type": "boolean"},
             "supports_minimal_reasoning_effort": {"type": "boolean"},
             "supports_low_reasoning_effort": {"type": "boolean"},
@@ -1349,6 +1354,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
+            "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
@@ -10636,6 +10642,88 @@ def test_trimming_with_untokenizable_field(caplog: pytest.LogCaptureFixture) -> 
         trimmed_messages = trim_messages(messages, max_tokens=999)
 
     assert trimmed_messages == messages
+
+
+_LOW_DETAIL_IMAGE: Final = {"type": "image_url", "image_url": {"url": "https://example.com/chart.png", "detail": "low"}}
+
+
+def _wav_clip(seconds: int) -> dict[str, object]:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 8000 * seconds)
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}}
+
+
+def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropping_it() -> None:
+    history: Final = [
+        {"role": "user", "content": [{"type": "text", "text": "chart notes " * 300}, _LOW_DETAIL_IMAGE]},
+        {"role": "assistant", "content": "Revenue rose in the third quarter."},
+        {"role": "user", "content": "What drove it?"},
+    ]
+
+    trimmed: Final = trim_messages(history, model="gpt-4o", max_tokens=400)
+
+    assert trimmed[1:] == history[1:]
+    assert trimmed[0]["content"][1] == _LOW_DETAIL_IMAGE
+    assert 0 < len(trimmed[0]["content"][0]["text"]) < len(history[0]["content"][0]["text"])
+    assert litellm.token_counter(model="gpt-4o", messages=trimmed) <= 400
+
+
+@pytest.mark.parametrize(
+    ("wrap", "unwrap"),
+    [
+        (lambda parts: parts, lambda content: content),
+        (
+            lambda parts: [{"type": "tool_result", "tool_use_id": "toolu_01", "content": parts}],
+            lambda content: content[0]["content"],
+        ),
+    ],
+    ids=["top_level", "in_tool_result"],
+)
+def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
+    caplog: pytest.LogCaptureFixture,
+    wrap: Callable[[list[object]], list[object]],
+    unwrap: Callable[[list[object]], list[object]],
+) -> None:
+    clip: Final = _wav_clip(60)
+    history: Final = [
+        {"role": "user", "content": "Here is some background on the account."},
+        {"role": "assistant", "content": "Thanks, noted."},
+        {"role": "user", "content": wrap([{"type": "text", "text": "What does the caller want?"}, clip])},
+    ]
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        trimmed: Final = trim_messages(history, model="gpt-audio-1.5", max_tokens=300)
+
+    assert len(trimmed) == 1
+    assert trimmed[0]["role"] == "user"
+    assert unwrap(trimmed[0]["content"])[1] == clip
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+_LONG_QUESTION: Final = "Where is my package and when will it arrive? " * 40
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _LONG_QUESTION,
+        [{"type": "text", "text": _LONG_QUESTION}],
+        [{"type": "tool_result", "tool_use_id": "toolu_01", "content": _LONG_QUESTION}],
+    ],
+    ids=["string", "text_part", "tool_result"],
+)
+def test_trimming_never_returns_a_newest_turn_without_media_over_the_limit(content: object) -> None:
+    system: Final = {"role": "system", "content": "You answer questions about package deliveries."}
+    limit: Final = litellm.token_counter(model="gpt-4o", messages=[system]) + 8
+    history: Final = [system, {"role": "user", "content": content}]
+
+    trimmed: Final = trim_messages(history, model="gpt-4o", max_tokens=limit)
+
+    assert litellm.token_counter(model="gpt-4o", messages=trimmed) <= limit
 
 
 @pytest.fixture
