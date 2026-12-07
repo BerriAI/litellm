@@ -6,6 +6,7 @@ import { toast } from "@/lib/toast";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { Bot, Check, CircleCheck, Key, LayoutGrid } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import CreatedKeyDisplay from "@/components/shared/CreatedKeyDisplay";
 import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/shared/table_cells/status_badge";
@@ -59,6 +60,18 @@ import AccessGroupSelector from "@/components/common_components/AccessGroupSelec
 import GuardrailSelector from "@/components/guardrails/GuardrailSelector";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import i18n from "@/i18n/i18n";
+
+const skipKeyLabel = (t: TFunction, provider: unknown): string => {
+  if (provider === "microsoft_entra") return t("agents.addForm.assignKey.skip.entra");
+  if (provider === "okta") return t("agents.addForm.assignKey.skip.okta");
+  return t("agents.addForm.assignKey.skip.later");
+};
+
+const noKeyMessage = (t: TFunction, provider: unknown): string => {
+  if (provider === "microsoft_entra") return t("agents.addForm.ready.entraConfigured");
+  if (provider === "okta") return t("agents.addForm.ready.oktaConfigured");
+  return t("agents.addForm.ready.noKey");
+};
 
 const STEP_TITLES = [
   "agents.addForm.steps.configure",
@@ -319,6 +332,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       if (!mapped) {
         toast.error(t("agents.addForm.toasts.buildFailed"));
         setIsSubmitting(false);
+        return;
+      }
+      if (typeof mapped === "string") {
+        toast.error(t(mapped));
         return;
       }
       const { agentData, selectedTeamId } = mapped;
@@ -892,6 +909,9 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         {form.getValues("identity_provider") === "microsoft_entra" && (
           <p className="mb-4 text-sm text-muted-foreground">{t("agents.addForm.assignKey.entraNotice")}</p>
         )}
+        {form.getValues("identity_provider") === "okta" && (
+          <p className="mb-4 text-sm text-muted-foreground">{t("agents.addForm.assignKey.oktaNotice")}</p>
+        )}
         <RadioGroup
           value={keyAssignOption}
           onValueChange={(value) => setKeyAssignOption(value as "create_new" | "existing_key" | "skip")}
@@ -986,9 +1006,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             className="text-sm text-muted-foreground underline hover:text-foreground"
             onClick={() => setKeyAssignOption("skip")}
           >
-            {form.getValues("identity_provider") === "microsoft_entra"
-              ? t("agents.addForm.assignKey.skip.entra")
-              : t("agents.addForm.assignKey.skip.later")}
+            {skipKeyLabel(t, form.getValues("identity_provider"))}
           </button>
         </div>
       </div>
@@ -1019,11 +1037,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         </p>
       )}
       {!createdKeyValue && !assignedKeyAlias && keyAssignOption === "skip" && (
-        <p className="mt-2 text-sm text-muted-foreground">
-          {form.getValues("identity_provider") === "microsoft_entra"
-            ? t("agents.addForm.ready.entraConfigured")
-            : t("agents.addForm.ready.noKey")}
-        </p>
+        <p className="mt-2 text-sm text-muted-foreground">{noKeyMessage(t, form.getValues("identity_provider"))}</p>
       )}
     </div>
   );

@@ -19,8 +19,13 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
-from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_call_fields,
+    anthropic_server_tool_calls,
+    is_signed_or_visible_thinking_block,
+)
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -164,7 +169,7 @@ def _first_delta(chunk: ModelResponseStream) -> ChatCompletionDelta | None:
     return chunk.choices[0].delta if chunk.choices else None
 
 
-def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+def _delta_fields_carry_output(delta: ChatCompletionDelta) -> bool:
     fields: Final = (
         delta.content,
         getattr(delta, "reasoning_content", None),
@@ -175,7 +180,19 @@ def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
         openai_chat_refusal_text(delta),
         anthropic_server_call_fields(delta),
     )
-    return any(fields) or _delta_has_signed_thinking_block(delta)
+    return any(fields)
+
+
+def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
+    return _delta_fields_carry_output(delta) or _delta_has_signed_thinking_block(delta)
+
+
+def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
+    delta: Final = _first_delta(chunk)
+    return delta is not None and (
+        _delta_fields_carry_output(delta)
+        or any(is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+    )
 
 
 def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
@@ -1455,6 +1472,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         chunk = await self.litellm_custom_stream_wrapper.__anext__()
                     if chunk is not None:
                         received, chunk = self._received_and_client_chunks(cast(ModelResponseStream, chunk))
+                        if _chunk_carries_output(chunk):
+                            first_output_arrived()
                         self._reserve_the_reasoning_index_opening_the_output(chunk)
                         for src in (
                             getattr(chunk, "provider_specific_fields", None),

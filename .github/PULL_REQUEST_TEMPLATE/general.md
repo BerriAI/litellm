@@ -153,6 +153,23 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
      For UI changes: before/after screenshots under the same headings
      If the main use case runs through a coding tool like Claude Code or Codex, drive that tool interactively the way the user does (never `claude -p`, `codex exec`, or curl on its own) and embed before/after screenshots of its pane under the same headings; curl replays and headless runs can follow as extra cases, never as the only proof -->
 
+## Validation Suite
+
+External contributors can omit this section and share their test results under Screenshots / Proof of Fix. LiteLLM maintainers add this section when they run the checks
+
+<!-- Keep one checkbox per skill. Replace the row when a new run finishes.
+     Example: - [x] /qa PASSED on <full tested SHA>
+     Put a collapsed Proof block immediately below each finished checkbox within Details.
+     Use the commit the run tested. A passing pre-merge run must cover the latest
+     production-code-changing commit or later. Leave the box unchecked until the skill passes.
+     The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
+
+- [ ] /live-pr-risk Pending
+- [ ] /qa Pending
+- [ ] /caveats Pending
+- [ ] /audit Pending after merge
+- [ ] /gauntlet Pending nightly review
+
 ## Type
 
 <!-- Select the type of Pull Request -->
