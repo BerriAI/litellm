@@ -7,6 +7,7 @@ import pytest
 import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import litellm
 from litellm import Router
@@ -19,6 +20,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
@@ -160,6 +162,40 @@ async def test_search_without_search_tool_name_or_model_is_a_400(body):
     assert exc_info.value.code == "400"
     assert exc_info.value.param == "search_tool_name"
     assert exc_info.value.message == "/search: Missing required parameter: 'search_tool_name'."
+
+
+def _form_encoded_request(body: bytes) -> Request:
+    messages: Final = iter([{"type": "http.request", "body": body, "more_body": False}])
+
+    async def receive() -> dict[str, object]:
+        return next(messages, {"type": "http.request", "body": b"", "more_body": False})
+
+    scope: dict[str, object] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/search",
+        "headers": [
+            (b"content-type", b"application/x-www-form-urlencoded"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    }
+    return Request(scope, receive)
+
+
+@pytest.mark.asyncio
+async def test_search_with_form_encoded_json_body_after_auth_preread_is_a_400_not_a_500():
+    request: Final = _form_encoded_request(orjson.dumps({"query": "litellm"}))
+    await read_request_body(request=request)
+
+    with pytest.raises(ProxyMissingRequiredParamError) as exc_info:
+        await search(
+            request=request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "search_tool_name"
 
 
 @pytest.mark.asyncio
