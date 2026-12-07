@@ -77,6 +77,12 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 
+# A batch the provider cancelled or failed part way through still produced an output
+# file for the request lines that did complete, so it has spend to attribute and has
+# to stay selectable by the cost job. UNPOLLED_BATCH_STATUSES is kept as is for
+# owns_unmanaged_batch_cost, which asks a different question.
+UNBILLED_PICKUP_EXCLUDED_STATUSES: Final[Tuple[str, ...]] = ("expired", "stale_expired")
+
 
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
@@ -188,12 +194,9 @@ class CheckBatchCost:
                 "file_purpose": "batch",
                 "status": {
                     "not_in": [
-                        "failed",
-                        "expired",
-                        "cancelled",
+                        *UNBILLED_PICKUP_EXCLUDED_STATUSES,
                         "complete",
                         "completed",
-                        "stale_expired",
                     ]
                 },
             },
@@ -1229,7 +1232,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
+                        "status": {"not_in": list(UNBILLED_PICKUP_EXCLUDED_STATUSES)},
                     },
                 )
                 self.batch_processed_support_confirmed = True

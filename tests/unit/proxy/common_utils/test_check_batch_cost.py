@@ -5500,3 +5500,354 @@ async def test_batch_cost_reaches_configured_success_callbacks(
     for _, cost, prompt_tokens, completion_tokens in received:
         assert isinstance(cost, float) and cost > 0
         assert (prompt_tokens, completion_tokens) == (10, 5)
+
+
+# Regression tests for the status filter CheckBatchCost picks batches up with.
+#
+# The poller's primary query (``_poll_batches``) excludes
+# ``["failed", "expired", "cancelled", "stale_expired"]``, and its older-schema
+# fallback (``_fallback_find_jobs``) excludes those plus ``complete``/``completed``.
+# A client that polls ``retrieve_batch`` stamps the managed-object row with the
+# provider's status, so a batch that the provider cancelled (or failed) part way
+# through is stamped ``cancelled`` before the cost job ever reaches it. From then
+# on the pickup query can never select the row again, so the spend of the request
+# lines the batch did complete is lost for good.
+#
+# The reason the query gives for keeping ``complete``/``completed`` selectable
+# applies to these statuses word for word: the ``batch_processed=False`` filter is
+# what prevents reprocessing, not the status list.
+#
+# The existing suite cannot see this. ``test_terminal_status_with_output_file_is_billed``
+# in ``test_check_batch_cost.py`` stubs ``find_many`` with the row already in hand,
+# so it proves the billing path handles a cancelled batch and never exercises the
+# query that decides whether the row is handed over at all.
+#
+# These tests therefore stand a double in for the DATABASE rather than for the
+# query: ``_SeededManagedObjectTable`` holds rows and evaluates the ``where``
+# clause the poller really passes, so ``_poll_batches`` -> ``_find_jobs`` ->
+# ``_find_job_page`` -> ``_find_job_page_from_cursor`` all run unmodified and the
+# row only comes back if the real filter selects it. The two guard tests below pin
+# the double from both sides: a status the query does not exclude is picked up, and
+# a status it does exclude is not.
+_OUTPUT_FILE_ID: Final = "file-output-123"
+_BILLED_COST: Final = 0.0125
+_NON_TERMINAL_PROVIDER_STATUSES: Final = ("validating", "in_progress", "finalizing")
+
+
+def _encode(unified_id: str) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
+
+
+def _batch_id(name: str) -> str:
+    return f"batch_{name}"
+
+
+def _row(name: str, status: str, *, age: timedelta = timedelta(hours=1)) -> SimpleNamespace:
+    """One LiteLLM_ManagedObjectTable row for a managed batch, unbilled (batch_processed
+    False) and carrying the status a client's retrieve_batch poll last wrote to it."""
+    return SimpleNamespace(
+        id=f"job-{name}",
+        unified_object_id=_encode(f"litellm_proxy;model_id:model-123;llm_batch_id:{_batch_id(name)}"),
+        model_object_id=_batch_id(name),
+        file_purpose="batch",
+        status=status,
+        batch_processed=False,
+        created_by="user-1",
+        team_id=None,
+        api_key=None,
+        request_tags=None,
+        created_at=_NOW - age,
+        updated_at=_NOW - age,
+        file_object=json.dumps(
+            {
+                "id": _batch_id(name),
+                "status": status,
+                "input_file_id": "file-input-1",
+                "output_file_id": _OUTPUT_FILE_ID,
+            }
+        ),
+    )
+
+
+class _SeededManagedObjectTable:
+    """A LiteLLM_ManagedObjectTable double over seeded rows that answers the poller's own
+    ``where`` clause the way Postgres would: the equality filters (file_purpose,
+    batch_processed, id, updated_at), the status ``not_in`` list, the lane's created_at
+    window, the keyset cursor, created_at then id order, and ``take``.
+
+    A clause it does not know how to evaluate raises instead of being ignored, so a future
+    query shape cannot silently match every row and make a pickup test pass by accident.
+    Reads hand back snapshots, so a write landing mid cycle does not mutate the row the
+    poll loop is holding.
+    """
+
+    _EQUALITY_FIELDS: Final = ("id", "file_purpose", "batch_processed", "updated_at")
+
+    def __init__(self, rows: Sequence[SimpleNamespace]) -> None:
+        self.rows: Final[dict[str, SimpleNamespace]] = {row.id: row for row in rows}
+        self.find_many = AsyncMock(side_effect=self._find_many)
+        self.find_first = AsyncMock(return_value=None)
+        self.update_many = AsyncMock(side_effect=self._update_many)
+        self.update = AsyncMock(side_effect=self._update)
+
+    @classmethod
+    def _selected(cls, row: SimpleNamespace, where: Mapping[str, object]) -> bool:
+        for field, clause in where.items():
+            if field == "OR":
+                if not cls._after_cursor(row, clause):
+                    return False
+            elif field == "created_at":
+                if not cls._inside_window(row, clause):
+                    return False
+            elif field == "status":
+                if not cls._status_allowed(row, clause):
+                    return False
+            elif field == "unified_object_id":
+                if not cls._unified_id_matches(row, clause):
+                    return False
+            elif field in cls._EQUALITY_FIELDS:
+                if getattr(row, field) != clause:
+                    return False
+            else:
+                raise AssertionError(f"the managed-object double cannot evaluate filter {field!r}={clause!r}")
+        return True
+
+    @staticmethod
+    def _unified_id_matches(row: SimpleNamespace, clause: object) -> bool:
+        """_polled_unified_ids narrows the poll to managed rows with a startswith prefix
+        whenever the proxy is not tracking unmanaged batch cost. Evaluate that clause
+        rather than ignoring it, so the double keeps answering the question the real
+        query asks."""
+        if not isinstance(clause, Mapping):
+            return row.unified_object_id == clause
+        if set(clause) != {"startswith"}:
+            raise AssertionError(f"the managed-object double cannot evaluate unified_object_id filter {clause!r}")
+        return str(row.unified_object_id).startswith(str(clause["startswith"]))
+
+    @staticmethod
+    def _status_allowed(row: SimpleNamespace, clause: object) -> bool:
+        if not isinstance(clause, Mapping):
+            return row.status == clause
+        if set(clause) != {"not_in"}:
+            raise AssertionError(f"the managed-object double cannot evaluate status filter {clause!r}")
+        return row.status not in clause["not_in"]
+
+    @staticmethod
+    def _inside_window(row: SimpleNamespace, clause: object) -> bool:
+        if not isinstance(clause, Mapping):
+            return row.created_at == clause
+        if not set(clause) <= {"lte", "gt"}:
+            raise AssertionError(f"the managed-object double cannot evaluate created_at filter {clause!r}")
+        return ("lte" not in clause or row.created_at <= clause["lte"]) and (
+            "gt" not in clause or row.created_at > clause["gt"]
+        )
+
+    @classmethod
+    def _after_cursor(cls, row: SimpleNamespace, clause: object) -> bool:
+        """The poller's keyset cursor: everything created after the last row of the previous
+        page, plus the same created_at with a higher id."""
+        if not isinstance(clause, Sequence) or len(clause) != 2:
+            raise AssertionError(f"the managed-object double cannot evaluate OR clause {clause!r}")
+        ahead, tie = clause
+        return cls._selected(row, ahead) or cls._selected(row, tie)
+
+    async def _find_many(
+        self,
+        *,
+        where: Mapping[str, object],
+        take: int | None = None,
+        order: Sequence[Mapping[str, str]] | None = None,
+    ) -> tuple[SimpleNamespace, ...]:
+        assert order == [{"created_at": "asc"}, {"id": "asc"}], f"unexpected poll order {order!r}"
+        selected: Final = (row for row in self.rows.values() if self._selected(row, where))
+        ordered: Final = sorted(selected, key=lambda row: (row.created_at, row.id))
+        return tuple(copy(row) for row in (ordered if take is None else ordered[:take]))
+
+    async def _update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        matched: Final = [row for row in self.rows.values() if self._selected(row, where)]
+        for row in matched:
+            for field, value in data.items():
+                setattr(row, field, value)
+        return len(matched)
+
+    async def _update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> SimpleNamespace | None:
+        row: Final = self.rows.get(str(where["id"]))
+        if row is None:
+            return None
+        for field, value in data.items():
+            setattr(row, field, value)
+        return copy(row)
+
+
+class TestCancelledBatchIsPickedUpByThePollQuery:
+    """A cancelled batch that produced an output file still has to be billed, so the pickup
+    query has to hand its row to the poller in the first place."""
+
+    @staticmethod
+    def _prisma(table: _SeededManagedObjectTable) -> MagicMock:
+        prisma: Final = MagicMock()
+        prisma.db.litellm_managedobjecttable = table
+        prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+        prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=None)
+        return prisma
+
+    @staticmethod
+    def _router(provider_status: Mapping[str, str]) -> MagicMock:
+        """A router whose aretrieve_batch answers per batch id with the status the provider
+        reports, giving every terminal batch an output file to bill from."""
+
+        async def _aretrieve_batch(*, model: str, batch_id: str, litellm_metadata: Mapping[str, object]):
+            status: Final = provider_status[batch_id]
+            return LiteLLMBatch(
+                id=batch_id,
+                status=status,
+                output_file_id=None if status in _NON_TERMINAL_PROVIDER_STATUSES else _OUTPUT_FILE_ID,
+                error_file_id=None,
+                created_at=1,
+                completed_at=2,
+                completion_window="24h",
+                endpoint="/v1/chat/completions",
+                input_file_id="file-input-1",
+                object="batch",
+            )
+
+        deployment: Final = MagicMock()
+        deployment.litellm_params.custom_llm_provider = "openai"
+        deployment.litellm_params.model = "gpt-4"
+        deployment.model_info.model_dump.return_value = {}
+
+        router: Final = MagicMock()
+        router.aretrieve_batch = AsyncMock(side_effect=_aretrieve_batch)
+        router.registry.return_value.credentials = MagicMock(return_value={"api_key": "sk-test"})
+        router.registry.return_value.deployment = MagicMock(return_value=deployment)
+        return router
+
+    @staticmethod
+    @contextmanager
+    def _billing_patches() -> Iterator[MagicMock]:
+        """Patch the cost path a picked-up batch runs through, yielding the logging object
+        whose async_success_handler is the spend-log write."""
+        from litellm.batches.batch_utils import BatchCostUsageResult
+        from litellm.types.utils import Usage
+
+        file_content: Final = MagicMock()
+        file_content.content = b'{"id":"req-1"}'
+        logging_obj: Final = MagicMock()
+        logging_obj.async_success_handler = AsyncMock()
+
+        with (
+            patch("litellm.files.main.afile_content", new_callable=AsyncMock, return_value=file_content),
+            patch("litellm.batches.batch_utils.get_file_content_as_dictionary", return_value=[{"id": "req-1"}]),
+            patch(
+                "litellm.batches.batch_utils.calculate_batch_cost_and_usage",
+                new_callable=AsyncMock,
+                return_value=BatchCostUsageResult(
+                    cost=_BILLED_COST,
+                    usage=Usage(prompt_tokens=10, completion_tokens=5),
+                    models=["gpt-4"],
+                    successful_requests=1,
+                    failed_requests=0,
+                ),
+            ),
+            patch(
+                "litellm.litellm_core_utils.get_llm_provider_logic.get_llm_provider",
+                return_value=("gpt-4", "openai", None, None),
+            ),
+            patch("litellm.litellm_core_utils.litellm_logging.Logging", return_value=logging_obj),
+        ):
+            yield logging_obj
+
+    async def _poll_once(
+        self,
+        seeded: Mapping[str, str],
+        *,
+        provider_status: Mapping[str, str] | None = None,
+        has_batch_processed_column: bool = True,
+    ) -> tuple[_SeededManagedObjectTable, MagicMock, MagicMock]:
+        """Seed the table with one row per name, carrying the status given, and run exactly
+        one poll cycle against it. provider_status overrides what aretrieve_batch reports for
+        a name whose stored status differs from the provider's."""
+        from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+        table: Final = _SeededManagedObjectTable([_row(name, status) for name, status in seeded.items()])
+        reported: Final = {**seeded, **(provider_status or {})}
+        router: Final = self._router({_batch_id(name): status for name, status in reported.items()})
+        proxy_logging_obj: Final = MagicMock()
+        proxy_logging_obj.get_proxy_hook.return_value = None
+        poller: Final = CheckBatchCost(
+            proxy_logging_obj=proxy_logging_obj,
+            prisma_client=self._prisma(table),
+            llm_router=router,
+            clock=_fixed_clock,
+        )
+        poller._has_batch_processed_column = has_batch_processed_column
+
+        with self._billing_patches() as logging_obj:
+            await poller.check_batch_cost()
+        return table, router, logging_obj
+
+    @staticmethod
+    def _polled(router: MagicMock) -> set[str]:
+        return {call.kwargs["batch_id"] for call in router.aretrieve_batch.await_args_list}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stamped_status", ["cancelled", "failed"])
+    async def test_batch_a_client_poll_stamped_cancelled_is_still_picked_up_and_billed(self, stamped_status):
+        """A client's retrieve_batch poll stamps the row cancelled before the cost job gets
+        to it. The batch still produced an output file, so its completed request lines still
+        have to be billed, which the pickup query has to select the row for."""
+        table, router, logging_obj = await self._poll_once({"stamped": stamped_status, "live": "in_progress"})
+
+        assert "batch_live" in self._polled(router), (
+            "harness check: the seeded table must hand over a row the status filter allows, "
+            "otherwise this test proves nothing about the cancelled one"
+        )
+        assert _batch_id("stamped") in self._polled(router), (
+            f"the pickup query never selected the {stamped_status} batch, so its unbilled "
+            "output file is never read and its spend is lost for good"
+        )
+        logging_obj.async_success_handler.assert_awaited_once()
+        assert logging_obj.async_success_handler.await_args.kwargs["batch_cost"] == _BILLED_COST
+        assert table.rows["job-stamped"].batch_processed is True, "the billed row must be retired"
+        assert table.rows["job-stamped"].status == stamped_status, (
+            f"a billed {stamped_status} batch must keep its real terminal status"
+        )
+
+    @pytest.mark.asyncio
+    async def test_batch_a_client_poll_stamped_cancelled_is_picked_up_without_the_batch_processed_column(self):
+        """Older schemas have no batch_processed column, so the fallback query carries the
+        same status exclusions and loses the same spend. Fixing only the primary query leaves
+        this path broken."""
+        table, router, logging_obj = await self._poll_once({"stamped": "cancelled"}, has_batch_processed_column=False)
+
+        assert _batch_id("stamped") in self._polled(router), (
+            "the fallback pickup query never selected the cancelled batch, so its spend is lost"
+        )
+        logging_obj.async_success_handler.assert_awaited_once()
+        assert table.rows["job-stamped"].status == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_batch_the_retrieve_path_marked_complete_is_picked_up(self):
+        """Guard on the double from the allowed side: "complete" is deliberately absent from
+        the not_in list, so a row the retrieve_batch endpoint finished first is still handed
+        over and billed. If the double stopped selecting rows at all, this test fails too and
+        the cancelled failure above cannot be read as a query bug."""
+        table, router, logging_obj = await self._poll_once(
+            {"stamped": "complete"}, provider_status={"stamped": "completed"}
+        )
+
+        assert _batch_id("stamped") in self._polled(router)
+        logging_obj.async_success_handler.assert_awaited_once()
+        assert table.rows["job-stamped"].batch_processed is True
+
+    @pytest.mark.asyncio
+    async def test_stale_expired_batch_is_not_picked_up(self):
+        """Guard on the double from the excluded side: it really does honour not_in, so the
+        cancelled failure above is caused by that list and not by a double that drops rows
+        for some other reason."""
+        _, router, logging_obj = await self._poll_once({"stale": "stale_expired", "live": "in_progress"})
+
+        assert self._polled(router) == {"batch_live"}, "a stale_expired row must stay out of the poll page"
+        logging_obj.async_success_handler.assert_not_awaited()
