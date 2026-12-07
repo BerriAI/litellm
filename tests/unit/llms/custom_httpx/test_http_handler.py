@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import Context
-from typing import Final
+from typing import Final, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import certifi
@@ -2638,3 +2638,269 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+NO_CLIENT_CERTIFICATE: Final = "no client certificate"
+
+
+class MTLSUpstream(NamedTuple):
+    url: str
+    ca_pem: str
+    client_pem: str
+    write_client_pem: Callable[[str], None]
+
+
+@pytest.fixture
+def mtls_upstream(tmp_path: pathlib.Path):
+    """HTTPS server on localhost that answers with the common name of the client certificate it was shown."""
+    import datetime
+    import ipaddress
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from socketserver import ThreadingMixIn
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def _key_usage(*, digital_signature: bool, key_encipherment: bool, key_cert_sign: bool) -> x509.KeyUsage:
+        return x509.KeyUsage(
+            digital_signature=digital_signature,
+            content_commitment=False,
+            key_encipherment=key_encipherment,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=key_cert_sign,
+            crl_sign=key_cert_sign,
+            encipher_only=False,
+            decipher_only=False,
+        )
+
+    def _builder(subject: str, key: rsa.RSAPrivateKey, issuer: x509.Name) -> x509.CertificateBuilder:
+        return (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=1))
+            .not_valid_after(now + datetime.timedelta(hours=1))
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        )
+
+    def _pem(key: rsa.RSAPrivateKey) -> bytes:
+        return key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "mtls test ca")])
+    ca_cert = (
+        _builder("mtls test ca", ca_key, ca_name)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(_key_usage(digital_signature=False, key_encipherment=False, key_cert_sign=True), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    def _leaf_pem(subject: str, extended_key_usage: x509.ObjectIdentifier) -> bytes:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        builder = (
+            _builder(subject, key, ca_name)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                _key_usage(digital_signature=True, key_encipherment=True, key_cert_sign=False), critical=True
+            )
+            .add_extension(x509.ExtendedKeyUsage([extended_key_usage]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        )
+        if extended_key_usage == ExtendedKeyUsageOID.SERVER_AUTH:
+            builder = builder.add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False
+            )
+        return builder.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM) + _pem(key)
+
+    ca_pem = tmp_path / "ca.pem"
+    ca_pem.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    server_pem = tmp_path / "server.pem"
+    server_pem.write_bytes(_leaf_pem("127.0.0.1", ExtendedKeyUsageOID.SERVER_AUTH))
+    client_pem = tmp_path / "client.pem"
+
+    def write_client_pem(common_name: str) -> None:
+        previous_ns = client_pem.stat().st_mtime_ns if client_pem.exists() else 0
+        client_pem.write_bytes(_leaf_pem(common_name, ExtendedKeyUsageOID.CLIENT_AUTH))
+        written_ns = max(client_pem.stat().st_mtime_ns, previous_ns + 1)
+        os.utime(client_pem, ns=(written_ns, written_ns))
+
+    write_client_pem("litellm client")
+
+    class PeerNameHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            subject = (self.connection.getpeercert() or {}).get("subject", ())
+            body = dict(item[0] for item in subject).get("commonName", NO_CLIENT_CERTIFICATE).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    class ThreadedServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            pass
+
+    server = ThreadedServer(("127.0.0.1", 0), PeerNameHandler)
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(str(server_pem))
+    server_ctx.load_verify_locations(str(ca_pem))
+    server_ctx.verify_mode = ssl.CERT_OPTIONAL
+    server.socket = server_ctx.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield MTLSUpstream(
+            f"https://127.0.0.1:{server.server_port}/v1/models", str(ca_pem), str(client_pem), write_client_pem
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def fresh_ssl_context_cache():
+    from litellm.llms.custom_httpx.http_handler import _ssl_context_cache
+
+    _ssl_context_cache.clear()
+    yield
+    _ssl_context_cache.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_aiohttp_transport", [False, True], ids=["aiohttp", "httpx"])
+@pytest.mark.parametrize("configured_via", ["litellm_settings", "env"])
+async def test_async_handler_presents_ssl_certificate_to_mtls_upstream(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch, disable_aiohttp_transport, configured_via
+):
+    url, ca_pem, client_pem, _ = mtls_upstream
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", disable_aiohttp_transport)
+    monkeypatch.delenv("SSL_CERTIFICATE", raising=False)
+    if configured_via == "env":
+        monkeypatch.setenv("SSL_CERTIFICATE", client_pem)
+    else:
+        monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+
+    handler = AsyncHTTPHandler(ssl_verify=ca_pem)
+    try:
+        response = await handler.get(url)
+    finally:
+        await handler.close()
+
+    assert response.text == "litellm client"
+
+
+@pytest.mark.asyncio
+async def test_async_handler_presents_ssl_certificate_with_ssl_verify_false(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch
+):
+    url, _, client_pem, _ = mtls_upstream
+    monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+
+    handler = AsyncHTTPHandler(ssl_verify=False)
+    try:
+        response = await handler.get(url)
+    finally:
+        await handler.close()
+
+    assert response.text == "litellm client"
+
+
+def test_sync_handler_presents_ssl_certificate_to_mtls_upstream(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch
+):
+    url, ca_pem, client_pem, _ = mtls_upstream
+    monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+
+    handler = HTTPHandler(ssl_verify=ca_pem)
+    try:
+        response = handler.get(url)
+    finally:
+        handler.close()
+
+    assert response.text == "litellm client"
+
+
+@pytest.mark.asyncio
+async def test_openai_sdk_client_presents_ssl_certificate_to_mtls_upstream(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    url, ca_pem, client_pem, _ = mtls_upstream
+    monkeypatch.setenv("SSL_CERT_FILE", ca_pem)
+    monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+
+    client = BaseOpenAILLM._get_async_http_client()
+    assert client is not None
+    try:
+        response = await client.get(url)
+    finally:
+        await client.aclose()
+
+    assert response.text == "litellm client"
+
+
+@pytest.mark.asyncio
+async def test_creating_a_client_with_ssl_certificate_does_not_add_it_to_clients_created_without_one(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch
+):
+    url, ca_pem, client_pem, _ = mtls_upstream
+    monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+    with_certificate = HTTPHandler(ssl_verify=ca_pem)
+    try:
+        assert with_certificate.get(url).text == "litellm client"
+    finally:
+        with_certificate.close()
+    monkeypatch.setattr(litellm, "ssl_certificate", None)
+
+    handler = AsyncHTTPHandler(ssl_verify=ca_pem)
+    try:
+        assert (await handler.get(url)).text == NO_CLIENT_CERTIFICATE
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_aiohttp_transport", [False, True], ids=["aiohttp", "httpx"])
+async def test_clients_built_after_ssl_certificate_renewal_present_the_renewed_certificate(
+    mtls_upstream, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch, disable_aiohttp_transport
+):
+    url, ca_pem, client_pem, write_client_pem = mtls_upstream
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", disable_aiohttp_transport)
+    monkeypatch.setattr(litellm, "ssl_certificate", client_pem)
+
+    async def presented_name() -> str:
+        handler = AsyncHTTPHandler(ssl_verify=ca_pem)
+        try:
+            return (await handler.get(url)).text
+        finally:
+            await handler.close()
+
+    assert await presented_name() == "litellm client"
+    write_client_pem("litellm client renewed")
+    assert await presented_name() == "litellm client renewed"
+
+
+def test_unreadable_ssl_certificate_fails_with_a_clear_error(
+    tmp_path: pathlib.Path, fresh_ssl_context_cache, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "ssl_certificate", str(tmp_path / "missing.pem"))
+
+    with pytest.raises(ValueError, match="client certificate followed by its unencrypted private key"):
+        get_ssl_configuration()

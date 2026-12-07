@@ -650,7 +650,7 @@ class BaseOpenAILLM:
         return httpx.AsyncClient(
             verify=ssl_config,
             transport=transport,
-            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
+            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config),
             follow_redirects=True,
             http2=http2_enabled(),
             headers=ACCEPT_ENCODING_HEADER,
