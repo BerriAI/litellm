@@ -17950,7 +17950,7 @@
         },
         "supports_output_config": true,
         "supports_max_reasoning_effort": true,
-        "supports_speed": true,
+        "supports_speed": false,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
@@ -17992,7 +17992,7 @@
         },
         "supports_max_reasoning_effort": true,
         "supports_output_config": true,
-        "supports_speed": true,
+        "supports_speed": false,
         "prompt_cache_min_tokens": 4096
     },
     "claude-opus-4-7": {

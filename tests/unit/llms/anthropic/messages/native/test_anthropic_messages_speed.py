@@ -51,20 +51,20 @@ def test_messages_drop_params_keeps_speed_for_supporting_models():
     try:
         optional_params = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             params={"max_tokens": 1024, "speed": "fast"},
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             drop_params=False,
         )
         config = AnthropicMessagesConfig()
         headers, _ = config.validate_anthropic_messages_environment(
             headers={},
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
             optional_params=dict(optional_params),
             litellm_params={},
             api_key="fake-anthropic-key",
         )
         result = config.transform_anthropic_messages_request(
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
             anthropic_messages_optional_request_params=dict(optional_params),
             litellm_params={},

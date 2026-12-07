@@ -71,7 +71,7 @@ def test_drop_params_keeps_speed_for_supporting_model():
     try:
         result = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             params={"speed": "fast"},
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
         )
     finally:
         litellm.drop_params = original
