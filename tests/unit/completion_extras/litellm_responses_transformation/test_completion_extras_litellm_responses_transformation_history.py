@@ -409,7 +409,7 @@ def test_an_unphased_answer_after_commentary_is_never_labeled_commentary(stream:
 
 
 @pytest.mark.parametrize("separate", [False, True])
-def test_replay_preserves_empty_and_multipart_message_boundaries(separate: bool) -> None:
+def test_saved_turn_with_old_separators_preserves_empty_and_multipart_message_boundaries(separate: bool) -> None:
     commentary: Final = {
         "type": "message",
         "role": "assistant",
@@ -432,17 +432,43 @@ def test_replay_preserves_empty_and_multipart_message_boundaries(separate: bool)
         "content": "Paris!" if separate else "\n\nnote\n\n\n\nnote",
         "provider_specific_fields": provider_fields,
     }
-    fields: Final = history.replay_fields(items, message, completed=True, first_message_only=False)
-    replayed: Final = history.replay_items(
-        {**message, "provider_specific_fields": {**provider_fields, **fields}},
-        replay_tool_search=True,
+    empty_entry: Final = {"type": "message", "phase": "commentary", "parts": []}
+    note_entry: Final = {**empty_entry, "parts": [0, 4]}
+    entries: Final = (
+        empty_entry,
+        note_entry,
+        *([{"type": "message", "phase": "final_answer", "parts": [5, 1]}] if separate else []),
+        empty_entry,
+        note_entry,
     )
+    replayed: Final = history.replay_items(_resealed(message, entries), replay_tool_search=True)
     assert replayed is not None
     assert replayed.items == items
 
 
 def _with_text(item: Mapping[str, object], text: str) -> Mapping[str, object]:
     return {**item, "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize("answer", [False, True], ids=["notes", "with-answer"])
+def test_empty_progress_notes_preserve_replay_without_adding_paragraphs(stream: bool, answer: bool) -> None:
+    empty: Final = {**COMMENTARY, "id": "msg_empty", "content": []}
+    blank: Final = {**_with_text(COMMENTARY, ""), "id": "msg_blank"}
+    second: Final = {**_with_text(COMMENTARY, " "), "id": "msg_space"}
+    notes: Final = (empty, COMMENTARY, blank, second)
+    assistant: Final = _assistant_turn((*notes, FINAL_ANSWER) if answer else notes, stream=stream)
+    visible: Final = "Checking the weather.\n\n "
+    assert assistant["content"] == ("Paris: light rain." if answer else visible)
+    assert _replayed_fields(assistant).get("commentary") == (visible if answer else None)
+    sent: Final = _next_turn_input(assistant)
+    replayed: Final = [
+        {**REPLAYED[0], "content": []},
+        REPLAYED[0],
+        {**REPLAYED[0], "content": [{"type": "output_text", "text": ""}]},
+        {**REPLAYED[0], "content": [{"type": "output_text", "text": " "}]},
+    ]
+    assert sent[1:-1] == ([*replayed, REPLAYED[-1]] if answer else replayed)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
@@ -557,7 +583,8 @@ def test_a_cached_turn_replayed_as_a_stream_labels_each_text_chunk_with_its_mess
 @pytest.mark.parametrize("cached_stream", [False, True], ids=["live", "cache-hit"])
 def test_commentary_only_turn_retains_separators_and_phase_on_streamed_content(cached_stream: bool) -> None:
     second: Final = {**_with_text(COMMENTARY, "Looking up the weather."), "id": "msg_second_note"}
-    output: Final = (COMMENTARY, second, WEATHER_CALL)
+    empty: Final = {**COMMENTARY, "id": "msg_empty", "content": []}
+    output: Final = (empty, COMMENTARY, second, WEATHER_CALL)
     assistant: Final = _assistant_turn(output, stream=False)
     cached: Final = {
         "id": "chatcmpl-cached",

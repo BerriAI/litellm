@@ -2,7 +2,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, pairwise
+from itertools import accumulate, pairwise
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -221,7 +221,8 @@ def output_message_text(output_items: Sequence[object], *, first_message_only: b
     if first_message_only:
         return "".join(_texts(messages[:1]))
     has_answer: Final = any(item.phase != "commentary" and any(part.text for part in item.content) for item in messages)
-    kept: Final = tuple(item for item in messages if not has_answer or item.phase != "commentary")
+    visible: Final = tuple(item for item in messages if any(part.text for part in item.content))
+    kept: Final = tuple(item for item in visible if not has_answer or item.phase != "commentary")
     return "".join(
         ("\n\n" if index and item.phase == "commentary" else "") + "".join(part.text for part in item.content)
         for index, item in enumerate(kept)
@@ -235,7 +236,8 @@ def output_commentary(output_items: Sequence[object], *, first_message_only: boo
     messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
     if not any(item.phase != "commentary" and any(part.text for part in item.content) for item in messages):
         return ""
-    return "\n\n".join("".join(part.text for part in item.content) for item in messages if item.phase == "commentary")
+    notes: Final = ("".join(part.text for part in item.content) for item in messages if item.phase == "commentary")
+    return "\n\n".join(filter(None, notes))
 
 
 def _tool_search_entries(message: _ChatMessage) -> tuple[Mapping[str, object], ...]:
@@ -354,52 +356,45 @@ def _stored_replay(message: _ChatMessage) -> _Replay | None:
         return None
 
 
-def _message_texts(entries: Sequence[_MessageEntry], content: str) -> tuple[tuple[str, ...], ...]:
-    lengths: Final = tuple(chain.from_iterable(entry.parts for entry in entries))
-    bounds: Final = tuple(accumulate(lengths, initial=0))
-    parts: Final = tuple(content[start:end] for start, end in pairwise(bounds))
-    groups: Final = tuple(accumulate((len(entry.parts) for entry in entries), initial=0))
-    return tuple(parts[start:end] for start, end in pairwise(groups))
+def _message_segments(entries: Sequence[_MessageEntry], content: str) -> tuple[str, ...]:
+    lengths: Final = tuple(sum(entry.parts) for entry in entries)
+    raw_bounds: Final = tuple(accumulate(lengths, initial=0))
+    if raw_bounds[-1] == len(content):
+        return tuple(content[start:end] for start, end in pairwise(raw_bounds))
+    separators: Final = tuple(
+        2 if start and length and entry.phase == "commentary" else 0
+        for start, length, entry in zip(raw_bounds, lengths, entries)
+    )
+    widths: Final = (
+        separators
+        if raw_bounds[-1] + sum(separators) == len(content)
+        else tuple(2 if index and entry.phase == "commentary" else 0 for index, entry in enumerate(entries))
+    )
+    bounds: Final = tuple(accumulate((length + width for length, width in zip(lengths, widths)), initial=0))
+    if bounds[-1] != len(content):
+        return ()
+    return tuple(content[start:end] for start, end in pairwise(bounds))
 
 
 def _replay_message_texts(entries: Sequence[_MessageEntry], message: _ChatMessage) -> tuple[tuple[str, ...], ...]:
     commentary: Final = message.provider_specific_fields.commentary if message.provider_specific_fields else None
-    if commentary is None:
-        if sum(sum(entry.parts) for entry in entries) == len(message.content or ""):
-            return _message_texts(entries, message.content or "")
-        bounds: Final = tuple(
-            accumulate(
-                (
-                    sum(entry.parts) + (2 if index and entry.phase == "commentary" else 0)
-                    for index, entry in enumerate(entries)
-                ),
-                initial=0,
-            )
-        )
-        return tuple(
-            _entry_texts(
-                entry, message.content or "", bounds[index] + (2 if index and entry.phase == "commentary" else 0)
-            )
-            for index, entry in enumerate(entries)
-        )
-    content_offsets: Final = tuple(
-        accumulate((sum(entry.parts) if entry.phase != "commentary" else 0 for entry in entries), initial=0)
-    )
-    commentary_offsets: Final = tuple(
-        accumulate((sum(entry.parts) + 2 if entry.phase == "commentary" else 0 for entry in entries), initial=0)
-    )
+    visible: Final = tuple(entry for entry in entries if commentary is None or entry.phase != "commentary")
+    notes: Final = tuple(entry for entry in entries if entry.phase == "commentary")
+    content_segments: Final = _message_segments(visible, message.content or "")
+    note_segments: Final = _message_segments(notes, commentary) if commentary is not None else ()
+    if len(content_segments) != len(visible) or (commentary is not None and len(note_segments) != len(notes)):
+        return ()
+    content_iter: Final = iter(content_segments)
+    note_iter: Final = iter(note_segments)
     return tuple(
-        _entry_texts(
-            entry,
-            commentary if entry.phase == "commentary" else message.content or "",
-            commentary_offsets[index] if entry.phase == "commentary" else content_offsets[index],
-        )
-        for index, entry in enumerate(entries)
+        _entry_texts(entry, next(note_iter if commentary is not None and entry.phase == "commentary" else content_iter))
+        for entry in entries
     )
 
 
-def _entry_texts(entry: _MessageEntry, source: str, offset: int) -> tuple[str, ...]:
-    return _message_texts((entry,), source[offset : offset + sum(entry.parts)])[0]
+def _entry_texts(entry: _MessageEntry, segment: str) -> tuple[str, ...]:
+    bounds: Final = accumulate(entry.parts, initial=len(segment) - sum(entry.parts))
+    return tuple(segment[start:end] for start, end in pairwise(bounds))
 
 
 class _StoredReplay(_Frozen):
@@ -416,22 +411,8 @@ def phased_message_texts(provider_specific_fields: object, content: str) -> tupl
     visible: Final = tuple(entry for entry in entries if stored.commentary is None or entry.phase != "commentary")
     if all(entry.phase is None for entry in visible):
         return ()
-    lengths: Final = tuple(sum(entry.parts) for entry in visible)
-    separated: Final = stored.commentary is None and sum(lengths) != len(content)
-    bounds: Final = tuple(
-        accumulate(
-            (
-                length + (2 if separated and index and visible[index].phase == "commentary" else 0)
-                for index, length in enumerate(lengths)
-            ),
-            initial=0,
-        )
-    )
-    if bounds[-1] != len(content):
-        return ()
-    return tuple(
-        (content[start:end], entry.phase) for (start, end), entry in zip(pairwise(bounds), visible, strict=True)
-    )
+    segments: Final = _message_segments(visible, content)
+    return tuple((segment, entry.phase) for segment, entry in zip(segments, visible))
 
 
 def _message_item(texts: Sequence[str], phase: Phase | None) -> Mapping[str, object]:
@@ -491,7 +472,7 @@ def _input_item(resolved: _Resolved, position: int, entry: _MessageEntry | _Inde
             return dict(resolved.tool_searches[entry.index])
 
 
-def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> bool:
+def _indices_fit(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> bool:
     tool_calls: Final = len(message.tool_calls or ())
     tool_searches: Final = len(_tool_search_entries(message))
     sizes: Final = MappingProxyType(
@@ -503,13 +484,8 @@ def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry
             "tool_search_output": tool_searches,
         }
     )
-    parts: Final = chain.from_iterable(entry.parts for entry in entries if isinstance(entry, _MessageEntry))
     indexed: Final = (entry for entry in entries if isinstance(entry, _IndexedEntry))
-    messages: Final = tuple(entry for entry in entries if isinstance(entry, _MessageEntry))
-    texts: Final = _replay_message_texts(messages, message)
-    return sum(parts) == sum(map(len, chain.from_iterable(texts))) and all(
-        entry.index < sizes[entry.type] for entry in indexed
-    )
+    return all(entry.index < sizes[entry.type] for entry in indexed)
 
 
 def _resolve(
@@ -521,6 +497,8 @@ def _resolve(
     messages: Final = tuple(entry for entry in entries if isinstance(entry, _MessageEntry))
     calls: Final = tuple(entry for entry in indexed if entry.type in ("function_call", "custom_tool_call"))
     texts: Final = _replay_message_texts(messages, message)
+    if len(texts) != len(messages):
+        return None
     positions: Final = tuple(position for position, entry in enumerate(entries) if isinstance(entry, _MessageEntry))
     resolved: Final = _Resolved(
         message=message,
@@ -539,6 +517,6 @@ def replay_items(message: object, *, replay_tool_search: bool) -> ReplayedTurn |
     stored: Final = _stored_replay(chat) if chat is not None and chat.role == "assistant" else None
     if chat is None or stored is None or stored.checksum != _checksum(chat, stored.items):
         return None
-    if not _fits(chat, stored.items):
+    if not _indices_fit(chat, stored.items):
         return None
     return _resolve(chat, stored.items, replay_tool_search)

@@ -809,15 +809,15 @@ def _fold_choices_into_one(
         else messages
     )
     texts: Final = tuple(str(message.content or "") for message in content_messages)
-    separators: Final = tuple(
-        "\n\n"
-        if index
-        and requested_phase(message) == "commentary"
-        and (message.provider_specific_fields or {}).get("responses_output_index")
-        != (content_messages[index - 1].provider_specific_fields or {}).get("responses_output_index")
-        else ""
-        for index, message in enumerate(content_messages)
+    visible_indices: Final = tuple(index for index, text in enumerate(texts) if text)
+    paragraph_starts: Final = frozenset(
+        index
+        for previous, index in zip(visible_indices, visible_indices[1:])
+        if requested_phase(content_messages[index]) == "commentary"
+        and (content_messages[index].provider_specific_fields or {}).get("responses_output_index")
+        != (content_messages[previous].provider_specific_fields or {}).get("responses_output_index")
     )
+    separators: Final = tuple("\n\n" if index in paragraph_starts else "" for index in range(len(texts)))
     ends: Final = tuple(accumulate(len(separator) + len(text) for separator, text in zip(separators, texts)))
     offsets: Final = tuple(end - len(text) for end, text in zip(ends, texts))
     commentary: Final = output_commentary(output_items, first_message_only=structured_output)
@@ -2912,7 +2912,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def _flush_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
         if _responses_event_type(chunk) not in ("response.completed", "response.incomplete"):
             return translated
-        text: Final = "\n\n".join(text for _, text in self._commentary_texts)
+        text: Final = "\n\n".join(text for _, text in self._commentary_texts if text)
         if not text:
             return translated
         choice: Final = translated.choices[0]
