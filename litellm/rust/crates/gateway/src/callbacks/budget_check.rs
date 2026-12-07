@@ -40,7 +40,7 @@ pub(crate) const NAME: &str = "budget_check";
 /// `ProxyErrorTypes.budget_exceeded`.
 const BUDGET_EXCEEDED: &str = "budget_exceeded";
 /// `litellm.budget_exceeded_status_code`. A config that sets it goes to Python.
-const BUDGET_EXCEEDED_STATUS: u16 = 422;
+pub(crate) const BUDGET_EXCEEDED_STATUS: u16 = 422;
 
 /// Refuses a Rust call whose caller is over one of its budgets.
 pub struct BudgetCheck {
