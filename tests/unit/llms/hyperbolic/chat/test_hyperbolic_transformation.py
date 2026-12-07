@@ -160,6 +160,12 @@ _SCALAR_DEFAULTS = {
 }
 
 
+def test_hyperbolic_retired_api_base_still_resolves_to_hyperbolic():
+    model, provider, _, api_base = get_llm_provider(model="deepseek-v3", api_base="https://api.hyperbolic.xyz/v1")
+
+    assert (model, provider, api_base) == ("deepseek-v3", "hyperbolic", "https://api.hyperbolic.xyz/v1")
+
+
 @pytest.fixture
 def local_model_cost_map(monkeypatch):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")

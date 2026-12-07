@@ -1168,6 +1168,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.lambda.ai/v1",
     "https://api.inceptionlabs.ai/v1",
     "https://api.hyperbolic.ai/inference/v1",
+    "https://api.hyperbolic.xyz/v1",
     "https://ai-gateway.helicone.ai/",
     "https://ai-gateway.vercel.sh/v1",
     "https://api.edenai.run/v3",
