@@ -570,8 +570,17 @@ class CheckBatchCost:
         return deployment_id, unified_object_id
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
-        if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
+        if not self.tracks_unmanaged_batch_cost or job.status in UNPOLLED_BATCH_STATUSES:
             return False
+        if job.batch_processed:
+            # batch_processed is written both when the poller bills a batch and when it
+            # gives up on one without billing it, so it cannot say whether the cost was
+            # recorded. The billing claim is the only writer that stores the computed
+            # usage on the batch response, so a stored usage marks a billed row and the
+            # retrieve must not log a second cost for it. A row without one was retired
+            # unbilled, and the retrieve stays responsible for recording its spend.
+            stored_batch: Final = self._stored_batch(job)
+            return stored_batch is not None and stored_batch.usage is not None
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         if unmanaged_model is None or self._is_unfinished_past_give_up_age(job):
             return False
