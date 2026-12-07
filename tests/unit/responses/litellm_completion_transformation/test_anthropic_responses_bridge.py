@@ -40,8 +40,7 @@ def test_response_api_handler_merges_metadata_and_service_tier_without_error():
             model="test",
             input="hi",
             responses_api_request={},
-            metadata={"trace": "abc"},
-            service_tier="auto",
+            request_kwargs={"metadata": {"trace": "abc"}, "service_tier": "auto"},
         )
         assert mock_completion.call_count == 1
         assert mock_completion.call_args.kwargs["metadata"] == {"trace": "abc"}
@@ -78,7 +77,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
                 litellm_completion_request={"model": "test"},
                 request_input="hi",
                 responses_api_request={"previous_response_id": "123"},
-                litellm_trace_id="original-trace",
+                request_kwargs={"litellm_trace_id": "original-trace"},
             )
 
             assert mock_acompletion.call_count == 1
@@ -1737,6 +1736,57 @@ def test_responses_over_anthropic_return_the_tool_search_output_and_send_the_sea
     assert [dict(tool) for tool in search_output.tools] == tools[1:]
     assert first.output[2].name == caller_name
     assert _sent_assistant_content(route) == [_SEARCH_USE, search_result, weather_use]
+
+
+def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    thinking_before_search: Final = {"type": "thinking", "thinking": "Find a weather tool.", "signature": "sig-1"}
+    thinking_after_search: Final = {"type": "thinking", "thinking": "Call get_weather.", "signature": "sig-2"}
+    claude_turn: Final = (thinking_before_search, _SEARCH_USE, _SEARCH_RESULT, thinking_after_search, _WEATHER_USE)
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(*claude_turn))
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=list(_SEARCHABLE_TOOLS),
+        api_key="mock_api_key",
+    )
+
+    assert _sent_assistant_content(route) == list(claude_turn)
+
+
+def test_responses_over_anthropic_never_send_thinking_blocks_side_by_side_after_a_tool_search_and_a_web_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    blocks: Final = tuple({"type": "thinking", "thinking": step, "signature": f"sig-{step}"} for step in "abc")
+    claude_turn: Final = (
+        blocks[0],
+        _SEARCH_USE,
+        _SEARCH_RESULT,
+        blocks[1],
+        _RAN_SEARCH,
+        _RAN_SEARCH_RESULT,
+        blocks[2],
+        _WEATHER_USE,
+    )
+    tools: Final = [*_SEARCHABLE_TOOLS, {"type": "web_search"}]
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(*claude_turn))
+
+    first: Final = litellm.responses(model=_MODEL, input=list(_WEATHER_QUESTION), tools=tools, api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=tools,
+        api_key="mock_api_key",
+    )
+
+    sent_types: Final = [block["type"] for block in _sent_assistant_content(route)]
+    assert ("thinking", "thinking") not in zip(sent_types, sent_types[1:])
+    assert blocks[2] in _sent_assistant_content(route)
 
 
 

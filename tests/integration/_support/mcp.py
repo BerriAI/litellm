@@ -4,7 +4,7 @@ import os
 import queue
 import sys
 import time
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -827,14 +827,17 @@ def tool_calls(observed: tuple[dict[str, object], ...]) -> tuple[dict[str, objec
 def paginated_mcp_peer(
     *,
     page_size: int = 1,
+    total_tools: int = 3,
     ttl_ms: int = 0,
     repeat_cursor: bool = False,
     fail_listing: bool = False,
     fail_continuation: bool = False,
+    session_bound: bool = False,
     metadata: dict[str, JsonValue] | None = None,
 ) -> Iterator[McpPeer]:
     from contextlib import asynccontextmanager
 
+    from mcp.server.context import ServerRequestContext
     from mcp.server.lowlevel.server import Server
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.types import (
@@ -843,6 +846,7 @@ def paginated_mcp_peer(
         ListResourcesResult,
         ListResourceTemplatesResult,
         ListToolsResult,
+        PaginatedRequestParams,
         Prompt,
         Resource,
         ResourceTemplate,
@@ -851,18 +855,33 @@ def paginated_mcp_peer(
     from starlette.applications import Starlette
     from starlette.routing import Mount
 
-    def window(params):
+    def window(params: PaginatedRequestParams | None) -> tuple[range, str | None]:
         if fail_listing or (fail_continuation and params is not None and params.cursor):
             from mcp import MCPError
             from mcp.types import INTERNAL_ERROR
 
             raise MCPError(code=INTERNAL_ERROR, message="untrusted upstream message")
         start = int(params.cursor) if params is not None and params.cursor else 0
-        end = min(start + page_size, 3)
-        return range(start, end), "1" if repeat_cursor else str(end) if end < 3 else None
+        end: Final = min(start + page_size, total_tools)
+        return range(start, end), "1" if repeat_cursor else str(end) if end < total_tools else None
 
-    async def tools(context, params):
-        indexes, cursor = window(params)
+    def session_window(
+        context: "ServerRequestContext[object]", params: PaginatedRequestParams | None
+    ) -> tuple[range, str | None]:
+        from mcp import MCPError
+        from mcp.types import INVALID_PARAMS
+
+        session_id: Final = context.request.headers.get("mcp-session-id") if context.request else None
+        if not session_id:
+            raise MCPError(code=INVALID_PARAMS, message="Missing Mcp-Session-Id")
+        issued_by, _, offset = (params.cursor if params is not None and params.cursor else "").rpartition(":")
+        if issued_by != (session_id if offset else ""):
+            raise MCPError(code=INVALID_PARAMS, message="Stale pagination cursor for this session")
+        indexes, following = window(PaginatedRequestParams(cursor=offset or None))
+        return indexes, following and f"{session_id}:{following}"
+
+    async def tools(context: "ServerRequestContext[object]", params: PaginatedRequestParams | None) -> ListToolsResult:
+        indexes, cursor = session_window(context, params) if session_bound else window(params)
         return ListToolsResult(
             ttl_ms=ttl_ms,
             cache_scope="public",
@@ -929,15 +948,19 @@ def paginated_mcp_peer(
     )
     manager = StreamableHTTPSessionManager(
         service,
-        stateless=True,
+        stateless=not session_bound,
         json_response=True,
         security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 
     @asynccontextmanager
-    async def lifespan(app):
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        AppStatus.should_exit = False
         async with manager.run():
             yield
+        _drain_sse_streams()
+        watchers: Final = tuple(task for task in asyncio.all_tasks() if "_shutdown_watcher" in repr(task.get_coro()))
+        await asyncio.gather(*watchers)
 
     app = Starlette(routes=[Mount("/mcp", app=manager.handle_request)], lifespan=lifespan)
     observed = queue.Queue()

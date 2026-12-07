@@ -7,9 +7,9 @@ from typing import Final, overload
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
@@ -74,13 +74,10 @@ def process_chunk_with_cost_injection(
             except Exception:
                 pass
         elif isinstance(chunk, str):
-            # Try to parse SSE frame and inject cost into the data line
             maybe_mod = inject_cost_into_sse_frame_str(chunk, model_name, litellm_logging_obj)
             if maybe_mod is not None:
-                # Ensure trailing frame separator
                 return maybe_mod if maybe_mod.endswith("\n\n") else (maybe_mod + "\n\n")
     except Exception:
-        # Never break streaming on optional cost injection
         pass
 
     return chunk
@@ -101,7 +98,6 @@ def inject_cost_into_sse_frame_str(
         Modified SSE frame string with cost injected, or None if no modification needed
     """
     try:
-        # Split preserving lines
         lines: Final = frame_str.split("\n")
         for idx, ln in enumerate(lines):
             stripped_ln = ln.strip()

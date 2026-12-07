@@ -17,6 +17,7 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/s
 import { ErrorState } from "@/components/shared/ErrorState";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { WrappedBanner } from "@/components/Wrapped/Wrapped";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -78,6 +79,7 @@ import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
 import TopKeyView, { type TopKeyItem } from "@/components/UsagePage/components/EntityUsage/TopKeyView";
 import { getGlobalTopKeys } from "./EntityUsage/entityUsageAggregations";
 import { AriaUsageTrigger } from "@/components/liteadmin/LiteAdmin";
+import ProviderCostReconciliation from "./ProviderCostReconciliation/ProviderCostReconciliation";
 import { allowedUsageOptions, UsageViewSelect } from "./UsageViewSelect/UsageViewSelect";
 import UserRecordLink from "./UserRecordLink";
 import {
@@ -259,6 +261,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   // paginated pages, so a stamp on any one of them is escaped by the next.
   const currentGatewayRangeKey = fetchedRangeKey(startTime, endTime);
 
+  const reconciliationSelected =
+    (usageView === "global" || usageView === "my-usage") && selectedTab === "reconciliation";
   const dailyActivityRequest = useMemo<DailyActivityRequest | null>(
     () =>
       accessToken && startTime && endTime
@@ -279,7 +283,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     reload: reloadAggregated,
   } = useAggregatedDailyActivity({
     fetch: () => ENTITY_API.user.aggregated(dailyActivityRequest as DailyActivityRequest),
-    enabled: dailyActivityRequest !== null,
+    enabled: dailyActivityRequest !== null && !reconciliationSelected,
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
   // Tag data is deployment-wide with no per-user dimension, so Top agents only appears where the
@@ -504,12 +508,14 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
               <ClientUsageSelect value={selectedClient} onChange={openClientPanel} />
             </div>
           )}
-          <AdvancedDatePicker
-            value={dateValue}
-            onValueChange={handleDateChange}
-            presetShortLabel={presetShortLabel}
-            className="max-w-full flex-wrap"
-          />
+          {!reconciliationSelected && (
+            <AdvancedDatePicker
+              value={dateValue}
+              onValueChange={handleDateChange}
+              presetShortLabel={presetShortLabel}
+              className="max-w-full flex-wrap"
+            />
+          )}
           <Button
             variant="outline"
             onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
@@ -520,6 +526,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         </PageHeaderControls>
       </PageHeader>
       <PageContent>
+        <WrappedBanner />
         {aggregatedFailed && (
           <ErrorState
             title={t("usage.pageView.spendLoadFailed")}
@@ -538,7 +545,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                   className="gap-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <TabsList variant="line">
+                    <TabsList
+                      variant="line"
+                      className="max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto"
+                    >
                       <TabsTrigger value="cost" className="flex-none px-3">
                         {t("usage.pageView.tabs.overview")}
                       </TabsTrigger>
@@ -572,6 +582,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       {isAdmin && (
                         <TabsTrigger value="errors" className="flex-none px-3">
                           {t("usage.pageView.tabs.errors")}
+                        </TabsTrigger>
+                      )}
+                      {isAdmin && (
+                        <TabsTrigger value="reconciliation" className="flex-none px-3">
+                          {t("usage.pageView.tabs.providerCostReconciliation")}
                         </TabsTrigger>
                       )}
                     </TabsList>
@@ -767,6 +782,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
+                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
+                      claudeSettingsAccessToken={
+                        isProxyAdminRole(userRole || "") && hasCapability(userRole, "viewProxyWideCostData")
+                          ? accessToken
+                          : null
+                      }
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
@@ -796,6 +817,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         failed={requestErrorsFailed}
                         userScoped={effectiveUserId !== null}
                       />
+                    </TabsContent>
+                  )}
+                  {isAdmin && (
+                    <TabsContent value="reconciliation">
+                      <ProviderCostReconciliation />
                     </TabsContent>
                   )}
                 </Tabs>

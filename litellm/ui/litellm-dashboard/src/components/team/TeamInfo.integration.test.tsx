@@ -906,13 +906,17 @@ describe("TeamInfoView - team settings", () => {
 
   it("shows shared tool limits on Overview and member tool limits inside Edit Member", async () => {
     vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData({ models: [] }));
-    vi.stubGlobal("fetch", async (request: Request) =>
+    const scope = {
+      budget_id: "budget",
+      match: { team_id: ["team-1"], ai_tool: ["claude-code"] },
+      max_budget: 0.01,
+      budget_duration: "30d",
+      resets_at: "2026-12-07T00:00:00Z",
+    };
+    vi.stubGlobal("fetch", async () =>
       Response.json([
-        {
-          tool_id: "claude-code",
-          spend: new URL(request.url).pathname.includes("/member/") ? 0.008 : 0.16,
-          max_budget: 0.01,
-        },
+        { ...scope, scope_id: "team", group_by: [], spend: 0.16, by_user: {} },
+        { ...scope, scope_id: "members", group_by: ["user_id"], spend: 0.008, by_user: { "dev-example": 0.008 } },
       ]),
     );
 

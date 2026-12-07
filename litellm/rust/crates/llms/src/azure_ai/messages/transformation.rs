@@ -162,6 +162,14 @@ impl MessagesAuth for AzureAiMessagesConfig {
 }
 
 impl MessagesDialect for AzureAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -220,6 +228,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::AzureAi,
         );
         let request = normalize_system_role_messages(

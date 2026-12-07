@@ -419,6 +419,7 @@ _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _STREAM_EVENT_TYPE_ADAPTER: Final = TypeAdapter(str)
+_STREAM_EVENT_ADAPTER: Final = TypeAdapter(object)
 _TOOL_CALL_PAYLOAD_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {"function_call": "arguments", "custom_tool_call": "input"}
 )
@@ -1084,7 +1085,7 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if not stream_item_field(item, "call_id") or stream_item_field(item, "type") == "computer_call_output":
+    if stream_item_field(item, "type") == "computer_call_output":
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(
@@ -1116,12 +1117,12 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id")), tuple(text for _, text in tool_output_texts(item)))
+        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
         if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id")), index)
+        (str(message.get("tool_call_id") or ""), index)
         for index, message in enumerate(messages)
         if message.get("role") == "tool"
     )
@@ -1851,7 +1852,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             return responses_so_far
 
         unchecked_final_chunk: Final = responses_so_far[-1]
-        final_chunk: Final[object] = unchecked_final_chunk
+        final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
         if not has_attributes(final_chunk, _StreamEventFields, "get"):
@@ -2029,11 +2030,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                unchecked_final_chunk.get("response", {}).get("model")
-                if isinstance(unchecked_final_chunk.get("response"), dict)
-                else None
+            fallback_envelope: Final[ResponseOutputEnvelope | None] = (
+                unchecked_final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
+            response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(

@@ -112,7 +112,7 @@ def _find_upstream_response(exc: BaseException) -> httpx.Response | httpx2.Respo
     return next(_iter_upstream_responses(exc), None)
 
 
-def _per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
+def per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
     for current in iter_exception_tree(exc):
         response = getattr(current, "response", None)
         if isinstance(response, (httpx.Response, httpx2.Response)):
@@ -168,7 +168,7 @@ def raise_classified_list_failure(
     a classified fault. Every fetch site delegates here so the two channels cannot drift apart per
     call site. ``suppress_challenge`` is for dcr_bridge servers, whose upstream challenge points
     clients at the wrong protected-resource metadata and must never relay."""
-    recovery_error: Final = _per_user_oauth_recovery_error(exc)
+    recovery_error: Final = per_user_oauth_recovery_error(exc)
     auth: Final = upstream_auth_challenge(exc)
     if recovery_error is not None and recovery_error.tag != "unauthorized":
         fault: Final = "unreachable" if recovery_error.tag == "upstream_unavailable" else "internal"

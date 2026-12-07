@@ -19,6 +19,7 @@ VIDEO_ID_DEPLOYMENT_PREFIX: Final = "deployment_id:"
 VIDEO_ID_REQUESTED_MODEL_PREFIX: Final = "requested_model:"
 VIDEO_STATUS_CALL_TYPES: Final = frozenset({"avideo_status", "video_status"})
 VIDEO_COST_REQUEST_ID_SUFFIX: Final = "_video_cost"
+VIDEO_STATUS_REQUEST_ID_SUFFIX: Final = "_video_status"
 POLLED_VIDEO_STATUS_KWARG: Final = "polled_video_status"
 VIDEO_ID_CALL_TYPES: Final = VIDEO_STATUS_CALL_TYPES | frozenset(
     {
