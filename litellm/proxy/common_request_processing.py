@@ -736,6 +736,13 @@ def _disconnect_drain_target(response: object) -> CustomStreamWrapper | None:
     return stream.disconnect_drain_target() if isinstance(stream, CustomStreamWrapper) else None
 
 
+def _disconnect_drain_owner(
+    response: object, stream: CustomStreamWrapper
+) -> CustomStreamWrapper | FallbackAwareAnthropicMessagesStream:
+    served: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+    return served if isinstance(served, (CustomStreamWrapper, FallbackAwareAnthropicMessagesStream)) else stream
+
+
 def _spawn_detached_stream_drain(drain: Coroutine[object, object, None]) -> bool:
     """Run ``drain`` detached from the torn-down response, unless the concurrent drain cap is reached."""
     if len(_DETACHED_STREAM_DRAINS) >= CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS:
@@ -751,7 +758,9 @@ def _spawn_detached_stream_drain(drain: Coroutine[object, object, None]) -> bool
     return True
 
 
-async def _read_stream_to_end(stream: CustomStreamWrapper, owner: CustomStreamWrapper) -> bool:
+async def _read_stream_to_end(
+    stream: CustomStreamWrapper, owner: CustomStreamWrapper | FallbackAwareAnthropicMessagesStream
+) -> bool:
     """Read ``stream`` to its end and tell ``owner``, the wrapper the request was served through, how it ended."""
     last: object = None  # rebind-ok: the newest item
     try:
@@ -786,8 +795,7 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
     A drain still running at the time limit bills the chunks it has read and
     closes the provider stream instead.
     """
-    unwrapped: Final = _unwrapped_stream(disconnected.response)
-    owner: Final = unwrapped if isinstance(unwrapped, CustomStreamWrapper) else stream
+    owner: Final = _disconnect_drain_owner(disconnected.response, stream)
     try:
         drained: Final = await asyncio.wait_for(
             _read_stream_to_end(stream, owner), timeout=CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
@@ -827,7 +835,10 @@ async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
 
 
 async def _settle_detached_stream(
-    disconnected: _DisconnectedStream, drained: bool, *, partially_read: CustomStreamWrapper | None = None
+    disconnected: _DisconnectedStream,
+    drained: bool,
+    *,
+    partially_read: CustomStreamWrapper | FallbackAwareAnthropicMessagesStream | None = None,
 ) -> None:
     try:
         if partially_read is not None:

@@ -13695,6 +13695,7 @@ class _ProviderWithLateUsage(litellm.CustomLLM):
         super().__init__()
         self.usage_before_tail: Final = usage_before_tail
         self.tail: Final = asyncio.Event()
+        self.holding_tail: Final = asyncio.Event()
         self.tail_streamed = False
         self.stream_closed = False
         self.fail_after_tail: Final = fail_after_tail
@@ -13705,8 +13706,10 @@ class _ProviderWithLateUsage(litellm.CustomLLM):
                 yield _generic_chunk(word)
             if self.usage_before_tail:
                 yield _final_usage_chunk()
+                self.holding_tail.set()
                 await self.tail.wait()
                 return
+            self.holding_tail.set()
             await self.tail.wait()
             self.tail_streamed = True
             if self.fail_after_tail:
@@ -13825,7 +13828,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: _ProviderWithLateUsage,
         recorder: _RecordingSuccessLogger,
         release_tail: bool = True,
-    ) -> None:
+    ) -> Router:
         from litellm.proxy import common_request_processing
 
         monkeypatch.setattr(
@@ -13834,26 +13837,27 @@ class TestStreamingDisconnectDrainsProviderUsage:
         monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
         monkeypatch.setattr(litellm, "callbacks", [recorder])
         ProxyLogging._callback_capabilities_cache.clear()
-        router: Final = Router(model_list=[{"model_name": "m", "litellm_params": {"model": "late/m"}}])
+        router: Final = Router(model_list=[{"model_name": "m", "litellm_params": {"model": "late/m", "tpm": 100000}}])
         response: Final = await router.aanthropic_messages(
             model="m", messages=[{"role": "user", "content": "tell me a long story"}], max_tokens=4096, stream=True
         )
         client_stream: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
             response=response,
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             request_data={"model": "m", "litellm_logging_obj": response.chat_stream.logging_obj},
             proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
         assert "message_start" in str(await client_stream.__anext__())
         waiting_for_tail: Final = asyncio.ensure_future(_read_until_cancelled(client_stream))
-        await asyncio.sleep(0.05)
+        await provider.holding_tail.wait()
         waiting_for_tail.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting_for_tail
         if release_tail:
             provider.tail.set()
         await asyncio.wait_for(recorder.logged.wait(), timeout=5)
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(_until_drained_and_closed(provider), timeout=5)
+        return router
 
     @pytest.mark.asyncio
     async def test_disconnect_on_a_messages_request_bridged_to_chat_bills_the_usage_the_provider_reported(
@@ -13862,12 +13866,13 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        await self._disconnect_messages_request_mid_read(monkeypatch, provider, recorder)
+        router: Final = await self._disconnect_messages_request_mid_read(monkeypatch, provider, recorder)
 
         assert len(recorder.success_events) == 1, recorder.success_events
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         assert provider.stream_closed is True
+        assert await _tokens_the_router_counted(router) == 2050
 
     @pytest.mark.asyncio
     async def test_messages_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
@@ -13880,11 +13885,14 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        await self._disconnect_messages_request_mid_read(monkeypatch, provider, recorder, release_tail=False)
+        router: Final = await self._disconnect_messages_request_mid_read(
+            monkeypatch, provider, recorder, release_tail=False
+        )
 
         assert len(recorder.success_events) == 1, recorder.success_events
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
+        assert await _tokens_the_router_counted(router) == logged["total_tokens"]
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -14014,6 +14022,25 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+
+async def _tokens_the_router_counted(router: Router) -> int | None:
+    async def counted() -> int | None:
+        while not (tokens := (await router.get_model_group_usage("m"))[0]):
+            await asyncio.sleep(0)
+        return tokens
+
+    try:
+        return await asyncio.wait_for(counted(), timeout=2)
+    except asyncio.TimeoutError:
+        return None
+
+
+async def _until_drained_and_closed(provider: _ProviderWithLateUsage) -> None:
+    from litellm.proxy import common_request_processing
+
+    while common_request_processing._DETACHED_STREAM_DRAINS or not provider.stream_closed:
+        await asyncio.sleep(0)
 
 
 async def _read_until_cancelled(stream: AsyncGenerator[str, None]) -> None:

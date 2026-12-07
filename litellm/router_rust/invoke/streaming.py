@@ -1448,6 +1448,18 @@ class FallbackAwareAnthropicMessagesStream:
         """The chat completion stream a bridged attempt translates, None once a fallback took over."""
         return None if self.fallback_headers_adopted else _bridged_chat_stream(self._source_iterator)
 
+    def report_disconnect_drain(self, last: object, error: Exception | None = None) -> None:
+        chat_stream: Final = self.chat_stream
+        if error is not None:
+            self.attempt.report_failure(error)
+        elif isinstance(chat_stream, CustomStreamWrapper):
+            self.attempt.report_success(
+                _chat_total_tokens(last)
+                or _usage_total_tokens(chat_stream.final_usage())
+                or _usage_total_tokens(chat_stream.logging_obj.model_call_details.get("standard_logging_object")),
+                last,
+            )
+
     def adopt_fallback_source(self, fallback_response: object) -> None:
         self._source_iterator = fallback_response
         self.fallback_headers_adopted = True
