@@ -140,6 +140,7 @@ from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     GuardrailRaisedException,
+    MissingMessageRoleError,
     RejectedRequestError,
     SensitiveDataRouteException,
     UnresolvablePreviousResponseError,
@@ -165,7 +166,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     inferred_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, Logging, deployment_pricing_model_info
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -580,7 +581,7 @@ class _StreamIteratorHook(Protocol[_T]):
 
 
 def _is_client_error_exception(exc: Exception) -> bool:
-    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, UnresolvablePreviousResponseError)):
+    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, MissingMessageRoleError, UnresolvablePreviousResponseError)):
         return True
     if isinstance(exc, HTTPException):
         return exc.status_code < 500
@@ -5143,11 +5144,18 @@ class ProxyLogging:
             return False
         _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
         assembled: Final = _args[0] if _args else None
-        if not isinstance(error, _PROXY_ONLY_LLM_API_ERRORS) or not isinstance(assembled, ModelResponse):
+        if not isinstance(error, _PROXY_ONLY_LLM_API_ERRORS):
             return False
+        match assembled:
+            case ModelResponse():
+                logging_obj.record_assembled_response_for_failure(assembled)
+            case BilledRoundsDispatch():
+                assembled.dispatch.close()
+                logging_obj.record_billed_rounds_for_failure(assembled.spend)
+            case _:
+                return False
         logging_obj._on_deferred_stream_complete = None
         logging_obj._deferred_stream_complete_args = None
-        logging_obj.record_assembled_response_for_failure(assembled)
         return True
 
     async def arelease_max_parallel_requests_on_disconnect(

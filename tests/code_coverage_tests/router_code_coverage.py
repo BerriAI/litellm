@@ -106,6 +106,7 @@ ignored_function_names = [
     "_deployment_num_retries",  # Tested through the deployment num_retries mid-stream budget test in test_router.py
     "_request_fallback_list",  # Tested through every mid-stream retry test in test_router.py
     "_request_model_group",  # Tested through test_anthropic_messages_retry_budget_precedence_direct_call
+    "_search_tool_support",  # Tested through the test_get_search_tool_support_* tests
     "_mid_stream_retry_trigger",  # Tested through the retry policy mid-stream budget test in test_router.py
     "_anthropic_messages_group_retry_policy",  # Tested through the retry budget precedence test in test_router.py
     "_anthropic_messages_resolved_retry_policy",  # Tested through the malformed retry policy tests in test_router.py
@@ -152,6 +153,7 @@ ignored_function_names = [
     "source_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
     "_anthropic_replayed_stream",  # Tested through the retry answering without streaming test in test_router.py
     "_anthropic_messages_other_fallback_available",  # Tested through the fallback-held and fallbacks-off tests in test_router.py
+    "_drop_clear_thinking_edits_the_deployment_cannot_keep",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
     "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
     "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
