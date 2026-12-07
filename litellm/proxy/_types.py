@@ -237,6 +237,11 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
+BACKGROUND_RESPONSE_FOLLOWUP_ROUTES: Final = (
+    ("GET", "/responses/{response_id}"),
+    ("GET", "/responses/{response_id}/input_items"),
+    ("POST", "/responses/{response_id}/cancel"),
+)
 OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES: Final = (
     "/openai",
     "/openai_passthrough",
@@ -406,15 +411,7 @@ class LiteLLMRoutes(enum.Enum):
         "/responses",
         "/v1/responses",
         "/openai/v1/responses",
-        "/responses/{response_id}",
-        "/v1/responses/{response_id}",
-        "/openai/v1/responses/{response_id}",
-        "/responses/{response_id}/input_items",
-        "/v1/responses/{response_id}/input_items",
-        "/openai/v1/responses/{response_id}/input_items",
-        "/responses/{response_id}/cancel",
-        "/v1/responses/{response_id}/cancel",
-        "/openai/v1/responses/{response_id}/cancel",
+        *(prefix + path for _, path in BACKGROUND_RESPONSE_FOLLOWUP_ROUTES for prefix in ("", "/v1", "/openai/v1")),
         "/responses/input_tokens",
         "/v1/responses/input_tokens",
         "/openai/v1/responses/input_tokens",

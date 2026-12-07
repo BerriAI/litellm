@@ -5540,21 +5540,21 @@ def configured_model_app() -> Iterator[FastAPI]:
     exact: Final = InitPassThroughEndpointHelpers.add_exact_path_route
     subpath: Final = InitPassThroughEndpointHelpers.add_subpath_route
     try:
-        for register, path, method, target, auth in (
-            (exact, "/policy-test/model", "GET", "https://upstream.example/status", True),
-            (exact, "/policy-test/model", "POST", "https://upstream.example/v1/embeddings", True),
-            (subpath, "/policy-test/cohere", "POST", "https://api.cohere.com/v2", True),
-            (exact, "/policy-test/custom-embed", "POST", "https://upstream.example/v2/embed", True),
-            (exact, "/policy-test/transcribe", "POST", "https://api.eu.assemblyai.com/v2/transcript", True),
-            (subpath, "/policy-test/relay", "POST", "https://upstream.example/v1", True),
-            (exact, "/policy-test/adapter", "POST", "custom_adapter.handler", True),
-            (exact, "/policy-test/public", "POST", "https://upstream.example/v1/embeddings", False),
+        for register, path, methods, target, auth in (
+            (exact, "/policy-test/model", ["GET"], "https://upstream.example/status", True),
+            (exact, "/policy-test/model", ["POST"], "https://upstream.example/v1/embeddings", True),
+            (subpath, "/policy-test/cohere", ["POST"], "https://api.cohere.com/v2", True),
+            (exact, "/policy-test/custom-embed", ["POST"], "https://upstream.example/v2/embed", True),
+            (exact, "/policy-test/transcribe", ["POST"], "https://api.eu.assemblyai.com/v2/transcript", True),
+            (subpath, "/policy-test/relay", ["GET", "POST", "DELETE"], "https://upstream.example/v1", True),
+            (exact, "/policy-test/adapter", ["POST"], "custom_adapter.handler", True),
+            (exact, "/policy-test/public", ["POST"], "https://upstream.example/v1/embeddings", False),
         ):
             register(
                 app=app,
                 path=path,
                 target=target,
-                methods=[method],
+                methods=methods,
                 auth=auth,
                 endpoint_id=endpoint_id,
                 custom_headers=None,
@@ -5587,6 +5587,14 @@ def _matched_request(app: FastAPI, method: str, path: str) -> Request:
         ("POST", "/policy-test/transcribe", "model"),
         ("GET", "/policy-test/model", "denied"),
         ("POST", "/policy-test/relay/chat/completions", "model"),
+        ("POST", "/policy-test/relay/responses", "model"),
+        ("GET", "/policy-test/relay/responses/reply-123", "model"),
+        ("GET", "/policy-test/relay/responses/reply-123/input_items", "model"),
+        ("POST", "/policy-test/relay/responses/reply-123/cancel", "model"),
+        ("POST", "/policy-test/relay/responses/reply-123/input_items", "denied"),
+        ("GET", "/policy-test/relay/responses/reply-123/cancel", "denied"),
+        ("DELETE", "/policy-test/relay/responses/reply-123", "denied"),
+        ("GET", "/policy-test/relay/responses/reply-123/metadata", "denied"),
         ("POST", "/policy-test/relay/status", "denied"),
         ("POST", "/policy-test/adapter", "denied"),
         ("POST", "/policy-test/public", "denied"),
@@ -5609,16 +5617,23 @@ def test_hosted_configured_passthrough_uses_the_registered_target(
     "key_rules,team_rules,denial",
     [
         ({}, {}, "not allowed"),
-        ({"allowed_passthrough_routes": ["/policy-test/model"]}, {}, None),
+        ({"allowed_passthrough_routes": ["/policy-test"]}, {}, None),
         ({"denied_passthrough_routes": ["/policy-test"]}, {"allowed_passthrough_routes": ["/policy-test"]}, "denied"),
         ({"allowed_passthrough_routes": ["/policy-test"]}, {"denied_passthrough_routes": ["/policy-test"]}, "denied"),
     ],
 )
+@pytest.mark.parametrize(
+    "method,path", [("POST", "/policy-test/model"), ("GET", "/policy-test/relay/responses/reply-123")]
+)
 def test_hosted_configured_inference_requires_passthrough_access(
-    configured_model_app: FastAPI, key_rules: dict[str, object], team_rules: dict[str, object], denial: str | None
+    configured_model_app: FastAPI,
+    key_rules: dict[str, object],
+    team_rules: dict[str, object],
+    denial: str | None,
+    method: str,
+    path: str,
 ) -> None:
-    path: Final = "/policy-test/model"
-    request: Final = _matched_request(configured_model_app, "POST", path)
+    request: Final = _matched_request(configured_model_app, method, path)
     caller: Final = UserAPIKeyAuth(metadata=key_rules, team_metadata=team_rules)
     if denial is None:
         assert RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request) == "model"

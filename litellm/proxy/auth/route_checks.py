@@ -11,6 +11,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import AZURE_SPEECH_FAST_TRANSCRIPTION_PATH, AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX
 from litellm.proxy._types import (
     ANTHROPIC_MODEL_ROUTES,
+    BACKGROUND_RESPONSE_FOLLOWUP_ROUTES,
     GOOGLE_MODEL_ROUTES,
     MODEL_LIST_ROUTES,
     OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES,
@@ -165,6 +166,9 @@ _is_native_model_path: Final = _registered_paths(
     )
 )
 _is_openai_v1_path: Final = _registered_paths(path for path in _BUILTIN_OPENAI_ROUTES if path.startswith("/v1/"))
+_BACKGROUND_RESPONSE_FOLLOWUPS: Final = tuple(
+    (method, compile_path(path)[0]) for method, path in BACKGROUND_RESPONSE_FOLLOWUP_ROUTES
+)
 _is_google_model_path: Final = _registered_paths(GOOGLE_MODEL_ROUTES)
 _MODEL_READS: Final = frozenset(
     (
@@ -287,8 +291,11 @@ def _configured_model_operation(route: str, method: str, request: Request) -> bo
     if provider is not None:
         return url.scheme == "https" and url.port is None and _provider_model_operation(provider, url.path, method)
     path: Final = url.path.removeprefix("/openai") if url.path.startswith("/openai/v1/") else url.path
-    return (method == "POST" and auth_managed_route(path) == "model") or (
-        method == "GET" and path in ("/models", "/v1/models")
+    if method == "POST" and auth_managed_route(path) == "model":
+        return True
+    unversioned: Final = path.removeprefix("/v1")
+    return (method == "GET" and unversioned == "/models") or any(
+        method == verb and pattern.fullmatch(unversioned) for verb, pattern in _BACKGROUND_RESPONSE_FOLLOWUPS
     )
 
 
