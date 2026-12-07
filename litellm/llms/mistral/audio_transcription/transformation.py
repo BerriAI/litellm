@@ -4,6 +4,7 @@ Support for Mistral Voxtral audio transcription via ``/v1/audio/transcriptions``
 API reference: https://docs.mistral.ai/api/#tag/audio/operation/audio_transcriptions_v1_audio_transcriptions_post
 """
 
+import json
 from collections.abc import Mapping
 from typing import Final
 
@@ -26,6 +27,17 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import FileTypes, TranscriptionResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
+
+
+def _serialize_form_value(value: object) -> str | tuple[str, ...]:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return tuple(str(item) for item in _OBJECT_TUPLE.validate_python(value))
+    if isinstance(value, Mapping):
+        return json.dumps(value)
+    return str(value)
 
 
 class MistralAudioTranscriptionException(BaseLLMException):
@@ -120,7 +132,7 @@ class MistralAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             openai_params=self.get_supported_openai_params(model),
         )
         for key, value in provider_specific_params.items():
-            form_fields[key] = str(value).lower() if isinstance(value, bool) else str(value)
+            form_fields[key] = _serialize_form_value(value)
 
         files: Final = {
             "file": (
