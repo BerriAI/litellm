@@ -1,12 +1,12 @@
-//! The spend log writer: a byte-bounded queue of request logs and the flusher that commits them
-//! to `LiteLLM_SpendLogs` and `LiteLLM_SpendLogDelivery` through the spend log repository's ledger
-//! transaction (`litellm-repositories`).
+//! Shared spend accounting for the Python proxy and Rust gateway.
 //!
-//! It ports the ledger-on half of the Python proxy's spend log path (`enqueue_spend_logs`,
-//! `ProxyUpdateSpend.update_spend_logs`, `SpendLogsRepository.insert_with_deliveries`): the same
-//! byte budget, statement sizes, poison-row isolation, retries and requeue rules. Rows are typed
-//! from the moment they are queued: the Rust callback queues the [`SpendLogRow`] the row builder
-//! made, and Python's rows are parsed once when they are queued.
+//! [`ledger`] writes spend logs and pending deliveries together in Postgres.
+//! [`legacy`] builds balance postings and attributes daily spend to each billed entity.
+//!
+//! The byte-bounded queue holds typed [`QueuedSpendLog`] entries. The Rust callback queues a
+//! [`SpendLogRow`](litellm_spend_log_row::SpendLogRow) directly, and Python rows are parsed on
+//! enqueue. The ledger flusher applies the proxy's statement limits, poison-row isolation,
+//! retries, and requeue policy.
 //!
 //! The Python proxy's spend log monitor decides when to flush, because the same job parks failed
 //! rows in Redis, recovers rows other pods parked, drains the other request-time queues and runs
@@ -18,17 +18,13 @@
 //! |---|---|
 //! | `entry` | [`QueuedSpendLog`]: a queued row and its ledger [`Charge`], sized as `json.dumps` writes it |
 //! | `queue` | [`SpendLogQueue`]: the byte budget and the overflow that keeps charges |
-//! | `statement` | the typed record and delivery a queued row writes, and metadata [`Retention`] |
-//! | `flusher` | [`SpendLogFlusher`]: statements, isolation and retries |
-//! | `store` | [`PgLedgerStore`]: the repository behind [`LedgerStore`] |
-//!
-//! [`SpendLogRow`]: litellm_spend_log_row::SpendLogRow
+//! | [`ledger`] | [`SpendLogFlusher`], [`PgLedgerStore`], and metadata [`Retention`] |
+//! | [`legacy`] | Balance aggregates, daily row keys, and request counts |
 
 mod entry;
-mod flusher;
+pub mod ledger;
+pub mod legacy;
 mod queue;
-mod statement;
-mod store;
 #[cfg(test)]
 mod test_support;
 
@@ -41,10 +37,8 @@ use litellm_spend_log_row::SpendLogStatus;
 use tokio::sync::Mutex;
 
 pub use entry::{Charge, EntryError, QueuedSpendLog, RejectedRow};
-pub use flusher::{LedgerStore, SpendLogFlusher};
+pub use ledger::{LedgerStore, PgLedgerStore, Retention, RowError, SpendLogFlusher};
 pub use queue::SpendLogQueue;
-pub use statement::{Retention, RowError};
-pub use store::PgLedgerStore;
 
 /// Why a settle-once job row could not be claimed; the caller queues it instead.
 #[derive(Debug, thiserror::Error)]
@@ -155,7 +149,7 @@ impl<S: LedgerStore> SpendLogWriter<S> {
         entry: &QueuedSpendLog,
         retention: Option<&Retention>,
     ) -> Result<bool, ClaimError> {
-        let write = statement::spend_log_write(entry, retention, chrono::Utc::now().naive_utc())?;
+        let write = ledger::spend_log_write(entry, retention, chrono::Utc::now().naive_utc())?;
         Ok(self.flusher.store().insert(&[write]).await? == 1)
     }
 

@@ -4,15 +4,20 @@
 //! once, as `json.dumps` text, and its spend log monitor calls `flush` for each pass, so rows are
 //! written straight from the Rust queue. Rows come back to Python only to be parked in Redis.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use litellm_host_python::release_gil;
+use litellm_host_python::{from_py_argument, release_gil, to_py};
 use litellm_repositories::SpendLogRepository;
+use litellm_spend_log_writer::legacy::{self, LegacyCharge};
 use litellm_spend_log_writer::{
     FlushError, PgLedgerStore, QueuedSpendLog, Retention, SpendLogFlusher, SpendLogWriter,
     WriterSettings,
 };
-use pyo3::{exceptions::PyRuntimeError, prelude::*};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+    types::PyDict,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -87,6 +92,67 @@ impl RustSpendLogWriter {
 
 #[pymethods]
 impl RustSpendLogWriter {
+    #[staticmethod]
+    #[pyo3(signature = (*, caller_request, successful, duration_ms))]
+    fn legacy_daily_counts(
+        py: Python<'_>,
+        caller_request: bool,
+        successful: bool,
+        duration_ms: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(
+            py,
+            &legacy::DailyCounts::new(caller_request, successful, duration_ms),
+        )
+    }
+
+    #[staticmethod]
+    fn legacy_balances(updates: Vec<(String, String, f64)>) -> legacy::Balances {
+        legacy::balances(
+            updates
+                .into_iter()
+                .filter_map(|(kind, id, amount)| Some((kind.parse().ok()?, id, amount))),
+        )
+    }
+
+    /// The balance postings and keyed daily rows of one request's legacy charge, as the proxy's
+    /// spend queues take them: `balances` as `(entity, id)` and `daily` as `(table, {key: row})`.
+    #[staticmethod]
+    #[pyo3(signature = (*, targets=None, daily=None))]
+    fn legacy_entries<'py>(
+        py: Python<'py>,
+        targets: Option<&Bound<'py, PyAny>>,
+        daily: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let charge = LegacyCharge {
+            targets: targets
+                .map(from_py_argument)
+                .transpose()?
+                .unwrap_or_default(),
+            daily: daily.map(from_py_argument).transpose()?,
+        };
+        let entries = charge
+            .entries()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let balances: Vec<(&'static str, String)> = entries
+            .balances
+            .into_iter()
+            .map(|(entity, id)| (entity.into(), id))
+            .collect();
+        let daily = entries
+            .daily
+            .into_iter()
+            .map(|entry| {
+                let table: &'static str = (&entry.attribution).into();
+                Ok((table, to_py(py, &BTreeMap::from([(entry.key, entry.row)]))?))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let result = PyDict::new(py);
+        result.set_item("balances", balances)?;
+        result.set_item("daily", daily)?;
+        Ok(result)
+    }
+
     /// `on_flush_request` is called, with the GIL, whenever a row asks to be written at once; the
     /// proxy passes a callable that wakes its spend log monitor from any thread.
     #[new]

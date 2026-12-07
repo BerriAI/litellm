@@ -12,6 +12,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     BaseUpdateQueue,
     service_logger_obj,
 )
+from litellm.rust_bridge._rust import RustSpendLogWriter
 from litellm.types.services import ServiceTypes
 
 
@@ -131,143 +132,13 @@ class SpendUpdateQueue(BaseUpdateQueue):
     def get_aggregated_db_spend_update_transactions(
         self, updates: list[SpendUpdateQueueItem]
     ) -> DBSpendUpdateTransactions:
-        """Aggregate updates by entity type."""
-        # Initialize all transaction lists as empty dicts
-        db_spend_update_transactions: Final = DBSpendUpdateTransactions(
-            user_list_transactions={},
-            end_user_list_transactions={},
-            key_list_transactions={},
-            team_list_transactions={},
-            team_member_list_transactions={},
-            org_list_transactions={},
-            org_member_list_transactions={},
-            project_list_transactions={},
-            tag_list_transactions={},
-            agent_list_transactions={},
-            model_access_group_list_transactions={},
-            customer_org_list_transactions={},
-            customer_team_list_transactions={},
-            customer_member_list_transactions={},
-            **(
-                {
-                    "app_list_transactions": dict[str, float](),
-                    "app_group_list_transactions": dict[str, float](),
-                    "app_group_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_member_list_transactions": dict[str, float](),
-                }
-                if any(
-                    update.get("entity_type")
-                    in (
-                        Litellm_EntityType.APP,
-                        Litellm_EntityType.APP_GROUP,
-                        Litellm_EntityType.APP_GROUP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_MEMBER,
-                    )
-                    for update in updates
-                )
-                else {}
-            ),
+        return RustSpendLogWriter.legacy_balances(
+            tuple(
+                (kind.value, update.get("entity_id") or "", update.get("response_cost") or 0.0)
+                for update in updates
+                if isinstance(kind := update.get("entity_type"), Litellm_EntityType)
+            )
         )
-
-        # Map entity types to their corresponding transaction dictionary keys
-        entity_type_to_dict_key: Final = {
-            Litellm_EntityType.USER: "user_list_transactions",
-            Litellm_EntityType.END_USER: "end_user_list_transactions",
-            Litellm_EntityType.KEY: "key_list_transactions",
-            Litellm_EntityType.TEAM: "team_list_transactions",
-            Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
-            Litellm_EntityType.ORGANIZATION: "org_list_transactions",
-            Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
-            Litellm_EntityType.PROJECT: "project_list_transactions",
-            Litellm_EntityType.TAG: "tag_list_transactions",
-            Litellm_EntityType.AGENT: "agent_list_transactions",
-            Litellm_EntityType.MODEL_ACCESS_GROUP: "model_access_group_list_transactions",
-            Litellm_EntityType.CUSTOMER_ORG: "customer_org_list_transactions",
-            Litellm_EntityType.CUSTOMER_TEAM: "customer_team_list_transactions",
-            Litellm_EntityType.CUSTOMER_MEMBER: "customer_member_list_transactions",
-            Litellm_EntityType.APP: "app_list_transactions",
-            Litellm_EntityType.APP_GROUP: "app_group_list_transactions",
-            Litellm_EntityType.APP_GROUP_CUSTOMER_ORG: "app_group_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_ORG: "app_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_MEMBER: "app_customer_member_list_transactions",
-        }
-
-        for update in updates:
-            entity_type = update.get("entity_type")
-            entity_id = update.get("entity_id") or ""
-            response_cost = update.get("response_cost") or 0
-
-            if entity_type is None:
-                verbose_proxy_logger.debug(
-                    "Skipping update spend for update: %s, because entity_type is None",
-                    update,
-                )
-                continue
-
-            dict_key = entity_type_to_dict_key.get(entity_type)
-            if dict_key is None:
-                verbose_proxy_logger.debug(
-                    "Skipping update spend for update: %s, because entity_type is not in entity_type_to_dict_key",
-                    update,
-                )
-                continue  # Skip unknown entity types
-
-            # Type-safe access using if/elif statements
-            if dict_key == "user_list_transactions":
-                transactions_dict = db_spend_update_transactions["user_list_transactions"]
-            elif dict_key == "end_user_list_transactions":
-                transactions_dict = db_spend_update_transactions["end_user_list_transactions"]
-            elif dict_key == "key_list_transactions":
-                transactions_dict = db_spend_update_transactions["key_list_transactions"]
-            elif dict_key == "team_list_transactions":
-                transactions_dict = db_spend_update_transactions["team_list_transactions"]
-            elif dict_key == "team_member_list_transactions":
-                transactions_dict = db_spend_update_transactions["team_member_list_transactions"]
-            elif dict_key == "org_list_transactions":
-                transactions_dict = db_spend_update_transactions["org_list_transactions"]
-            elif dict_key == "org_member_list_transactions":
-                transactions_dict = db_spend_update_transactions["org_member_list_transactions"]
-            elif dict_key == "project_list_transactions":
-                transactions_dict = db_spend_update_transactions["project_list_transactions"]
-            elif dict_key == "tag_list_transactions":
-                transactions_dict = db_spend_update_transactions["tag_list_transactions"]
-            elif dict_key == "agent_list_transactions":
-                transactions_dict = db_spend_update_transactions["agent_list_transactions"]
-            elif dict_key == "model_access_group_list_transactions":
-                transactions_dict = db_spend_update_transactions["model_access_group_list_transactions"]
-            elif dict_key == "customer_org_list_transactions":
-                transactions_dict = db_spend_update_transactions["customer_org_list_transactions"]
-            elif dict_key == "customer_team_list_transactions":
-                transactions_dict = db_spend_update_transactions["customer_team_list_transactions"]
-            elif dict_key == "customer_member_list_transactions":
-                transactions_dict = db_spend_update_transactions["customer_member_list_transactions"]
-            elif dict_key == "app_group_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("app_group_list_transactions")
-            elif dict_key == "app_group_customer_org_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("app_group_customer_org_list_transactions")
-            elif dict_key == "app_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("app_list_transactions")
-            elif dict_key == "app_customer_org_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("app_customer_org_list_transactions")
-            elif dict_key == "app_customer_member_list_transactions":
-                transactions_dict = db_spend_update_transactions.get("app_customer_member_list_transactions")
-            else:
-                continue
-
-            if transactions_dict is None:
-                transactions_dict = {}
-
-                # type ignore: dict_key is guaranteed to be one of "one of ("user_list_transactions", "end_user_list_transactions", "key_list_transactions", "team_list_transactions", "team_member_list_transactions", "org_list_transactions")"
-                db_spend_update_transactions[dict_key] = transactions_dict
-
-            if entity_id not in transactions_dict:
-                transactions_dict[entity_id] = 0
-
-            transactions_dict[entity_id] += response_cost or 0
-
-        return db_spend_update_transactions
 
     async def _emit_new_item_added_to_queue_event(
         self,
