@@ -656,6 +656,8 @@ class CustomStreamWrapper:
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
+        self._pending_finish_chunk: ModelResponseStream | None = None
+        self._pending_trailing_chunk: ModelResponseStream | None = None
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
         self._openai_handler_receives_chunk_objects = False
         self._failure_logging: asyncio.Task[None] | None = None
@@ -2797,12 +2799,114 @@ class CustomStreamWrapper:
                 result=complete_streaming_response
             )
 
+    def _should_defer_finish_chunk(self, chunk: ModelResponseStream) -> bool:
+        """
+        Defer empty single-choice OpenAI-compatible finish chunks until EOF so
+        late tool-call deltas emitted after an early finish_reason still precede
+        the terminal chunk.
+        """
+        return (
+            self.uses_openai_chat_stream
+            and self._pending_finish_chunk is None
+            and len(self._choice_indexes_given_role) <= 1
+            and self.sent_last_chunk is True
+            and bool(chunk.choices)
+            and len(chunk.choices) == 1
+            and chunk.choices[0].finish_reason is not None
+            and self.is_delta_empty(delta=chunk.choices[0].delta)
+        )
+
+    def _defer_finish_chunk(self, chunk: ModelResponseStream) -> None:
+        self._pending_finish_chunk = chunk
+
+    def _is_post_finish_trailer_chunk(self, chunk: ModelResponseStream) -> bool:
+        if getattr(chunk, "usage", None) is None:
+            return False
+        if not chunk.choices:
+            return True
+        return all(self.is_delta_empty(delta=choice.delta) for choice in chunk.choices)
+
+    def _take_pending_finish_chunk(self) -> ModelResponseStream:
+        pending_chunk: Final = self._pending_finish_chunk
+        assert pending_chunk is not None
+        self._pending_finish_chunk = None
+        self.sent_last_chunk = True
+        choice: Final = pending_chunk.choices[0]
+        if choice.finish_reason is not None:
+            choice.finish_reason = self._normalize_tool_call_finish_reason(
+                choice.finish_reason, choice.index
+            )
+        return pending_chunk
+
+    def _finalize_sync_chunk(self, response: ModelResponseStream, cache_hit: bool) -> ModelResponseStream | None:
+        if self.logging_obj.completion_start_time is None:
+            self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+        ## LOGGING
+        if not litellm.disable_streaming_logging:
+            executor.submit(
+                _with_agent_context(self.run_success_logging_and_cache_storage),
+                response,
+                cache_hit,
+            )  # log response
+        if response.choices:
+            choice = response.choices[0]
+            if isinstance(choice, StreamingChoices):
+                self._accumulate_streamed_delta(choice.delta)
+        self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+        # HANDLE STREAM OPTIONS
+        self.chunks.append(response)
+
+        # Add mcp_list_tools to first chunk if present
+        if not self.sent_first_chunk and response.choices:
+            response = self._add_mcp_list_tools_to_first_chunk(response)
+            self.sent_first_chunk = True
+
+        # ModelResponseStream declares `usage` as a field, so
+        # hasattr(response, "usage") is always True — must check
+        # `is not None` to avoid running this path on every chunk.
+        if getattr(response, "usage", None) is not None:
+            usage_to_preserve = response.usage
+            if usage_to_preserve:
+                response_hidden_params_for_usage = cast(  # cast-ok: preserve dynamic mapping behavior
+                    dict[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
+                )
+                response_hidden_params_for_usage["usage"] = usage_to_preserve
+
+            obj_dict = {
+                key: value for key, value in response.model_dump().items() if key not in _USAGE_CHUNK_FIELDS
+            }
+
+            response_hidden_params_for_model = cast(  # cast-ok: preserve dynamic mapping behavior
+                Mapping[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
+            )
+            response = self.model_response_creator(
+                chunk=obj_dict, hidden_params=response_hidden_params_for_model
+            )
+            ## check if empty
+            is_empty = is_model_response_stream_empty(model_response=cast(ModelResponseStream, response))
+
+            if is_empty:
+                return None
+        # add usage as hidden param
+        if self._pending_finish_chunk is None:
+            self._maybe_set_final_chunk_usage(response)
+            if self.sent_last_chunk is True and self.stream_options is None:
+                # Add MCP metadata to final chunk if present
+                response = self._add_mcp_metadata_to_final_chunk(response)
+        return response
+
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
+        if self._pending_trailing_chunk is not None:
+            trailing_chunk: Final = self._pending_trailing_chunk
+            self._pending_trailing_chunk = None
+            finalized_trailing: Final = self._finalize_sync_chunk(trailing_chunk, cache_hit=cache_hit)
+            if finalized_trailing is not None:
+                return finalized_trailing
         self._check_max_streaming_duration()
         try:
             if self.completion_stream is None:
@@ -2826,63 +2930,30 @@ class CustomStreamWrapper:
 
                     if response is None:
                         continue
-                    if self.logging_obj.completion_start_time is None:
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
-                    ## LOGGING
-                    if not litellm.disable_streaming_logging:
-                        executor.submit(
-                            _with_agent_context(self.run_success_logging_and_cache_storage),
-                            response,
-                            cache_hit,
-                        )  # log response
-                    if response.choices:
-                        choice = response.choices[0]
-                        if isinstance(choice, StreamingChoices):
-                            self._accumulate_streamed_delta(choice.delta)
-                    self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
-                    # HANDLE STREAM OPTIONS
-                    self.chunks.append(response)
-
-                    # Add mcp_list_tools to first chunk if present
-                    if not self.sent_first_chunk and response.choices:
-                        response = self._add_mcp_list_tools_to_first_chunk(response)
-                        self.sent_first_chunk = True
-
-                    # ModelResponseStream declares `usage` as a field, so
-                    # hasattr(response, "usage") is always True — must check
-                    # `is not None` to avoid running this path on every chunk.
-                    if getattr(response, "usage", None) is not None:
-                        usage_to_preserve = response.usage
-                        if usage_to_preserve:
-                            response_hidden_params_for_usage = cast(  # cast-ok: preserve dynamic mapping behavior
-                                dict[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
-                            )
-                            response_hidden_params_for_usage["usage"] = usage_to_preserve
-
-                        obj_dict = {
-                            key: value for key, value in response.model_dump().items() if key not in _USAGE_CHUNK_FIELDS
-                        }
-
-                        response_hidden_params_for_model = cast(  # cast-ok: preserve dynamic mapping behavior
-                            Mapping[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
-                        )
-                        response = self.model_response_creator(
-                            chunk=obj_dict, hidden_params=response_hidden_params_for_model
-                        )
-                        ## check if empty
-                        is_empty = is_model_response_stream_empty(model_response=cast(ModelResponseStream, response))
-
-                        if is_empty:
-                            continue
-                    # add usage as hidden param
-                    self._maybe_set_final_chunk_usage(response)
-                    if self.sent_last_chunk is True and self.stream_options is None:
-                        # Add MCP metadata to final chunk if present
-                        response = self._add_mcp_metadata_to_final_chunk(response)
+                    if self._should_defer_finish_chunk(response):
+                        self._defer_finish_chunk(response)
+                        continue
+                    if self._pending_finish_chunk is not None and self._is_post_finish_trailer_chunk(response):
+                        self._pending_trailing_chunk = response
+                        pending_chunk = self._take_pending_finish_chunk()
+                        finalized_pending = self._finalize_sync_chunk(pending_chunk, cache_hit=cache_hit)
+                        if finalized_pending is not None:
+                            return finalized_pending
+                        continue
+                    finalized_response: ModelResponseStream | None = self._finalize_sync_chunk(
+                        response, cache_hit=cache_hit
+                    )
+                    if finalized_response is None:
+                        continue
                     # RETURN RESULT
-                    return response
+                    return finalized_response
 
         except StopIteration:
+            if self._pending_finish_chunk is not None:
+                pending_chunk: Final = self._take_pending_finish_chunk()
+                finalized_pending: Final = self._finalize_sync_chunk(pending_chunk, cache_hit=cache_hit)
+                if finalized_pending is not None:
+                    return finalized_pending
             if self._should_fail_on_clean_eof():
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
@@ -3019,6 +3090,21 @@ class CustomStreamWrapper:
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
+        if self._pending_trailing_chunk is not None:
+            trailing_chunk: ModelResponseStream = self._pending_trailing_chunk
+            self._pending_trailing_chunk = None
+            if hasattr(trailing_chunk, "usage") and getattr(trailing_chunk, "usage", None) is not None:
+                usage_free_trailing = self._record_and_strip_usage_chunk(trailing_chunk)
+                if usage_free_trailing is not None:
+                    trailing_chunk = usage_free_trailing
+                    self._maybe_set_final_chunk_usage(trailing_chunk)
+                    if self.sent_last_chunk is True:
+                        trailing_chunk = await self._call_post_streaming_deployment_hook(trailing_chunk)
+                        trailing_chunk = self._add_mcp_metadata_to_final_chunk(trailing_chunk)
+                    return trailing_chunk
+            else:
+                self.chunks.append(trailing_chunk)
+                return trailing_chunk
         try:
             # Inside the try (not before it) so a raised litellm.Timeout flows
             # through the same except Exception -> _handle_stream_fallback_error
@@ -3039,6 +3125,12 @@ class CustomStreamWrapper:
                     processed_chunk: ModelResponseStream | None = self.chunk_creator(chunk=chunk)
                     if processed_chunk is None:
                         continue
+                    if self._should_defer_finish_chunk(processed_chunk):
+                        self._defer_finish_chunk(processed_chunk)
+                        continue
+                    if self._pending_finish_chunk is not None and self._is_post_finish_trailer_chunk(processed_chunk):
+                        self._pending_trailing_chunk = processed_chunk
+                        return await self._finalize_completed_stream(cache_hit=cache_hit)
 
                     if self.logging_obj.completion_start_time is None:
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
@@ -3067,13 +3159,14 @@ class CustomStreamWrapper:
                         self.chunks.append(processed_chunk)
 
                     # add usage as hidden param
-                    self._maybe_set_final_chunk_usage(processed_chunk)
+                    if self._pending_finish_chunk is None:
+                        self._maybe_set_final_chunk_usage(processed_chunk)
 
-                    # Call post-call streaming deployment hook for final chunk
-                    if self.sent_last_chunk is True:
-                        processed_chunk = await self._call_post_streaming_deployment_hook(processed_chunk)
-                        # Add MCP metadata to final chunk if present (after hooks)
-                        processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)
+                        # Call post-call streaming deployment hook for final chunk
+                        if self.sent_last_chunk is True:
+                            processed_chunk = await self._call_post_streaming_deployment_hook(processed_chunk)
+                            # Add MCP metadata to final chunk if present (after hooks)
+                            processed_chunk = self._add_mcp_metadata_to_final_chunk(processed_chunk)
 
                     return processed_chunk
             else:  # temporary patch for non-aiohttp async calls
@@ -3088,6 +3181,9 @@ class CustomStreamWrapper:
                     if chunk is not None and chunk != b"":
                         processed_chunk = self.chunk_creator(chunk=chunk)
                         if processed_chunk is None:
+                            continue
+                        if self._should_defer_finish_chunk(processed_chunk):
+                            self._defer_finish_chunk(processed_chunk)
                             continue
 
                         if processed_chunk.choices:
@@ -3131,6 +3227,29 @@ class CustomStreamWrapper:
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
+
+        if self._pending_finish_chunk is not None:
+            pending_chunk: ModelResponseStream = self._take_pending_finish_chunk()
+            if self.logging_obj.completion_start_time is None:
+                self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+            if pending_chunk.choices:
+                choice = pending_chunk.choices[0]
+                if isinstance(choice, StreamingChoices):
+                    self._accumulate_streamed_delta(choice.delta)
+            self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
+            if not self.sent_first_chunk and pending_chunk.choices:
+                pending_chunk = self._add_mcp_list_tools_to_first_chunk(pending_chunk)
+                self.sent_first_chunk = True
+            if hasattr(pending_chunk, "usage") and getattr(pending_chunk, "usage", None) is not None:
+                usage_free_chunk = self._record_and_strip_usage_chunk(pending_chunk)
+                if usage_free_chunk is not None:
+                    pending_chunk = usage_free_chunk
+            else:
+                self.chunks.append(pending_chunk)
+            self._maybe_set_final_chunk_usage(pending_chunk)
+            pending_chunk = await self._call_post_streaming_deployment_hook(pending_chunk)
+            pending_chunk = self._add_mcp_metadata_to_final_chunk(pending_chunk)
+            return pending_chunk
 
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()

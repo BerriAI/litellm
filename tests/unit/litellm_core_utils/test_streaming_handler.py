@@ -12393,3 +12393,114 @@ async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_di
 
     assert client_scope.cancel_called
     assert len(recorder.responses) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("transport", ["sdk", "http_handler"])
+async def test_openai_compatible_stream_emits_late_tool_calls_before_terminal_finish_reason(
+    async_stream: bool,
+    transport: str,
+    logging_obj: Logging,
+) -> None:
+    raw_choices: Final = (
+        {"index": 0, "delta": {"role": "assistant", "content": "Checking."}, "finish_reason": None},
+        {"index": 0, "delta": {}, "finish_reason": "stop"},
+        {
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": ""},
+                    }
+                ]
+            },
+            "finish_reason": None,
+        },
+        {
+            "index": 0,
+            "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]},
+            "finish_reason": None,
+        },
+    )
+    body: Final = (
+        "".join(
+            "data: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-repro",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "qwen3-coder",
+                    "choices": [choice],
+                }
+            )
+            + "\n\n"
+            for choice in raw_choices
+        )
+        + "data: [DONE]\n\n"
+    )
+    raw_response: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    client: Final = AsyncOpenAI(api_key="unused") if async_stream else OpenAI(api_key="unused")
+    stream: Final = (
+        (
+            AsyncStream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+            if isinstance(client, AsyncOpenAI)
+            else Stream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+        )
+        if transport == "sdk"
+        else OpenAIChatCompletionStreamingHandler(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        )
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=stream,
+        model="qwen3-coder",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai" if transport == "sdk" else "hosted_vllm",
+    )
+    try:
+        received: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+        finish_positions: Final = [
+            idx
+            for idx, chunk in enumerate(received)
+            if chunk.choices and chunk.choices[0].finish_reason is not None
+        ]
+        assert finish_positions == [len(received) - 1]
+        assert received[-1].choices[0].finish_reason == "tool_calls"
+
+        last_delta: Final = received[-1].choices[0].delta
+        assert last_delta.content is None
+        assert getattr(last_delta, "reasoning_content", None) is None
+        assert last_delta.tool_calls is None
+
+        assembled: Final = litellm.stream_chunk_builder(received)
+        assert assembled is not None
+        assert assembled.choices[0].finish_reason == "tool_calls"
+        assert assembled.choices[0].message.content == "Checking."
+        assert [tool.model_dump() for tool in assembled.choices[0].message.tool_calls] == [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+        ]
+
+        logged_assembled: Final = litellm.stream_chunk_builder(response.chunks)
+        assert logged_assembled is not None
+        assert logged_assembled.choices[0].finish_reason == "tool_calls"
+        assert [tool.model_dump() for tool in logged_assembled.choices[0].message.tool_calls] == [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+        ]
+    finally:
+        if isinstance(client, AsyncOpenAI):
+            await client.close()
+        else:
+            client.close()
+
