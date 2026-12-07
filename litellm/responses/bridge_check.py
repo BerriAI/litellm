@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
@@ -148,17 +149,32 @@ def _targets_openai_api(api_base: str | None) -> bool:
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
 
 
+def _is_openai_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
+    """True when the loaded catalog lists the model, or the deployment's ``base_model``, as OpenAI's own."""
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    base_model: Final = (deployment_model_info or {}).get("base_model")
+    names: Final = (model, base_model) if isinstance(base_model, str) else (model,)
+    return any(
+        entry is not None and entry.get("litellm_provider") == "openai"
+        for entry in (catalog.get(name.removeprefix("openai/")) for name in names)
+    )
+
+
 def openai_compatible_backend_is_pinned_to_chat(
     model: str,
     api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
     shared_model_info: Mapping[str, object],
 ) -> bool:
-    """True when an ``openai/`` deployment on a host other than OpenAI's pins ``model_info.mode: chat`` and
-    its backend serves chat completions, so a route that only OpenAI's own API needs must leave it on chat."""
+    """True when an ``openai/`` deployment that is not OpenAI's own pins ``model_info.mode: chat`` and its
+    backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
+
+    A deployment is OpenAI's own when it targets an OpenAI host or names a model the catalog lists as
+    OpenAI's, which covers an OpenAI model reached through a gateway host."""
     return (
         "responses/" not in model
         and not _targets_openai_api(api_base)
+        and not _is_openai_catalog_model(model, deployment_model_info)
         and deployment_routing_mode(deployment_model_info, "openai") == "chat"
         and backend_serves_chat_completions(shared_model_info)
     )

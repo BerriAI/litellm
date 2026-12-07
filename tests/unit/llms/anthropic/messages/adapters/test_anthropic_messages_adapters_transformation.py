@@ -6884,22 +6884,36 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
 
 
 _CHAT_ONLY_HOST: Final = "https://chat-only-thinking.example"
+_CHAT_ONLY_MODEL: Final = "openai/chat-only-thinker"
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_chat_bridge_httpx")
 @pytest.mark.parametrize(
-    ("api_base", "deployment_model_info", "served_by"),
+    ("model", "api_base", "deployment_model_info", "served_by"),
     [
-        pytest.param(_CHAT_ONLY_HOST, {"mode": "chat"}, "chat/completions", id="pinned_to_chat"),
-        pytest.param(_CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
-        pytest.param(_CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
-        pytest.param("https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "chat/completions", id="pinned_to_chat"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
+        pytest.param(
+            _CHAT_ONLY_MODEL, "https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"
+        ),
+        pytest.param(
+            "openai/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_behind_gateway_pinned_to_chat"
+        ),
+        pytest.param(
+            _CHAT_ONLY_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "gpt-5.5"},
+            "responses",
+            id="openai_base_model_behind_gateway_pinned_to_chat",
+        ),
     ],
 )
 async def test_openai_thinking_follows_the_mode_its_deployment_pins(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
     api_base: str,
     deployment_model_info: dict[str, object],
     served_by: str,
@@ -6915,7 +6929,7 @@ async def test_openai_thinking_follows_the_mode_its_deployment_pins(
     }
 
     await litellm.anthropic.messages.acreate(
-        model="openai/chat-only-thinker",
+        model=model,
         api_base=api_base,
         api_key="fake-key",
         max_tokens=2048,
