@@ -142,14 +142,16 @@ def test_direct_search_body_tool_name_is_denied_under_search_tool_deny_by_defaul
 
 
 JSON_SEARCH_BODY: Final = orjson.dumps({"search_tool_name": "search-a", "query": "what is litellm"})
-MULTIPART_SEARCH_BODY: Final = b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nwhat is litellm\r\n--abc--\r\n'
+MULTIPART_SEARCH_BODY: Final = (
+    b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nwhat is litellm\r\n--abc--\r\n'
+)
 
 
 @pytest.mark.parametrize(
     ("content_type", "body"),
     [
         ("application/x-www-form-urlencoded", JSON_SEARCH_BODY),
-        ("Application/X-WWW-Form-Urlencoded; charset=utf-8", JSON_SEARCH_BODY),
+        ("Application/X-WWW-Form-Urlencoded", JSON_SEARCH_BODY),
         ("multipart/form-data; boundary=abc", MULTIPART_SEARCH_BODY),
     ],
 )
@@ -177,6 +179,44 @@ def test_form_labelled_body_already_read_by_auth_is_a_415_naming_the_json_header
         "param": "content-type",
         "code": "415",
     }
+    assert tavily.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "content_type", ["Application/X-WWW-Form-Urlencoded; charset=utf-8", "Multipart/Form-Data; boundary=abc"]
+)
+def test_form_labelled_json_body_that_is_still_readable_runs_the_search(
+    monkeypatch: pytest.MonkeyPatch, cache: UserApiKeyCache, tavily: respx.Route, content_type: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    caller: Final = _team_key([])
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return caller
+
+    client: Final = _client(caller)
+    app: Final = client.app
+    assert isinstance(app, FastAPI)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = client.post("/v1/search", content=JSON_SEARCH_BODY, headers={"content-type": content_type})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["url"] == TAVILY_RESULT["url"]
+    assert tavily.call_count == 1
+
+
+def test_form_fields_under_a_form_label_starlette_does_not_parse_are_a_415(tavily: respx.Route) -> None:
+    response: Final = _client(UserAPIKeyAuth(api_key="<API_KEY>")).post(
+        "/v1/search/search-a",
+        content=b"query=what+is+litellm",
+        headers={"content-type": "Application/X-WWW-Form-Urlencoded; charset=utf-8"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"]["param"] == "content-type"
     assert tavily.call_count == 0
 
 

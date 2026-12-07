@@ -17,15 +17,8 @@ from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 router: Final = APIRouter()
 
 
-def _reject_form_encoded_body(request: Request) -> None:
-    if request_body_kind(request.headers.get("content-type", "")) != "form":
-        return
-    raise ProxyException(
-        message="Send the request body as JSON with the header 'Content-Type: application/json'",
-        type="invalid_request_error",
-        param="content-type",
-        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-    )
+def _is_form_labelled(request: Request) -> bool:
+    return request_body_kind(request.headers.get("content-type", "")) == "form"
 
 
 @router.post(
@@ -140,9 +133,18 @@ async def search(
         version,
     )
 
-    _reject_form_encoded_body(request)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body)
+    try:
+        body: Final = await request.body()
+        data: Final = orjson.loads(body)
+    except (RuntimeError, ValueError):
+        if not _is_form_labelled(request):
+            raise
+        raise ProxyException(
+            message="Send the request body as JSON with the header 'Content-Type: application/json'",
+            type="invalid_request_error",
+            param="content-type",
+            code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        ) from None
 
     # If search_tool_name is provided in URL path, use it (takes precedence over body)
     if search_tool_name is not None:
