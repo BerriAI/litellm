@@ -466,7 +466,7 @@ def _malformed_without_output_error(
         headers=headers,
         body={
             "message": message,
-            "finish_reason": _native_finish_reason(response.choices[0]),
+            "native_finish_reason": _native_finish_reason(response.choices[0]),
             **({"response_id": response_id} if isinstance(response_id, str) else {}),
             **({"request_id": request_id} if request_id else {}),
         },

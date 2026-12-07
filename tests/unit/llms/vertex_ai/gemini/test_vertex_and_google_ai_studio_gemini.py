@@ -14724,7 +14724,7 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
     assert raised.value.code is None
     assert raised.value.body == {
         "message": f"Gemini finished with {finish_reason} and returned no output",
-        "finish_reason": finish_reason,
+        "native_finish_reason": finish_reason,
         "response_id": "response-1",
         "request_id": "request-1",
     }
