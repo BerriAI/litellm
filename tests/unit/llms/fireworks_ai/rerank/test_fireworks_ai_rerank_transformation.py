@@ -4,6 +4,7 @@ Tests for Fireworks AI rerank transformation functionality.
 
 import json
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -412,9 +413,9 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
 
 
 def _fireworks_request_body(instruction: str | None) -> dict[str, object]:
-    config = FireworksAIRerankConfig()
-    model = "fireworks/qwen3-reranker-8b"
-    optional_rerank_params = get_optional_rerank_params(
+    config: Final = FireworksAIRerankConfig()
+    model: Final = "fireworks/qwen3-reranker-8b"
+    optional_rerank_params: Final = get_optional_rerank_params(
         rerank_provider_config=config,
         model=model,
         drop_params=False,
@@ -429,7 +430,7 @@ def _fireworks_request_body(instruction: str | None) -> dict[str, object]:
 
 
 def test_rerank_instruction_is_sent_to_fireworks_as_task():
-    instruction = "Given a query about food, retrieve passages about the edible fruit"
+    instruction: Final = "Given a query about food, retrieve passages about the edible fruit"
 
     assert _fireworks_request_body(instruction) == {
         "model": "fireworks/qwen3-reranker-8b",
