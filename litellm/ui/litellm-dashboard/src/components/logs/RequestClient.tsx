@@ -10,7 +10,8 @@ import type { LogEntry } from "./types";
 const SUBSCRIPTION_CALL_TYPE = "antigravity_subscription_list_price_estimate";
 
 const requestClientForUserAgent = (userAgent: string) =>
-  aiToolForDisplay(userAgent) ?? (/^claude-cli(?:[ /]|$)/i.test(userAgent.trim()) ? aiToolById("claude-code") : undefined);
+  aiToolForDisplay(userAgent) ??
+  (/^claude-cli(?:[ /]|$)/i.test(userAgent.trim()) ? aiToolById("claude-code") : undefined);
 
 export function RequestClient({ log }: { log: LogEntry }) {
   const { t } = useTranslation();
@@ -21,9 +22,7 @@ export function RequestClient({ log }: { log: LogEntry }) {
   const metadataAgent: unknown = log.metadata?.user_agent;
   const taggedUserAgent = typeof taggedAgent === "string" ? taggedAgent.slice("User-Agent: ".length) : "";
   const agent = typeof metadataAgent === "string" ? metadataAgent.trim() : "";
-  const client = subscription
-    ? aiToolById("antigravity")
-    : requestClientForUserAgent(agent || taggedUserAgent);
+  const client = subscription ? aiToolById("antigravity") : requestClientForUserAgent(agent || taggedUserAgent);
 
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
