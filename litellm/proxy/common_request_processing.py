@@ -712,11 +712,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
 _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep drains from GC
 
 
+def _served_stream(response: object) -> object:
+    return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+
+
+def _serves_messages_from_a_chat_stream(response: object) -> bool:
+    return isinstance(_served_stream(response), (AnthropicSSEStream, FallbackAwareAnthropicMessagesStream))
+
+
 def _unwrapped_stream(response: object) -> object:
-    stream: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
-    return (
-        stream.chat_stream if isinstance(stream, (AnthropicSSEStream, FallbackAwareAnthropicMessagesStream)) else stream
-    )
+    stream: Final = _served_stream(response)
+    return stream.chat_stream if _serves_messages_from_a_chat_stream(response) else stream
 
 
 def arm_disconnect_drain(response: object) -> None:
@@ -739,7 +745,7 @@ def _disconnect_drain_target(response: object) -> CustomStreamWrapper | None:
 def _disconnect_drain_owner(
     response: object, stream: CustomStreamWrapper
 ) -> CustomStreamWrapper | FallbackAwareAnthropicMessagesStream:
-    served: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+    served: Final = _served_stream(response)
     return served if isinstance(served, (CustomStreamWrapper, FallbackAwareAnthropicMessagesStream)) else stream
 
 
@@ -6036,6 +6042,14 @@ class ProxyBaseLLMRequestProcessing:
                         ),
                     )
                 ):
+                    # The client that held a Messages request's max_parallel_requests slot is gone, so its
+                    # retry is not refused while the drain reads on for billing.
+                    if (
+                        _serves_messages_from_a_chat_stream(response)
+                        and proxy_logging_obj is not None
+                        and user_api_key_dict is not None
+                    ):
+                        await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                     return
                 # A disconnect-time success event (the deferred-guardrail flush
                 # above, or the partial-spend billing below) releases the

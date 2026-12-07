@@ -13828,6 +13828,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         provider: _ProviderWithLateUsage,
         recorder: _RecordingSuccessLogger,
         release_tail: bool = True,
+        proxy_logging_obj: ProxyLogging | None = None,
     ) -> Router:
         from litellm.proxy import common_request_processing
 
@@ -13845,7 +13846,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
             response=response,
             user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
             request_data={"model": "m", "litellm_logging_obj": response.chat_stream.logging_obj},
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            proxy_logging_obj=proxy_logging_obj or ProxyLogging(user_api_key_cache=DualCache()),
         )
         assert "message_start" in str(await client_stream.__anext__())
         waiting_for_tail: Final = asyncio.ensure_future(_read_until_cancelled(client_stream))
@@ -13873,6 +13874,30 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         assert provider.stream_closed is True
         assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
+
+    @pytest.mark.asyncio
+    async def test_disconnect_on_a_messages_request_frees_its_parallel_request_slot_before_the_provider_finishes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+
+        class RecordsWhetherTheProviderHadFinished(ProxyLogging):
+            provider_had_finished_at_each_release: Final[list[bool]] = []
+
+            async def arelease_max_parallel_requests(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+                self.provider_had_finished_at_each_release.append(provider.tail_streamed)
+
+            arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
+
+        proxy_logging_obj: Final = RecordsWhetherTheProviderHadFinished(user_api_key_cache=DualCache())
+
+        await self._disconnect_messages_request_mid_read(
+            monkeypatch, provider, _RecordingSuccessLogger(), proxy_logging_obj=proxy_logging_obj
+        )
+
+        assert proxy_logging_obj.provider_had_finished_at_each_release[0] is False, (
+            "a retry by the client that left would be refused until the provider finished"
+        )
 
     @pytest.mark.asyncio
     async def test_messages_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
