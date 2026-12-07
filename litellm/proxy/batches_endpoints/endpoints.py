@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
@@ -52,6 +53,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     apply_team_provider_credentials,
     authorize_model_for_key,
     batch_cost_poller_is_active,
+    batch_cost_poller_owns_unmanaged_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
     encode_batch_response_ids,
@@ -695,9 +697,16 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        poller_owns_accounting: Final = bool(unified_batch_id) and batch_cost_poller_is_active()
+        poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
+            batch_id, prisma_client
+        )
+        poller_owns_accounting: Final = (
+            batch_cost_poller_is_active() if unified_batch_id else poller_owns_unmanaged_batch
+        )
         if poller_owns_accounting:
-            _litellm_metadata_of(data)["batch_ignore_default_logging"] = True
+            accounting_metadata: Final = _litellm_metadata_of(data)
+            accounting_metadata["batch_ignore_default_logging"] = True
+            accounting_metadata[UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY] = poller_owns_unmanaged_batch
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info

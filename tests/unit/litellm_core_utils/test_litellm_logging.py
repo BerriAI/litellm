@@ -148,6 +148,21 @@ def test_response_cost_calculator_preserves_dynamic_call_details(logging_obj, mo
     assert logging_obj.response_cost_calculator(result=result) == 0.0
 
 
+def test_vertex_cost_logging_keeps_cached_cost_when_region_metadata_is_invalid(logging_obj, monkeypatch):
+    model: Final = "vertex_ai/invalid-region-metadata"
+    monkeypatch.setitem(litellm.model_cost, model, {"supported_regions": 42})
+    logging_obj.model_call_details["custom_llm_provider"] = "vertex_ai"
+    logging_obj.optional_params = {}
+    fresh_response: Final = ModelResponse(model=model)
+    cached_response: Final = ModelResponse(model=model)
+    cached_response.hidden_params["response_cost"] = 5.0
+
+    assert (
+        logging_obj.response_cost_calculator(result=fresh_response, litellm_model_name=model),
+        logging_obj.response_cost_calculator(result=cached_response, litellm_model_name=model),
+    ) == (None, 5.0)
+
+
 @pytest.mark.asyncio
 async def test_async_post_mcp_tool_call_hook_chains_every_callback(logging_obj):
     from litellm.types.mcp import MCPPostCallResponseObject
@@ -10932,6 +10947,117 @@ def test_get_model_cost_information_custom_pricing_uses_base_model():
     assert result["model_map_value"] is not None
     assert result["model_map_key"] != "invoke_test_claude"
 
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_deployment_prices_declared_under_another_provider() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 2.1e-6,
+                    "output_cost_per_token": 8.4e-6,
+                },
+                "model_info": {"litellm_provider": "deepseek"},
+            },
+        ]
+    )
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="anthropic",
+        init_response_obj=ModelResponse(model="deepseek-v4-flash", choices=[]),
+        router_model_id=router.model_list[0]["model_info"]["id"],
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["input_cost_per_token"] == 2.1e-6
+    assert result["model_map_value"]["output_cost_per_token"] == 8.4e-6
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("declared_provider", ("azure", None), ids=("naming-another-provider", "own-provider"))
+@pytest.mark.parametrize(
+    ("deployment_model", "provider", "call_type", "response"),
+    (
+        pytest.param(
+            "openai/self-hosted-tts",
+            "openai",
+            "aspeech",
+            lambda: HttpxBinaryResponseContent(httpx.Response(200, content=b"audio")),
+            id="speech",
+        ),
+        pytest.param(
+            "vertex_ai/text-embedding-005",
+            "vertex_ai",
+            "aembedding",
+            lambda: litellm.EmbeddingResponse(model="text-embedding-005", data=[]),
+            id="embedding-whose-catalog-row-bills-per-character",
+        ),
+    ),
+)
+def test_logged_model_map_carries_a_deployments_own_character_price(
+    declared_provider: str | None,
+    deployment_model: str,
+    provider: str,
+    call_type: str,
+    response: Callable[[], object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", get_model_cost_map(url=""))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"character-priced-{price}",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_character": price,
+                },
+                "model_info": {"litellm_provider": declared_provider} if declared_provider else {},
+            }
+            for price in (7e-5, 9e-5)
+        ]
+    )
+    deployment: Final = router.model_list[0]
+    logging_obj: Final = LitellmLogging(
+        model=deployment_model.split("/", 1)[1],
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime_standard_logging.now(),
+        litellm_call_id="character-priced-call",
+        function_id="character-priced-fn",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "input_cost_per_character": 7e-5,
+            "metadata": {"model_info": deployment["model_info"], "deployment": deployment_model},
+        },
+        optional_params={},
+    )
+
+    payload: Final = litellm_logging.get_standard_logging_object_payload(
+        kwargs={"custom_llm_provider": provider, "call_type": call_type, "litellm_params": logging_obj.litellm_params},
+        init_response_obj=response(),
+        start_time=datetime_standard_logging.now(),
+        end_time=datetime_standard_logging.now(),
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    assert payload["model_map_information"]["model_map_value"] is not None
+    assert payload["model_map_information"]["model_map_value"]["input_cost_per_character"] == 7e-5
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 def test_standard_logging_payload_uses_deployment_when_no_base_model():
     """metadata["deployment"] is used for cost-map lookup when base_model is not set."""
@@ -12431,6 +12557,37 @@ def test_masking_function_not_in_metadata_when_not_provided():
     assert result["metadata"]["some_key"] == "some_value"
 
 
+@pytest.mark.parametrize("attempt_sets_its_own", [False, True], ids=["kept_from_request", "replaced_by_attempt"])
+def test_router_attempt_keeps_langfuse_masking_on_the_shared_logging_object(attempt_sets_its_own: bool) -> None:
+    def request_mask(data: object) -> object:
+        return data
+
+    def attempt_mask(data: object) -> object:
+        return data
+
+    request_metadata: Final[dict[str, object]] = {"langfuse_masking_function": request_mask}
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-image",
+        messages=[],
+        stream=False,
+        call_type="aimage_generation",
+        start_time=datetime.datetime.now(datetime.timezone.utc),
+        litellm_call_id="masking-call",
+        function_id="masking-function",
+        kwargs={"metadata": request_metadata},
+    )
+    attempt_metadata: Final[dict[str, object]] = (
+        {"langfuse_masking_function": attempt_mask} if attempt_sets_its_own else request_metadata
+    )
+
+    logging_obj.follow_attempt_callback_settings({"model": "gemini/gemini-image", "metadata": attempt_metadata})
+
+    assert logging_obj.litellm_params["_langfuse_masking_function"] is (
+        attempt_mask if attempt_sets_its_own else request_mask
+    )
+    assert "langfuse_masking_function" not in logging_obj.litellm_params["metadata"]
+
+
 def test_copy_for_new_call_logs_a_turn_under_its_own_call_id_against_the_connections_reservation() -> None:
     reservation: Final[dict[str, object]] = {"reserved_cost": 0.5, "entries": []}
     connection: Final = LitellmLogging(
@@ -12649,3 +12806,54 @@ def test_record_native_bedrock_guardrail_bills_each_call_its_own_trace_when_call
     (first_cost, second_cost) = costs
     assert second_cost == pytest.approx(2 * first_cost)
     assert shared_metadata == {"tag": "x"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before_logging",
+    [
+        pytest.param(lambda logging_obj, served: None, id="edit"),
+        pytest.param(
+            lambda logging_obj, served: logging_obj.response_cost_calculator(result=served),
+            id="edit_already_priced_for_its_response_headers",
+        ),
+    ],
+)
+async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_attempts(
+    before_logging: Callable[[LitellmLogging, ImageResponse], object],
+) -> None:
+    from litellm.types.utils import ImageUsage, ImageUsageInputTokensDetails
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-image-2",
+        messages=[],
+        stream=False,
+        call_type="aimage_edit",
+        start_time=time.time(),
+        litellm_call_id="recovered-image",
+        function_id="recovered-image",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-image-2", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    logging_obj.owe_failed_attempt_on_success(
+        litellm.Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.02
+    )
+    served: Final = ImageResponse(
+        created=1,
+        data=[],
+        usage=ImageUsage(
+            input_tokens=9,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=9),
+            output_tokens=14,
+            total_tokens=23,
+        ),
+    )
+    before_logging(logging_obj, served)
+    now: Final = datetime.datetime.now()
+    await logging_obj.async_success_handler(served, now, now)
+
+    combined: Final = logging_obj.model_call_details["combined_usage_object"]
+    logged: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
