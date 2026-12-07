@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
 
 from pydantic import BaseModel
@@ -270,6 +271,61 @@ def is_known_usage_objects(usage_obj: object) -> bool:
         or isinstance(usage_obj, OpenAIDecisionUsage)
         or isinstance(usage_obj, ExtractionUsage)
         or TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseTokenCounts:
+    prompt_tokens: int
+    completion_tokens: int
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+
+
+def response_token_counts(completion_response: object) -> ResponseTokenCounts:
+    if isinstance(completion_response, dict):
+        usage_obj: dict | Usage | None = completion_response.get("usage", {})
+    else:
+        usage_obj = getattr(completion_response, "usage", {})
+    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
+        setattr(
+            completion_response,
+            "usage",
+            usage_from_model(usage_obj),
+        )
+    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+        _usage = decisions_usage(usage_obj).model_dump()
+    elif isinstance(usage_obj, ExtractionUsage):
+        _usage = extraction_usage(usage_obj).model_dump()
+    elif usage_obj is None:
+        _usage = {}
+    elif isinstance(usage_obj, BaseModel):
+        _usage = usage_obj.model_dump()
+    else:
+        _usage = usage_obj
+
+    if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
+        _usage = litellm.AnthropicConfig().calculate_usage(usage_object=_usage, reasoning_content=None).model_dump()
+    elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
+        _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
+    elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
+        tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
+        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
+    elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
+        _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(_usage).model_dump()
+    else:
+        _usage = _usage
+
+    prompt_tokens_details = _usage.get("prompt_tokens_details")
+    return ResponseTokenCounts(
+        prompt_tokens=_usage.get("prompt_tokens", 0),
+        completion_tokens=_usage.get("completion_tokens", 0),
+        cache_creation_input_tokens=_usage.get("cache_creation_input_tokens", 0),
+        cache_read_input_tokens=(
+            prompt_tokens_details.get("cached_tokens", 0)
+            if "prompt_tokens_details" in _usage and prompt_tokens_details != {} and prompt_tokens_details
+            else _usage.get("cache_read_input_tokens", 0)
+        ),
     )
 
 

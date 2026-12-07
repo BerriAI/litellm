@@ -78,21 +78,17 @@ from litellm.cost.shared.response_costs import (
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
-    decisions_usage,
-    extraction_usage,
     get_response_model,
     get_usage_object,
     infer_call_type,
-    is_known_usage_objects,
     normalize_service_tier,
     resolve_billable_service_tier,
+    response_token_counts,
     served_image_service_tier,
     served_service_tier,
-    usage_from_model,
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.cost.speech.calculator import speech_billed_characters
 from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
@@ -105,9 +101,8 @@ from litellm.cost.video.calculator import (
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, require_attributes
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.types.decisions import DecisionsResponse, DecisionsUsage, OpenAIDecisionResponse, OpenAIDecisionUsage
-from litellm.types.extraction import ExtractionResponse, ExtractionUsage
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+from litellm.types.extraction import ExtractionResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIModerationResponse, ResponsesAPIResponse
 from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import (
@@ -115,8 +110,6 @@ from litellm.types.utils import (
     LiteLLMRealtimeStreamLoggingObject,
     ModelInfo,
     StandardBuiltInToolsParams,
-    TranscriptionUsageDurationObject,
-    TranscriptionUsageTokensObject,
     Usage,
 )
 from litellm.utils import (
@@ -598,57 +591,11 @@ def completion_cost(
                     verbose_logger.debug("selected model name for cost calculation: %s", model)
 
                 if response_carries_usage:
-                    if isinstance(completion_response, dict):
-                        usage_obj: dict | Usage | None = completion_response.get("usage", {})
-                    else:
-                        usage_obj = getattr(completion_response, "usage", {})
-                    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
-                        setattr(
-                            completion_response,
-                            "usage",
-                            usage_from_model(usage_obj),
-                        )
-                    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
-                        _usage = decisions_usage(usage_obj).model_dump()
-                    elif isinstance(usage_obj, ExtractionUsage):
-                        _usage = extraction_usage(usage_obj).model_dump()
-                    elif usage_obj is None:
-                        _usage = {}
-                    elif isinstance(usage_obj, BaseModel):
-                        _usage = usage_obj.model_dump()
-                    else:
-                        _usage = usage_obj
-
-                    if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
-                        _usage = (
-                            litellm.AnthropicConfig()
-                            .calculate_usage(usage_object=_usage, reasoning_content=None)
-                            .model_dump()
-                        )
-                    elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
-                        _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
-                    elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
-                        tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
-                        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
-                    elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
-                        _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
-                            _usage
-                        ).model_dump()
-                    else:
-                        _usage = _usage
-
-                    # get input/output tokens from completion_response
-                    prompt_tokens = _usage.get("prompt_tokens", 0)
-                    completion_tokens = _usage.get("completion_tokens", 0)
-                    cache_creation_input_tokens = _usage.get("cache_creation_input_tokens", 0)
-                    cache_read_input_tokens = _usage.get("cache_read_input_tokens", 0)
-                    if (
-                        "prompt_tokens_details" in _usage
-                        and _usage["prompt_tokens_details"] != {}
-                        and _usage["prompt_tokens_details"]
-                    ):
-                        prompt_tokens_details = _usage.get("prompt_tokens_details") or {}
-                        cache_read_input_tokens = prompt_tokens_details.get("cached_tokens", 0)
+                    token_counts = response_token_counts(completion_response)
+                    prompt_tokens = token_counts.prompt_tokens
+                    completion_tokens = token_counts.completion_tokens
+                    cache_creation_input_tokens = token_counts.cache_creation_input_tokens
+                    cache_read_input_tokens = token_counts.cache_read_input_tokens
 
                     hidden_params = getattr(completion_response, "_hidden_params", None)
                     if hidden_params is not None:
