@@ -30,6 +30,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     UnknownPhase,
     message_item_phase,
     output_commentary,
+    output_commentary_annotations,
     output_message_text,
     reasoning_input_item,
     replay_fields,
@@ -822,6 +823,7 @@ def _fold_choices_into_one(
     offsets: Final = tuple(end - len(text) for end, text in zip(ends, texts))
     commentary: Final = output_commentary(output_items, first_message_only=structured_output)
     annotations: Final = tuple(_shifted_annotations(content_messages, offsets))
+    commentary_annotations: Final = output_commentary_annotations(output_items) if commentary else ()
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
     reasoning_items: Final = (
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),
@@ -838,6 +840,7 @@ def _fold_choices_into_one(
             provider_specific_fields={
                 **(_tool_search_provider_fields(tool_search_items) or {}),
                 **({"commentary": commentary} if commentary else {}),
+                **({"commentary_annotations": list(commentary_annotations)} if commentary_annotations else {}),
             }
             or None,
         ),
@@ -871,7 +874,12 @@ def completed_stream_history(
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
     commentary: Final = output_commentary(items, first_message_only=structured_output)
-    provider_fields: Final = {**(tool_search_fields or {}), **({"commentary": commentary} if commentary else {})}
+    annotations: Final = output_commentary_annotations(items) if commentary else ()
+    provider_fields: Final = {
+        **(tool_search_fields or {}),
+        **({"commentary": commentary} if commentary else {}),
+        **({"commentary_annotations": list(annotations)} if annotations else {}),
+    }
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
     streamed_message: Final = {
         "role": "assistant",

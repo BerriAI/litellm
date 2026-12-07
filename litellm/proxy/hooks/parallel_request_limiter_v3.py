@@ -68,10 +68,12 @@ from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabl
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.token_counter import (
+    commentary_count_mode,
     count_embedding_input_tokens,
     estimate_media_block_tokens,
     split_embedding_input_tokens,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
@@ -93,6 +95,9 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
 )
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
 from litellm.proxy.spend_tracking.input_tokens import (
+    TokenCountRoute,
+    counted_routes_for,
+    has_commentary,
     inline_pdf_file_count,
     models_counted_for,
     openai_chat_pdf_file_tokens,
@@ -399,6 +404,12 @@ def _resolve_counted_models_via_proxy_router(model: str, team_id: str | None) ->
     from litellm.proxy.proxy_server import llm_router
 
     return models_counted_for(model, llm_router, team_id)
+
+
+def _resolve_counted_routes_via_proxy_router(model: str, team_id: str | None) -> Sequence[TokenCountRoute]:
+    from litellm.proxy.proxy_server import llm_router
+
+    return counted_routes_for(model, llm_router, team_id)
 
 
 def _resolve_ptu_team_ceiling_via_proxy_router(team_id: str, model_group: str) -> PTUTeamCeiling | None:
@@ -1195,6 +1206,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         fail_closed_resolver: Callable[[], bool] = _fail_closed_rate_limit_enforcement_from_general_settings,
         force_hash_tag_grouping_resolver: Callable[[], bool] = _force_redis_hash_tag_grouping_from_litellm_settings,
         rate_limit_store: RateLimitStore | None = None,
+        counted_routes_resolver: Callable[[str, str | None], Sequence[TokenCountRoute]] | None = None,
     ):
         self.internal_usage_cache = internal_usage_cache
         self.time_provider = time_provider or datetime.now
@@ -1202,6 +1214,11 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.model_group_resolver = model_group_resolver
         self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
+        self.counted_routes_resolver: Final = counted_routes_resolver or (
+            _resolve_counted_routes_via_proxy_router
+            if counted_models_resolver is _resolve_counted_models_via_proxy_router
+            else None
+        )
         self.media_model_resolver = media_model_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
         self.fail_closed_resolver = fail_closed_resolver
@@ -1694,15 +1711,15 @@ def estimate_request_tokens(
     team_id: str | None,
     rate_limit_type: str = "total",
 ) -> int:
-    return request_token_estimate(
+    request: Final = as_str_mapping(data) or {}
+    return estimate_tokens_and_unpriced_media(
         data=data,
-        model=model,
         min_configured_tpm_limit=min_configured_tpm_limit,
         call_type=call_type,
         team_id=team_id,
-        rate_limit_type=rate_limit_type,
         media_model_resolver=limiter.media_model_resolver,
-    )
+        counted_routes=request_counting_routes(limiter, request, model, team_id) if has_commentary(request) else None,
+    ).charged(rate_limit_type)
 
 
 def _native_reply(reply: Mapping[str, object]) -> RateLimitResponse:
@@ -2228,6 +2245,16 @@ def _rerank_input_to_text(data: Mapping[str, object]) -> str:
     )
 
 
+def request_counting_routes(
+    limiter: ParallelRequestLimiterHook, request: Mapping[str, object], model: str | None, team_id: str | None
+) -> Sequence[TokenCountRoute]:
+    if model and has_commentary(request) and limiter.counted_routes_resolver is not None:
+        return limiter.counted_routes_resolver(model, team_id)
+    return tuple(
+        TokenCountRoute(name, {}) for name in (limiter.counted_models_resolver(model, team_id) if model else ("",))
+    )
+
+
 def estimate_precise_input_tokens(
     limiter: ParallelRequestLimiterHook,
     data: object,
@@ -2328,30 +2355,34 @@ def estimate_precise_input_tokens(
             *(
                 int(
                     token_counter(
-                        model=tokenizer_model,
+                        model=count_route.tokenizer_model,
                         messages=countable_messages,
                         text=selected_text,
                         tools=countable_tools,
                         tool_choice=countable_tool_choice,
                         use_default_image_token_count=True,
+                        request_context=count_route.request(request),
                     )
                 )
-                + openai_chat_pdf_file_tokens(tokenizer_model, chat_pdf_files)
-                for tokenizer_model in (limiter.counted_models_resolver(model, team_id) if model else ("",))
+                + openai_chat_pdf_file_tokens(count_route.tokenizer_model, chat_pdf_files)
+                for count_route in request_counting_routes(limiter, request, model, team_id)
             ),
         )
         return estimate + audio_token_estimate + embedding_media_tokens
     except Exception:  # noqa: BLE001  # tokenizer failures degrade to the cheap estimate
         if call_type in RERANK_API_CALL_TYPES and isinstance(selected_text, str):
             return max(0, len(selected_text) // DEFAULT_CHARS_PER_TOKEN)
-        estimated_input_tokens, _ = estimate_input_and_output_tokens(
+        coarse_estimate: Final = estimate_tokens_and_unpriced_media(
             data=request,
             call_type=call_type,
             include_media=is_embedding_request,
             team_id=team_id,
             media_model_resolver=limiter.media_model_resolver,
+            counted_routes=request_counting_routes(limiter, request, model, team_id)
+            if has_commentary(request)
+            else None,
         )
-        return estimated_input_tokens + audio_token_estimate
+        return coarse_estimate.input_tokens + audio_token_estimate
 
 
 async def run_scoped(
@@ -2769,6 +2800,39 @@ def estimate_input_and_output_tokens(
     return estimate.input_tokens, estimate.output_tokens
 
 
+def _counted_message_characters(
+    request: Mapping[str, object],
+    rendered_length: int,
+    team_id: str | None,
+    counted_routes: Sequence[TokenCountRoute] | None,
+) -> int:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+
+    noted: Final = tuple(
+        (message, note)
+        for item in as_object_list(request.get("messages")) or ()
+        if (message := as_str_mapping(item)) is not None and (note := message_commentary(message))
+    )
+    if not noted:
+        return rendered_length
+    model: Final = request.get("model")
+    routes: Final = (
+        counted_routes
+        if counted_routes is not None
+        else _resolve_counted_routes_via_proxy_router(model if isinstance(model, str) else "", team_id)
+    )
+
+    def route_note_characters(route: TokenCountRoute) -> int:
+        mode: Final = commentary_count_mode(route.tokenizer_model, route.request(request))
+        return sum(
+            len(note)
+            for message, note in noted
+            if mode == "output" or (mode == "replay" and replay_items(message, replay_tool_search=True) is not None)
+        )
+
+    return rendered_length - sum(len(note) for _, note in noted) + max(map(route_note_characters, routes), default=0)
+
+
 def estimate_tokens_and_unpriced_media(
     data: object,
     min_configured_tpm_limit: int | None = None,
@@ -2777,6 +2841,7 @@ def estimate_tokens_and_unpriced_media(
     include_media: bool = True,
     team_id: str | None = None,
     media_model_resolver: Callable[[str, str | None], tuple[str, ...]] | None = None,
+    counted_routes: Sequence[TokenCountRoute] | None = None,
 ) -> RequestTokenEstimate:
     """
     Estimate input tokens and output (max_tokens) budget separately, so
@@ -2857,7 +2922,7 @@ def estimate_tokens_and_unpriced_media(
     )
 
     total_chars: Final = len(_instruction_text(request_data, call_type)) + (
-        len(get_str_from_messages(messages))
+        _counted_message_characters(estimable_data, len(get_str_from_messages(messages)), team_id, counted_routes)
         if isinstance(messages, list) and messages
         else len(prompt)
         if isinstance(prompt, str)

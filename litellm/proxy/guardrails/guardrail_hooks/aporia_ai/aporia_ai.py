@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import HTTPException
@@ -22,10 +23,11 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import attribute_items, attribute_or_none, decoded_json_object
 from litellm.litellm_core_utils.logging_utils import (
     convert_litellm_response_object_to_str,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -75,7 +77,14 @@ class AporiaGuardrail(CustomGuardrail):
     ) -> dict[str, object]:
         data: Final[dict[str, object]] = {}
         if new_messages is not None:
-            data["messages"] = new_messages
+            data["messages"] = list(
+                chain.from_iterable(
+                    ({"role": message.get("role", "assistant"), "content": note}, message)
+                    if (note := message_commentary(message))
+                    else (message,)
+                    for message in new_messages
+                )
+            )
         if response_string is not None:
             data["response"] = response_string
 
@@ -160,7 +169,13 @@ class AporiaGuardrail(CustomGuardrail):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
-        response_str: Final[str | None] = convert_litellm_response_object_to_str(response)
+        notes: Final = tuple(
+            note
+            for choice in attribute_items(response, "choices")
+            if (note := message_commentary(attribute_or_none(choice, "message")))
+        )
+        response_text: Final = convert_litellm_response_object_to_str(response)
+        response_str: Final = "\n".join((*notes, response_text or "")) if notes else response_text
         if response_str is not None:
             await self.make_aporia_api_request(
                 request_data=data,

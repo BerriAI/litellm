@@ -266,3 +266,61 @@ def setup_and_teardown():
         if hasattr(litellm, "in_memory_llm_clients_cache"):
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
+
+
+@pytest.mark.asyncio
+async def test_dynamoai_blocks_separated_commentary() -> None:
+    import json
+    from typing import Final
+
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.types.utils import ModelResponse
+
+    guardrail: Final = DynamoAIGuardrails(
+        guardrail_name="dynamo",
+        api_key="test",
+        api_base="https://dynamo.example",
+        event_hook="post_call",
+        default_on=True,
+    )
+    moderation: Final = httpx.Response(
+        200,
+        json={
+            "text": "note secret",
+            "textType": "MODEL_OUTPUT",
+            "finalAction": "BLOCK",
+            "appliedPolicies": [
+                {
+                    "policy": {"id": "test", "name": "test", "description": "test", "method": "TOXICITY"},
+                    "outputs": {"action": "BLOCK", "message": "Blocked note"},
+                }
+            ],
+        },
+    )
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(lambda _request: moderation))
+    guardrail.async_handler = handler
+    try:
+        with pytest.raises(ValueError, match="Guardrail failed"):
+            await guardrail.async_post_call_success_hook(
+                data={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=ModelResponse(
+                    choices=[
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Safe answer",
+                                "provider_specific_fields": {"commentary": "note secret"},
+                            }
+                        }
+                    ]
+                ),
+            )
+        assert json.loads(moderation.request.content)["messages"] == [
+            {"role": "assistant", "content": "note secret"},
+            {"role": "assistant", "content": "Safe answer"},
+        ]
+    finally:
+        await handler.close()

@@ -2430,6 +2430,81 @@ def test_project_itpm_adds_what_openai_chat_bills_on_top_of_a_pdf_files_pages_on
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, valid_replay, includes_note",
+    [
+        ("native", True, False),
+        ("bridge", True, True),
+        ("bridge", False, False),
+        ("mixed", True, True),
+        ("ollama", True, True),
+        ("ollama", False, True),
+    ],
+)
+async def test_ordinary_tpm_reserves_commentary_only_for_routes_that_send_it(
+    model: str, valid_replay: bool, includes_note: bool
+) -> None:
+    from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+    from litellm.proxy.spend_tracking.input_tokens import TokenCountRoute, counted_routes_for
+    from tests.unit.proxy.spend_tracking.test_input_tokens import commentary_request, commentary_router
+
+    router: Final = commentary_router()
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache),
+        counted_models_resolver=lambda name, team_id: models_counted_for(name, router, team_id),
+        counted_routes_resolver=lambda name, team_id: (
+            (TokenCountRoute("ollama/local", {"model": "ollama/local"}),)
+            if name == "ollama"
+            else counted_routes_for(name, router, team_id)
+        ),
+    )
+    original: Final = commentary_request(model)
+    answer: Final = original["messages"][0]["content"] + ("" if valid_replay else "!")
+    data: Final = {
+        **original,
+        "messages": [{**original["messages"][0], "content": answer}, original["messages"][1]],
+        "max_tokens": 1,
+    }
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="commentary-tpm", tpm_limit=100000),
+        cache=cache,
+        data=data,
+        call_type="acompletion",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None
+    note: Final = message_commentary(data["messages"][0]) or ""
+    expected_characters: Final = len(answer) + len(data["messages"][1]["content"]) + (len(note) if includes_note else 0)
+    assert (
+        stash.reserved_tokens == expected_characters // parallel_request_limiter_v3_module.DEFAULT_CHARS_PER_TOKEN + 1
+    )
+
+
+def test_project_itpm_counts_commentary_with_each_deployments_actual_route() -> None:
+    from litellm.proxy.spend_tracking.input_tokens import counted_routes_for
+    from tests.unit.proxy.spend_tracking.test_input_tokens import commentary_request, commentary_router
+
+    router: Final = commentary_router()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()),
+        counted_models_resolver=lambda model, team_id: models_counted_for(model, router, team_id),
+        counted_routes_resolver=lambda model, team_id: counted_routes_for(model, router, team_id),
+    )
+    counts: Final = {
+        model: estimate_precise_input_tokens(handler, dict(commentary_request(model)), model, "acompletion")
+        for model in ("native", "bridge", "mixed")
+    }
+    expected: Final = litellm.token_counter(
+        model="openai/gpt-6.2-sol",
+        messages=[{"role": "assistant", "content": "Paris"}, {"role": "user", "content": "Continue"}],
+    )
+    assert counts["native"] == expected
+    assert counts["bridge"] > expected
+    assert counts["mixed"] == counts["bridge"]
+
+
 _MULTILINGUAL_REQUEST: Final[dict[str, object]] = {
     "messages": [{"role": "user", "content": "日本語のテキストとहिन्दी पाठ और русский текст. " * 20}]
 }

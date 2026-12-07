@@ -2497,3 +2497,65 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "success"
     assert logged["guardrail_response"] == {"flagged": True, "breakdown": verdict["breakdown"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_call", [False, True])
+async def test_lakera_masks_separated_commentary_and_preserves_answer(post_call: bool) -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    guardrail: Final = LakeraAIGuardrail(
+        api_key="test",
+        api_base="https://lakera.example",
+        on_flagged="mask",
+        event_hook="post_call" if post_call else "pre_call",
+        default_on=True,
+        skip_system_message_in_guardrail=True,
+    )
+    moderation: Final = httpx.Response(
+        200,
+        json={
+            "flagged": True,
+            "payload": [{"detector_type": "pii/email", "start": 5, "end": 20, "message_id": 0}],
+            "breakdown": [{"detector_type": "pii/email", "detected": True, "message_id": 0}],
+        },
+    )
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(lambda _request: moderation))
+    guardrail.async_handler = handler
+    message: Final = {
+        "role": "assistant",
+        "content": "Safe answer",
+        "provider_specific_fields": {
+            "commentary": "Mail test@example.com",
+            "commentary_annotations": [{"start_index": 0, "end_index": 4}],
+        },
+        "tool_calls": [{"id": "call_test", "type": "function", "function": {"name": "weather", "arguments": "{}"}}],
+    }
+    try:
+        if post_call:
+            result: Final = await guardrail.async_post_call_success_hook(
+                data={}, user_api_key_dict=UserAPIKeyAuth(), response=ModelResponse(choices=[{"message": message}])
+            )
+            assert isinstance(result, ModelResponse)
+            result_message: Final = result.choices[0].message.model_dump(exclude_none=True)
+        else:
+            data: Final = {"messages": [{"role": "system", "content": "Skipped"}, message]}
+            await guardrail.async_pre_call_hook(
+                data=data, user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), call_type="completion"
+            )
+            request_message: Final = data["messages"][1]
+            assert data["messages"][0] == {"role": "system", "content": "Skipped"}
+        actual: Final = result_message if post_call else request_message
+        assert actual["content"] == "Safe answer"
+        assert actual["provider_specific_fields"]["commentary"] != message["provider_specific_fields"]["commentary"]
+        assert "test@example.com" not in actual["provider_specific_fields"]["commentary"]
+        assert "commentary_annotations" not in actual["provider_specific_fields"]
+        assert actual["tool_calls"][0]["id"] == "call_test"
+        assert json.loads(moderation.request.content)["messages"] == [
+            {"role": "assistant", "content": "Mail test@example.com"},
+            {"role": "assistant", "content": "Safe answer"},
+        ]
+    finally:
+        await handler.close()

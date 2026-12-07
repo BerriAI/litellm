@@ -687,6 +687,29 @@ async def test_reservation_counts_a_pdf_with_the_deployment_behind_a_gpt_named_g
     assert counts["gpt-4o"] > count_input_tokens_for_model(request_body=request_body, model="gpt-4o")
 
 
+@pytest.mark.asyncio
+async def test_reservation_keeps_commentary_route_counts_separate_for_groups_sharing_a_tokenizer() -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import commentary_request, commentary_router
+
+    router: Final = commentary_router()
+    counts: Final = {
+        model: await count_request_input_tokens(
+            request_body=dict(commentary_request(model)),
+            route="/chat/completions",
+            llm_router=router,
+            team_id=None,
+        )
+        for model in ("native", "bridge", "mixed")
+    }
+    expected: Final = litellm.token_counter(
+        model="openai/gpt-6.2-sol",
+        messages=[{"role": "assistant", "content": "Paris"}, {"role": "user", "content": "Continue"}],
+    )
+    assert counts["native"] == {"native": expected}
+    assert counts["bridge"]["bridge"] > expected
+    assert counts["mixed"] == {"mixed": counts["bridge"]["bridge"]}
+
+
 _MULTILINGUAL_MESSAGES: Final = [{"role": "user", "content": "日本語のテキストとहिन्दी पाठ और русский текст. " * 20}]
 
 

@@ -11,6 +11,7 @@ import os
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping
 from datetime import datetime
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -31,6 +32,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
+from litellm.llms.base_llm.guardrail_translation.utils import message_text_fields, write_message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -258,21 +260,23 @@ class NomaGuardrail(CustomGuardrail):
 
         checked_contents: Final = tuple(
             [
-                await self._process_choice_check(request_data, response, position, content, user_auth, event_type)
-                for position, content in self._choice_texts(response)
+                await self._process_choice_check(
+                    request_data, response, position, content, user_auth, event_type, field
+                )
+                for position, field, content in self._choice_texts(response)
             ]
         )
         return next(iter(checked_contents), None)
 
     @staticmethod
-    def _choice_texts(response: litellm.ModelResponse) -> tuple[tuple[int, str], ...]:
-        return tuple(
-            (position, choice.message.content)
-            for position, choice in enumerate(response.choices)
-            if isinstance(choice, litellm.Choices)
-            and isinstance(choice.message.content, str)
-            and choice.message.content
-        )
+    def _choice_texts(response: litellm.ModelResponse) -> tuple[tuple[int, str, str], ...]:
+        def fields(position: int) -> tuple[tuple[int, str, str], ...]:
+            choice: Final = response.choices[position]
+            if not isinstance(choice, litellm.Choices):
+                return ()
+            return tuple((position, field, text) for field, text in message_text_fields(choice.message))
+
+        return tuple(chain.from_iterable(map(fields, range(len(response.choices)))))
 
     async def _process_choice_check(
         self,
@@ -282,6 +286,7 @@ class NomaGuardrail(CustomGuardrail):
         content: str,
         user_auth: UserAPIKeyAuth,
         event_type: GuardrailEventHooks | None,
+        field: str = "content",
     ) -> str:
         start_time: Final = datetime.now()
         extra_data: Final[dict[str, object]] = self.get_guardrail_dynamic_request_body_params(request_data)
@@ -335,7 +340,7 @@ class NomaGuardrail(CustomGuardrail):
             )
             if anonymized_content:
                 # Replace the LLM response content with anonymized version
-                self._replace_llm_response_content(response, anonymized_content, position)
+                self._replace_llm_response_content(response, anonymized_content, position, field)
                 verbose_proxy_logger.debug("Noma guardrail anonymized LLM response: %s", anonymized_content)
                 return anonymized_content
 
@@ -515,13 +520,18 @@ class NomaGuardrail(CustomGuardrail):
                 messages[i]["content"] = anonymized_content
                 break
 
-    def _replace_llm_response_content(self, response: LLMResponse, anonymized_content: str, position: int) -> None:
+    def _replace_llm_response_content(
+        self, response: LLMResponse, anonymized_content: str, position: int, field: str = "content"
+    ) -> None:
         if not isinstance(response, litellm.ModelResponse):
             return
 
         choice: Final = response.choices[position]
         if isinstance(choice, litellm.Choices):
-            choice.message.content = anonymized_content
+            if field == "commentary":
+                write_message_commentary(choice.message, anonymized_content)
+            else:
+                choice.message.content = anonymized_content
 
     async def _check_user_message_background(
         self,

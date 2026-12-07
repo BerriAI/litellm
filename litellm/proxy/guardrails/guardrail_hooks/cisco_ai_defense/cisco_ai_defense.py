@@ -19,7 +19,7 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 
 import json
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain
@@ -38,7 +38,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -48,7 +48,9 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     hosted_web_tool_arguments,
+    message_commentary,
     with_web_search_call_arguments,
+    write_message_commentary,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -626,6 +628,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     @classmethod
     def _extract_streamed_deltas_scan_text(cls, deltas: Sequence[object]) -> str:
+        notes: Final = " ".join(note for delta in deltas if (note := message_commentary(delta)))
         original_text = ""
         argument_text = ""
         for delta in deltas:
@@ -644,7 +647,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 args = cls._extract_function_call_arguments(fc)
                 if args:
                     argument_text += args
-        return " ".join(part for part in (original_text, argument_text) if part)
+        return " ".join(part for part in (notes, original_text, argument_text) if part)
 
     # ------------------------------------------------------------------
     # MCP post-tool-call hook lives on ``_CiscoAIDefenseMcpMixin`` in
@@ -1463,7 +1466,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     request_data["input"] = rewritten
                     return True
                 return False
-            request_data["messages"] = sanitized_messages
+            originals: Final = tuple(iter_items(request_data.get("messages")))
+            request_data["messages"] = (
+                list(self._redacted_commentary_messages(originals, sanitized_messages, has_instructions))
+                if any(message_commentary(message) for message in originals)
+                else sanitized_messages
+            )
             return True
         if sanitized_text:
             if uses_input:
@@ -1474,7 +1482,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return False
             redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
             messages: Final = request_data.get("messages")
-            redacted_content = False
+            redacted_notes: Final = tuple(self._redact_unmapped_commentary(message) for message in iter_items(messages))
+            redacted_content = any(redacted_notes)
             if isinstance(messages, list) and messages:
                 for message in reversed(messages):
                     if (
@@ -1487,6 +1496,56 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                         break
             return redacted_content or redacted_arguments
         return False
+
+    @classmethod
+    def _redacted_commentary_messages(
+        cls, originals: Sequence[object], sanitized: Sequence[Mapping[str, object]], skip_instructions: bool
+    ) -> Iterator[Mapping[str, object]]:
+        replacements: Final = iter(sanitized)
+        for original in originals:
+            if not is_str_keyed_dict(original) or not original.get("role"):
+                continue
+            if skip_instructions and cls._is_instruction_role(original.get("role")):
+                continue
+            if (redacted := cls._redacted_commentary_message(original, replacements)) is not None:
+                yield redacted
+
+    @classmethod
+    def _redacted_commentary_message(
+        cls, original: Mapping[str, object], replacements: Iterator[Mapping[str, object]]
+    ) -> Mapping[str, object] | None:
+        note: Final = message_commentary(original)
+        updated: Final = (
+            {
+                **original,
+                "provider_specific_fields": dict(as_str_mapping(original.get("provider_specific_fields")) or {}),
+            }
+            if note
+            else dict(original)
+        )
+        if note:
+            replacement: Final = next(replacements, {"content": ""})
+            write_message_commentary(
+                updated, cls._normalize_message_content(replacement.get("content")) or "[REDACTED]"
+            )
+        has_text: Final = bool(
+            cls._normalize_message_content(original.get("content"))
+            or cls._extract_message_tool_argument_parts(original)
+        )
+        if has_text:
+            answer: Final = next(replacements, {"role": original["role"], "content": "[REDACTED]"})
+            if not note:
+                return answer
+            updated["content"] = cls._normalize_message_content(answer.get("content"))
+            cls._clear_tool_call_arguments(updated)
+        return updated if note else None
+
+    @staticmethod
+    def _redact_unmapped_commentary(message: object) -> bool:
+        if not message_commentary(message):
+            return False
+        write_message_commentary(message, "[REDACTED]")
+        return True
 
     @classmethod
     def _redact_responses_instructions(
@@ -1584,6 +1643,21 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for choice in choices:
                 if not isinstance(choice, Choices):
                     continue
+                if message_commentary(choice.message):
+                    write_message_commentary(
+                        choice.message,
+                        CiscoAIDefenseGuardrail._normalize_message_content(
+                            next(msg_iter, {"content": ""}).get("content")
+                        )
+                        or "[REDACTED]",
+                    )
+                    applied = True
+                    if not (
+                        choice.message.content
+                        or CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(choice.message)
+                        or CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message)
+                    ):
+                        continue
                 replacement = next(msg_iter, None)
                 replacement_text = sanitized_text or "[REDACTED]"
                 if replacement is not None:
@@ -1606,6 +1680,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 if not isinstance(choice, Choices):
                     continue
                 msg = choice.message
+                applied = CiscoAIDefenseGuardrail._redact_unmapped_commentary(msg) or applied
                 if getattr(msg, "content", None):
                     msg.content = sanitized_text
                     applied = True
@@ -1923,6 +1998,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             role = message.get("role")
             if not role:
                 continue
+            if commentary := message_commentary(message):
+                messages.append({"role": role, "content": commentary})
             parts: list[str] = []
             text = CiscoAIDefenseGuardrail._normalize_message_content(message.get("content"))
             if text:
@@ -2070,6 +2147,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for choice in getattr(response, "choices", None) or []:
                 if not isinstance(choice, Choices):
                     continue
+                if commentary := message_commentary(choice.message):
+                    result.append({"role": "assistant", "content": commentary})
                 parts: list[str] = []
                 content = CiscoAIDefenseGuardrail._normalize_message_content(getattr(choice.message, "content", None))
                 if content:

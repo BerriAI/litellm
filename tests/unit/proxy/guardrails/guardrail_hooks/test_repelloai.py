@@ -573,6 +573,12 @@ class TestRepelloAIUnreachable:
 # post_call hook
 # ----------------------------------------------------------------------
 class TestRepelloAIPostCall:
+    def test_commentary_is_scanned_in_replayed_history_and_returned_text(self) -> None:
+        message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking."}}
+        response: Final = ModelResponse(choices=[{"message": message}])
+        assert RepelloAIGuardrail._extract_prompt_message_text({"messages": [message]}) == ["Checking.", "Paris"]
+        assert RepelloAIGuardrail._extract_response_text(response) == "Checking.\nParis"
+
     @pytest.mark.asyncio
     async def test_passed_allows(self, monkeypatch):
         guardrail = _guardrail(event_hook="post_call")

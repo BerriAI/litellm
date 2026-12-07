@@ -19,7 +19,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import tiktoken
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
 from typing_extensions import ParamSpec, TypeVar
 
@@ -863,6 +863,9 @@ class _MessageCountParams:
         self,
         model: str,
         custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None,
+        count_response_tokens: bool = False,
+        request_context: Mapping[str, object] | None = None,
+        tools: list[ChatCompletionToolParam] | None = None,
     ):
         from litellm.utils import huggingface_tokenizer_kind, print_verbose
 
@@ -886,6 +889,20 @@ class _MessageCountParams:
             or "gemini" in (model or "").lower(),
         )
         self._model = model
+        self._request_context = request_context
+        self._count_response_tokens = count_response_tokens
+        self._tools = tools
+
+    @cached_property
+    def commentary_mode(self) -> Literal["none", "replay", "output"]:
+        return (
+            "output"
+            if self._count_response_tokens
+            else commentary_count_mode(
+                self._model,
+                {**(self._request_context or {}), **({"tools": self._tools} if self._tools is not None else {})},
+            )
+        )
 
     @cached_property
     def pdf_pricing(self) -> PdfPagePricing:
@@ -979,6 +996,7 @@ def token_counter(
     tool_choice: str | Mapping[str, object] | None = None,
     use_default_image_token_count: bool | None = False,
     default_token_count: int | None = None,
+    request_context: Mapping[str, object] | None = None,
 ) -> int:
     """
     Count the number of tokens in a given text using a specified model.
@@ -993,6 +1011,7 @@ def token_counter(
     tool_choice (Optional[ChatCompletionNamedToolChoiceParam]): The tool choice. Default is None.
     use_default_image_token_count (Optional[bool]): When True, will NOT make a GET request to the image URL and instead return the default image dimensions. Default is False.
     default_token_count (Optional[int]): The default number of tokens to return for a message block, if an error occurs. Default is None.
+    request_context: Request and deployment routing parameters used to decide which saved assistant text is sent.
 
     Returns:
     int: The number of tokens in the text.
@@ -1025,7 +1044,13 @@ def token_counter(
 
     elif messages is not None:
         new_messages: Final = cast(list[AllMessageValues], convert_list_message_to_dict(messages))
-        params: Final = _MessageCountParams(model, custom_tokenizer)
+        params: Final = _MessageCountParams(
+            model,
+            custom_tokenizer,
+            count_response_tokens is True,
+            request_context,
+            tools,
+        )
         num_tokens = _count_messages(params, new_messages, use_default_image_token_count, default_token_count)
         if count_response_tokens is False:
             includes_system_message: Final = any(message.get("role", None) == "system" for message in new_messages)
@@ -1149,7 +1174,12 @@ def _count_messages(
                     params.pdf_pricing,
                 )
             elif key == "provider_specific_fields":
-                num_tokens += sum(map(params.count_function, _provider_texts(value)))
+                num_tokens += sum(
+                    map(
+                        params.count_function,
+                        _provider_texts(value, message=message, params=params),
+                    )
+                )
             elif key == "search_results" and isinstance(value, list):
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
                     extract_search_results_text,
@@ -1167,9 +1197,77 @@ def _count_messages(
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
-def _provider_texts(provider_specific_fields: object) -> tuple[str, ...]:
+class _CommentaryRoute(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None = None
+    custom_llm_provider: str | None = None
+    model_info: Mapping[str, object] | None = None
+    tools: tuple[Mapping[str, object], ...] | None = None
+    reasoning_effort: str | Mapping[str, object] | None = None
+    reasoning_summary: object = None
+    api_base: str | None = None
+    base_model: str | None = None
+
+
+def _commentary_provider(model: str, provider: str | None) -> str | None:
+    try:
+        return litellm.get_llm_provider(model=model, custom_llm_provider=provider)[1]
+    except litellm.exceptions.BadRequestError:
+        return None
+
+
+def commentary_count_mode(
+    model: str, request_context: Mapping[str, object] | None
+) -> Literal["none", "replay", "output"]:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import replays_responses_history
+    from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
+
+    context: Final = request_context or {}
+    route: Final = _CommentaryRoute.model_validate({**(as_str_mapping(context.get("litellm_params")) or {}), **context})
+    deployment_provider: Final = _commentary_provider(route.model, route.custom_llm_provider) if route.model else None
+    served_model: Final = route.model if route.model and deployment_provider else model
+    provider: Final = deployment_provider or _commentary_provider(served_model, route.custom_llm_provider)
+    if provider is None:
+        return "none"
+    if provider == "ollama":
+        return "output"
+    if not replays_responses_history(provider):
+        return "none"
+    return (
+        "replay"
+        if chat_completion_ends_in_responses_api(
+            model=served_model,
+            custom_llm_provider=provider,
+            deployment_model_info=route.model_info,
+            tools=route.tools,
+            reasoning_effort=route.reasoning_effort,
+            reasoning_summary=route.reasoning_summary,
+            api_base=route.api_base,
+            base_model=route.base_model,
+        )
+        else "none"
+    )
+
+
+def _provider_texts(
+    provider_specific_fields: object,
+    *,
+    message: Mapping[str, object],
+    params: _MessageCountParams,
+) -> tuple[str, ...]:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+
     fields: Final = as_str_mapping(provider_specific_fields)
     commentary: Final = fields.get("commentary") if fields is not None else None
+    count_commentary: Final = (
+        isinstance(commentary, str)
+        and bool(commentary)
+        and (
+            params.commentary_mode == "output"
+            or (params.commentary_mode == "replay" and replay_items(message, replay_tool_search=True) is not None)
+        )
+    )
     blocks: Final = fields.get("compaction_blocks") if fields is not None else None
     block_fields: Final = (
         tuple(map(as_str_mapping, _OBJECT_LIST.validate_python(blocks))) if isinstance(blocks, list) else ()
@@ -1182,7 +1280,7 @@ def _provider_texts(provider_specific_fields: object) -> tuple[str, ...]:
         and isinstance(content := block.get("content"), str)
         and content
     )
-    return ((commentary,) if isinstance(commentary, str) and commentary else ()) + summaries
+    return ((commentary,) if count_commentary and isinstance(commentary, str) and commentary else ()) + summaries
 
 
 def _count_extra(

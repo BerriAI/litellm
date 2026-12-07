@@ -321,3 +321,43 @@ def test_lakera_v2_outage_mid_burst_never_forwards_raw_pii(gateway: Gateway) -> 
         forwarded: Final = tuple(request.body for request in provider.drain())
         assert len(forwarded) == 2 * sum(on_flagged == "mask" for on_flagged, _, _ in calls), forwarded
         assert all(_MASKED in body and _CARD.encode() not in body for body in forwarded), forwarded
+
+
+@pytest.mark.parametrize("on_flagged", ["block", "mask"])
+def test_lakera_v2_protects_separated_progress_notes(gateway: Gateway, on_flagged: str) -> None:
+    from integration._support.responses_replay import responses_upstream
+
+    output: Final[tuple[dict[str, JsonValue], ...]] = tuple(
+        {
+            "type": "message",
+            "id": f"msg_{phase}",
+            "status": "completed",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        for phase, text in (("commentary", f"Checking card {_CARD}."), ("final_answer", "Confirmed."))
+    )
+    with (
+        wire_server(responses_upstream(output)) as provider,
+        wire_server(_lakera_verdict) as lakera,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(
+            model="openai/responses/gpt-6.2-sol", api_base=provider.url, api_key="synthetic-key"
+        )
+        guardrail: Final = _create_lakera_guardrail(gateway, scenario.cleanups, lakera.url, "post_call", on_flagged)
+        response: Final = _send(gateway, "/v1/chat/completions", model, guardrail, _CLEAN_PROMPT)
+        scans: Final = lakera.drain()
+        assert len(scans) == 1
+        assert any(_CARD in message.content for message in _LakeraRequest.model_validate_json(scans[0].body).messages)
+        if on_flagged == "block":
+            _assert_blocked(response)
+        else:
+            assert response.status_code == 200, response.text
+            assert _MASKED in response.content and _CARD.encode() not in response.content
+            choices: Final = _JSON_OBJECT.validate_json(response.content)["choices"]
+            assert isinstance(choices, list)
+            message: Final = object_value(object_value(choices[0])["message"])
+            assert message["content"] == "Confirmed."
+            assert _MASKED.decode() in str(object_value(message["provider_specific_fields"])["commentary"])

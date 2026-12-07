@@ -18,6 +18,7 @@ import pytest
 import tiktoken
 
 import litellm
+from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
 from litellm.router_core import RouterCore
 from litellm.types.router import RouterRateLimitError
 from tests.unit.test_router.core.construction_precall_helpers import CallbackHost, restoring_model_cost, windowed
@@ -129,6 +130,54 @@ async def test_select_skips_a_deployment_whose_context_window_the_prompt_exceeds
 @pytest.mark.asyncio
 async def test_a_short_prompt_may_pick_either_deployment(make_core: MakeCore) -> None:
     assert await _picked(_small_and_big(make_core, small=50), messages=SHORT) == {"small", "big"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses_first", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_context_check_counts_commentary_only_on_deployments_that_replay_it(
+    make_core: MakeCore, host: ScriptedHost, responses_first: bool, asynchronous: bool
+) -> None:
+    note: Final = "Checking the request carefully. " * 100
+    answer: Final = "Paris"
+    message: Final = {"role": "assistant", "content": answer, "provider_specific_fields": {"commentary": note}}
+    output: Final = tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        for phase, text in (("commentary", note), ("final_answer", answer))
+    )
+    messages: Final = [
+        {
+            **message,
+            "provider_specific_fields": {
+                "commentary": note,
+                **replay_fields(output, message, completed=True, first_message_only=False),
+            },
+        },
+        {"role": "user", "content": "Continue"},
+    ]
+    deployments: Final = tuple(
+        windowed(
+            "g",
+            mode,
+            50,
+            base_model="gpt-6.2-sol",
+            reasoning_effort="none",
+            model_info={"mode": mode},
+        )
+        for mode in (("responses", "chat") if responses_first else ("chat", "responses"))
+    )
+    core: Final = make_core(model_list=list(deployments), enable_pre_call_checks=True)
+    for _ in range(8):
+        if asynchronous:
+            await core.acompletion(model="g", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # core protocol omits endpoint helpers
+        else:
+            core.completion(model="g", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # core protocol omits endpoint helpers
+    assert host.deployments_called() == ["chat"] * 8
 
 
 @pytest.mark.asyncio

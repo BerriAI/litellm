@@ -11,16 +11,19 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, message_text_fields
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails._content_utils import build_inspection_messages
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import (
     DynamoAIProcessedResult,
@@ -33,6 +36,9 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import DynamoAIGuardrailConfigModel
 
 GUARDRAIL_NAME: Final = "dynamoai"
+
+
+_INSPECTION_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
 class DynamoAIGuardrails(CustomGuardrail):
@@ -313,7 +319,9 @@ class DynamoAIGuardrails(CustomGuardrail):
         _messages: Final = data.get("messages")
         if _messages:
             result: Final = await self._call_dynamoai_guardrails(
-                messages=_messages,
+                messages=_INSPECTION_MESSAGES.validate_python(build_inspection_messages(data, include_commentary=True))
+                if any(message_commentary(message) for message in _messages)
+                else _messages,
                 text_type="input",
                 request_data=data,
                 event_type=GuardrailEventHooks.pre_call,
@@ -358,7 +366,9 @@ class DynamoAIGuardrails(CustomGuardrail):
         _messages: Final = data.get("messages")
         if _messages:
             result: Final = await self._call_dynamoai_guardrails(
-                messages=_messages,
+                messages=_INSPECTION_MESSAGES.validate_python(build_inspection_messages(data, include_commentary=True))
+                if any(message_commentary(message) for message in _messages)
+                else _messages,
                 text_type="input",
                 request_data=data,
                 event_type=GuardrailEventHooks.during_call,
@@ -411,12 +421,12 @@ class DynamoAIGuardrails(CustomGuardrail):
 
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
-                    if choice.message.content and isinstance(choice.message.content, str):
+                    for _, text in message_text_fields(choice.message):
                         has_text_content = True
                         dynamoai_messages.append(
                             {
                                 "role": choice.message.role or "assistant",
-                                "content": choice.message.content,
+                                "content": text,
                             }
                         )
 

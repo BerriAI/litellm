@@ -8980,3 +8980,19 @@ async def test_masking_on_a_responses_stream_rewrites_the_events_the_client_read
 
     assert "".join(event.delta for event in yielded[:-1]) == "Hello <NAME>"
     assert "Hello world" not in yielded[-1].model_dump_json()
+
+
+@pytest.mark.parametrize("content", ["Safe answer", None])
+def test_native_bedrock_inspects_saved_commentary_with_assistant_history(content: str | None) -> None:
+    guardrail: Final = _masking_bedrock_guardrail()
+    request: Final = guardrail._create_bedrock_input_content_request(
+        messages=[
+            {
+                "role": "assistant",
+                "content": content,
+                "provider_specific_fields": {"commentary": "note secret"},
+            }
+        ]
+    )
+    assert request["source"] == "INPUT"
+    assert [item["text"]["text"] for item in request["content"]] == ["note secret", *([content] if content else [])]

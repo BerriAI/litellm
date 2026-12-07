@@ -62,7 +62,9 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.input_tokens import (
     count_input_tokens,
     count_input_tokens_for_model,
+    counted_routes_for,
     gemini_body_has_inline_audio,
+    has_commentary,
     inline_pdf_file_count,
     models_counted_for,
     models_served_for,
@@ -1670,6 +1672,18 @@ async def count_request_input_tokens(
     )
     if not models:
         return MappingProxyType({})
+    chat_pdf_files: Final = (
+        inline_pdf_file_count(request_body.get("messages"))
+        if CallTypes.acompletion in (get_call_types_for_route(route) or ())
+        else 0
+    )
+    if has_commentary(request_body):
+        return MappingProxyType(
+            {
+                model: await _commentary_input_tokens(request_body, model, llm_router, team_id, chat_pdf_files)
+                for model in models
+            }
+        )
     counted_models: Final = MappingProxyType(
         {model: models_counted_for(model, llm_router, team_id) for model in models}
     )
@@ -1684,13 +1698,28 @@ async def count_request_input_tokens(
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=served_models,
     )
-    chat_pdf_files: Final = (
-        inline_pdf_file_count(request_body.get("messages"))
-        if CallTypes.acompletion in (get_call_types_for_route(route) or ())
-        else 0
-    )
     return MappingProxyType(
         {model: _largest_count(counts, names, chat_pdf_files) for model, names in counted_models.items()}
+    )
+
+
+async def _commentary_input_tokens(
+    request_body: Mapping[str, object], model: str, llm_router: Router | None, team_id: str | None, chat_pdf_files: int
+) -> int | None:
+    routes: Final = counted_routes_for(model, llm_router, team_id)
+    counts: Final = [
+        await count_input_tokens(
+            request_body=dict(route.request(request_body)), raw_body=None, models=(route.tokenizer_model,)
+        )
+        for route in routes
+    ]
+    return max(
+        (
+            count[route.tokenizer_model] + openai_chat_pdf_file_tokens(route.tokenizer_model, chat_pdf_files)
+            for route, count in zip(routes, counts)
+            if route.tokenizer_model in count
+        ),
+        default=None,
     )
 
 

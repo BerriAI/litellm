@@ -6768,3 +6768,72 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_model_armor_masks_separated_commentary_without_overwriting_answer(stream: bool) -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        text: Final = json.loads(request.content)["modelResponseData"]["text"]
+        return httpx.Response(
+            200,
+            json={
+                "sanitizationResult": _armor_redaction(text.replace("secret", "masked"))
+                if "secret" in text
+                else {"filterMatchState": "NO_MATCH_FOUND"}
+            },
+        )
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(reply))
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test",
+        project_id="test",
+        location="us-central1",
+        guardrail_name="armor",
+        default_on=True,
+        event_hook="post_call",
+        mask_response_content=True,
+        access_token_provider=_async_token_provider,
+        async_handler=handler,
+    )
+    fields: Final = {"commentary": "note secret", "commentary_annotations": [{"start_index": 0, "end_index": 4}]}
+    try:
+        if stream:
+
+            async def chunks():
+                yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Safe answer"))])
+                yield ModelResponseStream(
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta(provider_specific_fields=fields))]
+                )
+
+            results: Final = [
+                chunk
+                async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=UserAPIKeyAuth(), response=chunks(), request_data={"metadata": {}}
+                )
+            ]
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in results) == "Safe answer"
+            note_fields: Final = next(
+                chunk.choices[0].delta.provider_specific_fields
+                for chunk in results
+                if chunk.choices[0].delta.provider_specific_fields
+                and "commentary" in chunk.choices[0].delta.provider_specific_fields
+            )
+            assert note_fields["commentary"] == "note masked"
+            assert "commentary_annotations" not in note_fields
+        else:
+            response: Final = ModelResponse(
+                choices=[Choices(message=Message(content="Safe answer", provider_specific_fields=fields))]
+            )
+            result: Final = await guardrail.async_post_call_success_hook(
+                data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=response
+            )
+            assert result.choices[0].message.content == "Safe answer"
+            assert result.choices[0].message.provider_specific_fields == {"commentary": "note masked"}
+    finally:
+        await handler.close()

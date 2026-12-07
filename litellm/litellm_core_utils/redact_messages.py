@@ -557,6 +557,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
     """Copy of provider_specific_fields with its reasoning redacted the same way as the message's own."""
     return {
         **fields,
+        **({"commentary": REDACTED_BY_LITELLM} if fields.get("commentary") is not None else {}),
         **({"reasoning_content": REDACTED_BY_LITELLM} if fields.get("reasoning_content") is not None else {}),
         **({"reasoning": REDACTED_BY_LITELLM} if fields.get("reasoning") is not None else {}),
         **({"reasoning_text": REDACTED_BY_LITELLM} if fields.get("reasoning_text") is not None else {}),
@@ -567,6 +568,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
                 "reasoningContentBlocks",
                 "reasoningContent",
                 "annotations",
+                "commentary_annotations",
                 "citations",
                 "citation",
                 "citationsContent",

@@ -645,10 +645,15 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         Untagged text keeps ``qualifier=None``; the OUTPUT scan decides whether to
         derive grounding qualifiers from it.
         """
+        from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+
         content: Final = message.get("content")
-        if content is None:
+        commentary: Final = message_commentary(message)
+        if content is None and not commentary:
             return None
-        blocks: Final[list[QualifiedTextBlock]] = []
+        blocks: Final[list[QualifiedTextBlock]] = (
+            [QualifiedTextBlock(text=commentary, qualifier=None)] if commentary else []
+        )
         if isinstance(content, str):
             blocks.append(QualifiedTextBlock(text=content, qualifier=None))
         elif isinstance(content, list):

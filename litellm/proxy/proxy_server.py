@@ -16074,6 +16074,7 @@ async def _local_token_estimate(
     tool_choice: str | Mapping[str, object] | None,
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
     provider_failure: ProviderCountFailure | None,
+    request_context: Mapping[str, object] | None = None,
 ) -> _LocalTokenEstimate:
     tokenizer: Final = (
         await asyncify(litellm.utils.select_tokenizer)(model=model, custom_tokenizer=custom_tokenizer)
@@ -16087,6 +16088,7 @@ async def _local_token_estimate(
         tools=tools,
         tool_choice=tool_choice,
         custom_tokenizer=tokenizer,
+        request_context=request_context,
     )
     total_tokens: Final = await (
         count if provider_failure is None else _estimate_or_provider_error(count, provider_failure)
@@ -17074,6 +17076,7 @@ async def _count_request_tokens(
         tool_choice=counted_tool_choice,
         custom_tokenizer=custom_tokenizer,
         provider_failure=ladder,
+        request_context={**count_litellm_params, **chat_params, "model_info": deployment_view.get("model_info")},
     )
     template: Final = (
         0 if kimi_k3_messages is None else kimi_k3_template_tokens(len(kimi_k3_messages), bool(counted_tools))

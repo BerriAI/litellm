@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal, message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -306,7 +306,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         # Handle ModelResponse objects
         if isinstance(response, litellm.ModelResponse):
             refusals: Final = tuple(refusal for choice in response.choices if (refusal := choice_refusal(choice)))
-            return "\n".join(part for part in (get_content_from_model_response(response), *refusals) if part)
+            notes: Final = tuple(note for choice in response.choices if (note := message_commentary(choice.message)))
+            return "\n".join(part for part in (*notes, get_content_from_model_response(response), *refusals) if part)
 
         # For non-ModelResponse types (e.g., TTS, images), return empty string
         # These response types are not text-based and shouldn't be processed by text guardrails
@@ -976,6 +977,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call) is not True:
             return
 
+        if isinstance(response, ModelResponse) and any(
+            message_commentary(choice.message) for choice in response.choices
+        ):
+            from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+            return await OpenAIChatCompletionsHandler().process_output_response(
+                response, self, user_api_key_dict=user_api_key_dict, request_data=data
+            )
+
         # Extract content from response
         content: Final = (
             self._responses_api_response_text(response)
@@ -1368,6 +1379,26 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return
 
         try:
+            if (
+                surface is _StreamSurface.CHAT_COMPLETIONS
+                and isinstance(assembled_response, ModelResponse)
+                and any(message_commentary(choice.message) for choice in assembled_response.choices)
+            ):
+                from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+                chat_chunks: Final = [chunk for chunk in all_chunks if isinstance(chunk, ModelResponseStream)]
+                add_guardrail_to_applied_guardrails_header(
+                    request_data=request_data, guardrail_name=self.guardrail_name
+                )
+                checked_chunks: Final = await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                    chat_chunks,
+                    self,
+                    request_data=request_data,
+                    deliver_ended_stream_rewrites=True,
+                )
+                for checked_chunk in checked_chunks:
+                    yield checked_chunk
+                return
             # Check with Model Armor
             armor_response: Final = await self.make_model_armor_request(
                 content=content,

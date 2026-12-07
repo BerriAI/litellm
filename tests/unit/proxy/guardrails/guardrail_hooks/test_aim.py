@@ -815,3 +815,97 @@ async def test_aim_streaming_block_stops_after_verified_chunks(monkeypatch: pyte
         {"choices": [{"delta": {"content": "A"}}]},
         {"done": True},
     ]
+
+
+@pytest.mark.asyncio
+async def test_aim_blocks_sensitive_separated_commentary() -> None:
+    from typing import Final
+
+    guardrail: Final = AimGuardrail(
+        api_key="test", api_base="https://api.aim.test", guardrail_name="aim", event_hook="post_call", default_on=True
+    )
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "Safe answer",
+                    "provider_specific_fields": {"commentary": "note secret"},
+                }
+            }
+        ]
+    )
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        note: Final = json.loads(request.content)["messages"][-1]["content"] == "note secret"
+        return httpx.Response(
+            200,
+            json={
+                "analysis_result": {"policy_drill_down": {}},
+                "required_action": {
+                    "action_type": "block_action",
+                    "detection_message": "Blocked note",
+                    "policy_name": "test",
+                }
+                if note
+                else None,
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post("https://api.aim.test/fw/v1/analyze").mock(side_effect=verdict)
+        client: Final = _client_for_aim(guardrail)
+        try:
+            with pytest.raises(ProxyException, match="Blocked note"):
+                await guardrail.async_post_call_success_hook(
+                    data={}, user_api_key_dict=UserAPIKeyAuth(), response=response
+                )
+        finally:
+            await client.aclose()
+    assert any(json.loads(call.request.content)["messages"][-1]["content"] == "note secret" for call in route.calls)
+
+
+@pytest.mark.asyncio
+async def test_aim_streaming_blocks_sensitive_commentary_even_if_websocket_only_checks_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Final
+
+    guardrail: Final = AimGuardrail(
+        api_key="test", api_base="https://api.aim.test", guardrail_name="aim", event_hook="post_call"
+    )
+    raw: Final = {"choices": [{"delta": {"content": None, "provider_specific_fields": {"commentary": "note secret"}}}]}
+
+    async def upstream():
+        yield raw
+
+    websocket: Final = AsyncMock()
+    websocket.recv = _ReceiveSequence([json.dumps({"verified_chunk": raw}).encode(), b'{"done": true}'])
+
+    @contextlib.asynccontextmanager
+    async def connect_mock(*args: object, **kwargs: object):
+        yield websocket
+
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_hooks.aim.aim.connect", connect_mock)
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post("https://api.aim.test/fw/v1/analyze").respond(
+            json={
+                "analysis_result": {"policy_drill_down": {}},
+                "required_action": {
+                    "action_type": "block_action",
+                    "detection_message": "Blocked note",
+                    "policy_name": "test",
+                },
+            }
+        )
+        client: Final = _client_for_aim(guardrail)
+        try:
+            with pytest.raises(StreamingCallbackError, match="Blocked note"):
+                await anext(
+                    guardrail.async_post_call_streaming_iterator_hook(
+                        user_api_key_dict=UserAPIKeyAuth(), response=upstream(), request_data={}
+                    )
+                )
+        finally:
+            await client.aclose()
+    assert json.loads(route.calls.last.request.content)["messages"][-1]["content"] == "note secret"

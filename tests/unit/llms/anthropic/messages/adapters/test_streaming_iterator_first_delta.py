@@ -1826,3 +1826,46 @@ async def test_openrouter_signature_only_first_choice_keeps_the_other_choice_tex
 
     assert "".join(_text_deltas(events)) == "The other answer."
     _assert_deltas_match_their_block_type(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("combined", [False, True])
+async def test_separated_commentary_is_a_distinct_streamed_text_block(async_mode: bool, combined: bool) -> None:
+    from litellm.types.utils import ModelResponseStream
+
+    answer: Final = ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Paris"))])
+    terminal: Final = ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                finish_reason="stop",
+                delta=Delta(
+                    content="Paris" if combined else None, provider_specific_fields={"commentary": "Checking."}
+                ),
+            )
+        ],
+        usage=Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10),
+    )
+    chunks: Final = (terminal,) if combined else (answer, terminal)
+
+    async def async_chunks() -> AsyncIterator[ModelResponseStream]:
+        for chunk in chunks:
+            yield chunk
+
+    wrapper: Final = AnthropicStreamWrapper(
+        completion_stream=async_chunks() if async_mode else iter(chunks), model="gpt-6.2-sol"
+    )
+    events: Final = [event async for event in wrapper] if async_mode else list(wrapper)
+    texts: Final = tuple(
+        event for event in events if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta"
+    )
+    assert tuple(event["delta"]["text"] for event in texts) == (
+        ("Checking.", "Paris") if combined else ("Paris", "Checking.")
+    )
+    assert texts[0]["index"] != texts[1]["index"]
+    assert sum(event["type"] == "message_stop" for event in events) == 1
+    _assert_deltas_match_their_block_type(events)
+    assert sum(event["type"] == "content_block_start" for event in events) == 2
+    terminal_event: Final = next(event for event in events if event["type"] == "message_delta")
+    assert terminal_event["usage"]["output_tokens"] == 7
+    assert terminal_event["delta"]["stop_reason"] == "end_turn"

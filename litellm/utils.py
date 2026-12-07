@@ -3697,6 +3697,7 @@ def token_counter(
     tool_choice: str | Mapping[str, object] | None = None,
     use_default_image_token_count: bool | None = False,
     default_token_count: int | None = None,
+    request_context: Mapping[str, object] | None = None,
 ) -> int:
     """
     The same as `litellm.litellm_core_utils.token_counter`.
@@ -3723,6 +3724,7 @@ def token_counter(
         tool_choice,
         use_default_image_token_count,
         default_token_count,
+        request_context,
     )
 
 

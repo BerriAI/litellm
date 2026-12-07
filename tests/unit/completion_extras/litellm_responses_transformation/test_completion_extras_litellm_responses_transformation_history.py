@@ -934,3 +934,114 @@ def test_a_custom_tool_call_replays_with_its_custom_output(stream: bool) -> None
         },
         {"type": "custom_tool_call_output", "call_id": "call_patch_readme", "output": "applied"},
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_separated_commentary_keeps_citations_relative_to_the_notes(stream: bool) -> None:
+    citation: Final = {
+        "type": "url_citation",
+        "url": "https://example.com/weather",
+        "title": "Weather",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    first: Final = {
+        **COMMENTARY,
+        "content": [
+            {"type": "output_text", "text": "See ", "annotations": []},
+            {"type": "output_text", "text": "rain", "annotations": [citation]},
+        ],
+    }
+    second: Final = {
+        **COMMENTARY,
+        "id": "msg_second",
+        "content": [{"type": "output_text", "text": "rain again", "annotations": [citation]}],
+    }
+    answer: Final = {**FINAL_ANSWER, "content": [{"type": "output_text", "text": "rain", "annotations": [citation]}]}
+    assistant: Final = _assistant_turn((first, _with_text(COMMENTARY, ""), second, answer), stream=stream)
+    assert assistant["content"] == "rain"
+    assert _replayed_fields(assistant)["commentary"] == "See rain\n\nrain again"
+    assert _replayed_fields(assistant)["commentary_annotations"] == [
+        {**citation, "start_index": 4, "end_index": 8},
+        {**citation, "start_index": 10, "end_index": 14},
+    ]
+    assert assistant.get("annotations") == _assistant_turn((answer,), stream=stream).get("annotations")
+    if not stream:
+        assert assistant["annotations"] == [citation]
+
+
+@pytest.mark.parametrize(
+    "model", [OPENAI_MODEL, AZURE_MODEL, "anthropic/claude-sonnet-5-5", "vertex_ai/claude-sonnet-5-5"]
+)
+@pytest.mark.parametrize("edited", [False, True])
+def test_history_token_estimate_counts_only_replayable_notes(model: str, edited: bool) -> None:
+    assistant: Final = _assistant_turn((COMMENTARY, FINAL_ANSWER), stream=False)
+    message: Final = {**assistant, "content": "Edited answer"} if edited else assistant
+    sent_note: Final = not edited and model in (OPENAI_MODEL, AZURE_MODEL)
+    expected: Final = {
+        "role": "assistant",
+        "content": message["content"],
+        **({"reasoning_content": _replayed_fields(assistant)["commentary"]} if sent_note else {}),
+    }
+    assert litellm.token_counter(model=model, messages=[message]) == litellm.token_counter(
+        model=model, messages=[expected]
+    )
+
+
+@pytest.mark.parametrize("effort", ["none", "low"])
+def test_token_estimate_tracks_native_chat_vs_responses_route(effort: str) -> None:
+    model: Final = f"openai/{MODEL}"
+    assistant: Final = _assistant_turn((COMMENTARY, FINAL_ANSWER), stream=False)
+    messages: Final = [dict(assistant), {"role": "user", "content": "Continue."}]
+    native_chat: Final = effort == "none"
+    reply: Final = (
+        {
+            "id": "chatcmpl_followup",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6.2-sol",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+        if native_chat
+        else _response((FOLLOW_UP,))
+    )
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(
+            "https://api.openai.com/v1/chat/completions" if native_chat else OPENAI_RESPONSES_URL
+        ).respond(json=reply)
+        litellm.completion(
+            model=model, messages=messages, tools=list(TOOLS), reasoning_effort=effort, api_key="synthetic"
+        )
+    outbound: Final = json.loads(upstream.calls.last.request.content)
+    if native_chat:
+        assert outbound["messages"][0]["content"] == assistant["content"]
+    else:
+        assert outbound["input"][0]["content"][0]["text"] == "Checking the weather."
+    sent: Final = [
+        {
+            "role": "assistant",
+            "content": assistant["content"],
+            **({"reasoning_content": "Checking the weather."} if not native_chat else {}),
+        },
+        messages[1],
+    ]
+    assert litellm.token_counter(
+        model=model, messages=messages, tools=list(TOOLS), request_context={"reasoning_effort": effort}
+    ) == litellm.token_counter(model=model, messages=sent, tools=list(TOOLS))
+
+
+@pytest.mark.parametrize(
+    "served", ["anthropic/claude-sonnet-5-5", "openai/responses/gpt-6.2-sol", "openai/gpt-6.2-sol"]
+)
+def test_token_estimate_uses_deployment_route_instead_of_tokenizer_model(served: str) -> None:
+    assistant: Final = _assistant_turn((COMMENTARY, FINAL_ANSWER), stream=False)
+    replayed: Final = served.startswith("openai/responses/")
+    expected: Final = {
+        "role": "assistant",
+        "content": assistant["content"],
+        **({"reasoning_content": "Checking the weather."} if replayed else {}),
+    }
+    assert litellm.token_counter(
+        model="gpt-6.2-sol", messages=[assistant], request_context={"model": served}
+    ) == litellm.token_counter(model="gpt-6.2-sol", messages=[expected])

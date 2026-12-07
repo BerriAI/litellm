@@ -271,10 +271,19 @@ def message_commentary(message: object) -> str | None:
     return commentary if isinstance(commentary, str) and commentary else None
 
 
+def message_text_fields(message: object) -> tuple[tuple[Literal["content", "commentary"], str], ...]:
+    fields: Final[tuple[tuple[Literal["content", "commentary"], object], ...]] = (
+        ("commentary", message_commentary(message)),
+        ("content", stream_item_field(message, "content")),
+    )
+    return tuple((field, text) for field, text in fields if isinstance(text, str) and text)
+
+
 def write_message_commentary(message: object, text: str) -> None:
     fields: Final = stream_item_field(message, "provider_specific_fields")
     if message_commentary(message) != text and isinstance(fields, dict):
         fields["commentary"] = text
+        fields.pop("commentary_annotations", None)
 
 
 def choice_refusal(choice: object) -> str | None:

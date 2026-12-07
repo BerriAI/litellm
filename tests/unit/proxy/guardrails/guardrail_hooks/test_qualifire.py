@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 
 from litellm.types.guardrails import GuardrailEventHooks
@@ -805,3 +806,121 @@ async def test_a_flagged_responses_reasoning_text_before_the_last_one_blocks_the
 
     with pytest.raises(HTTPException):
         await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flagged_text", ["answer secret", "note secret"])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_separated_commentary_does_not_replace_the_answer_scan(flagged_text: str, streaming: bool) -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+    from litellm.types.utils import ModelResponse, ModelResponseStream
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        output: Final = json.loads(request.content).get("output", "")
+        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged_text in output}]}]})
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(evaluate))
+    guard: Final = QualifireGuardrail(api_key="test", guardrail_name="qualifire")
+    guard.async_handler = handler
+    response: Final = ModelResponse(
+        choices=[{"message": {"content": "answer secret", "provider_specific_fields": {"commentary": "note secret"}}}]
+    )
+
+    async def invoke() -> None:
+        if streaming:
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                [
+                    ModelResponseStream(
+                        choices=[
+                            {
+                                "delta": {
+                                    "content": "answer secret",
+                                    "provider_specific_fields": {"commentary": "note secret"},
+                                }
+                            }
+                        ]
+                    )
+                ],
+                guard,
+                request_data={},
+            )
+        else:
+            await OpenAIChatCompletionsHandler().process_output_response(response, guard, request_data={})
+
+    try:
+        with pytest.raises(HTTPException):
+            await invoke()
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_no_commentary_retains_the_existing_last_text_output() -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        output: Final = json.loads(request.content).get("output", "")
+        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": "earlier text" in output}]}]})
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(evaluate))
+    guard: Final = QualifireGuardrail(api_key="test", guardrail_name="qualifire")
+    guard.async_handler = handler
+    try:
+        result: Final = await guard.apply_guardrail(
+            inputs={"texts": ["earlier text", "last text"]}, request_data={}, input_type="response"
+        )
+        assert result["texts"] == ["earlier text", "last text"]
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_post_call_only_scans_replayed_commentary_without_mutating_history(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    import json
+    from copy import deepcopy
+
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+    from litellm.types.utils import ModelResponse
+
+    note: Final = "prior note secret"
+    history: Final = [
+        {"role": "system", "content": "Keep private data private"},
+        {
+            "role": "assistant",
+            "content": "Paris",
+            "provider_specific_fields": {"commentary": note, "commentary_annotations": [{"start_index": 0}]},
+        },
+        {"role": "user", "content": "Continue"},
+    ]
+    original: Final = deepcopy(history)
+    request_data: Final = {"messages": history}
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        payload: Final = json.loads(request.content)
+        flagged: Final = any(message.get("content") == note for message in payload["messages"])
+        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged}]}]})
+
+    route: Final = respx_mock.post("https://proxy.qualifire.ai/api/evaluation/evaluate").mock(side_effect=evaluate)
+    guardrail: Final = QualifireGuardrail(api_key="unused", event_hook="post_call", guardrail_name="qualifire")
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": "Done"}}])
+    with pytest.raises(HTTPException):
+        await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data=request_data)
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["messages"] == [
+        {"role": "system", "content": "Keep private data private"},
+        {"role": "assistant", "content": note},
+        {"role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Continue"},
+    ]
+    assert request_data["messages"] is history
+    assert history == original

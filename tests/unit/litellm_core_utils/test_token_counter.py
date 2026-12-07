@@ -2195,7 +2195,7 @@ def test_token_counter_counts_chat_compaction_blocks_like_their_summary_text():
 
 
 @pytest.mark.parametrize("commentary", ["Checking the weather.", "", None, 42, ["not text"]])
-def test_token_counter_counts_replayed_commentary(commentary: object) -> None:
+def test_output_token_counter_counts_separated_commentary(commentary: object) -> None:
     replayed: Final[list[AllMessageValues]] = [
         {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": commentary}},
     ]
@@ -2206,7 +2206,9 @@ def test_token_counter_counts_replayed_commentary(commentary: object) -> None:
             "reasoning_content": commentary if isinstance(commentary, str) else None,
         },
     ]
-    assert token_counter_new(model="gpt-5.6", messages=replayed) == token_counter_new(model="gpt-5.6", messages=as_text)
+    assert token_counter_new(model="gpt-5.6", messages=replayed, count_response_tokens=True) == token_counter_new(
+        model="gpt-5.6", messages=as_text, count_response_tokens=True
+    )
 
 
 class _BosEncoder:
@@ -4331,3 +4333,19 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "vertex_ai/claude-sonnet-5-5"])
+def test_rerouted_history_counts_only_text_the_target_sends(model: str) -> None:
+    replayed: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking the weather."}},
+        {"role": "user", "content": "Continue."},
+    ]
+    sent: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Continue."},
+    ]
+    assert token_counter_new(model=model, messages=replayed) == token_counter_new(model=model, messages=sent)
+    assert token_counter_new(model=model, messages=replayed, count_response_tokens=True) > token_counter_new(
+        model=model, messages=sent, count_response_tokens=True
+    )

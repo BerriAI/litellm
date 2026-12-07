@@ -2457,3 +2457,51 @@ def test_a_sync_output_cap_too_large_for_the_store_to_count_is_refused_instead_o
 
     with pytest.raises(litellm.RateLimitError, match="OTPM limit=50"):
         check.pre_call_check(_otpm_limited_deployment())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("mode", ["chat", "responses"])
+async def test_io_reserves_only_commentary_sent_by_the_deployment(mode: str, asynchronous: bool) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
+
+    note: Final = "Checking the request carefully. " * 10
+    message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": note}}
+    output: Final = tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        for phase, text in (("commentary", note), ("final_answer", "Paris"))
+    )
+    messages: Final = [
+        {
+            **message,
+            "provider_specific_fields": {
+                "commentary": note,
+                **replay_fields(output, message, completed=True, first_message_only=False),
+            },
+        }
+    ]
+    model: Final = "openai/gpt-6.2-sol"
+    deployment: Final = {
+        "litellm_params": {"model": model, "itpm": 10000},
+        "model_info": {"id": f"note-{mode}", "mode": mode},
+    }
+    request: Final = {"messages": messages, "metadata": {}}
+    usage: Final = _memory_usage()
+    check: Final = ModelRateLimitingCheck(usage=usage)
+    set_io_token_rate_limit_request_kwargs(request, metadata_channel="metadata")
+    if asynchronous:
+        await check.async_pre_call_check(deployment)
+    else:
+        check.pre_call_check(deployment)
+    expected: Final = litellm.token_counter(
+        model=model,
+        messages=[
+            {"role": "assistant", "content": "Paris", **({"reasoning_content": note} if mode == "responses" else {})}
+        ],
+    )
+    assert request["metadata"][ITPM_RESERVED_KEY] == expected

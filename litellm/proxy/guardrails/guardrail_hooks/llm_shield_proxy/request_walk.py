@@ -1,7 +1,10 @@
 from collections.abc import Sequence
+from functools import partial
 from typing import (
     Final,
 )
+
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, write_message_commentary
 
 from .payload import (
     MAX_JSON_DEPTH,
@@ -354,6 +357,8 @@ def locate_request_texts(
             message = as_object(entry)
             if message is not None:
                 sink = privileged if message.get("role") in PRIVILEGED_ROLES else slots
+                if commentary := message_commentary(message):
+                    sink.append((commentary, partial(write_message_commentary, message)))
                 collect_content(message, sink)
                 collect_participant_name(message, sink)
                 collect_tool_arguments(message, sink)

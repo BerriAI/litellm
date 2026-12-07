@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -499,6 +500,8 @@ class PurviewGuardrailBase:
         parts: Final[list[str]] = []
         for msg in messages:
             segments: list[str] = []
+            if commentary := message_commentary(msg):
+                segments.append(commentary)
             content = convert_content_list_to_str(message=msg).strip()
             if content:
                 segments.append(content)

@@ -2072,7 +2072,7 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
     message: Final = {
         "role": "assistant",
         "content": '{"ok":true}',
-        "provider_specific_fields": {"commentary": f"Checking {marker}", "phase": "final_answer"},
+        "provider_specific_fields": {"commentary": f"Checking {marker}", "phase": "final_answer", "commentary_annotations": [{"start_index": 0, "end_index": 8, "url": "https://example.test/note"}]},
     }
     result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
         {"messages": [{"role": "user", "content": f"Hello {marker}"}, message, {"role": "user", "content": "Next?"}]},

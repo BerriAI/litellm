@@ -36,6 +36,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import SpecialProxyStrings
+from litellm.proxy.guardrails._content_utils import project_message_commentary, project_response_commentary
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.guardrail_hooks.straiker import (
     STRAIKER_WEBHOOK_SCHEMA_VERSION,
@@ -550,7 +551,7 @@ def _v3_request_body(request_data: Mapping[str, object], request_texts: Iterable
         else ()
     )
     provider: Final = tuple(
-        (key, _v3_without_credentials(value) if key in _V3_REDACTED_KEYS else value)
+        (key, _v3_inspection_value(key, value))
         for key, value in request_data.items()
         if key in _V3_PROVIDER_BODY_KEYS
         and not (turns is not None and key == "prompt")
@@ -560,6 +561,12 @@ def _v3_request_body(request_data: Mapping[str, object], request_texts: Iterable
         (("messages", turns),) if turns is not None else ((("messages", text_turns),) if text_turns else ())
     )
     return _frozen((*provider, *prompt_turns, *((("metadata", identity),) if identity else ())))
+
+
+def _v3_inspection_value(key: str, value: object) -> object:
+    if key == "messages":
+        return project_message_commentary(value)
+    return _v3_without_credentials(value) if key in _V3_REDACTED_KEYS else value
 
 
 def _v3_without_credentials(entries: object) -> object:
@@ -653,7 +660,8 @@ def _v3_answer(request_data: Mapping[str, object], model: str | None) -> Mapping
     if isinstance(response, TextCompletionResponse):
         return _v3_text_completion_as_chat(response)
     if not isinstance(response, ModelResponse) or not _v3_anthropic_messages_route(request_data):
-        return _jsonable_dict(response)
+        serialized: Final = _jsonable_dict(response)
+        return project_response_commentary(serialized) if serialized is not None else None
     from litellm.llms.anthropic.messages.adapters.transformation import (
         LiteLLMAnthropicMessagesAdapter,
     )
@@ -1180,7 +1188,9 @@ class StraikerGuardrail(CustomGuardrail):
         response_obj: Final = request_data.get("response")
         content.finish_reason = _response_finish_reason(response_obj)
         request_content: Final = StraikerWebhookContent(
-            structured_messages=_opaque_dict_list(_request_structured_messages(request_data)),
+            structured_messages=_opaque_dict_list(
+                project_message_commentary(_request_structured_messages(request_data))
+            ),
         )
         phase: Final[Literal["none", "assembled"]] = "assembled" if _is_streamed_request(request_data) else "none"
         event = StraikerWebhookEvent(type="post_call", id=event_id, stream=StraikerWebhookStream(phase=phase))

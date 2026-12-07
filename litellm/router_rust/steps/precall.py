@@ -18,7 +18,7 @@ from enum import Enum
 from functools import partial
 from itertools import accumulate, chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
+    commentary_count_mode,
     deployment_openai_model,
     inline_pdf_token_deltas,
     message_count_framing,
@@ -37,6 +38,7 @@ from litellm.litellm_core_utils.token_counter import (
     split_embedding_input_tokens,
     token_counter,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.router_attempt import for_requested_model
 from litellm.router_python_host import python_host
 from litellm.router_strategy.complexity_router.context_compaction import compaction_pending
@@ -71,6 +73,7 @@ class _Tokenizer:
 class _TokenCountKey:
     encoding: str
     framing: MessageCountFraming
+    commentary_mode: Literal["none", "replay", "output"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,10 +92,13 @@ def _tokenizer(openai_model: str | None) -> _Tokenizer:
     return _Tokenizer("", stand_in_tokenizer())
 
 
-def _token_count_key(openai_model: str | None) -> _TokenCountKey:
+def _token_count_key(
+    openai_model: str | None, commentary_mode: Literal["none", "replay", "output"] = "none"
+) -> _TokenCountKey:
     return _TokenCountKey(
         _STAND_IN_ENCODING if openai_model is None else openai_tokenizer_encoding_name(openai_model),
         message_count_framing(openai_model or ""),
+        commentary_mode,
     )
 
 
@@ -172,7 +178,7 @@ def _count_tokens(
     extras: Final = _extras(request_kwargs)
     system_message: Final = anthropic_system_to_openai_message(extras.get("system"))
     counted_messages: Final = (system_message, *_items(messages)) if system_message is not None else messages
-    return counter(messages=counted_messages, tools=_tools(extras))
+    return counter(messages=counted_messages, tools=_tools(extras), request_context=extras)
 
 
 def _input_tokens(
@@ -437,6 +443,7 @@ class PreCallFacts:
         self._records: Final = records
         self._request: Final = request
         self._messages: Final = messages
+        self._has_commentary: Final = any(message_commentary(message) for message in _items(messages))
         self._embedding_text: Final = input if isinstance(input, EmbeddingText) else None
         self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
@@ -480,6 +487,27 @@ class PreCallFacts:
     def _candidate_records(self) -> Sequence[Mapping[str, object]]:
         return tuple(self._record(id) for id in self._candidates)
 
+    def _counting_request(self, deployment_id: str) -> Mapping[str, object] | None:
+        if not self._has_commentary:
+            return self._request
+        record: Final = for_requested_model(self._record(deployment_id), self._name)
+        params: Final = as_str_mapping(record.get("litellm_params")) or {}
+        return {
+            **params,
+            **_extras(self._request),
+            "model": params.get("model"),
+            "model_info": record.get("model_info"),
+        }
+
+    def _count_keys(self, models: Mapping[str, str | None]) -> Mapping[str, _TokenCountKey]:
+        return {
+            id: _token_count_key(
+                model,
+                commentary_count_mode(model or "", self._counting_request(id)) if self._has_commentary else "none",
+            )
+            for id, model in models.items()
+        }
+
     def _fits_within(self) -> int:
         return min((limit for limit in self._windows.values() if limit is not None), default=0)
 
@@ -492,7 +520,7 @@ class PreCallFacts:
             return 0
         return _text_tokens(_embedding_text_counter(self._host, openai_model, counter), text_input, self._fits_within())
 
-    def _count(self, openai_model: str | None) -> int | None:
+    def _count(self, openai_model: str | None, request: Mapping[str, object] | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
             if self._embedding_text is not None:
@@ -503,7 +531,7 @@ class PreCallFacts:
                     counter,
                     self._messages,
                     self._input,
-                    self._request,
+                    request,
                     self._candidate_records(),
                     self._fits_within(),
                 )
@@ -525,7 +553,7 @@ class PreCallFacts:
             )
             return None
 
-    async def _count_async(self, openai_model: str | None) -> int | None:
+    async def _count_async(self, openai_model: str | None, request: Mapping[str, object] | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
             if self._embedding_text is not None:
@@ -538,7 +566,7 @@ class PreCallFacts:
                     counter,
                     self._messages,
                     self._input,
-                    self._request,
+                    request,
                     self._candidate_records(),
                     self._fits_within(),
                 )
@@ -609,16 +637,21 @@ class PreCallFacts:
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
-        counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
+        keys: Final = self._count_keys(models)
+        counted: Final = {
+            key: self._count(models[id], self._counting_request(id)) for key, id in _deployment_by_key(keys).items()
+        }
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         return _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
-        counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
+        keys: Final = self._count_keys(models)
+        counted: Final = {
+            key: await self._count_async(models[id], self._counting_request(id))
+            for key, id in _deployment_by_key(keys).items()
+        }
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
@@ -667,10 +700,8 @@ class PreCallFacts:
         return self._answer(await self._counts_async() if self._needs_count() else {})
 
 
-def _model_by_key(
-    models: Mapping[str, str | None], keys: Mapping[str, _TokenCountKey]
-) -> Mapping[_TokenCountKey, str | None]:
-    return {keys[id]: model for id, model in models.items()}
+def _deployment_by_key(keys: Mapping[str, _TokenCountKey]) -> Mapping[_TokenCountKey, str]:
+    return {key: id for id, key in keys.items()}
 
 
 def _deployment_counts(

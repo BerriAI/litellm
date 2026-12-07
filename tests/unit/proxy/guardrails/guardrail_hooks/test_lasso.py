@@ -21,6 +21,32 @@ from litellm.proxy.guardrails.guardrail_hooks.lasso.lasso import (
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 
 
+def test_commentary_masking_keeps_the_answer_and_replayed_fields_separate() -> None:
+    guardrail: Final = LassoGuardrail(api_key="unused", guardrail_name="notes", mask=True)
+    message: Final = {
+        "role": "assistant",
+        "content": "Paris",
+        "provider_specific_fields": {
+            "commentary": "Checking private data.",
+            "commentary_annotations": [{"start_index": 0}],
+        },
+    }
+    masked: Final = [
+        {"role": "assistant", "content": "Checking [REDACTED]."},
+        {"role": "assistant", "content": "Paris"},
+    ]
+    response: Final = litellm.ModelResponse(choices=[{"message": message}])
+    assert guardrail._expand_messages_for_classification([message]) == [
+        {"role": "assistant", "content": "Checking private data."},
+        {"role": "assistant", "content": "Paris"},
+    ]
+    rewritten: Final = guardrail._map_masked_messages_back([message], masked)
+    guardrail._apply_masking_to_model_response(response, masked)
+    assert rewritten[0]["content"] == response.choices[0].message.content == "Paris"
+    assert rewritten[0]["provider_specific_fields"] == {"commentary": "Checking [REDACTED]."}
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "Checking [REDACTED]."}
+
+
 def test_lasso_guard_config(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 

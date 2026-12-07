@@ -50,6 +50,33 @@ from openai.types.responses.response_function_web_search import (
 )
 
 
+@pytest.mark.parametrize("answer", ["Paris", None])
+def test_commentary_is_inspected_and_redacted_separately_from_the_answer(answer: str | None) -> None:
+    guardrail: Final = _make_guardrail()
+    message: Final = {
+        "role": "assistant",
+        "content": answer,
+        "provider_specific_fields": {
+            "commentary": "Checking private data.",
+            "commentary_annotations": [{"start_index": 0}],
+        },
+    }
+    request: Final = {"messages": [message]}
+    response: Final = ModelResponse(choices=[{"message": message}])
+    answer_messages: Final = [{"role": "assistant", "content": answer}] if answer else []
+    inspected: Final = [{"role": "assistant", "content": "Checking private data."}, *answer_messages]
+    masked: Final = [{"role": "assistant", "content": "Checking [REDACTED]."}, *answer_messages]
+    assert guardrail._extract_inspect_messages_from_request(request) == inspected
+    assert guardrail._extract_response_messages(response) == inspected
+    delta: Final = Delta(content=answer, provider_specific_fields=message["provider_specific_fields"])
+    assert guardrail._extract_streamed_deltas_scan_text([delta]) == " ".join(item["content"] for item in inspected)
+    assert guardrail._redact_chat_input(request, None, masked)
+    assert guardrail._redact_chat_output(response, None, masked)
+    assert request["messages"][0]["content"] == response.choices[0].message.content == answer
+    assert request["messages"][0]["provider_specific_fields"] == {"commentary": "Checking [REDACTED]."}
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "Checking [REDACTED]."}
+
+
 def test_cisco_ai_defense_config_via_init_v2_chat(monkeypatch):
     monkeypatch.setenv("CISCO_AI_DEFENSE_API_KEY", "test-key")
     litellm.guardrail_name_config_map = {}

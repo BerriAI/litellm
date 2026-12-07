@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.types.llms.anthropic import (
     AnthropicStopDetails,
     AppliedEdit,
@@ -568,12 +569,31 @@ class _CombinedChunkSplitter:
             and _is_blank_delta(chunk)
         )
 
+    @staticmethod
+    def _split_commentary(chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+        if len(chunk.choices) != 1 or not (commentary := message_commentary(chunk.choices[0].delta)):
+            return (chunk,)
+        note: Final = copy.deepcopy(chunk)
+        note.choices[0].finish_reason = None
+        note.choices[0].delta = Delta(content=commentary, provider_specific_fields={"commentary": commentary})
+        _CombinedChunkSplitter._clear_usage(note)
+        remainder: Final = copy.deepcopy(chunk)
+        fields: Final = remainder.choices[0].delta.provider_specific_fields or {}
+        remainder.choices[0].delta.provider_specific_fields = {
+            key: value for key, value in fields.items() if key not in ("commentary", "commentary_annotations")
+        }
+        return note, remainder
+
     def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
         if self._carries_only_unrenderable_reasoning_details(chunk):
             return ()
+        commentary_chunks: Final = self._split_commentary(chunk)
+        combined_chunks: Final = itertools.chain.from_iterable(
+            self._split(self._without_sibling_finish(piece)) for piece in commentary_chunks
+        )
         split_chunks: Final = tuple(
             split_chunk
-            for combined_chunk in self._split(self._without_sibling_finish(chunk))
+            for combined_chunk in combined_chunks
             for split_chunk in self._split_by_payload_kind(combined_chunk)  # comprehension-ok: flattens nested splits
         )
         block_chunks: Final = tuple(itertools.chain.from_iterable(map(self._split_thinking_blocks, split_chunks)))
@@ -741,6 +761,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         # The provider's error behind this stream's error frame, for a router that accounts for it.
         self.stream_failure: Exception | None = None
         self._refusal_text: str = ""
+        self._current_text_is_commentary: bool = False
         self._paused_turn: bool = False
         self._claude_refusal_stop_details: AnthropicStopDetails | None = None
         self.sent_compaction_block: bool = False
@@ -1650,7 +1671,10 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         ):
             self.current_thinking_block_index = thinking_block_index
 
-        if block_type != self.current_content_block_type:
+        is_commentary: Final = message_commentary(chunk.choices[0].delta) is not None
+        changes_text_phase: Final = block_type == "text" and is_commentary != self._current_text_is_commentary
+        self._current_text_is_commentary = is_commentary
+        if block_type != self.current_content_block_type or changes_text_phase:
             self.current_content_block_type = block_type
             self.current_content_block_start = content_block_start
             return True

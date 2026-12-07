@@ -322,8 +322,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         guardrail: "CustomGuardrail",
         logging_obj: "LiteLLMLoggingObj | None",
     ) -> dict[str, object]:
-        # Give structured and text-only guardrails the same assistant text, then restore the wire shape.
         rows: Final = tuple(chain.from_iterable(_guardrail_rows(message) for message in messages))
+        original_notes: Final = tuple(row.get("content") if is_note else None for row, is_note in rows)
         projected: Final = {**data, "messages": [row for row, _ in rows]}
         guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
         returned: Final = as_object_list(guarded.get("messages"))
@@ -343,7 +343,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if not isinstance(commentary, str):
                 raise unappliable_request_rewrite(guardrail.guardrail_name)
             fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
-            return {**row, "provider_specific_fields": {**fields, "commentary": commentary}}
+            retained: Final = {
+                key: value
+                for key, value in fields.items()
+                if key != "commentary_annotations" or commentary == original_notes[index - 1]
+            }
+            return {**row, "provider_specific_fields": {**retained, "commentary": commentary}}
 
         data.update({**guarded, "messages": [restore(i) for i, (_, is_note) in enumerate(rows) if not is_note]})
         return data

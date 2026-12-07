@@ -7112,3 +7112,19 @@ def test_chat_route_passthrough_keeps_defer_loading_on_the_deferred_tool():
         "mcp__weather__get_forecast": True,
     }
     assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
+
+
+@pytest.mark.parametrize("answer", ["Paris", None])
+def test_separated_commentary_survives_anthropic_response_adaptation(answer: str | None) -> None:
+    response: Final = ModelResponse(
+        choices=[
+            Choices(message=Message(content=answer, provider_specific_fields={"commentary": "Checking the weather."}))
+        ],
+        usage=Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10),
+    )
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+    assert result["content"] == [
+        {"type": "text", "text": "Checking the weather."},
+        *([{"type": "text", "text": answer}] if answer is not None else []),
+    ]
+    assert result["usage"]["output_tokens"] == 7

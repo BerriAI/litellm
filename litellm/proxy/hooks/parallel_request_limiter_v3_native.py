@@ -59,6 +59,7 @@ from litellm.proxy.hooks.rate_limiter_utils import (
     resolve_llm_provider_for_rate_limit,
     valid_io_limit,
 )
+from litellm.proxy.spend_tracking.input_tokens import has_commentary
 from litellm.rust_bridge.execution import drive
 from litellm.types.integrations.custom_logger_v2 import Record
 from litellm.types.utils import MCP_GUARDRAIL_CALL_TYPES, CallTypes, Usage
@@ -495,7 +496,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             host,
             request=pre_call_request(),
             inputs=inputs,
-            body=host.data,
+            body=None if has_commentary(host.data) else host.data,
         )
         return verdict(await drive(execution, _streamless))
 
@@ -560,14 +561,13 @@ class _PreCallHost:
         return _write_output_cap(self.data, self.call_type, _HOST_INT.validate_python(request["cap"]))
 
     async def media_estimate(self, request: Mapping[str, object]) -> list[int | bool]:
-        """The input and output estimate of a request whose media (images, audio, video, files) only Python's
-        estimator prices, or that holds a value Rust cannot read, and whether it counted embedding media no
-        deployment prices as text. Text, chat and Responses requests the native estimator reads never come here."""
+        """Estimate media and deployment-dependent commentary through Python's provider-aware counters."""
         from litellm.litellm_core_utils.token_counter import offload_token_count
         from litellm.proxy.hooks.parallel_request_limiter_v3 import (
             RememberedTokenEstimate,
             estimate_tokens_and_unpriced_media,
             get_request_stash,
+            request_counting_routes,
         )
 
         include_media: Final = request["include_media"] is True
@@ -579,6 +579,11 @@ class _PreCallHost:
             include_media=include_media,
             team_id=self.team_id,
             media_model_resolver=self.limiter.media_model_resolver,
+            counted_routes=(
+                request_counting_routes(self.limiter, self.data, self.model, self.team_id)
+                if has_commentary(self.data)
+                else None
+            ),
         )
         stash: Final = get_request_stash()
         model: Final = self.data.get("model")

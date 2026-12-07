@@ -22,7 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments
+from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments, message_commentary
 from litellm.responses.litellm_completion_transformation.compaction_items import output_compaction_summary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -280,6 +280,8 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 msg = chat_choice.message
                 if msg is None:
                     continue
+                if commentary := message_commentary(msg):
+                    parts.append(commentary)
                 raw = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
                 if isinstance(raw, str) and raw.strip():
                     parts.append(raw)

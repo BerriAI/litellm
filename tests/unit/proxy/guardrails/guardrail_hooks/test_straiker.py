@@ -3419,3 +3419,63 @@ async def test_v3_a_logging_failure_does_not_change_the_verdict():
                 logging_obj=_logging_obj(),
             )
     assert add_entry.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_v3_separated_commentary_is_present_in_the_scored_answer_content() -> None:
+    guard: Final = _make_guardrail(api_key=V3_KEY, event_hook="post_call")
+    guard.async_handler.post.return_value = _v3_mock(V3_GATEWAY_ALLOW)
+    response: Final = ModelResponse(
+        choices=[{"message": {"content": "answer secret", "provider_specific_fields": {"commentary": "note secret"}}}]
+    )
+    await guard.apply_guardrail(
+        inputs={"texts": ["answer secret", "note secret"]},
+        request_data=_v3_request_data(response=response),
+        input_type="response",
+        logging_obj=_logging_obj(),
+    )
+    inspected: Final = json.loads(_posted_payload(guard)["sse"])
+    assert inspected["choices"][0]["message"]["content"] == "note secret\n\nanswer secret"
+    assert response.choices[0].message.content == "answer secret"
+    assert response.choices[0].message.provider_specific_fields["commentary"] == "note secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v3"])
+async def test_post_call_only_scan_receives_prior_commentary_as_history_text(version: str) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    def respond(_url: str, **kwargs: object) -> httpx.Response:
+        payload: Final = json.loads(kwargs["content"])
+        history: Final = payload["request"]["messages" if version == "v3" else "structured_messages"]
+        blocked: Final = any(message.get("content") == "prior note secret" for message in history)
+        return (
+            _v3_mock(V3_GATEWAY_BLOCK if blocked else V3_GATEWAY_ALLOW)
+            if version == "v3"
+            else _mock_response("block" if blocked else "allow")
+        )
+
+    guard: Final = _make_guardrail(api_key=V3_KEY if version == "v3" else "test-key", event_hook="post_call")
+    guard.async_handler.post = AsyncMock(side_effect=respond)
+    history: Final = [
+        {
+            "role": "assistant",
+            "content": "prior answer",
+            "provider_specific_fields": {"commentary": "prior note secret"},
+        }
+    ]
+    request: Final = _v3_request_data(messages=history)
+    response: Final = ModelResponse(choices=[{"message": {"content": "current answer"}}])
+    with pytest.raises((GuardrailRaisedException, ModifyResponseException)):
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, guard, request_data=request, litellm_logging_obj=_logging_obj()
+        )
+    inspected: Final = _posted_payload(guard)["request"]
+    assert any(
+        message.get("content") == "prior note secret"
+        for message in inspected["messages" if version == "v3" else "structured_messages"]
+    )
+    assert request["messages"] == history
+    assert len(history) == 1
+    assert history[0]["content"] == "prior answer"
+    assert guard.async_handler.post.await_count == 1

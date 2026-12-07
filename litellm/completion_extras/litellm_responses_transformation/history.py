@@ -21,6 +21,7 @@ class _Frozen(BaseModel):
 class _OutputText(_Frozen):
     type: Literal["output_text"]
     text: str
+    annotations: tuple[Mapping[str, object], ...] = ()
 
 
 class _OutputMessage(_Frozen):
@@ -238,6 +239,29 @@ def output_commentary(output_items: Sequence[object], *, first_message_only: boo
         return ""
     notes: Final = ("".join(part.text for part in item.content) for item in messages if item.phase == "commentary")
     return "\n\n".join(filter(None, notes))
+
+
+def output_commentary_annotations(output_items: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+    parsed: Final = map(_parsed_output_item, output_items)
+    notes: Final = tuple(
+        item
+        for item in parsed
+        if isinstance(item, _OutputMessage) and item.phase == "commentary" and any(part.text for part in item.content)
+    )
+    starts: Final = accumulate((sum(len(part.text) for part in item.content) + 2 for item in notes), initial=0)
+    return tuple(_commentary_annotations_at_offsets(notes, starts))
+
+
+def _commentary_annotations_at_offsets(
+    notes: Sequence[_OutputMessage], starts: Iterator[int]
+) -> Iterator[Mapping[str, object]]:
+    for item, start in zip(notes, starts):
+        for part, offset in zip(item.content, accumulate((len(part.text) for part in item.content), initial=start)):
+            for annotation in part.annotations:
+                yield {
+                    key: value + offset if key in ("start_index", "end_index") and isinstance(value, int) else value
+                    for key, value in annotation.items()
+                }
 
 
 def _tool_search_entries(message: _ChatMessage) -> tuple[Mapping[str, object], ...]:

@@ -1,11 +1,14 @@
 import json
+from typing import Final
 
 import httpx
 import pytest
 import respx
 from fastapi import HTTPException
 
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.aporia_ai.aporia_ai import AporiaGuardrail
+from litellm.types.utils import ModelResponse
 
 pytestmark = pytest.mark.usefixtures("httpx_transport")
 
@@ -85,3 +88,21 @@ async def test_make_aporia_api_request_raises_400_when_aporia_blocks(respx_mock:
 
     assert blocked.value.status_code == 400
     assert blocked.value.detail == {"error": "Violated guardrail policy", "aporia_ai_response": verdict}
+
+
+@pytest.mark.asyncio
+async def test_aporia_scans_commentary_in_history_and_output(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
+    guardrail: Final = AporiaGuardrail(
+        api_key="unused", api_base=_API_BASE, guardrail_name="notes", event_hook="post_call", default_on=True
+    )
+    message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking."}}
+    response: Final = ModelResponse(choices=[{"message": message}])
+    await guardrail.async_post_call_success_hook(
+        data={"messages": [message]}, user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+    assert json.loads(route.calls.last.request.content) == {
+        "messages": [{"role": "assistant", "content": "Checking."}, message],
+        "response": "Checking.\nParis",
+        "validation_target": "both",
+    }

@@ -814,6 +814,18 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
         logging_obj.drops_stream_token_ids = True
 
 
+def _guardrail_stream_text(callback: CustomLogger, response: object, response_str: str) -> str:
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    from litellm.llms.base_llm.guardrail_translation.utils import choice_payload, message_commentary
+
+    if not isinstance(callback, (CustomGuardrail, ENTERPRISE_BannedKeywords)) or not isinstance(
+        response, (ModelResponse, ModelResponseStream)
+    ):
+        return response_str
+    notes: Final = (note for choice in response.choices if (note := message_commentary(choice_payload(choice))))
+    return "\n\n".join((*notes, response_str)) if response_str else "\n\n".join(notes)
+
+
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
 ) -> None:
@@ -5654,11 +5666,11 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if not response_str:
+                        if not (scanned_text := _guardrail_stream_text(_callback, response, response_str)):
                             continue
                         callback_response = await _callback.async_post_call_streaming_hook(
                             user_api_key_dict=user_api_key_dict,
-                            response=(str_so_far or "") + response_str,
+                            response=(str_so_far or "") + scanned_text,
                         )
                         if callback_response is not None:
                             response = callback_response

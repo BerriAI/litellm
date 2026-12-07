@@ -68,6 +68,8 @@ SIGNATURE: Final = "opaque-thought-signature"
 
 def _provider_fields() -> dict[str, object]:
     return {
+        "commentary": SECRET,
+        "commentary_annotations": [{"title": SECRET, "url": "https://example.org/source"}],
         "reasoning_content": SECRET,
         "reasoning": SECRET,
         "reasoning_text": SECRET,

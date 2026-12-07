@@ -44,6 +44,23 @@ class TestRouteLoader:
 
 
 class TestHelperFunctions:
+    def test_response_scan_includes_separated_commentary(self) -> None:
+        from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import _extract_response_text
+        from litellm.types.utils import ModelResponse
+
+        response: Final = ModelResponse(
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "Paris",
+                        "provider_specific_fields": {"commentary": "Checking."},
+                    }
+                }
+            ]
+        )
+        assert _extract_response_text(response) == "Checking.\nParis"
+
     def test_extract_user_text_string_content(self):
         from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import (
             _extract_user_text,
