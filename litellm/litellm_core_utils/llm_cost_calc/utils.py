@@ -385,7 +385,9 @@ def _get_tiered_reasoning_rate(
         return exact_reasoning
     if _registered_scheduled_tier_output_rate(tier, output_key) is not None:
         return completion_base_cost
-    if "output_cost_per_reasoning_token" not in tier and "output_cost_per_token" not in tier:
+    if "output_cost_per_reasoning_token" not in tier and (
+        "output_cost_per_token" not in tier or _scheduled_image_output_rate(model_info, usage, tier) is not None
+    ):
         return None
     return tier_rate(tier, "output_cost_per_reasoning_token", "output_cost_per_token")
 
@@ -395,7 +397,17 @@ def _registered_scheduled_tier_output_rate(tier: Mapping[str, object], cost_key:
     if not isinstance(rates, Mapping):
         return None
     prices: Final = cast(Mapping[object, object], rates)  # cast-ok: runtime check leaves key and value types open
-    return parse_registered_schedule_rate(prices.get(cost_key))
+    return parse_scheduled_rate(prices.get(cost_key))
+
+
+def _scheduled_image_output_rate(model_info: ModelInfo, usage: Usage, tier: Mapping[str, object]) -> float | None:
+    if tier.get("_scheduled_image_output") is not True:
+        return None
+    if usage.completion_tokens_details is not None:
+        details: Final = parse_completion_tokens_details(usage)
+        if any(details[kind] > 0 for kind in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")):
+            return None
+    return get_cost_per_unit(model_info, "output_cost_per_image_token", None)
 
 
 def _get_tiered_base_costs(
@@ -424,9 +436,15 @@ def _get_tiered_base_costs(
     exact_output: Final = _registered_scheduled_tier_output_rate(
         tier, get_service_tier_cost_key("output_cost_per_token", service_tier)
     )
+    output: Final = standard_output if exact_output is None else exact_output
+    image_output: Final = (
+        _scheduled_image_output_rate(model_info, usage, tier)
+        if exact_output is None and standard_output == 0.0
+        else None
+    )
     return (
         tier_rate(tier, "input_cost_per_token"),
-        standard_output if exact_output is None else exact_output,
+        output if image_output is None else image_output,
         cache_creation_cost,
         tier_rate(tier, "cache_creation_input_token_cost_above_1hr")
         if "cache_creation_input_token_cost_above_1hr" in tier
@@ -593,18 +611,20 @@ def _off_peak_reasoning_rate(off_peak: Mapping[str, object], service_tier: str |
     return standard if exact is None else exact
 
 
-def parse_registered_schedule_rate(value: object) -> float | None:
-    """Validate exact registered rates before they can replace an active scheduled rate."""
+def parse_scheduled_rate(value: object) -> float | None:
+    """Validate a per-unit price before using it in scheduled rate precedence."""
     rate: Final = parse_off_peak_rate(value)
     return rate if rate is not None and rate >= 0 and math.isfinite(rate) else None
 
 
 def is_active_scheduled_price_window(off_peak: object) -> bool:
-    """Identify a scheduled window whose billing precedence was changed by registration."""
+    """Identify a scheduled window that reservation should price using the billing resolver."""
     if not isinstance(off_peak, Mapping):
         return False
     window: Final = cast(Mapping[str, object], off_peak)  # cast-ok: pricing keys are strings
-    return "_registered_reasoning_by_tier" in window and _is_off_peak(window)
+    return (
+        "_registered_reasoning_by_tier" in window or window.get("_validated_scheduled_rates") is True
+    ) and _is_off_peak(window)
 
 
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:

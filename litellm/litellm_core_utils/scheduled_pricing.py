@@ -15,6 +15,15 @@ from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 
 _SCHEDULED_PRICING: Final = "scheduled_pricing"
 _METADATA: Final = frozenset({"effective_at", "source", _SCHEDULED_PRICING})
+_WINDOW_RATE_FIELDS: Final = frozenset(
+    {
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "output_cost_per_reasoning_token",
+        "cache_read_input_token_cost",
+        "cache_creation_input_token_cost",
+    }
+)
 
 P: Final = ParamSpec("P")
 R: Final = TypeVar("R")
@@ -39,6 +48,22 @@ def _effective_at(value: object) -> datetime | None:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
+def _scheduled_window(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return value
+    from litellm.litellm_core_utils.llm_cost_calc.utils import parse_scheduled_rate
+
+    rates: Final = cast(Mapping[object, object], value)  # cast-ok: the mapping's keys and values need validation
+    validated: Final = {
+        key: rate
+        for key, rate in rates.items()
+        if key not in _WINDOW_RATE_FIELDS or parse_scheduled_rate(rate) is not None
+    }
+    if len(validated) != len(rates) and not _WINDOW_RATE_FIELDS.isdisjoint(validated):
+        validated["_validated_scheduled_rates"] = True
+    return validated
+
+
 def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:
     raw_schedule: Final = row.get(_SCHEDULED_PRICING)
     if not isinstance(raw_schedule, list):
@@ -58,7 +83,11 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
         key=lambda pair: pair[0],
     )
     prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
-    scheduled_prices: Final = {key: value for key, value in prices.items() if isinstance(key, str) and key not in kept}
+    scheduled_prices: Final = {
+        key: _scheduled_window(value) if key == "off_peak_pricing" else value
+        for key, value in prices.items()
+        if isinstance(key, str) and key not in kept
+    }
     if not protected or not scheduled_prices:
         return {key: value for key, value in scheduled_prices.items() if _differs(row, key, value)}
 

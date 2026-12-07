@@ -45,7 +45,7 @@ from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
 from openai.types.chat.completion_create_params import ResponseFormat
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import BaseModel, ConfigDict, JsonValue, StrictFloat, StrictInt, TypeAdapter, ValidationError, with_config
 
 import litellm
 import litellm.litellm_core_utils
@@ -3468,6 +3468,7 @@ _DIRECTION_RATE_FIELDS: Final = MappingProxyType(
 )
 _RATE_TABLE: Final = TypeAdapter(Mapping[str, object])
 _RATE_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_PROMPT_TIER_RANGE: Final = TypeAdapter(tuple[StrictInt | StrictFloat, StrictInt | StrictFloat])
 
 
 def _is_overridden_rate(name: str, overridden_fields: tuple[str, ...]) -> bool:
@@ -3488,11 +3489,21 @@ def _has_finite_scheduled_rate(value: object) -> bool:
     return rate is not None and math.isfinite(rate)
 
 
+def _prompt_tier_start(tier: Mapping[str, object]) -> int | float | None:
+    try:
+        bounds: Final = _PROMPT_TIER_RANGE.validate_python(tier.get("range"))
+    except ValidationError:
+        return None
+    start, end = bounds
+    return start if 0 <= start < end else None
+
+
 def _scheduled_tier_with_flat_prices(
     tier: Mapping[str, object],
     overridden_fields: tuple[str, ...],
     rates: Mapping[str, object],
     exact_output: Mapping[str, object],
+    use_image_output: bool,
 ) -> Mapping[str, object]:
     input_key: Final = "input_cost_per_token"
     tier_input: Final = tier.get(input_key)
@@ -3505,7 +3516,38 @@ def _scheduled_tier_with_flat_prices(
         **_without_overridden_rates(tier, removed_fields),
         **{key: price for key, price in rates.items() if key in overridden_fields and (has_input or key != input_key)},
         "_registered_output_by_tier": dict(exact_output),
+        **({"_scheduled_image_output": True} if use_image_output else {}),
     }
+
+
+def _scheduled_tiers_with_flat_prices(
+    tiers: tuple[Mapping[str, object], ...],
+    overridden_fields: tuple[str, ...],
+    scheduled_rates: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
+    from litellm.litellm_core_utils.llm_cost_calc.utils import parse_scheduled_rate
+
+    exact_output: Final = {rate: price for rate, price in scheduled_rates.items() if rate not in overridden_fields}
+    zero_text_output: Final = parse_scheduled_rate(scheduled_rates.get("output_cost_per_token")) == 0.0
+    starts: Final = tuple(_prompt_tier_start(tier) for tier in tiers) if zero_text_output else (None,) * len(tiers)
+    first_text_price: Final = min(
+        (
+            start
+            for tier, start in zip(tiers, starts)
+            if start is not None and parse_scheduled_rate(tier.get("output_cost_per_token")) is not None
+        ),
+        default=None,
+    )
+    return [
+        _scheduled_tier_with_flat_prices(
+            tier,
+            overridden_fields,
+            scheduled_rates,
+            exact_output,
+            use_image_output=start is not None and (first_text_price is None or start < first_text_price),
+        )
+        for tier, start in zip(tiers, starts)
+    ]
 
 
 def _rate_table_with_flat_prices(
@@ -3523,13 +3565,7 @@ def _rate_table_with_flat_prices(
                 return [{**_without_overridden_rates(tier, overridden_fields), **flat_prices} for tier in tiers]
             if not scheduled_rates:
                 return table
-            exact_output: Final = {
-                rate: price for rate, price in scheduled_rates.items() if rate not in overridden_fields
-            }
-            return [
-                _scheduled_tier_with_flat_prices(tier, overridden_fields, scheduled_rates, exact_output)
-                for tier in tiers
-            ]
+            return _scheduled_tiers_with_flat_prices(tiers, overridden_fields, scheduled_rates)
         if name == "off_peak_pricing":
             rates: Final = _RATE_TABLE.validate_python(table)
             kept: Final = _without_overridden_rates(rates, overridden_fields)
@@ -3538,7 +3574,7 @@ def _rate_table_with_flat_prices(
 
             from litellm.litellm_core_utils.llm_cost_calc.utils import (
                 SERVICE_TIER_COST_KEY_SUFFIXES,
-                parse_registered_schedule_rate,
+                parse_scheduled_rate,
             )
 
             overrides: Final = itertools.chain.from_iterable(
@@ -3548,17 +3584,13 @@ def _rate_table_with_flat_prices(
             active: Final = {
                 rate: scheduled_rates.get(rate, price)
                 for rate, price in overrides
-                if _has_finite_scheduled_rate(rates.get(rate))
+                if parse_scheduled_rate(rates.get(rate)) is not None
             }
             service_rates: Final = {
                 suffix.removeprefix("_"): price
                 for suffix in SERVICE_TIER_COST_KEY_SUFFIXES
                 if "output_cost_per_reasoning_token" in active
-                and (
-                    price := parse_registered_schedule_rate(
-                        scheduled_rates.get("output_cost_per_reasoning_token" + suffix)
-                    )
-                )
+                and (price := parse_scheduled_rate(scheduled_rates.get("output_cost_per_reasoning_token" + suffix)))
                 is not None
             }
             return {
@@ -3582,16 +3614,21 @@ def without_overridden_price_variants(
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
     each tier carries the flat price instead. Scheduled tiers preserve registered service-specific output rates.
     Scheduled windows only replace rates billing would apply and preserve exact service-specific reasoning rates."""
+    from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES, parse_scheduled_rate
+
     flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
+        {
+            cost_field: price
+            for cost_field in _TOKEN_COST_FIELDS
+            if (price := value.get(cost_field)) is not None
+            and (not preserve_scheduled_precedence or parse_scheduled_rate(price) is not None)
+        }
     )
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
     )
     if not overridden_fields and not preserve_scheduled_precedence:
         return entry
-    from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-
     scheduled_rates: Final = (
         MappingProxyType(
             {
@@ -3601,7 +3638,7 @@ def without_overridden_price_variants(
                     ("", *SERVICE_TIER_COST_KEY_SUFFIXES),
                 )
                 if (not suffix or base_rate != "input_cost_per_token")
-                and value.get(rate := base_rate + suffix) is not None
+                and parse_scheduled_rate(value.get(rate := base_rate + suffix)) is not None
             }
         )
         if preserve_scheduled_precedence
