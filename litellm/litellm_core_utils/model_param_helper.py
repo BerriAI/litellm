@@ -62,7 +62,7 @@ _PARAMS_WITH_CREDENTIAL_ENTRIES: Final = frozenset({"tools", "mcp_servers"})
 _ENTRY_CREDENTIAL_KEYS: Final = frozenset({"authorization", "authorization_token", "headers"})
 
 
-_IMAGE_UPLOAD_PARAMS: Final = frozenset({"image", "mask"})
+_IMAGE_UPLOAD_PARAMS: Final = frozenset({"image", "mask", "markup"})
 _GEMINI_IMAGE_PARAMS: Final = frozenset(
     {*IMAGE_CONFIG_FIELDS, "imageSize", "image_size", "aspectRatio", "aspect_ratio"}
 )

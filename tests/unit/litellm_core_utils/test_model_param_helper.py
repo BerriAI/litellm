@@ -144,7 +144,7 @@ def test_image_settings_reach_cache_key_and_logged_model_parameters(
     assert ModelParamHelper.get_standard_logging_model_parameters({setting: first_value}) == {setting: first_value}
 
 
-@pytest.mark.parametrize("upload", ["image", "mask"])
+@pytest.mark.parametrize("upload", ["image", "mask", "markup"])
 def test_image_edit_uploads_stay_out_of_logged_model_parameters(upload: str) -> None:
     assert ModelParamHelper.get_standard_logging_model_parameters({upload: b"png bytes", "size": "1024x1024"}) == {
         "size": "1024x1024"
