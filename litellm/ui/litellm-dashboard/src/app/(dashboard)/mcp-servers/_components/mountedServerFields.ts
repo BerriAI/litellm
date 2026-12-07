@@ -1,4 +1,10 @@
-import { AUTH_TYPE, OAUTH_FLOW, TRANSPORT, isClientForwardedTokenMode } from "@/components/mcp_tools/types";
+import {
+  AUTH_TYPE,
+  OAUTH_FLOW,
+  TOKEN_CLAIM_CHECK_FIELDS,
+  TRANSPORT,
+  isClientForwardedTokenMode,
+} from "@/components/mcp_tools/types";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 
 export interface MountedFieldNames {
@@ -150,7 +156,7 @@ export const mountedEditFieldNames = (values: Record<string, unknown>): MountedF
       ...(isOpenApi ? ["spec_path"] : []),
       ...(isStdio ? ["command", "args", "env_json", "stdio_config"] : ["auth_type"]),
       ...(isStdio ? [] : authSubtreeRoot(gates)),
-      ...(!isStdio && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge"] : []),
+      ...(!isStdio && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge", ...TOKEN_CLAIM_CHECK_FIELDS] : []),
       "env_vars",
       ...permissionSectionRoot(gates.authType, values.extra_headers),
     ]),
@@ -178,7 +184,9 @@ export const mountedCreateFieldNames = (values: Record<string, unknown>): Mounte
       ...(isOpenApi && values.is_byok ? ["byok_description", "byok_api_key_help_url"] : []),
       ...(authSectionMounted ? ["auth_type"] : []),
       ...(authSectionMounted ? authSubtreeRoot(gates) : []),
-      ...(authSectionMounted && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge"] : []),
+      ...(authSectionMounted && isClientForwardedTokenMode(gates.authType)
+        ? ["dcr_bridge", ...TOKEN_CLAIM_CHECK_FIELDS]
+        : []),
       ...(isStdio ? ["stdio_config"] : []),
       "env_vars",
       ...permissionSectionRoot(gates.authType, values.extra_headers),

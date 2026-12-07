@@ -10,6 +10,7 @@ import {
   MCP_OAUTH2_FLOW_INTERACTIVE,
   MCP_OAUTH2_FLOW_M2M,
   OAUTH_FLOW,
+  TOKEN_CLAIM_LIST_FIELDS,
   TRANSPORT,
   isClientForwardedTokenMode,
   preservedAdminCredentials,
@@ -32,6 +33,10 @@ export interface EditServerFormValues {
   readonly delegate_auth_to_upstream?: boolean;
   readonly oauth_passthrough?: boolean;
   readonly dcr_bridge?: boolean;
+  readonly accepted_audiences?: readonly string[];
+  readonly accepted_scopes?: readonly string[];
+  readonly required_scopes?: readonly string[];
+  readonly scopes_jwt_field?: string | null;
   readonly token_validation_json?: string;
   readonly mcp_access_groups?: readonly MCPAccessGroupValue[];
   readonly transport?: string;
@@ -60,6 +65,10 @@ export interface EditServerPayload {
   readonly delegate_auth_to_upstream: boolean;
   readonly oauth_passthrough: boolean;
   readonly dcr_bridge: boolean;
+  readonly accepted_audiences?: readonly string[];
+  readonly accepted_scopes?: readonly string[];
+  readonly required_scopes?: readonly string[];
+  readonly scopes_jwt_field?: string | null;
   readonly stdio_config: undefined;
   readonly env_json: undefined;
   readonly command?: string;
@@ -216,6 +225,11 @@ const buildCredentials = (credentialValues: unknown): Readonly<Record<string, un
     return filteredScopes.length > 0 ? [[key, filteredScopes] as const] : [];
   });
   return Object.fromEntries(kept);
+};
+
+const CLEARED_TOKEN_CLAIM_CHECKS = {
+  ...Object.fromEntries(TOKEN_CLAIM_LIST_FIELDS.map((field) => [field, []])),
+  scopes_jwt_field: null,
 };
 
 const unmountedOauth2Endpoints = (authType: string | undefined) =>
@@ -418,6 +432,11 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     dcr_bridge: isClientForwardedTokenMode(restValues.auth_type)
       ? Boolean(dcrBridgeRaw ?? mcpServer.dcr_bridge)
       : false,
+    ...(isClientForwardedTokenMode(mcpServer.auth_type) &&
+    restValues.auth_type !== undefined &&
+    !isClientForwardedTokenMode(restValues.auth_type)
+      ? CLEARED_TOKEN_CLAIM_CHECKS
+      : {}),
     ...(restValues.auth_type === AUTH_TYPE.OAUTH2 && restValues.oauth_flow_type
       ? {
           oauth2_flow:

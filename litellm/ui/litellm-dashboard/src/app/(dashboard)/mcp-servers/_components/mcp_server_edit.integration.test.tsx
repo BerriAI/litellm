@@ -99,6 +99,20 @@ const EXPECTED_BASE: Readonly<Record<string, unknown>> = {
   url: "https://example.com/mcp",
 };
 
+const NO_TOKEN_CLAIM_CHECKS = {
+  accepted_audiences: [],
+  accepted_scopes: [],
+  required_scopes: [],
+  scopes_jwt_field: undefined,
+};
+
+const SAVED_TOKEN_CLAIM_CHECKS = {
+  accepted_audiences: ["api://billing"],
+  accepted_scopes: ["Mcp Invoke", "mcp:read"],
+  required_scopes: ["mcp:write"],
+  scopes_jwt_field: "realm_access.roles",
+};
+
 const without = (keys: readonly string[]): Record<string, unknown> =>
   Object.fromEntries(Object.entries(EXPECTED_BASE).filter(([k]) => !keys.includes(k)));
 
@@ -267,6 +281,7 @@ const CASES: readonly Case[] = [
     server: { ...BASE, auth_type: "true_passthrough", credentials: CREDS },
     expected: {
       ...EXPECTED_BASE,
+      ...NO_TOKEN_CLAIM_CHECKS,
       auth_type: "true_passthrough",
       credentials: { client_id: "cid", client_secret: "csec" },
       authorization_url: undefined,
@@ -278,8 +293,20 @@ const CASES: readonly Case[] = [
     server: { ...BASE, auth_type: "oauth_delegate", credentials: CREDS },
     expected: {
       ...EXPECTED_BASE,
+      ...NO_TOKEN_CLAIM_CHECKS,
       auth_type: "oauth_delegate",
       credentials: { client_id: "cid", client_secret: "csec" },
+      authorization_url: undefined,
+      token_url: undefined,
+    },
+  },
+  {
+    label: "oauth_delegate round-trips its saved caller token checks",
+    server: { ...BASE, auth_type: "oauth_delegate", ...SAVED_TOKEN_CLAIM_CHECKS },
+    expected: {
+      ...EXPECTED_BASE,
+      ...SAVED_TOKEN_CLAIM_CHECKS,
+      auth_type: "oauth_delegate",
       authorization_url: undefined,
       token_url: undefined,
     },
@@ -294,6 +321,7 @@ const CASES: readonly Case[] = [
     server: { ...BASE, auth_type: "true_passthrough", dcr_bridge: true },
     expected: {
       ...EXPECTED_BASE,
+      ...NO_TOKEN_CLAIM_CHECKS,
       auth_type: "true_passthrough",
       dcr_bridge: true,
       authorization_url: undefined,

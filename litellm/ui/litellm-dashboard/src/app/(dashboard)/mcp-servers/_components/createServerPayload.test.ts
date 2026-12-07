@@ -310,3 +310,18 @@ describe("buildCreateServerPayload mcp_info", () => {
     expect(payload.stdio_config).toBeUndefined();
   });
 });
+
+describe("buildCreateServerPayload caller token checks", () => {
+  it.each([["true_passthrough"], ["oauth_delegate"]])(
+    "sends the checks exactly as typed for %s (characterizes the one-exact-claim-value ruling)",
+    (authType) => {
+      const checks = {
+        accepted_audiences: ["api://billing"],
+        accepted_scopes: ["Mcp Invoke", "a,b"],
+        required_scopes: ["https://x.example.com/roles admin"],
+        scopes_jwt_field: " realm_access.roles ",
+      };
+      expect(payloadOf(build({ auth_type: authType, ...checks }))).toMatchObject(checks);
+    },
+  );
+});

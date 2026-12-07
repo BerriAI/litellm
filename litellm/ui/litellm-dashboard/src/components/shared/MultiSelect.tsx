@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Combobox,
@@ -36,9 +36,13 @@ interface MultiSelectProps {
   disabled?: boolean;
   loading?: boolean;
   allowCustomValues?: boolean;
+  /** interface-ok: keeps each typed value exactly as entered: no comma split, no trim, case-sensitive duplicate check, Enter adds it. */
+  verbatimCustomValues?: boolean;
   className?: string;
   contentClassName?: string;
 }
+
+type ChipsInputKeyDown = NonNullable<ComponentProps<typeof ComboboxChipsInput>["onKeyDown"]>;
 
 const splitOnCommas = (raw: string): string[] =>
   raw
@@ -65,12 +69,14 @@ export function MultiSelect({
   disabled = false,
   loading = false,
   allowCustomValues = false,
+  verbatimCustomValues = false,
   className,
   contentClassName,
 }: MultiSelectProps) {
   const { t } = useTranslation();
   const anchor = useComboboxAnchor();
   const [query, setQuery] = useState("");
+  const [verbatimOpen, setVerbatimOpen] = useState(false);
   const safeOptions = options.filter(
     (option): option is MultiSelectOption =>
       option != null && typeof option.value === "string" && option.value.length > 0,
@@ -84,8 +90,11 @@ export function MultiSelect({
           value: selectedValue,
         },
     );
-  const customOption = query.trim();
-  const customOptionExists = safeOptions.some((option) => option.value.toLowerCase() === customOption.toLowerCase());
+  const typedValue = verbatimCustomValues ? query : query.trim();
+  const customOption = typedValue.trim() ? typedValue : "";
+  const customOptionExists = safeOptions.some((option) =>
+    verbatimCustomValues ? option.value === customOption : option.value.toLowerCase() === customOption.toLowerCase(),
+  );
   const items =
     allowCustomValues && customOption && !customOptionExists
       ? [...safeOptions, { label: t("shared.multiSelect.createOption", { value: customOption }), value: customOption }]
@@ -94,10 +103,21 @@ export function MultiSelect({
   const canClear = (selected: MultiSelectOption[]) => selected.length > 0 && !disabled && !loading;
   const inputPlaceholder = selectedOptions.length ? undefined : placeholder;
 
+  const handleVerbatimEnter: ChipsInputKeyDown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    event.preventBaseUIHandler();
+    setVerbatimOpen(false);
+    if (!customOption) return;
+    if (!value.includes(customOption)) onValueChange([...value, customOption]);
+    setQuery("");
+  };
+
   const handleValueChange = (selected: MultiSelectOption[]) => {
-    const next = allowCustomValues
-      ? selected.flatMap((option) => (value.includes(option.value) ? [option.value] : splitOnCommas(option.value)))
-      : selected.map((option) => option.value);
+    const next =
+      allowCustomValues && !verbatimCustomValues
+        ? selected.flatMap((option) => (value.includes(option.value) ? [option.value] : splitOnCommas(option.value)))
+        : selected.map((option) => option.value);
     onValueChange(Array.from(new Set(next)));
     setQuery("");
   };
@@ -105,6 +125,7 @@ export function MultiSelect({
   return (
     <Combobox
       multiple
+      {...(verbatimCustomValues ? { open: verbatimOpen, onOpenChange: setVerbatimOpen } : {})}
       items={items}
       value={selectedOptions}
       onValueChange={handleValueChange}
@@ -137,6 +158,7 @@ export function MultiSelect({
                 aria-describedby={describedBy}
                 placeholder={loading ? t("shared.multiSelect.loading") : inputPlaceholder}
                 className="min-w-8"
+                onKeyDown={verbatimCustomValues ? handleVerbatimEnter : undefined}
                 aria-label={placeholder || undefined}
               />
               {canClear(selected) && (
