@@ -151,7 +151,7 @@ def _returns_logprobs(model: str) -> bool:
     catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
     bare_model: Final = model.removeprefix("mistral/")
     row: Final = as_str_mapping(catalog.get(f"mistral/{bare_model}")) or as_str_mapping(catalog.get(bare_model))
-    return row is not None and row.get("supports_logprobs") is True
+    return row is not None and row.get("litellm_provider") == "mistral" and row.get("supports_logprobs") is True
 
 
 class MistralConfig(OpenAIGPTConfig):

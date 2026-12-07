@@ -2037,6 +2037,11 @@ def logprobs_capabilities(local_model_cost_map: None, monkeypatch: pytest.Monkey
         monkeypatch.setitem(
             litellm.model_cost, f"mistral/{model}", {"litellm_provider": "mistral", "mode": "chat", **extra}
         )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "another-provider-with-logprobs",
+        {"litellm_provider": "openai", "mode": "chat", "supports_logprobs": True},
+    )
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["mistral", "codestral"])
@@ -2072,6 +2077,7 @@ def test_logprobs_are_sent_for_a_model_that_returns_them(
         ("without-logprobs", _LOGPROBS),
         ("without-logprobs", {"logprobs": True}),
         ("not-in-the-cost-map", {"logprobs": True}),
+        ("another-provider-with-logprobs", {"logprobs": True}),
         ("with-logprobs", {"top_logprobs": 2}),
         ("with-logprobs", {"logprobs": False, "top_logprobs": 2}),
     ],
