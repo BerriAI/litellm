@@ -1838,6 +1838,7 @@ async def _native_authorize(client_id, session_user_id="u1", lookup=None, **over
         "response_type": "code",
         "session_user_id": session_user_id,
         "lookup_consent_teams": lookup if lookup is not None else _ConsentTeams(),
+        "lookup_teams_from_database": lookup if lookup is not None else _ConsentTeams(),
     }
     return await native_client_authorize(**{**arguments, **overrides})
 
@@ -2020,10 +2021,10 @@ def _token_request(key=MOYAI_KEY, **claims):
     return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
 
 
-async def _moyai_code(cache):
+async def _moyai_code(cache, also_registered=()):
     """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
     callback = "https://moyai.example/auth/litellm/callback"
-    client_id = (await _register([callback]))["client_id"]
+    client_id = (await _register([callback, *also_registered]))["client_id"]
     consent = await _native_authorize(
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
@@ -2154,6 +2155,48 @@ async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moya
 
 
 @pytest.mark.asyncio
+async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database():
+    """Nobody reviews a team picked without an approval page, so it comes from the database row the
+    minter re-checks: a user the cache still shows with no team returns with the team they just joined,
+    and one it shows with a single team is asked which of their two to use. Every other sign-in keeps
+    reading the cached user."""
+    client_id = (await _register([MOYAI_CALLBACK, LOOPBACK_REDIRECT_URI]))["client_id"]
+    cached, moyai = _ConsentTeams(()), {"lookup_hosted_redirect_origin": _connected("https://moyai.example")}
+    joined_first_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        **moyai,
+    )
+    minter = _Minter()
+    await _redeem(
+        _code_from(joined_first_team),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+    )
+    assert minter.calls == [("u1", "team-b")]
+    joined_second_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams(),
+        **moyai,
+    )
+    assert (
+        '<option value="team-a">Team A</option><option value="team-b">team-b</option>'
+        in joined_second_team.body.decode()
+    )
+    assert cached.calls == []
+    database = _ConsentTeams()
+    await _native_authorize(client_id, lookup_consent_teams=cached, lookup_teams_from_database=database, **moyai)
+    assert (cached.calls, database.calls) == (["u1"], [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "redirect_uri, connected",
     [
@@ -2203,6 +2246,27 @@ async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(conne
     reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
     assert reconnected.status_code == 200
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", ["https://moyai.example", "https://next-moyai.example"])
+async def test_a_sign_in_whose_client_lists_another_deployment_is_never_renewed(connected_now):
+    """A sign-in does not record which callback it used. A client that registers the next deployment's
+    address next to the current one must not carry its sign-in across the switch, so it is not renewed
+    under either."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache, ["https://next-moyai.example/auth/litellm/callback"])
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {
+        **grant,
+        "grant_type": "refresh_token",
+        "refresh_token": payload["refresh_token"],
+        "lookup_hosted_redirect_origin": _connected(connected_now),
+    }
+    refused = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    assert minter.calls == [("u1", "team-b")]
 
 
 @pytest.mark.asyncio
