@@ -8452,3 +8452,54 @@ async def test_gemini_live_tool_call_after_response_cancel_still_reaches_the_cli
 
     resumed: Final = _events_sent_to_client(streaming)[len(cancelled_events) + len(after_cancel) :]
     assert "response.output_audio.delta" in [event["type"] for event in resumed], resumed
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_before_the_first_gemini_live_output_drops_the_whole_answer(monkeypatch):
+    """A cancel sent while Gemini is still preparing the answer must drop it through the pause
+    between a holding line and the answer, and the dropped answer's tokens and searches are still billed."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE), {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {
+                    "turnComplete": True,
+                    "interactionStatus": "IN_PROGRESS",
+                    "groundingMetadata": {"webSearchQueries": ["weather in Chennai"]},
+                },
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 50, "responseTokenCount": 8, "totalTokenCount": 58},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 20, "responseTokenCount": 5, "totalTokenCount": 25},
+            }
+        ),
+    )
+    next_turn: Final = _events_sent_to_client(streaming)[len(before_answer) :]
+    next_turn_types: Final = [event["type"] for event in next_turn]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types.count("response.done")) == (
+        1,
+        1,
+    ), next_turn
+    next_done: Final = next_turn[-1]["response"]
+    assert (
+        next_done["status"],
+        next_done["usage"]["total_tokens"],
+        next_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == ("completed", 125, 1), next_done

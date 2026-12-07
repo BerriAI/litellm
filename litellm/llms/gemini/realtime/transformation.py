@@ -300,6 +300,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._hold_suspended_until_idle: bool = False
         self._cancelled_response_id: str | None = None
         self._discarding_cancelled_turn: bool = False
+        self._awaiting_response: bool = False
+        self._carried_grounding_metadata: tuple[Mapping[str, object], ...] = ()
         self._closed_output_item_id: str | None = None
         self._output_index: int = 0
         self._response_output_count: int = 0
@@ -448,6 +450,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not self._manual_activity_open:
             return ()
         self._manual_activity_open = False
+        self._awaiting_response = True
         self._note_user_turn()
         activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
         return (json.dumps({"realtimeInput": activity_end}),)
@@ -1007,6 +1010,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not text:
             return []
 
+        self._awaiting_response = True
         self._note_user_turn()
         client_content_message: Final = {
             "clientContent": {
@@ -1402,6 +1406,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _end_response(self) -> None:
         self._in_progress_response_id = None
+        self._awaiting_response = False
         self._held_answer_started = False
         self._user_turn_in_thinking_pause = False
         self._output_index = 0
@@ -1415,6 +1420,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     ) -> RealtimeResponseTypedDict | None:
         response_id: Final = realtime_response_transform_input["current_response_id"]
         if response_id is None:
+            self._discarding_cancelled_turn = self._discarding_cancelled_turn or self._awaiting_response
+            self._awaiting_response = False
             return {**realtime_response_transform_input, "response": []}
         output_item_id: Final = realtime_response_transform_input["current_output_item_id"]
         delta_type: Final = realtime_response_transform_input["current_delta_type"]
@@ -1463,8 +1470,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if server_content is None:
             return message
         remaining_frame: Final = dict(frame)
+        self._carried_grounding_metadata = (
+            *self._carried_grounding_metadata,
+            *_grounding_metadata_from_frame(frame),
+        )
         if "turnComplete" in server_content:
-            self._discarding_cancelled_turn = False
+            self._discarding_cancelled_turn = server_content.get("interactionStatus") == "IN_PROGRESS"
             self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(remaining_frame)
         return json.dumps(
             {
@@ -1667,7 +1678,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     {**cast(dict, message), "usageMetadata": resolved_usage_metadata},
                 ),
             )
-            grounding_metadata: Final = _grounding_metadata_from_frame(message)
+            grounding_metadata: Final = (*self._carried_grounding_metadata, *_grounding_metadata_from_frame(message))
+            self._carried_grounding_metadata = ()
             if grounding_metadata:
                 VertexGeminiConfig._set_grounding_usage_counters(  # pyright: ignore[reportPrivateUsage]  # shared with the chat path; no public alias exists yet
                     _chat_completion_usage, grounding_metadata
@@ -1904,6 +1916,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
+        if realtime_response_transform_input["current_response_id"] is not None:
+            self._awaiting_response = False
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
                 server_frame, current_conversation_id, session_configuration_request
