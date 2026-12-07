@@ -10,7 +10,7 @@ import queue
 import threading
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -6659,6 +6659,50 @@ async def test_native_atext_completion_stream_hides_the_usage_chunk_the_proxy_as
         (None, "length"),
     ]
     assert all(frame.usage is None for frame in frames)
+
+
+class _OneTextChunkThenStall(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        frame: Final = {
+            "id": "cmpl-stall",
+            "object": "text_completion",
+            "created": 1,
+            "model": "code-model",
+            "choices": [{"index": 0, "text": "def ", "finish_reason": None, "logprobs": None}],
+        }
+        yield f"data: {json.dumps(frame)}\n\n".encode()
+        raise httpx.ReadTimeout("")
+
+
+def _stalls_after_one_text_chunk(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_OneTextChunkThenStall())
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_atext_completion_stream_names_the_stream_timeout_not_the_request_timeout() -> None:
+    upstream: Final = AsyncOpenAI(
+        api_key="transport-only",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_stalls_after_one_text_chunk)),
+    )
+    response: Final = await litellm.atext_completion(
+        model="text-completion-openai/code-model",
+        prompt="hi",
+        client=upstream,
+        api_key="transport-only",
+        stream=True,
+        stream_timeout=0.5,
+        timeout=600,
+    )
+
+    with pytest.raises(litellm.Timeout) as excinfo:
+        async for _ in response:
+            pass
+
+    assert excinfo.value.status_code == 408
+    assert "the provider sent no data within the 0.5s read timeout and did not close the connection" in str(
+        excinfo.value
+    )
+    assert "raise stream_timeout" in str(excinfo.value)
 
 
 def test_native_text_completion_stream_keeps_the_usage_chunk_the_client_asked_for():
