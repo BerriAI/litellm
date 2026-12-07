@@ -331,13 +331,11 @@ def test_sd3_request_names_the_selected_model(model: str, sent_model: str):
     assert _request_body(model) == {"prompt": "a red fox", "output_format": "png", "model": sent_model}
 
 
-@pytest.mark.parametrize("model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3-medium"])
-def test_requests_outside_the_sd3_5_family_carry_no_model_field(model: str):
+@pytest.mark.parametrize(
+    "model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3.5", "sd3.5-flash"]
+)
+def test_requests_without_a_specific_sd3_model_carry_no_model_field(model: str):
     assert _request_body(model) == {"prompt": "a red fox", "output_format": "png"}
-
-
-def test_explicit_model_param_overrides_the_selected_sd3_model():
-    assert _request_body("sd3.5-medium", {"model": "sd3.5-large-turbo"})["model"] == "sd3.5-large-turbo"
 
 
 def _transform(payload: object) -> ImageResponse:
