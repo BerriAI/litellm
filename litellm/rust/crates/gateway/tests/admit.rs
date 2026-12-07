@@ -253,6 +253,7 @@ fn an_hour() -> i64 {
 enum AuthTable {
     Organization,
     Membership,
+    Config,
 }
 
 impl AuthTable {
@@ -263,6 +264,9 @@ impl AuthTable {
             }
             Self::Membership => {
                 r#"ALTER TABLE "LiteLLM_TeamMembership" RENAME COLUMN "total_spend" TO "unavailable_total_spend""#
+            }
+            Self::Config => {
+                r#"ALTER TABLE "LiteLLM_Config" RENAME COLUMN "param_value" TO "unavailable_param_value""#
             }
         }
     }
@@ -407,6 +411,9 @@ impl Sent {
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
 #[case::model_info_mode("model_info_mode")]
+#[case::customer_apps("customer_apps")]
+#[case::customer_apps_undefined("customer_apps_undefined")]
+#[case::customer_apps_unread("customer_apps_unread")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
