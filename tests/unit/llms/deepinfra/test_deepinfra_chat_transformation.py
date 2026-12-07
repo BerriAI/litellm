@@ -262,3 +262,19 @@ def test_deepinfra_reasoning_models_support_and_forward_reasoning_effort(
         drop_params=False,
     )
     assert mapped == {"reasoning_effort": "low"}
+
+
+@pytest.mark.parametrize(
+    ("param", "value"),
+    (("seed", 7), ("logprobs", True), ("user", "user-1")),
+)
+def test_deepinfra_forwards_documented_seed_logprobs_and_user(param: str, value: object) -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(
+        model="meta-llama/Llama-3.3-70B-Instruct",
+        custom_llm_provider="deepinfra",
+        **{param: value},
+    )
+
+    assert optional_params.get(param) == value, f"{param} was not forwarded to DeepInfra: {optional_params}"
