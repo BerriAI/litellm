@@ -15751,7 +15751,7 @@ async def test_managed_authorize_adds_refresh_access_after_merging_the_previous_
     _, signing_key = jwt_oauth_identity
     monkeypatch.setenv("LITELLM_SALT_KEY", "prior-grant-refresh-scope-test-salt")
     server: Final = _cimd_oauth_server().model_copy(
-        update={"client_id": "scope-client", "scopes": ["tools.read", "offline_access"]}
+        update={"client_id": "scope-client", "scopes": ["tools.read", "repo", "offline_access"]}
     )
     global_mcp_server_manager.registry[server.server_id] = server
     credential: Final = db.encrypt_value_helper(
