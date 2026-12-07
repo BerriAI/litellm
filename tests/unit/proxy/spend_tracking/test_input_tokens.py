@@ -18,6 +18,7 @@ import litellm
 from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
+    _count_text_tokens,
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
@@ -923,3 +924,32 @@ async def test_non_ascii_text_in_content_blocks_counts_like_the_same_ascii_text_
     chinese_overhead: Final = await wrapper_overhead(chinese)
     ascii_overhead: Final = await wrapper_overhead(ascii_of_same_count)
     assert all(abs(c - a) <= 4 for c, a in zip(chinese_overhead, ascii_overhead))
+
+
+def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None:
+    """Budget reservation prices an ``input_audio`` block at the text rate, so audio-bearing requests keep the
+    serialised-messages reservation they had before token_counter could count the block (#38459)."""
+    model: Final = "gpt-4o-audio-preview"
+    audio_b64: Final = base64.b64encode(bytes(range(256)) * 400).decode()
+    audio_messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe this recording."},
+                {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
+            ],
+        }
+    ]
+    text_messages: Final = [{"role": "user", "content": "Transcribe this recording."}]
+
+    audio_count: Final = count_input_tokens_for_model(request_body={"messages": audio_messages}, model=model)
+    fallback: Final = _count_text_tokens(model=model, text=audio_messages)
+    text_count: Final = count_input_tokens_for_model(request_body={"messages": text_messages}, model=model)
+
+    assert audio_count is not None, "an audio-bearing request must still be countable"
+    assert fallback > 0, "the serialised fallback must see the base64 payload"
+    assert audio_count >= fallback, (
+        f"audio request reserved {audio_count} tokens, below the pre-#38459 fallback of {fallback}"
+    )
+    assert text_count is not None
+    assert text_count < fallback, "a text-only request must not be floored"

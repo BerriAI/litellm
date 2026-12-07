@@ -27,8 +27,8 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
     model_cost_inputs,
 )
-from litellm.rust_bridge._rust import RustTableSwapped
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.rust_bridge._rust import RustTableSwapped
 from litellm.types.utils import (
     Choices,
     CompletionTokensDetailsWrapper,
@@ -206,7 +206,7 @@ def test_register_model_inherits_builtin_cache_pricing_for_unmapped_key(monkeypa
 
     Regression for the cache-pricing dropout under partial overrides.
     """
-    from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
+    from litellm.cost.shared.utils import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     original_model_cost = litellm.model_cost

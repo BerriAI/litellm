@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
     estimate_image_tokens,
     is_openai_model,
+    messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
@@ -441,6 +442,10 @@ def _served_provider(deployment: object) -> str | None:
     return served_provider
 
 
+def _as_object(value: object) -> object:
+    return value
+
+
 def count_input_tokens_for_model(
     request_body: dict,
     model: str,
@@ -450,8 +455,9 @@ def count_input_tokens_for_model(
     tokenizer: Final = counting.custom_tokenizer
     try:
         if "messages" in request_body:
+            messages: Final = _as_object(request_body.get("messages"))
             try:
-                return litellm.token_counter(
+                counted: Final = litellm.token_counter(
                     model=model,
                     custom_tokenizer=tokenizer,
                     messages=request_body.get("messages") or (),
@@ -460,7 +466,11 @@ def count_input_tokens_for_model(
                     use_default_image_token_count=counting.use_default_image_token_count,
                 )
             except ValueError:
-                return _count_text_tokens(model=model, text=request_body.get("messages"), custom_tokenizer=tokenizer)
+                return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
+            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
+            if messages_contain_input_audio_content_blocks(messages):
+                return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
+            return counted
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
         if "input" in request_body:

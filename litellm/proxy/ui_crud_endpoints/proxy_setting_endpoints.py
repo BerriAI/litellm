@@ -17,7 +17,16 @@ from typing import (
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+    field_validator,
+)
 from pydantic.fields import FieldInfo, PydanticUndefined
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -27,7 +36,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError
@@ -49,7 +60,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -305,6 +316,11 @@ class UISettings(LiteLLMBaseModel):
         description="Prevents Team Admins from deleting users from the teams they manage. Useful for SCIM provisioning where team membership is defined externally.",
     )
 
+    allow_lens_self_opt_out: StrictBool = Field(
+        default=False,
+        description="Allow dashboard users to change their own Lens collection preference.",
+    )
+
     enabled_ui_pages_internal_users: list[str] | None = Field(
         default=None,
         description="List of page keys that internal users (non-admins) can see in the UI sidebar. If not set, all pages are visible based on role permissions.",
@@ -442,6 +458,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "usage_default_time_range",
     "disable_model_add_for_internal_users",
     "disable_team_admin_delete_team_user",
+    "allow_lens_self_opt_out",
     "enabled_ui_pages_internal_users",
     "require_auth_for_public_ai_hub",
     "allow_public_health_readiness_details",
@@ -883,7 +900,12 @@ def _ui_setting_source(
     value: object,
     settings: SettingsStore,
     settings_class: type[BaseModel],
+    stored: Mapping[str, object],
 ) -> FieldSource:
+    if key == "allow_lens_self_opt_out":
+        return "db" if key in stored else "default"
+    if key in stored and key not in settings:
+        return "db"
     if key == ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING:
         configured_value: Final = get_secret(PTU_COST_ATTRIBUTION_ENV_VAR, None)
         return "config" if configured_value is not None or value is True else "default"
@@ -1841,16 +1863,32 @@ async def update_mcp_tool_search_settings(
             detail="Only proxy admins can update MCP tool search settings.",
         )
 
-    return await _update_litellm_setting(
+    from litellm.proxy.proxy_server import llm_router
+
+    saved: Final = await _update_litellm_setting(
         settings=settings,
         settings_key=MCP_TOOL_SEARCH_SETTINGS_KEY,
         success_message="MCP tool search settings updated successfully. Changes will be applied across all pods within 10 seconds.",
         user_api_key_dict=user_api_key_dict,
     )
+    warning: Final = None if settings.rerank_model is None else rerank_model_warning(llm_router, settings.rerank_model)
+    return saved if warning is None else {**saved, "warning": warning}
 
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
 UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
+
+
+@with_service_target(CONFIG_PARAMS_TARGET)
+async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+    record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
+        where={"id": "ui_settings"}
+    )
+    if record is None:
+        return False
+    stored: Final = record.ui_settings
+    parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
+    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
@@ -2061,7 +2099,11 @@ async def get_ui_settings():
     effective_ui_settings: Final[Mapping[str, object]] = MappingProxyType(
         {
             **ui_settings,
-            **{key: proxy_config.settings[key] for key in ALLOWED_UI_SETTINGS_FIELDS if key in proxy_config.settings},
+            **{
+                key: proxy_config.settings[key]
+                for key in ALLOWED_UI_SETTINGS_FIELDS - {"allow_lens_self_opt_out"}
+                if key in proxy_config.settings
+            },
         }
     )
     config: Final[Mapping[str, object]] = MappingProxyType(
@@ -2086,12 +2128,8 @@ async def get_ui_settings():
     )
     source: Final[Mapping[str, FieldSource]] = MappingProxyType(
         {
-            key: (
-                _ui_setting_source(key, values[key], proxy_config.settings, settings_class)
-                if key in proxy_config.settings or key not in ui_settings
-                else "db"
-            )
-            for key in values
+            key: _ui_setting_source(key, value, proxy_config.settings, settings_class, ui_settings)
+            for key, value in values.items()
         }
     )
     response_cache: Final = litellm.cache
@@ -2194,31 +2232,21 @@ async def update_ui_settings(
         changed_keys={k: v for k, v in incoming.items() if k == "enable_moyai_ui"},
     )
 
-    # Merge with existing persisted settings so a partial PATCH doesn't
-    # overwrite fields the caller didn't send.
-    existing: dict[str, JsonValue] = {}
-    db_existing: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
-        where={"id": "ui_settings"}
-    )
-    if db_existing and db_existing.ui_settings:
-        raw: Final = db_existing.ui_settings
-        existing = json.loads(raw) if isinstance(raw, str) else dict(raw)
-
-    ui_settings: Final = {**existing, **incoming}
-
-    await _ui_settings_db(UISettingsRepository(prisma_client)).upsert(
-        where={"id": "ui_settings"},
-        data={
-            "create": {
-                "id": "ui_settings",
-                "ui_settings": json.dumps(ui_settings),
-            },
-            "update": {
-                "ui_settings": json.dumps(ui_settings),
-            },
-        },
-    )
-
+    async with prisma_client.tx() as transaction:
+        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
+        settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
+            "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
+        )
+        row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
+        stored: Final = row.ui_settings if row is not None else None
+        existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
+        ui_settings: Final = {**existing, **incoming}
+        encoded: Final = json.dumps(ui_settings)
+        await settings_table.upsert(
+            where={"id": "ui_settings"},
+            data={"create": {"id": "ui_settings", "ui_settings": encoded}, "update": {"ui_settings": encoded}},
+        )
+    await publish_config_change_for_object_type("litellm_uisettings")
     apply_runtime_general_settings_flags(ui_settings)
 
     # Invalidate + set DualCache so subsequent reads see the new values immediately
