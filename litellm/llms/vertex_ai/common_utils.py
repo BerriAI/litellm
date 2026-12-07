@@ -250,8 +250,12 @@ class VertexAIError(BaseLLMException):
         status_code: int,
         message: str,
         headers: dict | httpx.Headers | None = None,
+        native_finish_reason: str | None = None,
+        response_id: str | None = None,
     ):
         super().__init__(message=message, status_code=status_code, headers=headers)
+        self.native_finish_reason = native_finish_reason
+        self.response_id = response_id
 
 
 def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:

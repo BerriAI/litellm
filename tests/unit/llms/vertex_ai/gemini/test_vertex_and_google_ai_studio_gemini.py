@@ -14652,16 +14652,24 @@ _WEATHER_FUNCTION: Final = {"name": "get_weather", "parameters": {"type": "objec
 
 
 async def _ask_gemini_4_carbon(
-    candidates: Sequence[Mapping[str, object]], usage: Mapping[str, int] = _MALFORMED_USAGE, **extra: object
+    candidates: Sequence[Mapping[str, object]],
+    usage: Mapping[str, int] = _MALFORMED_USAGE,
+    response_id: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    **extra: object,
 ) -> ModelResponse:
     body: Final = {"candidates": list(candidates), "usageMetadata": dict(usage)}
+    if response_id is not None:
+        body["responseId"] = response_id
     return cast(
         ModelResponse,
         await litellm.acompletion(
             model="gemini/gemini-4-carbon",
             messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
             api_key="test-api-key",
-            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))),
+            client=AsyncHTTPHandler(
+                transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body, headers=headers))
+            ),
             **extra,
         ),
     )
@@ -14695,6 +14703,24 @@ async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
 
     assert raised.value.status_code == 500
     assert f"{candidates[0]['finishReason']} and returned no output" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_malformed_finish_with_no_output_keeps_upstream_error_metadata() -> None:
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await _ask_gemini_4_carbon(
+            (_EMPTY_MALFORMED,),
+            response_id="example-response-id",
+            headers={"x-goog-request-id": "example-request-id"},
+        )
+
+    error: Final = raised.value
+    assert error.status_code == 500
+    assert error.native_finish_reason == "MALFORMED_FUNCTION_CALL"
+    assert error.response_id == "example-response-id"
+    assert error.code == "MALFORMED_FUNCTION_CALL"
+    assert error.body == {"code": "MALFORMED_FUNCTION_CALL", "response_id": "example-response-id"}
+    assert error.response.headers["x-goog-request-id"] == "example-request-id"
 
 
 @pytest.mark.asyncio

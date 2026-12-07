@@ -943,6 +943,8 @@ class InternalServerError(openai.InternalServerError):
     response: httpx.Response  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX response
     request: httpx.Request  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX request
     provider_status_code: int | None
+    native_finish_reason: str | None
+    response_id: str | None
 
     def __init__(
         self,
@@ -955,9 +957,13 @@ class InternalServerError(openai.InternalServerError):
         num_retries: int | None = None,
         body: object | None = None,
         provider_status_code: int | None = None,
+        native_finish_reason: str | None = None,
+        response_id: str | None = None,
     ):
         self.status_code = 500
         self.provider_status_code = provider_status_code
+        self.native_finish_reason = native_finish_reason
+        self.response_id = response_id
         self.message = f"litellm.InternalServerError: {message}"
         self.llm_provider = llm_provider
         self.model = model

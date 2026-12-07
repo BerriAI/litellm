@@ -1491,6 +1491,16 @@ def _map_sagemaker_exception(
 _VERTEX_403_STATUS_CODE_PATTERN: Final = re.compile(r"(?<![0-9A-Za-z])403(?![0-9A-Za-z])")
 
 
+def _malformed_error_body(native_finish_reason: str | None, response_id: str | None) -> dict[str, object] | None:
+    if native_finish_reason is None:
+        return None
+    return (
+        {"code": native_finish_reason, "response_id": response_id}
+        if response_id
+        else {"code": native_finish_reason}
+    )
+
+
 def _map_vertex_exception(
     *,
     model: str,
@@ -1695,6 +1705,10 @@ def _map_vertex_exception(
                 ),
             )
         if original_exception.status_code == 500:
+            reason: Final = getattr(original_exception, "native_finish_reason", None)
+            upstream_response_id: Final = getattr(original_exception, "response_id", None)
+            native_reason: Final = reason if isinstance(reason, str) else None
+            upstream_id: Final = upstream_response_id if isinstance(upstream_response_id, str) else None
             raise litellm.InternalServerError(
                 message=f"{custom_llm_provider.capitalize()}Exception InternalServerError - {error_str}",
                 model=model,
@@ -1703,8 +1717,12 @@ def _map_vertex_exception(
                 response=httpx.Response(
                     status_code=500,
                     content=str(original_exception),
+                    headers=_get_response_headers(original_exception),
                     request=httpx.Request(method="completion", url="https://github.com/BerriAI/litellm"),
                 ),
+                body=_malformed_error_body(native_reason, upstream_id),
+                native_finish_reason=native_reason,
+                response_id=upstream_id,
             )
         if original_exception.status_code == 502:
             raise APIConnectionError(
