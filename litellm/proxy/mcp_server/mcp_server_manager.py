@@ -84,6 +84,7 @@ from litellm.mcp_client.client import (
     UpstreamSessionClosedError,
     strip_auth_scheme,
     to_basic_credentials,
+    wait_for_abandoned_stdio_sessions,
 )
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
@@ -2139,16 +2140,6 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
         raise rejection from None
 
 
-async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[_Gathered]) -> _Gathered:
-    with scope:
-        return await call
-    raise asyncio.CancelledError
-
-
-async def _wait_until_done(task: asyncio.Task[object]) -> None:
-    await asyncio.wait((task,))
-
-
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = re.compile(r"^\$\{(X-[^}]+)\}$")
 
@@ -2266,7 +2257,6 @@ class MCPServerManager:
         self.registry: dict[str, MCPServer] = {}
         self._upstream_sessions: dict[_UpstreamSessionKey, PersistentMCPSession] = {}  # mutable-ok: session registry
         self._retiring_upstream_sessions: list[tuple[str, PersistentMCPSession]] = []  # mutable-ok: session registry
-        self._abandoned_tool_calls: set[asyncio.Task[object]] = set()  # mutable-ok: keeps teardown tasks referenced
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
@@ -6956,10 +6946,7 @@ class MCPServerManager:
             session.close()
         try:
             await asyncio.wait_for(
-                asyncio.gather(
-                    *(session.wait_closed() for session in sessions),
-                    *(_wait_until_done(tool_call) for tool_call in tuple(self._abandoned_tool_calls)),
-                ),
+                asyncio.gather(*(session.wait_closed() for session in sessions), wait_for_abandoned_stdio_sessions()),
                 MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
@@ -7298,23 +7285,14 @@ class MCPServerManager:
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
 
-        tool_call_scope: Final = anyio.CancelScope()
-        tool_call_task: Final = asyncio.create_task(_run_in_cancel_scope(tool_call_scope, tool_call_coro))
-        hook_tasks: Final = tuple(tasks)
-        tasks.append(tool_call_task)
+        tasks.append(asyncio.create_task(tool_call_coro))
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
-            # A cancelled asyncio.gather forwards Task.cancel on every pass of the caller's AnyIO scope, which
-            # bypasses the shields around the stdio teardown. Cancel the tool call through its own scope instead.
             mcp_responses: Final = await asyncio.wait_for(
-                asyncio.shield(_gather_before_relaying_url_elicitation(tasks)), timeout=_timeout
+                _gather_before_relaying_url_elicitation(tasks), timeout=_timeout
             )
-        except asyncio.CancelledError:
-            self._abandon_tool_call(tool_call_scope, tool_call_task, hook_tasks)
-            raise
         except asyncio.TimeoutError:
-            self._abandon_tool_call(tool_call_scope, tool_call_task, hook_tasks)
             raise HTTPException(
                 status_code=504,
                 detail={
@@ -7341,20 +7319,6 @@ class MCPServerManager:
             if isinstance(result, InputRequiredResult)
             else cast("CallToolResult", result)
         )
-
-    def _abandon_tool_call(
-        self,
-        scope: anyio.CancelScope,
-        tool_call_task: asyncio.Task[object],
-        hook_tasks: Sequence[asyncio.Task[object]],
-    ) -> None:
-        for hook_task in hook_tasks:
-            hook_task.cancel()
-        if tool_call_task.done():
-            return
-        self._abandoned_tool_calls.add(tool_call_task)
-        tool_call_task.add_done_callback(self._abandoned_tool_calls.discard)
-        scope.cancel()
 
     # interface-ok: the model tool loop's post-call checks must follow the server call_tool resolves
     def guardrails_for_tool_call(self, server_name: str, name: str) -> tuple[str, ...]:

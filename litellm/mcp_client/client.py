@@ -297,6 +297,46 @@ class _MCPResponseStream(httpx2.AsyncByteStream):
             raise
 
 
+_ABANDONED_STDIO_SESSIONS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: keeps teardown tasks referenced
+
+
+def _forget_abandoned_stdio_session(session: asyncio.Task[object]) -> None:
+    _ABANDONED_STDIO_SESSIONS.discard(session)
+    if not session.cancelled():
+        session.exception()
+
+
+async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[TSessionResult]) -> TSessionResult:
+    with scope:
+        return await call
+    raise asyncio.CancelledError
+
+
+async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResult:
+    """Run a stdio session in its own task, so a cancelled caller cannot interrupt the session's teardown.
+
+    A caller awaited through asyncio.gather inside a cancelled AnyIO scope gets Task.cancel on every pass of
+    the event loop, which keeps breaking the stdio teardown's shield and spins the loop. The session is
+    cancelled once through its own scope instead and finishes closing the server process in the background."""
+    scope: Final = anyio.CancelScope()
+    session: Final = asyncio.create_task(_run_in_cancel_scope(scope, call))
+    try:
+        return await asyncio.shield(session)
+    except asyncio.CancelledError:
+        if not session.done():
+            _ABANDONED_STDIO_SESSIONS.add(session)
+            scope.cancel()
+        session.add_done_callback(_forget_abandoned_stdio_session)
+        raise
+
+
+async def wait_for_abandoned_stdio_sessions() -> None:
+    loop: Final = asyncio.get_running_loop()
+    sessions: Final = tuple(session for session in _ABANDONED_STDIO_SESSIONS if session.get_loop() is loop)
+    if sessions:
+        await asyncio.wait(sessions)
+
+
 def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> AbstractContextManager[None]:
     if transport == MCPTransport.stdio:
         return nullcontext()
@@ -952,7 +992,9 @@ class MCPClient:
                 else self._execute_session_operation(transport_ctx, operation, http_client=http_client)
             )
             with _operation_trace_scope(self.transport_type, queued=False):
-                result: Final = await execution
+                result: Final = await (
+                    _await_stdio_session(execution) if self.transport_type == MCPTransport.stdio else execution
+                )
         except Exception as e:
             read_timeout: Final = as_mcp_read_timeout(e)
             if read_timeout is not None:

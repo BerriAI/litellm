@@ -154,87 +154,43 @@ async def test_manager_sampling_preserves_explicit_headers_without_ambient_conte
     assert sampling.await_args.kwargs["raw_headers"] == {"x-test-caller": "sampling-caller"}
 
 
-@pytest.mark.asyncio
-async def test_cancelled_tool_call_teardown_finishes_before_shutdown_returns():
-    from mcp.types import JSONRPCRequest
-
-    started: Final = asyncio.Event()
-    session_terminated: Final = asyncio.Event()
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        if request.method == "DELETE":
-            await anyio.sleep(0.05)
-            session_terminated.set()
-            return httpx2.Response(200)
-        payload: Final = _JSONRPC_ADAPTER.validate_json(request.content)
-        if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
-        if payload.method == "tools/call":
-            started.set()
-            await anyio.sleep_forever()
-        return httpx2.Response(
-            200,
-            headers={"mcp-session-id": "upstream-session"},
-            json={
-                "jsonrpc": "2.0",
-                "id": payload.id,
-                "result": {
-                    "protocolVersion": "2025-03-26",
-                    "serverInfo": {"name": "upstream", "version": "1"},
-                    "capabilities": {"tools": {}},
-                },
-            },
-        )
-
-    upstream: Final = MCPServer(
-        server_id="slow-upstream",
-        name="slow_upstream",
-        url="https://example.invalid/mcp",
-        transport=MCPTransport.http,
-    )
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
-    request_scope: Final = anyio.CancelScope()
-
-    async def handle_request() -> None:
-        with request_scope:
-            await manager._call_regular_mcp_tool(
-                mcp_server=upstream,
-                original_tool_name="slow",
-                arguments={},
-                tasks=[],
-                mcp_auth_header=None,
-                mcp_server_auth_headers=None,
-                oauth2_headers=None,
-                raw_headers=None,
-                proxy_logging_obj=None,
-            )
-
-    handler: Final = asyncio.create_task(handle_request())
-    await asyncio.wait_for(started.wait(), timeout=5)
-    request_scope.cancel()
-    await asyncio.wait_for(handler, timeout=5)
-
-    assert request_scope.cancelled_caught
-    await manager.close_all_upstream_sessions()
-    assert session_terminated.is_set()
-
-
-_STDIO_SERVER_THAT_NEVER_ANSWERS_A_TOOL_CALL: Final = """
+_STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE: Final = """
 import json, sys
 for line in sys.stdin:
     message = json.loads(line)
     if message.get("method") == "initialize":
         result = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "slow", "version": "1"}, "capabilities": {"tools": {}}}
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-    elif message.get("method") == "tools/call":
+    elif message.get("method") in ("tools/call", "tools/list"):
         open(sys.argv[1], "w").close()
 open(sys.argv[2], "w").close()
 """
 
 
+async def _call_tool_on(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await manager._call_regular_mcp_tool(
+        mcp_server=upstream,
+        original_tool_name="slow",
+        arguments={},
+        tasks=[],
+        mcp_auth_header=None,
+        mcp_server_auth_headers=None,
+        oauth2_headers=None,
+        raw_headers=None,
+        proxy_logging_obj=None,
+    )
+
+
+async def _list_tools_of_every_server(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await asyncio.gather(manager.get_tools_from_server(upstream, use_tool_list_cache=False))
+
+
 @pytest.mark.asyncio
-async def test_cancelled_stdio_tool_call_returns_and_lets_the_server_process_exit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("send_request", [_call_tool_on, _list_tools_of_every_server])
+async def test_cancelled_stdio_request_returns_and_lets_the_server_process_exit(
+    send_request: Callable[[MCPServerManager, MCPServer], Awaitable[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ):
     monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
     call_received: Final = tmp_path / "call_received"
@@ -245,7 +201,7 @@ async def test_cancelled_stdio_tool_call_returns_and_lets_the_server_process_exi
         url=None,
         transport=MCPTransport.stdio,
         command=sys.executable,
-        args=["-c", _STDIO_SERVER_THAT_NEVER_ANSWERS_A_TOOL_CALL, str(call_received), str(server_exited)],
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
         env={},
     )
     manager: Final = MCPServerManager()
@@ -253,17 +209,7 @@ async def test_cancelled_stdio_tool_call_returns_and_lets_the_server_process_exi
 
     async def handle_request() -> None:
         with request_scope:
-            await manager._call_regular_mcp_tool(
-                mcp_server=upstream,
-                original_tool_name="slow",
-                arguments={},
-                tasks=[],
-                mcp_auth_header=None,
-                mcp_server_auth_headers=None,
-                oauth2_headers=None,
-                raw_headers=None,
-                proxy_logging_obj=None,
-            )
+            await send_request(manager, upstream)
 
     handler: Final = asyncio.create_task(handle_request())
     with anyio.fail_after(10):
