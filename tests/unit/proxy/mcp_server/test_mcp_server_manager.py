@@ -155,6 +155,56 @@ async def test_manager_sampling_preserves_explicit_headers_without_ambient_conte
 
 
 @pytest.mark.asyncio
+async def test_cancelled_tool_call_lets_shielded_upstream_teardown_finish():
+    started = asyncio.Event()
+    teardown_finished = asyncio.Event()
+
+    async def call_tool(*_args: object, **_kwargs: object) -> CallToolResult:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.05)
+                teardown_finished.set()
+        return CallToolResult(content=[])
+
+    upstream = MCPServer(
+        server_id="slow-upstream",
+        name="slow_upstream",
+        url="https://example.invalid/mcp",
+        transport=MCPTransport.http,
+    )
+    client = MagicMock()
+    client.call_tool = call_tool
+    manager = MCPServerManager()
+    request_scope = anyio.CancelScope()
+
+    async def handle_request() -> None:
+        with request_scope:
+            await manager._call_regular_mcp_tool(
+                mcp_server=upstream,
+                original_tool_name="slow",
+                arguments={},
+                tasks=[],
+                mcp_auth_header=None,
+                mcp_server_auth_headers=None,
+                oauth2_headers=None,
+                raw_headers=None,
+                proxy_logging_obj=None,
+            )
+
+    with patch("litellm.proxy.mcp_server.upstream.MCPClient", return_value=client):
+        handler = asyncio.create_task(handle_request())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        request_scope.cancel()
+        await asyncio.wait_for(handler, timeout=5)
+
+    assert request_scope.cancelled_caught
+    await asyncio.wait_for(teardown_finished.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_sampling_callback_keeps_creation_context_after_caller_switch():
     from mcp.server.auth.middleware.auth_context import auth_context_var
 
