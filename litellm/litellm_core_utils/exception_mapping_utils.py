@@ -1695,16 +1695,21 @@ def _map_vertex_exception(
                 ),
             )
         if original_exception.status_code == 500:
+            error_response: Final = httpx.Response(
+                status_code=500,
+                content=str(original_exception),
+                request=httpx.Request(method="completion", url="https://github.com/BerriAI/litellm"),
+            )
+            upstream_headers: Final[object] = getattr(original_exception, "headers", None)
+            if isinstance(upstream_headers, httpx.Headers):
+                error_response.headers = upstream_headers
             raise litellm.InternalServerError(
                 message=f"{custom_llm_provider.capitalize()}Exception InternalServerError - {error_str}",
                 model=model,
                 llm_provider=custom_llm_provider,
                 litellm_debug_info=extra_information,
-                response=httpx.Response(
-                    status_code=500,
-                    content=str(original_exception),
-                    request=httpx.Request(method="completion", url="https://github.com/BerriAI/litellm"),
-                ),
+                response=error_response,
+                body=getattr(original_exception, "body", None),
             )
         if original_exception.status_code == 502:
             raise APIConnectionError(
