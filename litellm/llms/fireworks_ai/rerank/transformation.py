@@ -10,6 +10,7 @@ from typing import Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -24,6 +25,7 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
 
 
 class _FireworksAIUsageFields(LiteLLMBaseModel):
@@ -47,6 +49,21 @@ _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+def _short_name_model_info(model: str) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(
+            model=model.removeprefix("fireworks_ai/").removeprefix("fireworks/"), custom_llm_provider="fireworks_ai"
+        )
+    except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
+        return None
+
+
+def _has_rerank_price(model_info: ModelInfo | None) -> bool:
+    return model_info is not None and (
+        model_info.get("input_cost_per_token") is not None or model_info.get("input_cost_per_query") is not None
+    )
+
+
 class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
     """
     Fireworks AI Rerank API configuration
@@ -68,6 +85,27 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
                     api_base = join_api_base(api_base, "inference/v1/rerank")
             return api_base
         return "https://api.fireworks.ai/inference/v1/rerank"
+
+    def calculate_rerank_cost(
+        self,
+        model: str,
+        custom_llm_provider: str | None = None,
+        billed_units: RerankBilledUnits | None = None,
+        model_info: ModelInfo | None = None,
+    ) -> tuple[float, float]:
+        priced_model_info: Final = (
+            model_info if _has_rerank_price(model_info) else _short_name_model_info(model) or model_info
+        )
+        price_per_token: Final = priced_model_info.get("input_cost_per_token") if priced_model_info else None
+        total_tokens: Final = billed_units.get("total_tokens") if billed_units else None
+        if not price_per_token or not total_tokens:
+            return super().calculate_rerank_cost(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                billed_units=billed_units,
+                model_info=priced_model_info,
+            )
+        return price_per_token * total_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [
@@ -278,7 +316,9 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             rerank_results.append(rerank_result)
 
         usage_fields: Final = _FireworksAIUsageFields.model_validate(usage)
-        _billed_units: Final = RerankBilledUnits(search_units=usage_fields.total_tokens)
+        _billed_units: Final = RerankBilledUnits(
+            search_units=usage_fields.total_tokens, total_tokens=usage_fields.total_tokens
+        )
         _tokens: Final = RerankTokens(
             input_tokens=usage_fields.prompt_tokens,
             output_tokens=usage_fields.completion_tokens,

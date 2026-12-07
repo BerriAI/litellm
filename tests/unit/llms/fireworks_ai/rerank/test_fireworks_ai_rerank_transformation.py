@@ -11,9 +11,11 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import RerankResponse
+from litellm.types.utils import ModelInfo
 
 
 class TestFireworksAIRerankTransform:
@@ -373,7 +375,10 @@ def test_transform_rerank_response_converts_index_and_score_with_int_and_float(
 def test_transform_rerank_response_without_usage_counters_reports_zero_tokens(usage_fields: dict[str, object]):
     response = _transform({"id": "rerank-1", "data": [{"index": 0, "relevance_score": 0.5}], **usage_fields})
 
-    assert response.meta == {"billed_units": {"search_units": 0}, "tokens": {"input_tokens": 0, "output_tokens": 0}}
+    assert response.meta == {
+        "billed_units": {"search_units": 0, "total_tokens": 0},
+        "tokens": {"input_tokens": 0, "output_tokens": 0},
+    }
 
 
 def test_transform_rerank_response_keeps_provider_id_and_falls_back_to_results_key():
@@ -451,3 +456,84 @@ def test_rerank_with_missing_or_blank_instruction_sends_no_task_to_fireworks(ins
         "top_n": 1,
         "return_documents": False,
     }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "fireworks_ai/fireworks/qwen3-reranker-8b",
+        "fireworks_ai/qwen3-reranker-8b",
+        "fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b",
+    ],
+)
+def test_token_priced_rerank_call_is_billed_for_the_tokens_fireworks_reports(model: str):
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    response: Final = _transform(
+        {
+            "data": [{"index": 0, "relevance_score": 0.5}],
+            "usage": {"prompt_tokens": 162, "total_tokens": 162, "completion_tokens": 0},
+        }
+    )
+
+    cost: Final = litellm.completion_cost(completion_response=response, model=model, call_type="rerank")
+
+    assert token_price > 0
+    assert cost == pytest.approx(162 * token_price)
+
+
+def test_rerank_call_on_a_model_without_a_price_costs_nothing():
+    response: Final = _transform(
+        {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"prompt_tokens": 162, "total_tokens": 162}}
+    )
+
+    assert (
+        litellm.completion_cost(
+            completion_response=response,
+            model="fireworks_ai/accounts/acme/deployments/abc123",
+            call_type="rerank",
+        )
+        == 0.0
+    )
+
+
+_BILLED_RESPONSE: Final = {
+    "data": [{"index": 0, "relevance_score": 0.5}],
+    "usage": {"prompt_tokens": 162, "total_tokens": 162, "completion_tokens": 0},
+}
+
+
+def test_router_deployment_without_its_own_price_is_billed_at_the_catalog_token_price():
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    litellm.Router(
+        model_list=[{"model_name": "reranker", "litellm_params": {"model": model}, "model_info": {"mode": "rerank"}}]
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+@pytest.mark.parametrize(
+    ("token_price", "expected_cost"),
+    [(0.000001, 162 * 0.000001), (0.0, 0.0)],
+)
+def test_deployment_with_its_own_token_price_is_billed_at_that_price_not_the_catalog_price(
+    token_price: float, expected_cost: float
+):
+    prompt_cost, completion_cost = FireworksAIRerankConfig().calculate_rerank_cost(
+        model="fireworks_ai/fireworks/qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        billed_units=_transform(_BILLED_RESPONSE).meta["billed_units"],
+        model_info=ModelInfo(
+            key="fireworks_ai/fireworks/qwen3-reranker-8b", mode="rerank", input_cost_per_token=token_price
+        ),
+    )
+
+    assert (prompt_cost, completion_cost) == (pytest.approx(expected_cost), 0.0)
