@@ -62,6 +62,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
@@ -891,15 +892,21 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = lru_cache(  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_model_group_info)
-        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = lru_cache(
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_deployment_model_info)
-        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
-            self._deployment_tracks_usage
+        group_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_model_group_info)
+        deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
+        tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
+        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
+            model_cost_table.ScheduleCheckedCache(group_info, group_info.cache_clear, group_info.cache_info)
         )
+        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = (
+            model_cost_table.ScheduleCheckedCache(
+                deployment_info, deployment_info.cache_clear, deployment_info.cache_info
+            )
+        )
+        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = model_cost_table.ScheduleCheckedCache(
+            tracks_usage, tracks_usage.cache_clear, tracks_usage.cache_info
+        )
+        model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
     def __getattr__(self, name: str) -> object:
         from litellm.router_rust.core import RustCoreUnsupported
