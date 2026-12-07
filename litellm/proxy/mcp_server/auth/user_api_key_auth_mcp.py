@@ -2342,7 +2342,9 @@ class MCPRequestHandler:
         from litellm.proxy.proxy_server import prisma_client
 
         sources: Final = [
-            MCPRequestHandler._scoped_source_auth(auth, team_id=None, org_id=auth.org_id, carry_user_grants=True)
+            MCPRequestHandler._scoped_source_auth(
+                auth, team_id=None, org_id=auth.user_grant_org_id, carry_user_grants=True
+            )
         ]
         if not auth.user_id or prisma_client is None:
             return [] if auth.is_delegated_user is True else sources
@@ -2361,7 +2363,7 @@ class MCPRequestHandler:
                 MCPRequestHandler._scoped_source_auth(
                     auth,
                     team_id=team_id,
-                    org_id=team_obj.organization_id or auth.org_id,
+                    org_id=team_obj.organization_id or auth.user_grant_org_id,
                     carry_user_grants=False,
                 )
             )
@@ -2414,7 +2416,7 @@ class MCPRequestHandler:
         )
 
         source_view: Final = MCPRequestHandler._scoped_source_auth(
-            auth, team_id=team_id, org_id=team_obj.organization_id or auth.org_id, carry_user_grants=False
+            auth, team_id=team_id, org_id=team_obj.organization_id or auth.user_grant_org_id, carry_user_grants=False
         )
         try:
             await team_max_budget_check(

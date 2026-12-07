@@ -204,7 +204,7 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             }
         )
     )
-    current.bind_delegated_user()
+    current.bind_delegated_user(team_org_id=team.organization_id if team else None)
     return current
 
 

@@ -12993,7 +12993,7 @@ async def test_hosted_user_lists_and_calls_only_own_and_selected_team_tools(
         user_id="reader", teams=["selected", "other"], organization_memberships=[]
     ).model_dump()
     rust_auth_stores.team.writer = {
-        team: _make_team(team, [team], tool_perms={"notes": [team]}, members=("reader",))
+        team: _make_team(team, [team], org_id="work-org", tool_perms={"notes": [team]}, members=("reader",))
         for team in ("selected", "other")
     }
     rust_auth_stores.organization.rows["org"] = {
@@ -13020,7 +13020,7 @@ async def test_hosted_user_lists_and_calls_only_own_and_selected_team_tools(
             mcp_tool_permissions={"notes": ["personal", "outside-org"]},
         ),
     )
-    caller.bind_delegated_user()
+    caller.bind_delegated_user(team_org_id="work-org" if team_id else None)
     expected = {"notes", "personal", "selected"} if team_id else {"notes", "personal"}
     catalog_caller = await MCPRequestHandler.refresh_catalog_authority(caller)
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(catalog_caller)) == expected

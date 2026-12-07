@@ -362,10 +362,12 @@ async def test_an_llm_only_credential_keeps_the_llm_api_carve_outs_except_mcp_di
 
 
 @pytest.mark.asyncio
-async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user, fetch_teams, monkeypatch):
+@pytest.mark.parametrize("team_org_id", [None, "work-org"])
+async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user, fetch_teams, monkeypatch, team_org_id):
     own = LiteLLM_ObjectPermissionTable(object_permission_id="own", skills=["personal"])
     team = LiteLLM_TeamTable(
         team_id="team-a",
+        organization_id=team_org_id,
         members_with_roles=[{"user_id": "u1", "role": "user"}],
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", agents=["agent-a"]),
     )
@@ -391,7 +393,8 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
     )
     fresh = await authorize_hosted_request(HostedGrant.RESOURCES, token, _request("GET", "/agents"), {})
     assert fresh.user_role == LitellmUserRoles.INTERNAL_USER
-    assert fresh.org_id == "home-org"
+    assert fresh.org_id == (team_org_id or "home-org")
+    assert fresh.user_grant_org_id == "home-org"
     assert fresh.object_permission == own and fresh.team_object_permission == team.object_permission
     assert fresh.is_delegated_user and fresh.requires_fresh_policy and fresh.team_id == "team-a"
     assert get_team.await_args.kwargs["check_db_only"] and get_own.await_args.kwargs["check_db_only"]

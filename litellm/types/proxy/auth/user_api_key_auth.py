@@ -149,6 +149,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     agent_binding_revision: str | None = Field(default=None, exclude_if=partial(operator.is_, None))
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
     _is_delegated_user: bool = PrivateAttr(default=False)
+    _delegated_user_org_id: str | None = PrivateAttr(default=None)
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
     _dashboard_session_model: str | None = PrivateAttr(default=None)
@@ -176,7 +177,13 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     def is_delegated_user(self) -> bool:
         return self._is_delegated_user
 
-    def bind_delegated_user(self) -> None:
+    @property
+    def user_grant_org_id(self) -> str | None:
+        return self._delegated_user_org_id if self.is_delegated_user else self.org_id
+
+    def bind_delegated_user(self, *, team_org_id: str | None = None) -> None:
+        self._delegated_user_org_id = self.org_id
+        self.org_id = team_org_id or self.org_id
         self._is_delegated_user = True
         self.requires_fresh_policy = True
         self.mcp_explicit_grants_only = True
