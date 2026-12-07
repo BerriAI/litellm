@@ -176,7 +176,7 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             for_auth=True,
             auth_user_id=caller.user_id,
         )
-        if team is None or team.blocked or not is_team_member(caller, team):
+        if not team or team.blocked or not is_team_member(caller, team):
             raise HTTPException(403, "The selected team is unavailable")
         if team.object_permission_id and team.object_permission is None:
             raise HTTPException(503, "Team permissions are unavailable")

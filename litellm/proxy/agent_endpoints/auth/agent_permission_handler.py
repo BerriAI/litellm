@@ -30,6 +30,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
+from litellm.repositories.chunked_in import map_in_chunks
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 
@@ -852,7 +853,7 @@ async def _granted_agent_ids(
 
 
 async def _delegated_agents(caller: UserAPIKeyAuth, agents: Sequence[AgentResponse]) -> tuple[AgentResponse, ...]:
-    """Resolve the human's grants once and check the granted targets' current state in one writer read."""
+    """Resolve the human's grants once and read the granted targets' current state from the writer."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
     from litellm.proxy.proxy_server import prisma_client
 
@@ -863,10 +864,16 @@ async def _delegated_agents(caller: UserAPIKeyAuth, agents: Sequence[AgentRespon
     if not candidates:
         return ()
     try:
-        rows: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_many(
-            where={"agent_id": {"in": [agent.agent_id for agent in candidates]}}, include={"identity": True}
+        table: Final = AgentsRepository(prisma_client, use_writer=True).table
+        pages: Final = await map_in_chunks(
+            field="agent_id",
+            values=(agent.agent_id for agent in candidates),
+            where=None,
+            run=lambda where: table.find_many(where=where, include={"identity": True}),
         )
-        current: Final = {row.agent_id: AgentResponse.model_validate(row.model_dump()) for row in rows}
+        current: Final = {
+            row.agent_id: AgentResponse.model_validate(row.model_dump()) for row in chain.from_iterable(pages)
+        }
     except Exception as exc:
         raise HTTPException(503, "Agent invocation policy is unavailable") from exc
 
