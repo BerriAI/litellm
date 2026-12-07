@@ -157,7 +157,7 @@ MULTIPART_SEARCH_BODY: Final = b'--abc\r\nContent-Disposition: form-data; name="
 def test_form_labelled_body_already_read_by_auth_is_a_415_naming_the_json_header(
     path: str, content_type: str, body: bytes, tavily: respx.Route
 ) -> None:
-    caller: Final = UserAPIKeyAuth(api_key="sk-test")
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>")
 
     async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
         await read_request_body(request)
