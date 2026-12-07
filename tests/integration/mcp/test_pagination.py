@@ -17,6 +17,8 @@ from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, Di
 from litellm.mcp_client.client import MCPClient
 from litellm.types.mcp import MCPTransport
 
+MASTER_KEY: Final = "pagination-master-stub"
+
 
 @asynccontextmanager
 async def catalog_session(
@@ -45,7 +47,7 @@ def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: st
                     name: {"url": url, "transport": "http", **({"protocol_version": protocol} if protocol else {})}
                     for name, url in servers.items()
                 },
-                "general_settings": {"master_key": "sk-pagination-test", "store_model_in_db": False, **({"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]} if protocol == "2026-07-28" else {})},
+                "general_settings": {"master_key": MASTER_KEY, "store_model_in_db": False, **({"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]} if protocol == "2026-07-28" else {})},
             }
         )
     )
@@ -56,7 +58,7 @@ REMOVE_DATABASE = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE
 
 
 @pytest.mark.parametrize("protocol", ["2025-11-25", "2026-07-28"])
-def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, protocol: str):
+def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, protocol: str) -> None:
     async def exercise(first_replica, second_replica):
         for method, field in (
             ("list_tools", "tools"),
@@ -82,7 +84,7 @@ def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, prot
             assert called.content[0].text == "7"
 
     with paginated_mcp_peer() as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url, protocol)
         options = dict(config=config, database_setup=(), remove_environment=REMOVE_DATABASE)
         environment = {
@@ -98,7 +100,7 @@ def test_catalog_pages_are_portable_repeatable_and_complete(tmp_path: Path, prot
 
 
 @pytest.mark.parametrize("page_size", [1, 3])
-def test_no_salt_preserves_complete_lists_and_calls_but_rejects_continuations(tmp_path: Path, page_size: int):
+def test_no_salt_preserves_complete_lists_and_calls_but_rejects_continuations(tmp_path: Path, page_size: int) -> None:
     async def exercise(gateway):
         async with catalog_session(gateway) as session:
             for method, field in (
@@ -129,7 +131,7 @@ def test_no_salt_preserves_complete_lists_and_calls_but_rejects_continuations(tm
                 assert bare.content[0].text == "7"
 
     with paginated_mcp_peer(page_size=page_size) as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": ""}
         with owned_proxy(
@@ -140,7 +142,9 @@ def test_no_salt_preserves_complete_lists_and_calls_but_rejects_continuations(tm
 
 @pytest.mark.parametrize("grant", ["direct", "access_group"])
 @pytest.mark.parametrize("protocol", ["2025-11-25", "2026-07-28"])
-def test_continuations_reauthorize_and_reject_registry_changes(tmp_path: Path, monkeypatch, grant: str, protocol: str):
+def test_continuations_reauthorize_and_reject_registry_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grant: str, protocol: str
+) -> None:
     import os
     import subprocess
     import sys
@@ -220,7 +224,7 @@ def test_continuations_reauthorize_and_reject_registry_changes(tmp_path: Path, m
             text=True,
         )
         with paginated_mcp_peer() as peer, paginated_mcp_peer() as spare_peer, httpx.Client() as client:
-            seed = Gateway(client, "sk-pagination-test", peer.url)
+            seed: Final = Gateway(client, MASTER_KEY, peer.url)
             config = tmp_path / "database-proxy.yaml"
             config.write_text(
                 yaml.safe_dump(
@@ -265,7 +269,7 @@ def test_continuations_reauthorize_and_reject_registry_changes(tmp_path: Path, m
 
 
 @pytest.mark.parametrize("changed", ["key", "snapshot"])
-def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: Path, changed: str):
+def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: Path, changed: str) -> None:
     async def exercise(a, b, peer):
         for method in ("list_tools", "list_prompts", "list_resources", "list_resource_templates"):
             async with catalog_session(a) as session:
@@ -280,7 +284,7 @@ def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: 
                 assert fresh.next_cursor
 
     with paginated_mcp_peer() as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         second_config = tmp_path / "second-proxy.yaml"
         second_values = yaml.safe_load(config.read_text())
@@ -301,7 +305,7 @@ def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: 
             asyncio.run(exercise(a, b, peer))
 
 
-def test_pages_preserve_supported_protocol_versions(tmp_path: Path):
+def test_pages_preserve_supported_protocol_versions(tmp_path: Path) -> None:
     from mcp.types import ListPromptsRequest, ListResourcesRequest, ListResourceTemplatesRequest, ListToolsRequest
     from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 
@@ -330,7 +334,7 @@ def test_pages_preserve_supported_protocol_versions(tmp_path: Path):
                 assert len(names) == len(set(names)) == 3, revision
 
     with paginated_mcp_peer() as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
@@ -339,7 +343,7 @@ def test_pages_preserve_supported_protocol_versions(tmp_path: Path):
             asyncio.run(exercise(gateway))
 
 
-def test_incomplete_discovery_never_establishes_a_bare_tool_route(tmp_path: Path):
+def test_incomplete_discovery_never_establishes_a_bare_tool_route(tmp_path: Path) -> None:
     from integration._support.mcp import tool_calls
 
     async def exercise(gateway, peer):
@@ -365,7 +369,7 @@ def test_incomplete_discovery_never_establishes_a_bare_tool_route(tmp_path: Path
             assert len(tool_calls(peer.drain())) == 1
 
     with paginated_mcp_peer(repeat_cursor=True) as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
@@ -374,7 +378,7 @@ def test_incomplete_discovery_never_establishes_a_bare_tool_route(tmp_path: Path
             asyncio.run(exercise(gateway, peer))
 
 
-def test_partial_catalog_keeps_sanitized_failure_metadata_on_following_pages(tmp_path: Path):
+def test_partial_catalog_keeps_sanitized_failure_metadata_on_following_pages(tmp_path: Path) -> None:
     async def exercise(gateway):
         for method, field in (
             ("list_tools", "tools"),
@@ -395,7 +399,7 @@ def test_partial_catalog_keeps_sanitized_failure_metadata_on_following_pages(tmp
                 assert second.meta["litellm.ai/server_outcomes"]["broken"] == fault
 
     with paginated_mcp_peer() as healthy, paginated_mcp_peer(fail_listing=True) as broken, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", healthy.url)
+        seed: Final = Gateway(client, MASTER_KEY, healthy.url)
         config = config_file(tmp_path, healthy.url)
         values = yaml.safe_load(config.read_text())
         values["mcp_servers"]["broken"] = {"url": broken.url, "transport": "http"}
@@ -407,7 +411,7 @@ def test_partial_catalog_keeps_sanitized_failure_metadata_on_following_pages(tmp
             asyncio.run(exercise(gateway))
 
 
-def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_path: Path):
+def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_path: Path) -> None:
     async def exercise(gateway):
         async with catalog_session(gateway) as session:
             for method in ("list_tools", "list_prompts", "list_resources", "list_resource_templates"):
@@ -418,7 +422,7 @@ def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_pat
                 assert "untrusted upstream message" not in str(caught.value)
 
     with paginated_mcp_peer(fail_continuation=True) as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
@@ -428,7 +432,7 @@ def test_failed_upstream_continuation_requires_restart_for_every_catalog(tmp_pat
 
 
 @pytest.mark.parametrize("foreign", [{"foreign": {"status": "error", "message": "foreign outcome"}}, "malformed"])
-def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, foreign):
+def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, foreign: Mapping[str, object] | str) -> None:
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
 
     async def exercise(gateway):
@@ -446,7 +450,7 @@ def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, fore
                 assert "foreign" not in (second.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
 
     with paginated_mcp_peer(metadata={SERVER_OUTCOMES_META_KEY: foreign}) as peer, httpx.Client() as client:
-        seed = Gateway(client, "sk-pagination-test", peer.url)
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
         config = config_file(tmp_path, peer.url)
         environment = {"STORE_MODEL_IN_DB": "False", "DISABLE_SCHEMA_UPDATE": "true", "LITELLM_SALT_KEY": "shared-key"}
         with owned_proxy(
@@ -455,7 +459,9 @@ def test_optional_catalog_ignores_upstream_gateway_outcomes(tmp_path: Path, fore
             asyncio.run(exercise(gateway))
 
 
-def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision(tmp_path: Path, monkeypatch):
+def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import os
     import subprocess
     import sys
@@ -494,7 +500,7 @@ def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision
             check=True, capture_output=True, text=True,
         )
         with paginated_mcp_peer(page_size=3) as first, paginated_mcp_peer(page_size=3) as second, httpx.Client() as client:
-            seed = Gateway(client, "sk-pagination-test", first.url)
+            seed: Final = Gateway(client, MASTER_KEY, first.url)
             config = tmp_path / "database-proxy.yaml"
             config.write_text(yaml.safe_dump({
                 "model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True},
@@ -523,7 +529,7 @@ def test_complete_initial_page_keeps_bare_routes_with_a_cached_database_revision
 @pytest.mark.parametrize("entry", ["mcp", "server_mcp"])
 def test_missing_user_keeps_explicit_key_and_team_grants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: Literal["mcp", "server_mcp"]
-):
+) -> None:
     import subprocess
     import sys
     import uuid
@@ -539,7 +545,7 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
             check=True, capture_output=True, text=True,
         )
         with paginated_mcp_peer(page_size=3) as allowed, paginated_mcp_peer(page_size=3) as private, httpx.Client() as client:
-            seed = Gateway(client, "sk-pagination-test", allowed.url)
+            seed: Final = Gateway(client, MASTER_KEY, allowed.url)
             config = tmp_path / "database-proxy.yaml"
             config.write_text(yaml.safe_dump({
                 "model_list": [], "general_settings": {"master_key": seed.key, "store_model_in_db": True},
@@ -683,7 +689,7 @@ def test_tool_listing_walks_session_bound_upstream_cursors(tmp_path: Path, route
         paginated_mcp_peer(page_size=PLAIN_TOOLS) as plain,
         httpx.Client() as client,
     ):
-        seed: Final = Gateway(client, "sk-pagination-test", bound.url)
+        seed: Final = Gateway(client, MASTER_KEY, bound.url)
         config: Final = config_file(tmp_path, {"bound": bound.url, "plain": plain.url}, "2025-11-25")
         environment: Final = {
             "STORE_MODEL_IN_DB": "False",
