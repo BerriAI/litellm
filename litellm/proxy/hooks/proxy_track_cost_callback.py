@@ -86,6 +86,13 @@ class BatchAccountingOutcome:
         return self.failed and not self.write_started
 
 
+class _FalResultAccounting:
+    def __init__(self, response_id: str) -> None:
+        self.response_id: Final = response_id
+        self.committed = False
+        self.charged = False
+
+
 _BATCH_ACCOUNTING: Final[ContextVar[BatchAccountingOutcome | None]] = ContextVar("batch_accounting", default=None)
 _BATCH_CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
 
@@ -377,6 +384,33 @@ class _ProxyDBLogger(CustomLogger):
             return
         await self.spend_event_producer.publish(event)
 
+    async def record_fal_result(
+        self,
+        response_id: str,
+        kwargs: ObjectMapping,
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> bool:
+        settlement: Final = _FalResultAccounting(response_id)
+        await self._PROXY_track_cost_callback(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature
+            kwargs, response_obj, start_time, end_time, fal_result=settlement
+        )
+        if settlement.charged:
+            from litellm.proxy.proxy_server import model_max_budget_limiter
+
+            model: Final = kwargs.get("model")
+            response_cost: Final = kwargs.get("response_cost")
+            if isinstance(model, str) and isinstance(response_cost, (int, float)) and response_cost > 0:
+                metadata: Final = _call_metadata(kwargs)
+                try:
+                    await model_max_budget_limiter.record_model_spend(
+                        model=model, response_cost=response_cost, metadata=metadata, identity_metadata=metadata
+                    )
+                except Exception:  # noqa: BLE001  # the durable Fal charge has already committed
+                    verbose_proxy_logger.exception("Fal result committed but per-model spend update failed")
+        return settlement.committed
+
     async def run_spend_event(self, line: bytes) -> None:
         """Run the unchanged cost pipeline on a serialized spend event (sidecar consumer and in-process fallback)."""
         event: Final = decode_spend_event(line)
@@ -649,6 +683,8 @@ class _ProxyDBLogger(CustomLogger):
         completion_response: litellm.ModelResponse | object | None,  # response from completion
         start_time=None,
         end_time=None,  # start/end time for completion
+        *,
+        fal_result: _FalResultAccounting | None = None,
     ):
         from litellm.proxy.proxy_server import (
             increment_spend_counters,
@@ -768,6 +804,7 @@ class _ProxyDBLogger(CustomLogger):
                         request_tags=tags,
                         model_access_groups=model_access_groups,
                         project_id=project_id,
+                        fal_result=fal_result,
                     )
                     if not charged:
                         return
@@ -1130,6 +1167,7 @@ async def _update_database_and_spend_counters(
     request_tags: list[str] | None = None,
     model_access_groups: Sequence[str] | None = None,
     project_id: str | None = None,
+    fal_result: _FalResultAccounting | None = None,
 ) -> bool:
     """The reservation is reconciled before the spend is persisted, from its own read. One spend counter batch then
     spans the database write and the counter update, so the post-call counters are read with a single MGET after the
@@ -1171,6 +1209,7 @@ async def _update_database_and_spend_counters(
             request_tags=request_tags,
             model_access_groups=model_access_groups,
             project_id=project_id,
+            fal_result=fal_result,
         )
 
 
@@ -1191,6 +1230,7 @@ async def _update_database_and_spend_counters_in_batch(
     request_tags: list[str] | None,
     model_access_groups: Sequence[str] | None,
     project_id: str | None,
+    fal_result: _FalResultAccounting | None = None,
 ) -> bool:
     try:
         writer: Final = proxy_logging_obj.db_spend_update_writer
@@ -1201,6 +1241,13 @@ async def _update_database_and_spend_counters_in_batch(
         )
         if accounting is not None:
             accounting.write_started = True
+        if fal_result is not None and user_api_key is not None and response_cost > 0:
+            from litellm.proxy.proxy_server import ensure_spend_counter_initialized
+            from litellm.proxy.utils import hash_token
+
+            hashed_key: Final = hash_token(user_api_key) if user_api_key.startswith("sk-") else user_api_key
+            # Seed before the Fal transaction increases the durable key balance.
+            await ensure_spend_counter_initialized(counter_key=f"spend:key:{hashed_key}", source_cache_key=hashed_key)
         charged: Final = await writer.update_database(
             token=user_api_key,
             response_cost=response_cost,
@@ -1213,7 +1260,11 @@ async def _update_database_and_spend_counters_in_batch(
             end_time=end_time,
             org_id=org_id,
             project_id=project_id,
+            fal_result_id=fal_result.response_id if fal_result is not None else None,
         )
+        if fal_result is not None:
+            fal_result.committed = True  # rebind-ok: report the durable accounting outcome to the caller
+            fal_result.charged = charged  # rebind-ok: only the writer that inserted the settlement charges counters
     except Exception:
         if budget_reservation is not None:
             try:
