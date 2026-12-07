@@ -8580,3 +8580,28 @@ async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_t
         tool_call_done["usage"]["total_tokens"],
         tool_call_done["usage"]["input_tokens_details"].get("web_search_requests"),
     ) == (["get_weather"], 42, 1), tool_call_done
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_after_a_gemini_live_answer_finished_leaves_the_next_answer_alone(monkeypatch):
+    """A question typed during Gemini's pause before an answer gets its own response, and once that
+    answer has played a cancel with nothing in progress must not drop the answer after it."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps({"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}}),
+    )
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types

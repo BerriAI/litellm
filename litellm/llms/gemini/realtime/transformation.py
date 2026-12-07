@@ -1161,6 +1161,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             },
         )
         if create_response:
+            self._awaiting_response = False
             response_items.append(response_created)
 
         ## - return response.output_item.added
@@ -1918,8 +1919,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
-        if realtime_response_transform_input["current_response_id"] is None and _carries_model_output(server_frame):
-            self._awaiting_response = False
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
                 server_frame, current_conversation_id, session_configuration_request
@@ -2081,6 +2080,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     else None
                 )
                 if current_response_id is None:
+                    self._awaiting_response = False
                     current_response_id = f"resp_{uuid.uuid4()}"
                     current_output_item_id = f"item_{uuid.uuid4()}"
                     returned_message.append(
