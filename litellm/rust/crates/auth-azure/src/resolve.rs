@@ -216,6 +216,11 @@ pub enum AzureIdentity {
     ManagedIdentity {
         client_id: String,
     },
+    WorkloadIdentity {
+        tenant_id: String,
+        client_id: String,
+        token_file_path: String,
+    },
     Default,
 }
 
@@ -253,6 +258,19 @@ fn identity_plan(
                 selection_source: InputSource::Deployment,
             })?,
         )),
+        AzureIdentity::WorkloadIdentity {
+            tenant_id,
+            client_id,
+            token_file_path,
+        } => Ok(AzureCredentialPlan::Native(ValidatedAzureRequest::new(
+            NativeAzureRequest::WorkloadIdentity {
+                tenant_id: deployment(tenant_id),
+                client_id: deployment(client_id),
+                token_file_path: Sourced::new(token_file_path.clone(), InputSource::Environment),
+                scope,
+                authority,
+            },
+        )?)),
         AzureIdentity::Default => {
             let tenant_id = environment(AzureSecretName::TenantId.into());
             let client_id = environment(AzureSecretName::ClientId.into());
@@ -1252,5 +1270,32 @@ mod tests {
             credential.value().secret().expose(),
             crate::test_support::SERVED_TOKEN
         );
+    }
+
+    #[tokio::test]
+    async fn workload_identity_uses_workload_identity_request() {
+        let acquirer = Arc::new(ChainAcquirer {
+            terminal_on: None,
+            requests: Mutex::new(Vec::new()),
+            succeed_on: Some("workload-identity"),
+        });
+        let service = AzureAuthService::with_acquirer(acquirer.clone());
+
+        let credential = service
+            .identity_token(
+                &super::AzureIdentity::WorkloadIdentity {
+                    tenant_id: "tenant".to_owned(),
+                    client_id: "client".to_owned(),
+                    token_file_path: "/var/run/secrets/azure/tokens/azure-identity-token".to_owned(),
+                },
+                "https://redis.azure.com/.default",
+                &|_| None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(credential.secret().expose(), "chain-token");
+        assert_eq!(*acquirer.requests.lock().unwrap(), vec!["workload-identity"]);
     }
 }
