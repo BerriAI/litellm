@@ -574,6 +574,8 @@ class _FinishedBatchCosts(Protocol):
 
     def set_cache(self, key: str, value: object) -> None: ...
 
+    def delete_cache(self, key: str) -> None: ...
+
     def flush_cache(self) -> None: ...
 
 
@@ -586,13 +588,32 @@ finished_batch_costs: Final = _new_finished_batch_costs()
 
 async def finished_batch_cost(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
     """A finished batch's output never changes, so each process prices it once instead of downloading the whole
-    output file again on every read."""
+    output file again on every read, and a read that arrives while it is being priced waits for that pricing."""
     cached: Final = finished_batch_costs.get_cache(key)
     if isinstance(cached, BatchCostUsageResult):
         return copy.deepcopy(cached)
-    priced: Final = await price()
-    finished_batch_costs.set_cache(key, copy.deepcopy(priced))
-    return priced
+    if isinstance(cached, _BatchBeingPriced) and cached.pricing.get_loop() is asyncio.get_running_loop():
+        return copy.deepcopy(await asyncio.shield(cached.pricing))
+    being_priced: Final = _BatchBeingPriced(asyncio.ensure_future(price()))
+    finished_batch_costs.set_cache(key, being_priced)
+    being_priced.pricing.add_done_callback(functools.partial(_keep_finished_batch_cost, key, being_priced))
+    return copy.deepcopy(await asyncio.shield(being_priced.pricing))
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchBeingPriced:
+    pricing: "asyncio.Future[BatchCostUsageResult]"
+
+
+def _keep_finished_batch_cost(
+    key: str, being_priced: _BatchBeingPriced, pricing: "asyncio.Future[BatchCostUsageResult]"
+) -> None:
+    if finished_batch_costs.get_cache(key) is not being_priced:
+        return
+    if pricing.cancelled() or pricing.exception() is not None:
+        finished_batch_costs.delete_cache(key)
+        return
+    finished_batch_costs.set_cache(key, copy.deepcopy(pricing.result()))
 
 
 def resolve_vertex_batch_location_for_cost(
