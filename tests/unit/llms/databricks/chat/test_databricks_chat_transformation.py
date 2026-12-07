@@ -3053,6 +3053,18 @@ def test_claude_json_schema_stream_sends_a_text_answer_as_it_arrives(respx_mock:
 
 @pytest.mark.usefixtures("_databricks_httpx_transport")
 @pytest.mark.parametrize("call", ["completion", "acompletion"])
+@pytest.mark.parametrize("terminator", [b"", b"data: [DONE]\n\n"])
+def test_claude_json_schema_stream_keeps_prose_at_end_of_stream(
+    respx_mock: respx.MockRouter, call: str, terminator: bytes
+) -> None:
+    frames: Final = b"".join(_json_tool_call_frame(delta) for delta in _PROSE_DELTAS)
+    choices: Final = _json_schema_stream_choices(respx_mock, call, frames + terminator)
+
+    assert "".join(choice.delta.content or "" for choice in choices) == "".join(_PROSE_FRAGMENTS)
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@pytest.mark.parametrize("call", ["completion", "acompletion"])
 def test_claude_json_schema_stream_sends_prose_before_the_user_tool_call(respx_mock: respx.MockRouter, call: str) -> None:
     user_tool_opening: Final = _tool_call_opening(0, "get_weather", _GET_WEATHER_ARGUMENTS)
     choices: Final = _json_schema_stream_choices(
