@@ -1026,6 +1026,36 @@ def test_finish_reason_chunk_preserves_non_openai_attributes(
     assert getattr(returned_chunk, "custom_field", None) == {"key": "value"}
 
 
+@pytest.mark.parametrize("prior_role_claimed", [False, True])
+def test_finish_reason_chunk_claims_role_only_when_unclaimed(
+    initialized_custom_stream_wrapper: CustomStreamWrapper,
+    prior_role_claimed: bool,
+):
+    """
+    Regression test for #56949:
+    When a stream finishes with an empty delta and no prior chunk claimed the
+    assistant role for that choice, the final chunk must carry role='assistant'.
+    When a prior chunk already claimed the role, the final chunk must not re-add it.
+    """
+    if prior_role_claimed:
+        initialized_custom_stream_wrapper._claim_role_for_choice(0)
+    initialized_custom_stream_wrapper.received_finish_reason = "stop"
+
+    returned_chunk = initialized_custom_stream_wrapper.return_processed_chunk_logic(
+        completion_obj={"content": ""},
+        response_obj={},
+        model_response=ModelResponseStream(
+            id="chatcmpl-empty-finish",
+            choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")],
+        ),
+    )
+
+    assert returned_chunk is not None
+    assert returned_chunk.choices[0].finish_reason == "stop"
+    expected_role = None if prior_role_claimed else "assistant"
+    assert returned_chunk.choices[0].delta.role == expected_role
+
+
 def test_finish_reason_with_holding_chunk_preserves_non_openai_attributes(
     initialized_custom_stream_wrapper: CustomStreamWrapper,
 ):

@@ -6642,6 +6642,43 @@ def test_streaming_final_chunk_carries_provider_metadata():
     assert all("service_tier" not in chunk for chunk in chunks[:-1])
 
 
+def test_streaming_empty_response_emits_role_on_final_chunk():
+    """Regression test for #56949: when no content/tool_calls/reasoning are streamed,
+    the final chunk is also the first chunk and must carry delta.role == 'assistant'."""
+    from unittest.mock import MagicMock
+
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    events = [
+        {"type": "response.created", "response": {"id": "resp_empty_stream", "output": []}},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_empty_stream",
+                "output": [],
+                "usage": {"input_tokens": 5, "output_tokens": 0, "total_tokens": 5},
+            },
+        },
+    ]
+    stream = CustomStreamWrapper(
+        completion_stream=iter([iterator.chunk_parser(event) for event in events]),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+        logging_obj=MagicMock(),
+        stream_options={"include_usage": True},
+    )
+
+    chunks = [chunk.model_dump() for chunk in stream]
+
+    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert chunks[0]["choices"][0]["finish_reason"] == "stop"
+    assert chunks[-1]["usage"]["prompt_tokens"] == 5
+
+
 _RESPONSES_BODY_METADATA: Final = {
     "access_programs": {"cyber": "daybreak_blue"},
     "prompt_cache_options": {"mode": "implicit", "ttl": "30m"},

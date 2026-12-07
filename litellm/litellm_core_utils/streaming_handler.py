@@ -1781,6 +1781,9 @@ class CustomStreamWrapper:
 
                 self.sent_last_chunk = True
 
+            if self._claim_role_for_choice(model_response.choices[0].index):
+                set_extra_attribute(model_response.choices[0].delta, "role", "assistant")
+
             return model_response
         elif self._has_special_delta_content(model_response):
             return self._handle_special_delta_content(model_response)
