@@ -17,6 +17,7 @@ pub mod openrouter;
 pub mod prompt_cache;
 pub mod reducto;
 pub mod tencent;
+mod url_utils;
 pub mod vertex_ai;
 
 pub use error::{Error, ErrorDetail, MantleRegionCheck};
