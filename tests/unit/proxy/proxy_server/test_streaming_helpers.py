@@ -1414,6 +1414,16 @@ _BRIDGED_DEPLOYMENT: Final = MappingProxyType(
 )
 
 
+_AZURE_BRIDGED_DEPLOYMENT: Final = MappingProxyType(
+    {
+        "model": "azure/responses/luna",
+        "api_key": "<API_KEY>",
+        "api_base": "https://azure-luna.example.com",
+        "api_version": "2025-04-01-preview",
+    }
+)
+
+
 def _logged_in_chatgpt_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mapping[str, object]:
     auth_file: Final = tmp_path / "chatgpt-auth.json"
     auth_file.write_text(
@@ -1430,7 +1440,9 @@ def _logged_in_chatgpt_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     )
 
 
-def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> None:
+def _serve_the_full_reply_as_responses_events(
+    respx_mock: respx.MockRouter, url: str = "https://responses.example.com/v1/responses"
+) -> None:
     completed: Final = {
         "id": "resp_four_trees",
         "object": "response",
@@ -1462,7 +1474,7 @@ def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> N
         ),
         {"type": "response.completed", "response": completed},
     )
-    respx_mock.post("https://responses.example.com/v1/responses").mock(
+    respx_mock.post(url).mock(
         return_value=httpx.Response(
             200,
             text="".join(
@@ -1918,6 +1930,51 @@ async def test_a_guardrail_block_at_the_end_of_a_cached_responses_stream_logs_a_
         [failure["cache_hit"] for failure in logged.failures],
         logged.failures_traced_as_provider_calls,
     ) == (0, [True], (False,))
+
+
+@pytest.mark.parametrize(
+    ("primed_by", "prime"),
+    [
+        ("atext_completion", _FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM),
+        ("aresponses", _FOUR_TREES_AS_A_RESPONSES_STREAM),
+    ],
+    ids=["cached-by-a-completions-call", "cached-by-a-responses-call"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_block_at_the_end_of_a_cached_completions_stream_logs_a_cache_hit_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    primed_by: Literal["atext_completion", "aresponses"],
+    prime: Mapping[str, object],
+) -> None:
+    _serve_the_full_reply_as_responses_events(
+        respx_mock, "https://azure-luna.example.com/openai/responses?api-version=2025-04-01-preview"
+    )
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _luna_router(_AZURE_BRIDGED_DEPLOYMENT, cache_responses=True)
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], {**prime, **_USE_THE_CACHE}, primed_by
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [
+            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+            ProxyDBLogger(),
+            logged,
+        ],
+        {**_FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM, **_USE_THE_CACHE},
+        "atext_completion",
+    )
+
+    assert primed[0]["spend"] > 0
+    assert events[-1]["error"]["message"] == "cedar is not allowed"
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [("failure", "True", 0.0)]
+    assert rows[0]["completion_tokens"] > 0
+    assert (logged.provider_calls_started, [failure["cache_hit"] for failure in logged.failures]) == (0, [True])
 
 
 @pytest.mark.asyncio
@@ -2791,6 +2848,257 @@ async def test_a_chunk_hook_error_mid_stream_bills_what_was_sent_once_when_the_c
     assert [(row["status"], row["completion_tokens"], row["spend"]) for row in rows] == [
         ("failure", logged.failures[0]["completion_tokens"], pytest.approx(logged.failures[0]["response_cost"]))
     ]
+
+
+class _HoldsTheFailureLog(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="holds-the-failure-log", event_hook=GuardrailEventHooks.logging_only, default_on=True
+        )
+        self.holding: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.holding.set()
+        await self.released.wait()
+        return kwargs, result
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("chunk hook crashed"), HTTPException(status_code=400, detail="cedar is not allowed")],
+    ids=["crash", "proxy-error"],
+)
+@pytest.mark.asyncio
+async def test_a_chunk_hook_error_after_the_stream_ended_bills_one_failure_without_a_499_when_the_client_hangs_up(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    hold: Final = _HoldsTheFailureLog()
+    logged: Final = _LoggedEvents()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(litellm, "callbacks", [_HoldsTheWholeStream(), _CrashesOnCedar(error), ProxyDBLogger(), logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(ps, "prisma_client", database)
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        mock_response=_FULL_REPLY,
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    monkeypatch.setattr(litellm, "_async_failure_callback", [hold, *litellm._async_failure_callback])
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/chat/completions")
+    request_data: Final[dict[str, object]] = {"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna"}
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        stream, "acompletion", user_api_key_dict, stream.logging_obj
+    )
+    hung_up: Final = asyncio.Event()
+
+    async def _receive() -> dict[str, object]:
+        return {"type": "http.disconnect"} if hung_up.is_set() else {"type": "http.request", "body": b""}
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}, receive=_receive
+    )
+
+    async def _client() -> None:
+        async for _ in async_data_generator(
+            response=stream, user_api_key_dict=user_api_key_dict, request_data=request_data, request=request
+        ):
+            pass
+
+    client: Final = asyncio.ensure_future(_client())
+    try:
+        await asyncio.wait_for(hold.holding.wait(), timeout=10)
+        hung_up.set()
+        client.cancel()
+        _ = await asyncio.wait((client,), timeout=30)
+        assert client.cancelled()
+    finally:
+        hold.released.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+    await drain_logging_tasks()
+
+    rows: Final = tuple(database.spend_log_transactions)
+    assert (logged.successes, [failure["error_information"].get("error_class") for failure in logged.failures]) == (
+        (),
+        [type(error).__name__],
+    )
+    assert logged.failures[0]["completion_tokens"] > 0
+    assert [(row["status"], row["completion_tokens"], row["spend"]) for row in rows] == [
+        ("failure", logged.failures[0]["completion_tokens"], pytest.approx(logged.failures[0]["response_cost"]))
+    ]
+    assert rows[0]["spend"] > 0
+
+
+_RESPONSE_IN_PROGRESS: Final = MappingProxyType(
+    {
+        "id": "resp_refused",
+        "object": "response",
+        "created_at": 1700000000.0,
+        "model": "gpt-5.4-nano",
+        "status": "in_progress",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+)
+_PROVIDER_USAGE_AFTER_THE_HANG_UP: Final = MappingProxyType(
+    {"input_tokens": 1200, "output_tokens": 900, "total_tokens": 2100}
+)
+
+
+def _responses_frame(event: Mapping[str, object]) -> bytes:
+    return f"data: {json.dumps(event, default=dict)}\n\n".encode()
+
+
+class _ProviderStillGenerating:
+    def __init__(self) -> None:
+        self.headers: Final[Mapping[str, str]] = MappingProxyType({})
+        self.finish: Final = asyncio.Event()
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        yield _responses_frame({"type": "response.created", "sequence_number": 0, "response": _RESPONSE_IN_PROGRESS})
+        yield _responses_frame(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 1,
+                "item_id": "msg_refused",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "amber birch ",
+            }
+        )
+        await self.finish.wait()
+        yield _responses_frame(
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": {
+                    **_RESPONSE_IN_PROGRESS,
+                    "status": "completed",
+                    "usage": _PROVIDER_USAGE_AFTER_THE_HANG_UP,
+                },
+            }
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _RefusesServedText(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="refuses-served-text", event_hook=GuardrailEventHooks.post_call, default_on=True)
+        self.refused: Final = asyncio.Event()
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
+                self.refused.set()
+                raise HTTPException(status_code=400, detail="birch is not allowed")
+
+
+@pytest.mark.parametrize(
+    "drains_to_provider_usage", [True, False], ids=["drained-to-provider-usage", "billed-on-what-was-sent"]
+)
+@pytest.mark.asyncio
+async def test_a_refused_responses_stream_the_client_hangs_up_on_bills_one_success_that_keeps_the_disconnect(
+    monkeypatch: pytest.MonkeyPatch, drains_to_provider_usage: bool
+) -> None:
+    import threading
+
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    guardrail: Final = _RefusesServedText()
+    logged: Final = _LoggedEvents()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logged])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    logging_obj: Final = Logging(
+        model="gpt-5.4-nano",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=0.0,
+        litellm_call_id="refused-responses-hang-up",
+        function_id="refused-responses-hang-up",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-nano",
+        optional_params={"stream": True},
+        litellm_params={"custom_llm_provider": "openai", "aresponses": True, "metadata": {}},
+    )
+    provider: Final = _ProviderStillGenerating()
+    stream: Final = ResponsesAPIStreamingIterator(
+        response=provider,  # pyright: ignore[reportArgumentType]  # the iterator reads only headers, aiter_bytes and aclose
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-5.4-nano", "input": "name four trees"},
+        custom_llm_provider="openai",
+    )
+    if drains_to_provider_usage:
+        stream.outlive_consumer_until_settled()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/responses")
+    request_data: Final[dict[str, object]] = {"litellm_logging_obj": logging_obj, "model": "gpt-5.4-nano"}
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        stream, "aresponses", user_api_key_dict, logging_obj
+    )
+
+    async def _client() -> None:
+        async for _ in async_data_generator(
+            response=stream, user_api_key_dict=user_api_key_dict, request_data=request_data, responses_stream_errors=True
+        ):
+            pass
+
+    async def _provider_finishes_once_the_failure_report_took_the_logging_object() -> None:
+        while "litellm_logging_obj" in request_data:
+            await asyncio.sleep(0.01)
+        provider.finish.set()
+
+    counting_released: Final = threading.Event()
+    counts_in_flight: Final = [
+        asyncio.ensure_future(offload_token_count(counting_released.wait)())
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    ]
+    finishing: Final = asyncio.ensure_future(_provider_finishes_once_the_failure_report_took_the_logging_object())
+    client: Final = asyncio.ensure_future(_client())
+    try:
+        await asyncio.wait_for(guardrail.refused.wait(), timeout=10)
+        await asyncio.sleep(0.1)
+        client.cancel()
+        counting_released.set()
+        _ = await asyncio.wait((client,), timeout=30)
+        assert client.cancelled()
+    finally:
+        counting_released.set()
+        await asyncio.gather(*counts_in_flight)
+        finishing.cancel()
+    await GLOBAL_LOGGING_WORKER.flush()
+    await drain_logging_tasks()
+
+    (success,) = logged.successes
+    (failure,) = logged.failures
+    assert success["error_information"].get("error_class") == "ClientDisconnected"
+    assert failure["error_information"].get("error_class") == "HTTPException"
+    assert success["response_cost"] > 0
+    if drains_to_provider_usage:
+        assert (success["prompt_tokens"], success["completion_tokens"]) == (1200, 900)
+    else:
+        assert success["completion_tokens"] > 0
 
 
 # ---------------------------------------------------------------------------

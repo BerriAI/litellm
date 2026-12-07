@@ -46,7 +46,7 @@ class _PricedRound:
 
     @property
     def spend(self) -> BilledRoundsSpend:
-        return BilledRoundsSpend(self.usage, self.price.cost or 0.0, self.price.cost_breakdown)
+        return BilledRoundsSpend(self.usage, self.price.cost or 0.0, self.price.cost_breakdown, self.cache_hit)
 
 
 @dataclass(frozen=True, slots=True)

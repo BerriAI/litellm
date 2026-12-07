@@ -517,6 +517,7 @@ async def _record_streaming_client_disconnect_if_needed(
     request: Request | None,
     request_data: dict,
     client_disconnected: bool = False,
+    stream_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> bool:
     if not client_disconnected:
         if request is None:
@@ -528,9 +529,8 @@ async def _record_streaming_client_disconnect_if_needed(
         if not disconnected:
             return False
 
-    logging_obj: Final = request_data.get("litellm_logging_obj")
-    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
-    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_ended_by_refusal:
+    logging_obj: Final = request_data.get("litellm_logging_obj") if stream_logging_obj is None else stream_logging_obj
+    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
         return True
     if logging_obj is not None:
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
@@ -5974,7 +5974,12 @@ class ProxyBaseLLMRequestProcessing:
         proxy_logging_obj: ProxyLogging | None = None,
         *,
         release_reservation_if_unbilled: bool = False,
+        stream_logging_obj: object = None,
     ) -> None:
+        request_logging_obj: Final = (
+            request_data.get("litellm_logging_obj") if stream_logging_obj is None else stream_logging_obj
+        )
+        logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
         with anyio.CancelScope(shield=True):
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
                 await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
@@ -5985,17 +5990,17 @@ class ProxyBaseLLMRequestProcessing:
                     request,
                     request_data,
                     client_disconnected,
+                    logging_obj,
                 )
-            request_logging_obj: Final = request_data.get("litellm_logging_obj")
-            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
+                stream_request: Final = MappingProxyType({**request_data, "litellm_logging_obj": request_logging_obj})
                 await bill_in_flight_round(request_logging_obj)
-                deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
+                deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(stream_request)
                 fire_deferred_logging: Final[Callable[[], None]] = partial(
-                    ProxyLogging.fire_deferred_stream_logging, request_data
+                    ProxyLogging.fire_deferred_stream_logging, stream_request
                 )
                 fire_deferred_logging()
                 drain_target: Final = (
@@ -6011,7 +6016,7 @@ class ProxyBaseLLMRequestProcessing:
                             logging_obj=logging_obj,
                             fire_deferred_logging=fire_deferred_logging,
                             bill_partial_spend=partial(
-                                _bill_partial_streamed_spend_on_disconnect, request_data, response
+                                _bill_partial_streamed_spend_on_disconnect, stream_request, response
                             ),
                             user_api_key_dict=user_api_key_dict,
                             proxy_logging_obj=proxy_logging_obj,
@@ -6026,7 +6031,7 @@ class ProxyBaseLLMRequestProcessing:
                 success_event_owns_slot_release = deferred_stream_logging_armed or drained_to_provider_usage
                 if not success_event_owns_slot_release:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
-                        request_data, response
+                        stream_request, response
                     )
                 if (
                     not success_event_owns_slot_release
@@ -6246,6 +6251,7 @@ class ProxyBaseLLMRequestProcessing:
                     client_disconnected=client_disconnected,
                     user_api_key_dict=user_api_key_dict,
                     proxy_logging_obj=proxy_logging_obj,
+                    stream_logging_obj=stream_logging_obj,
                 )
 
     @staticmethod

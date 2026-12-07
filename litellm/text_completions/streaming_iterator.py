@@ -4,7 +4,11 @@ from typing import Final, Protocol
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, json_contains, require_attributes, subscript
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
-from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage, is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.stream_usage_chunks import (
+    RecordsPartialStreamUsage,
+    is_injected_stream_usage_artifact,
+    stream_served_from_cache,
+)
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
 
 
@@ -56,6 +60,10 @@ class TextCompletionStreamWrapper:
 
     def record_streamed_usage_for_failure(self) -> bool:
         return self.source_stream is not None and self.source_stream.record_streamed_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return stream_served_from_cache(self.source_stream)
 
     def __iter__(self):
         return self

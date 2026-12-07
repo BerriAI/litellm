@@ -8975,11 +8975,12 @@ class StandardLoggingPayloadSetup:
         metadata: Mapping[str, object],
         original_exception: Exception | None,
         error_str: str | None,
+        reports_stream_refusal: bool = False,
     ) -> tuple[StandardLoggingPayloadErrorInformation, str | None]:
         error_information = StandardLoggingPayloadSetup.get_error_information(
             original_exception=original_exception,
         )
-        if not metadata.get("client_disconnected"):
+        if reports_stream_refusal or not metadata.get("client_disconnected"):
             return error_information, error_str
 
         client_disconnect_error: Final = metadata.get("error_information")
@@ -9527,6 +9528,7 @@ def get_standard_logging_object_payload(
             metadata=metadata,
             original_exception=original_exception,
             error_str=error_str,
+            reports_stream_refusal=status == "failure" and logging_obj.stream_ended_by_refusal,
         )
 
         ## get final response object ##

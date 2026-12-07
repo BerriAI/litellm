@@ -10900,6 +10900,7 @@ async def async_data_generator(
     verbose_proxy_logger.debug("inside generator")
     stream_completed = False
     client_disconnected = False
+    stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")
     arm_disconnect_drain(response)
     error_state: Final = ResponsesStreamErrorState() if responses_stream_errors else None
     ends_with_openai_done: Final = not responses_stream_errors and not request_data.get(
@@ -10944,7 +10945,6 @@ async def async_data_generator(
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
         needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
-        stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
         strip_stream_usage: Final = bool(request_data.get("_litellm_strip_stream_usage"))
@@ -11136,7 +11136,7 @@ async def async_data_generator(
                 request_data=request_data,
                 dispatched_call_type=dispatched_call_type,
             ),
-            request_data.get("litellm_logging_obj"),
+            stream_logging_obj,
         )
         client_error: Final[Exception] = e if replacement is None else replacement
         verbose_proxy_logger.debug(
@@ -11183,6 +11183,7 @@ async def async_data_generator(
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
+            stream_logging_obj=stream_logging_obj,
         )
 
 

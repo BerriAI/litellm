@@ -27,6 +27,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message, Send
 
 import litellm
+from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2022,6 +2023,7 @@ async def _ended_by_a_proxy_stream_hook(
     first_round: Mapping[str, object] = _CHAT_ROUND_ONE,
     answer: Mapping[str, object] = _CHAT_ROUND_TWO,
     client_tools: Sequence[Mapping[str, object]] = (),
+    cache: Mapping[str, object] | None = None,
 ) -> _ChatRoundRecorder:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
@@ -2029,7 +2031,7 @@ async def _ended_by_a_proxy_stream_hook(
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(first_round), _streamed(answer)))
-    router: Final = _chat_rounds_router()
+    router: Final = _chat_rounds_router(cache_responses=cache is not None)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(litellm, "callbacks", [hook])
     recorder: Final = _ChatRoundRecorder()
@@ -2046,6 +2048,7 @@ async def _ended_by_a_proxy_stream_hook(
             stream=True,
             stream_options={"include_usage": True},
             litellm_logging_obj=logging_obj,
+            **({} if cache is None else {"cache": dict(cache)}),
         )
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
             response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
@@ -2697,7 +2700,7 @@ async def test_stream_auto_execute_hung_up_during_the_follow_up_bills_round_one_
     _assert_one_row_bills_round_one_and_the_partial_answer(recorder, respx_mock)
 
 
-def _chat_rounds_router() -> litellm.Router:
+def _chat_rounds_router(cache_responses: bool = False) -> litellm.Router:
     return litellm.Router(
         model_list=[
             {
@@ -2708,7 +2711,8 @@ def _chat_rounds_router() -> litellm.Router:
                     "api_base": "https://mcp-chat-rounds.example.com/v1",
                 },
             }
-        ]
+        ],
+        cache_responses=cache_responses,
     )
 
 
@@ -2919,6 +2923,69 @@ async def test_stream_auto_execute_refused_during_a_follow_up_it_cannot_assemble
 
     assert recorder.logged == ()
     _assert_one_row_bills_round_one(recorder.failed)
+
+
+_USE_THE_CACHE: Final = MappingProxyType({"use-cache": True})
+
+
+async def _cache_the_rounds(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: Sequence[Mapping[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(served) for served in rounds))
+    recorder: Final = _ChatRoundRecorder()
+    with _echo_tool_served():
+        stream: Final = await _chat_rounds_router(cache_responses=True).acompletion(
+            model="mcp-chat-rounds",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            litellm_logging_obj=_chat_rounds_logging_obj(recorder, "mcp-chat-stream-cached", stream=True),
+            cache=dict(_USE_THE_CACHE),
+        )
+        assert [chunk async for chunk in stream]
+    await recorder.settled(logged=1)
+    assert [row["cache_hit"] is True for row in recorder.logged] == [False]
+
+
+def _ends_round_one(chunk: ModelResponseStream) -> bool:
+    return bool(chunk.choices) and chunk.choices[0].finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rounds", "last_chunk_served"),
+    [
+        ((_CHAT_ROUND_ONE, _CHAT_ROUND_TWO), _ends_round_one),
+        ((_CHAT_ROUND_ONE, _CHAT_ROUND_TWO), _answers_ping),
+        ((_CHAT_ROUND_TWO,), _answers_ping),
+    ],
+    ids=("round-one", "follow-up", "answered-without-a-tool-call"),
+)
+async def test_stream_auto_execute_served_from_the_cache_and_refused_logs_a_cache_hit_at_no_cost(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    rounds: Sequence[Mapping[str, object]],
+    last_chunk_served: Callable[[ModelResponseStream], bool],
+):
+    await _cache_the_rounds(respx_mock, monkeypatch, rounds)
+    provider_calls_to_cache_it: Final = len(respx_mock.calls)
+
+    recorder: Final = await _ended_by_a_proxy_stream_hook(
+        respx_mock,
+        monkeypatch,
+        _RejectsTheStreamAfter(last_chunk_served),
+        "rejected by a stream hook",
+        first_round=rounds[0],
+        answer=rounds[-1],
+        cache=_USE_THE_CACHE,
+    )
+
+    assert len(respx_mock.calls) == provider_calls_to_cache_it
+    assert recorder.logged == ()
+    assert [(failed["cache_hit"], failed["response_cost"]) for failed in recorder.failed] == [(True, 0.0)]
+    assert recorder.failed[0]["completion_tokens"] > 0
 
 
 _FLAT_CLIENT_TOOL_WITH_ITS_SCHEMA_AS_TEXT: Final = MappingProxyType(
