@@ -32968,12 +32968,14 @@ export interface components {
         };
         /** ClientUsageMetrics */
         ClientUsageMetrics: {
+            /** Authenticated With Virtual Key */
+            authenticated_with_virtual_key: boolean;
             /** Product */
             product: string;
             /** Requests */
             requests: number;
             /** Spend */
-            spend: number;
+            spend: number | null;
             /** Subscription */
             subscription: boolean;
             /** Tokens */

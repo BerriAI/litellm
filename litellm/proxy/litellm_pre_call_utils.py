@@ -651,6 +651,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "used_client_oauth_token",
     "claude_subscription_usage",
+    "authenticated_with_virtual_key",
+    "subscription_price_unknown",
     "disable_global_guardrails",
     "disable_global_guardrail",
     "opted_out_global_guardrails",
@@ -2417,6 +2419,12 @@ class LiteLLMProxyRequestSetup:
         auth_metadata: Final = cast("dict[str, str] | None", stripped_metadata)  # cast-ok: metadata is free-form JSON
         customer: Final = user_api_key_dict.customer_hierarchy
         user_api_key_logged_metadata: Final = StandardLoggingUserAPIKeyMetadata(
+            authenticated_with_virtual_key=(
+                user_api_key_dict.via_virtual_key
+                and not user_api_key_dict.jwt_claims
+                and not user_api_key_dict.is_session_token
+                and user_api_key_dict.api_key not in (None, LITELLM_PROXY_MASTER_KEY_ALIAS)
+            ),
             user_api_key_hash=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
             user_api_key_alias=user_api_key_dict.key_alias,
             user_api_key_spend=user_api_key_dict.spend,
@@ -2522,6 +2530,7 @@ class LiteLLMProxyRequestSetup:
             "user_api_key_app_alias",
             "user_api_key_app_group_id",
             "agent_actor_chain",
+            "subscription_price_unknown",
         )
         if any(key in data[_metadata_variable_name] for key in protected_keys):
             incoming_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[_metadata_variable_name])

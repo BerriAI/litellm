@@ -5,6 +5,7 @@ import type { TFunction } from "i18next";
 import { Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { isUnknownSubscriptionPrice } from "@/components/shared/clientUsage";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { useRequestLogTimeZone } from "./RequestLogTimeZone";
 import { CellTooltip, DateCell, IdCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
@@ -225,6 +226,9 @@ export const getRequestLogsTableColumns = (
     meta: { numeric: true, skeleton: "twoLine" },
     cell: ({ row }) => {
       const log = row.original;
+      if (isUnknownSubscriptionPrice(log.call_type, log.metadata?.subscription_price_unknown)) {
+        return <span>{t("logs.requestClient.unknownPrice")}</span>;
+      }
       const mcpCount = log.mcp_tool_call_count || 0;
       const mcpSpend = log.mcp_tool_call_spend || 0;
       const isMultiCallSession = (log.session_total_count || 1) > 1;

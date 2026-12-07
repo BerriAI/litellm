@@ -82,8 +82,8 @@ async def _authenticate(request: Request) -> UserAPIKeyAuth:
         raise HTTPException(400, "Invalid Content-Length.")
     if len(length) > 8 or int(length) > _MAX_BODY:
         raise HTTPException(413, "Code Assist request is too large.")
-    if request.headers.get("transfer-encoding") or (request.method == "POST" and not lengths):
-        raise HTTPException(411, "Content-Length is required.")
+    if lengths and request.headers.get("transfer-encoding"):
+        raise HTTPException(400, "Conflicting request framing headers.")
     assert callable(user_api_key_auth)
     result: Final[object] = user_api_key_auth(request, keys[0], None, None, None, None, keys[0])
     if not inspect.isawaitable(result):
@@ -250,11 +250,10 @@ async def _record_usage(
         return
     try:
         costs: Final = cost_per_token(model=model, custom_llm_provider="gemini", usage_object=usage)
-        estimate: Final = sum(costs)
     except (ValueError, KeyError, ModelNotMappedError):
-        await _log_estimate(auth, google_email, model, usage, started, upstream_url, 0.0)
+        await _log_estimate(auth, google_email, model, usage, started, upstream_url, None)
         return
-    await _log_estimate(auth, google_email, model, usage, started, upstream_url, estimate)
+    await _log_estimate(auth, google_email, model, usage, started, upstream_url, sum(costs))
 
 
 async def _log_estimate(
@@ -264,7 +263,7 @@ async def _log_estimate(
     usage: Usage,
     started: datetime,
     upstream_url: str,
-    estimate: float,
+    estimate: float | None,
 ) -> None:
     metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
     await _SPEND_LOGGER.async_log_success_event(
@@ -272,7 +271,7 @@ async def _log_estimate(
             "call_type": ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE,
             "litellm_call_id": str(uuid4()),
             "model": model,
-            "response_cost": estimate,
+            "response_cost": estimate if estimate is not None else 0.0,
             "custom_llm_provider": "gemini",
             "litellm_params": {
                 "api_base": upstream_url,
@@ -280,6 +279,7 @@ async def _log_estimate(
                     **metadata,
                     "user_api_key": metadata.get("user_api_key_hash"),
                     "user_api_key_user_email": google_email,
+                    "subscription_price_unknown": estimate is None,
                 },
             },
         },

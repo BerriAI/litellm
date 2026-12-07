@@ -3225,6 +3225,7 @@ class AdapterCompletionStreamWrapper:
 
 
 class StandardLoggingUserAPIKeyMetadata(TypedDict):
+    authenticated_with_virtual_key: ReadOnly[NotRequired[bool]]
     user_api_key_app_id: ReadOnly[NotRequired[str | None]]
     user_api_key_app_group_id: ReadOnly[NotRequired[str | None]]
     user_api_key_app_alias: ReadOnly[NotRequired[str | None]]

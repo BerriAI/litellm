@@ -3266,6 +3266,26 @@ def test_add_litellm_data_for_backend_llm_call_merges_keepalive_seconds_header()
     assert result.get("keepalive_seconds") == 20.0
 
 
+@pytest.mark.parametrize(
+    ("verified", "claims", "session", "expected"),
+    [
+        (True, None, False, True),
+        (True, {"sub": "user"}, False, False),
+        (True, None, True, False),
+        (False, None, False, False),
+    ],
+)
+def test_spend_metadata_records_only_verified_virtual_key_auth(verified, claims, session, expected):
+    key = UserAPIKeyAuth(api_key="a" * 64, jwt_claims=claims, is_session_token=session)
+    key.via_virtual_key = verified
+    data = {"litellm_metadata": {"authenticated_with_virtual_key": True, "subscription_price_unknown": True}}
+
+    result = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(data, key, "litellm_metadata")
+
+    assert result["litellm_metadata"]["authenticated_with_virtual_key"] is expected
+    assert "subscription_price_unknown" not in result["litellm_metadata"]
+
+
 def test_add_user_api_key_auth_to_request_metadata():
     """
     Test that add_user_api_key_auth_to_request_metadata properly adds user API key authentication data to request metadata
@@ -12842,5 +12862,14 @@ def test_caller_metadata_strips_forged_agent_actor_chain() -> None:
 
     cleaned: Final = LiteLLMProxyRequestSetup.caller_metadata(
         {"agent_actor_chain": "forged-actor", "caller_key": "kept"}
+    )
+    assert cleaned == {"caller_key": "kept"}
+
+
+def test_caller_metadata_strips_forged_spend_log_classification() -> None:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    cleaned: Final = LiteLLMProxyRequestSetup.caller_metadata(
+        {"authenticated_with_virtual_key": True, "subscription_price_unknown": True, "caller_key": "kept"}
     )
     assert cleaned == {"caller_key": "kept"}

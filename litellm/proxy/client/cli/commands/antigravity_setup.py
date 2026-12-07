@@ -1,6 +1,7 @@
 import os
 import subprocess
 from collections.abc import Mapping
+from enum import StrEnum
 from functools import partial
 from typing import Final
 from urllib.parse import urlparse
@@ -14,19 +15,25 @@ from .antigravity_profile import save_antigravity_profile, save_antigravity_subs
 from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
+
+class AntigravityAuth(StrEnum):
+    SUBSCRIPTION = "subscription"
+    GATEWAY = "gateway"
+
+
 _AUTH_CHOICES: Final = (
-    ("subscription", "Keep my Google subscription"),
-    ("gateway", "Route through LiteLLM"),
+    (AntigravityAuth.SUBSCRIPTION.value, "Keep my Google subscription"),
+    (AntigravityAuth.GATEWAY.value, "Route through LiteLLM"),
 )
 _AUTH_DESCRIPTIONS: Final = {
-    "subscription": "Use your Google account \xb7 tracked in LiteLLM",
-    "gateway": "Pay-as-you-go \xb7 no seat quota",
+    AntigravityAuth.SUBSCRIPTION.value: "Use your Google account \xb7 tracked in LiteLLM",
+    AntigravityAuth.GATEWAY.value: "Pay-as-you-go \xb7 no seat quota",
 }
 _BACK: Final = "\u2039  Back"
 
 
-def choose_antigravity_auth(*, back: bool = False, proxy_url: str | None = None) -> str:
-    return select(
+def choose_antigravity_auth(*, back: bool = False, proxy_url: str | None = None) -> AntigravityAuth | None:
+    choice: Final = select(
         "How do you use Antigravity?",
         (*_AUTH_CHOICES, ("back", _BACK)) if back else _AUTH_CHOICES,
         separate_back=back,
@@ -34,6 +41,7 @@ def choose_antigravity_auth(*, back: bool = False, proxy_url: str | None = None)
         descriptions=_AUTH_DESCRIPTIONS,
         proxy_url=proxy_url,
     )
+    return None if choice == "back" else AntigravityAuth(choice)
 
 
 def _https_gateway(url: str) -> str:

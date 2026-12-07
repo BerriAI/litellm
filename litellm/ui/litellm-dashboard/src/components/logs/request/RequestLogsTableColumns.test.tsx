@@ -79,7 +79,7 @@ describe("Request client", () => {
     ["Cursor/1.0.0", "Cursor"],
     ["some-client/1.0.0", "Unknown client"],
   ])("identifies %s as %s on an API key request", (userAgent, client) => {
-    renderRows([logEntry({ metadata: { user_agent: userAgent } })]);
+    renderRows([logEntry({ metadata: { user_agent: userAgent, authenticated_with_virtual_key: true } })]);
 
     expect(screen.getByRole("cell", { name: new RegExp(`${client} API key`) })).toBeInTheDocument();
   });
@@ -96,9 +96,28 @@ describe("Request client", () => {
   });
 
   it("identifies a client by its logged User-Agent tag", () => {
-    renderRows([logEntry({ request_tags: ["User-Agent: agy/1.5.23"] })]);
+    renderRows([
+      logEntry({ request_tags: ["User-Agent: agy/1.5.23"], metadata: { authenticated_with_virtual_key: true } }),
+    ]);
 
     expect(screen.getByRole("cell", { name: /Antigravity API key/ })).toBeInTheDocument();
+  });
+
+  it("labels a row with no virtual-key proof as Gateway", () => {
+    renderRows([logEntry({ metadata: { user_agent: "agy/1.5.23" } })]);
+
+    expect(screen.getByRole("cell", { name: /Antigravity\s*Gateway/ })).toBeInTheDocument();
+  });
+
+  it("shows an unknown subscription price rather than zero", () => {
+    renderRows([
+      logEntry({
+        call_type: "antigravity_subscription_list_price_estimate",
+        metadata: { subscription_price_unknown: true },
+      }),
+    ]);
+
+    expect(screen.getByRole("cell", { name: "Unknown, no price mapping" })).toBeInTheDocument();
   });
 });
 

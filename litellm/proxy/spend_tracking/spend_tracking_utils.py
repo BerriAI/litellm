@@ -200,6 +200,8 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
         "agent_actor_chain",
+        "authenticated_with_virtual_key",
+        "subscription_price_unknown",
     )
 )
 
@@ -267,6 +269,14 @@ def _stored_customer_identity(metadata: Mapping[object, object]) -> _CustomerIde
         if isinstance(value := metadata.get(key), str) and value.strip()
     }
     return _CUSTOMER_IDENTITY_ADAPTER.validate_python(values)
+
+
+class _UsageAttributionMetadata(TypedDict, total=False):
+    authenticated_with_virtual_key: ReadOnly[bool]
+    subscription_price_unknown: ReadOnly[bool]
+
+
+_USAGE_ATTRIBUTION_ADAPTER: Final[TypeAdapter[_UsageAttributionMetadata]] = TypeAdapter(_UsageAttributionMetadata)
 
 
 def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared with legacy_spend_log_rows and rust_spend_log_rows
@@ -360,11 +370,19 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     billed_retry_attempt: Final = retry_key in metadata and metadata[retry_key] is True
     # Filter the metadata dictionary to include only the specified keys
     customer_metadata: Final = _CUSTOMER_METADATA_ADAPTER.validate_python(metadata)
+    usage_attribution: Final = _USAGE_ATTRIBUTION_ADAPTER.validate_python(
+        {
+            key: value
+            for key in _UsageAttributionMetadata.__annotations__
+            if isinstance(value := customer_metadata.get(key), bool)
+        }
+    )
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
         agent_actor_chain=_stored_actor_chain(customer_metadata),
+        **usage_attribution,
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,

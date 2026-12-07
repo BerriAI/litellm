@@ -3,6 +3,7 @@
 import { Bot } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { clientCredentialMode } from "@/components/shared/clientUsage";
 import { $api } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 
@@ -12,18 +13,25 @@ import { ChartSkeleton, Panel } from "./Primitives";
 import { AgentMark } from "./TopAgents";
 
 type Metrics = Pick<components["schemas"]["ClientUsageMetrics"], "requests" | "tokens" | "spend">;
-type Breakdown = { subscription: Metrics; apiKey: Metrics };
+const modes = ["subscription", "apiKey", "gateway"] as const;
+type Breakdown = Record<(typeof modes)[number], Metrics>;
+const emptyMetrics = (): Metrics => ({ requests: 0, tokens: 0, spend: 0 });
 
 const emptyBreakdown = (): Breakdown => ({
-  subscription: { requests: 0, tokens: 0, spend: 0 },
-  apiKey: { requests: 0, tokens: 0, spend: 0 },
+  subscription: emptyMetrics(),
+  apiKey: emptyMetrics(),
+  gateway: emptyMetrics(),
 });
 
-function addMetrics(target: Metrics, metrics: Metrics) {
-  target.requests += metrics.requests;
-  target.tokens += metrics.tokens;
-  target.spend += metrics.spend;
+function addMetrics(target: Metrics, metrics: Metrics): Metrics {
+  return {
+    requests: target.requests + metrics.requests,
+    tokens: target.tokens + metrics.tokens,
+    spend: target.spend === null || metrics.spend === null ? null : target.spend + metrics.spend,
+  };
 }
+
+const requests = (breakdown: Breakdown) => modes.reduce((sum, mode) => sum + breakdown[mode].requests, 0);
 
 function summarize(rows: readonly components["schemas"]["ClientUsageMetrics"][]) {
   const total = emptyBreakdown();
@@ -35,17 +43,13 @@ function summarize(rows: readonly components["schemas"]["ClientUsageMetrics"][])
       client = { ...identity, ...emptyBreakdown() };
       clients.set(identity.id, client);
     }
-    const mode = row.subscription ? "subscription" : "apiKey";
-    addMetrics(client[mode], row);
-    addMetrics(total[mode], row);
+    const mode = clientCredentialMode(row.subscription, row.authenticated_with_virtual_key);
+    client[mode] = addMetrics(client[mode], row);
+    total[mode] = addMetrics(total[mode], row);
   }
   return {
     total,
-    clients: [...clients.values()].sort(
-      (a, b) =>
-        b.subscription.requests + b.apiKey.requests - a.subscription.requests - a.apiKey.requests ||
-        a.label.localeCompare(b.label),
-    ),
+    clients: [...clients.values()].sort((a, b) => requests(b) - requests(a) || a.label.localeCompare(b.label)),
   };
 }
 
@@ -64,7 +68,10 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
     t("usage.clientUsage.split.metrics", {
       requests: values.requests.toLocaleString(i18n.language),
       tokens: values.tokens.toLocaleString(i18n.language),
-      spend: formatUsd(values.spend, values.spend !== 0 && Math.abs(values.spend) < 0.01 ? 6 : 2),
+      spend:
+        values.spend === null
+          ? t("logs.requestClient.unknownPrice")
+          : formatUsd(values.spend, values.spend !== 0 && Math.abs(values.spend) < 0.01 ? 6 : 2),
     });
 
   return (
@@ -93,6 +100,9 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
                 <th scope="col" className="px-2 py-2">
                   {t("logs.requestClient.apiKey")}
                 </th>
+                <th scope="col" className="px-2 py-2">
+                  {t("logs.requestClient.gateway")}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y border-t">
@@ -100,8 +110,11 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
                 <th scope="row" className="px-2 py-3">
                   {t("usage.clientUsage.split.allClients")}
                 </th>
-                <td className="px-2 py-2 tabular-nums">{metrics(total.subscription)}</td>
-                <td className="px-2 py-2 tabular-nums">{metrics(total.apiKey)}</td>
+                {modes.map((mode) => (
+                  <td key={mode} className="px-2 py-2 tabular-nums">
+                    {metrics(total[mode])}
+                  </td>
+                ))}
               </tr>
               {clients.map((client) => {
                 const label = client.label || t("usage.clientUsage.split.unknownClient");
@@ -115,8 +128,11 @@ export default function ClientUsageSplit({ start, end }: { start: Date; end: Dat
                         {agentDisplayLabel(label, t)}
                       </span>
                     </th>
-                    <td className="px-2 py-2 tabular-nums">{metrics(client.subscription)}</td>
-                    <td className="px-2 py-2 tabular-nums">{metrics(client.apiKey)}</td>
+                    {modes.map((mode) => (
+                      <td key={mode} className="px-2 py-2 tabular-nums">
+                        {metrics(client[mode])}
+                      </td>
+                    ))}
                   </tr>
                 );
               })}

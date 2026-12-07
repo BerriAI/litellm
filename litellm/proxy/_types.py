@@ -4131,6 +4131,8 @@ class SpendLogsMetadata(TypedDict):
     additional_usage_values: dict | None  # covers provider-specific usage information - e.g. prompt caching
     user_api_key: str | None
     user_api_key_alias: str | None
+    authenticated_with_virtual_key: ReadOnly[NotRequired[bool | None]]
+    subscription_price_unknown: ReadOnly[NotRequired[bool | None]]
     user_api_key_team_id: str | None
     user_api_key_project_id: str | None
     user_api_key_project_alias: str | None

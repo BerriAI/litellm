@@ -99,6 +99,7 @@ impl Moment {
 /// Rust gateway serves has any.
 #[derive(Serialize)]
 struct Metadata<'a> {
+    authenticated_with_virtual_key: bool,
     user_api_key: Option<&'a str>,
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
@@ -204,6 +205,10 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         completion_start_time: Moment::of(served.call.first_event.unwrap_or(served.end))?,
         usage: served.call.charge.usage.as_ref(),
         metadata: Metadata {
+            authenticated_with_virtual_key: matches!(
+                charged.key_hash.as_deref(),
+                Some(key) if key != super::parallel_request_limiter::MASTER_KEY_ALIAS
+            ),
             user_api_key: charged.key_hash.as_deref(),
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),

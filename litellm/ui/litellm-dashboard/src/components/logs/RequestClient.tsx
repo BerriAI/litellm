@@ -3,11 +3,10 @@ import Image from "next/image";
 import { useTranslation } from "react-i18next";
 
 import { aiToolById, aiToolForDisplay } from "@/components/shared/aiTools";
+import { clientCredentialMode, isSubscriptionCall } from "@/components/shared/clientUsage";
 import { Badge } from "@/components/ui/badge";
 
 import type { LogEntry } from "./types";
-
-const SUBSCRIPTION_CALL_TYPE = "antigravity_subscription_list_price_estimate";
 
 const requestClientForUserAgent = (userAgent: string) =>
   aiToolForDisplay(userAgent) ??
@@ -15,7 +14,8 @@ const requestClientForUserAgent = (userAgent: string) =>
 
 export function RequestClient({ log }: { log: LogEntry }) {
   const { t } = useTranslation();
-  const subscription = log.call_type === SUBSCRIPTION_CALL_TYPE;
+  const mode = clientCredentialMode(isSubscriptionCall(log.call_type), log.metadata?.authenticated_with_virtual_key);
+  const subscription = mode === "subscription";
   const taggedAgent: unknown = Array.isArray(log.request_tags)
     ? log.request_tags.find((tag: unknown) => typeof tag === "string" && tag.startsWith("User-Agent: "))
     : undefined;
@@ -32,9 +32,7 @@ export function RequestClient({ log }: { log: LogEntry }) {
         <Terminal aria-hidden="true" className="size-3.5 shrink-0" />
       )}
       <span>{client?.label ?? t("logs.requestClient.unknown")}</span>{" "}
-      <Badge variant={subscription ? "secondary" : "outline"}>
-        {subscription ? t("logs.requestClient.subscription") : t("logs.requestClient.apiKey")}
-      </Badge>
+      <Badge variant={subscription ? "secondary" : "outline"}>{t(`logs.requestClient.${mode}`)}</Badge>
     </span>
   );
 }

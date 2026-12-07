@@ -165,7 +165,7 @@ def select(
     )
     if section or separate_back and unicode:
         control: Final = prompt.content_control  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Optional CLI dependency outside the typecheck environment.
-        fragments: Final[object] = control.text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InquirerPy sets this to its list renderer.
+        fragments: Final[object] = getattr(control, "text", None)
         if callable(fragments):
 
             def render() -> Sequence[tuple[str, str]]:

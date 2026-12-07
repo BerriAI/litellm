@@ -5,6 +5,7 @@ import click
 from ..presentation import select, show_banner
 from .agents import AgentRunError, run_agent
 from .antigravity_setup import (
+    AntigravityAuth,
     choose_antigravity_auth,
     choose_antigravity_model,
     launch_antigravity,
@@ -52,9 +53,9 @@ def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
 def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
     while True:
         auth = choose_antigravity_auth(back=True, proxy_url=base_url)
-        if auth == "back":
+        if auth is None:
             return False
-        if auth == "subscription":
+        if auth is AntigravityAuth.SUBSCRIPTION:
             try:
                 launch_antigravity_subscription(base_url, api_key, (), save_setup=stored)
             except click.ClickException as error:

@@ -61,7 +61,14 @@ async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
 
 @pytest.mark.asyncio
 async def test_client_usage_binds_the_date_range_and_subscription_call_type(monkeypatch: pytest.MonkeyPatch) -> None:
-    row = ClientUsageMetrics(product="antigravity", subscription=True, requests=2, tokens=500, spend=0.01)
+    row = ClientUsageMetrics(
+        product="antigravity",
+        subscription=True,
+        authenticated_with_virtual_key=True,
+        requests=2,
+        tokens=500,
+        spend=None,
+    )
     prisma: Final = _prisma_returning([row.model_dump()])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 

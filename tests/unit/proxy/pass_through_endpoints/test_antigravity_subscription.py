@@ -51,9 +51,11 @@ async def test_code_assist_reuses_client_without_environment_proxies_redirects_o
 
 
 @pytest.mark.asyncio
-async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate_spend(monkeypatch, caplog, relay_key):
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "unmapped-subscription-model"])
+async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate_spend(
+    monkeypatch, caplog, relay_key, model
+):
     authorization = f"Bearer {uuid4().hex}"
-    model = "gemini-2.5-flash"
     request_body = {"model": model, "project": "test-project", "request": {"contents": []}}
     event = {
         "response": {
@@ -126,7 +128,9 @@ async def test_code_assist_stream_uses_one_tokeninfo_lookup_and_records_separate
     assert json.loads(row["metadata"])["user_api_key_user_email"] == "test_er@example.test"
     assert relay_key not in repr(row)
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (100, 25, 125)
-    assert row["spend"] > 0
+    unknown_price = model == "unmapped-subscription-model"
+    assert json.loads(row["metadata"])["subscription_price_unknown"] is unknown_price
+    assert (row["spend"] == 0) is unknown_price
     assert authorization not in repr(row)
     payg = get_logging_payload(
         {
@@ -290,6 +294,53 @@ def test_relays_signed_in_eligibility_methods(monkeypatch, method, relay_key):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_relay_caps_request_body_before_forwarding(monkeypatch, relay_key, chunked, overflow):
+    token = uuid4().hex
+    body = b"{}" + b" " * (16 * 1024 * 1024 - 2)
+
+    def mock_google(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"aud": "client-id", "email": "tester@example.test", "email_verified": True, "expires_in": 60}
+            )
+        assert not overflow
+        assert request.content == body
+        return httpx.Response(200, json={})
+
+    async def chunks():
+        yield body[:2]
+        yield body[2:]
+        if overflow:
+            yield b" "
+            pytest.fail("Relay continued reading after exceeding the request size limit")
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    lookup = AsyncMock(return_value=[SimpleNamespace(user_id="test-user")])
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=lookup))),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_google)))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test") as client:
+        reply = await client.post(
+            "/antigravity/code-assist/v1internal:loadCodeAssist",
+            content=chunks() if chunked else body + (b" " if overflow else b""),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "x-litellm-api-key": relay_key,
+                "content-type": "application/json",
+            },
+        )
+
+    assert reply.status_code == (413 if overflow else 200)
+    if not overflow or not chunked:
+        assert lookup.await_count == (0 if overflow else 1)
+
+
 def test_tokeninfo_refuses_wrong_audience_without_contacting_code_assist(monkeypatch, relay_key):
     def wrong_audience(request):
         assert request.url.host == "oauth2.googleapis.com"
@@ -333,7 +384,9 @@ def test_verified_google_account_must_belong_to_key_owner(monkeypatch, relay_key
         proxy_server,
         "prisma_client",
         SimpleNamespace(
-            db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=AsyncMock(return_value=[{"user_id": "other"}])))
+            db=SimpleNamespace(
+                litellm_usertable=SimpleNamespace(find_many=AsyncMock(return_value=[{"user_id": "other"}]))
+            )
         ),
     )
     monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(tokeninfo)))

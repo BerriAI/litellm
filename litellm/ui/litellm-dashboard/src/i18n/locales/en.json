@@ -15009,7 +15009,9 @@
     "requestClient": {
       "unknown": "Unknown client",
       "subscription": "Subscription",
-      "apiKey": "API key"
+      "apiKey": "API key",
+      "gateway": "Gateway",
+      "unknownPrice": "Unknown, no price mapping"
     },
     "common": {
       "errorCodes": {

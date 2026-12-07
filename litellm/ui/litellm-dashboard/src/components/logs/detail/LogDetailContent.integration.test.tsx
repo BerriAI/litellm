@@ -138,6 +138,24 @@ describe("LogDetailContent", () => {
     expect(screen.getAllByText("$0.00200000").length).toBeGreaterThanOrEqual(1);
   });
 
+  it("keeps tokens and never shows zero spend for an unmapped subscription model", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          call_type: "antigravity_subscription_list_price_estimate",
+          prompt_tokens: 123,
+          completion_tokens: 56,
+          total_tokens: 179,
+          metadata: { subscription_price_unknown: true },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("Unknown, no price mapping")).toBeInTheDocument();
+    expect(screen.getAllByText(/\b123\b/).length).toBeGreaterThan(0);
+    expect(screen.queryAllByText(/\$0(?:\.0+)?\b/)).toHaveLength(0);
+  });
+
   it("shows reasoning tokens in Metrics when the usage breakout carries them", () => {
     render(
       <LogDetailContent

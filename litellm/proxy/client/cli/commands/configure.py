@@ -12,6 +12,7 @@ from litellm.types.llms.base_model import LiteLLMBaseModel
 from ..presentation import interactive_terminal
 from .antigravity_profile import remove_antigravity_profile
 from .antigravity_setup import (
+    AntigravityAuth,
     choose_antigravity_auth,
     choose_antigravity_model,
     launch_antigravity,
@@ -186,8 +187,11 @@ def configure_codex(ctx: click.Context, api_key: str | None, gateway_url: str | 
     _configure_target(ctx, "codex", api_key, gateway_url, model)
 
 
+_ANTIGRAVITY_AUTH_CHOICES: Final = click.Choice(tuple(mode.value for mode in AntigravityAuth))
+
+
 @configure_group.command(name="antigravity")
-@click.option("--auth", type=click.Choice(("gateway", "subscription")), help="Antigravity sign-in mode.")
+@click.option("--auth", type=_ANTIGRAVITY_AUTH_CHOICES, help="Antigravity sign-in mode.")
 @click.option("--api-key", default=None, help="LiteLLM virtual key. Omit to enter it without echo.")
 @click.option("--gateway-url", "--base-url", default=None, help="HTTPS LiteLLM gateway URL.")
 @click.option("--model", default=None, help="Gemini model name as configured on the gateway.")
@@ -206,12 +210,13 @@ def configure_antigravity(
     if auth is None and not terminal:
         click.secho("Antigravity setup", fg="bright_cyan", bold=True)
         click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
-        click.echo("  subscription  Sign in to Google in agy. Subscription relay is experimental.")
-    mode: Final = auth or (
-        choose_antigravity_auth()
-        if terminal
-        else click.prompt("Antigravity auth", type=click.Choice(("gateway", "subscription")))
+        click.echo("  subscription  Keep your Google subscription and track usage in LiteLLM.")
+    selected_auth: Final = (
+        auth if auth is not None or terminal else click.prompt("Antigravity auth", type=_ANTIGRAVITY_AUTH_CHOICES)
     )
+    mode: Final = choose_antigravity_auth() if selected_auth is None else AntigravityAuth(selected_auth)
+    if mode is None:
+        return
     settings: Final = _connection_settings(ctx, api_key, gateway_url)
     url: Final = (
         settings["base_url"]
@@ -219,7 +224,7 @@ def configure_antigravity(
         else click.prompt("LiteLLM gateway URL", default=settings["base_url"])
     )
     supplied_key: Final = settings.get("api_key")
-    if mode == "subscription":
+    if mode is AntigravityAuth.SUBSCRIPTION:
         stored_key: Final = (
             get_stored_api_key(expected_base_url=url, vault=context_secret_vault(ctx)) if supplied_key is None else None
         )

@@ -82,9 +82,10 @@ class TagSummaryResponse(LiteLLMBaseModel):
 class ClientUsageMetrics(BaseModel, frozen=True):
     product: str
     subscription: bool
+    authenticated_with_virtual_key: bool
     requests: int
     tokens: int
-    spend: float
+    spend: float | None
 
 
 class ClientUsageResponse(BaseModel, frozen=True):
@@ -591,12 +592,15 @@ async def get_client_usage(
                  ELSE COALESCE(LEFT(LOWER(BTRIM(SPLIT_PART(metadata->>'user_agent', '/', 1))), 128), '')
             END AS product,
             call_type = $3 AS subscription,
+            COALESCE(metadata->'authenticated_with_virtual_key' = 'true'::jsonb, FALSE) AS authenticated_with_virtual_key,
             COUNT(*) AS requests,
             SUM(total_tokens) AS tokens,
-            SUM(spend) AS spend
+            CASE WHEN BOOL_OR(call_type = $3 AND metadata->'subscription_price_unknown' = 'true'::jsonb)
+                 THEN NULL ELSE SUM(spend)
+            END AS spend
         FROM "LiteLLM_SpendLogs"
         WHERE "startTime" >= $1::text::date AND "startTime" < $2::text::date + INTERVAL '1 day'
-        GROUP BY 1, 2
+        GROUP BY 1, 2, 3
     """
     rows: Final = await _query_raw(
         prisma_client, sql, start_date.isoformat(), end_date.isoformat(), ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
