@@ -96,7 +96,13 @@ def test_databricks_responses_reasoning_summary_keeps_reasoning_effort_a_string(
         return Reply(body=_chat_completion_response(_BACKEND, {"role": "assistant", "content": "Hello."}, "stop"))
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
-        alias: Final = scenario.model(model=f"databricks/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
+        alias: Final = scenario.model(
+            model=f"databricks/{_BACKEND}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
         response: Final = gateway.request(
             "POST",
             "/v1/responses",
@@ -116,7 +122,7 @@ def test_databricks_responses_reasoning_summary_keeps_reasoning_effort_a_string(
             "total_tokens": 2,
             "input_tokens_details": None,
             "output_tokens_details": None,
-            "cost": None,
+            "cost": pytest.approx(1 * 0.001 + 1 * 0.002),
         }
         assert len(wire.drain()) == 1
 

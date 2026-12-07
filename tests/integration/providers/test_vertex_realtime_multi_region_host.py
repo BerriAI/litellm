@@ -334,7 +334,7 @@ def test_health_check_handshakes_with_the_override_host(gateway: Gateway, locati
         assert (body["healthy_count"], body["unhealthy_count"]) == (1, 0), health.text
         observed: Final = _for_project(_observations(gateway), handle.scenario_id)
         assert _upgrade_hosts(observed) == (_authority(gateway),), observed
-        assert _setup_models(observed) == (), observed
+        assert _setup_models(observed) == (_model_path(handle.scenario_id, location),), observed
 
 
 def test_health_check_reports_a_malformed_location_without_dialing(gateway: Gateway) -> None:

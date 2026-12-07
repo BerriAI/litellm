@@ -1,16 +1,39 @@
+import base64
+import copy
+from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request, Response, Security
 from fastapi.responses import ORJSONResponse  # pyright: ignore[reportDeprecated]  # required endpoint contract
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
+from python_multipart.multipart import parse_options_header
+from starlette.datastructures import FormData, UploadFile
 
 from litellm.exceptions import BadRequestError
-from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
+from litellm.litellm_core_utils.token_counter import get_image_type
+from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
+from litellm.proxy._types import ProxyException
+from litellm.proxy.auth.user_api_key_auth import (
+    UserAPIKeyAuth,
+    api_key_header,
+    custom_litellm_key_header,
+    run_pre_body_auth_checks,
+    user_api_key_auth,
+)
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.custom_openapi_spec import FormJsonPart, inline_request_body
+from litellm.proxy.common_utils.http_parsing_utils import (
+    FORM_JSON_PART,
+    cache_form_as_served_body,
+    is_form_content_type,
+    is_multipart_content_type,
+    read_request_body,
+)
 from litellm.types.decisions import (
+    DecisionsFormRequest,
     DecisionsRequest,
     DecisionsRequestBody,
     DecisionsResponse,
@@ -21,7 +44,10 @@ from litellm.types.decisions import (
 from litellm.types.extraction import ExtractionRequest, ExtractionRequestBody, ExtractionResponse
 
 router: Final = APIRouter()
-_REQUEST_DATA_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_REQUEST_DATA_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
+_FORM_ASSETS_ADAPTER: Final[TypeAdapter[Mapping[str, Mapping[str, JsonValue]]]] = TypeAdapter(
+    Mapping[str, Mapping[str, JsonValue]]
+)
 _DECISIONS_REQUEST_BODY_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = TypeAdapter(DecisionsRequestBody)
 _OPENAI_DECISION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAdapter(
     OpenAIDecisionRequestBody
@@ -49,6 +75,7 @@ _SYSTEMONE_REQUEST_BODY: Final = inline_request_body(
             },
         },
     },
+    form_json_part=FormJsonPart(FORM_JSON_PART, DecisionsFormRequest),
 )
 _DECISIONS_REQUEST_BODY: Final = inline_request_body(
     OpenAIDecisionRequest,
@@ -95,7 +122,7 @@ _RouteType: TypeAlias = Literal["adecisions", "asystemone", "aextraction"]
 
 async def _invalid_request(
     raw_data: Mapping[str, object],
-    error: ValidationError,
+    error: ValidationError | str,
     user_api_key_dict: UserAPIKeyAuth,
     api_name: _ApiName,
 ) -> Exception:
@@ -113,25 +140,245 @@ async def _invalid_request(
     )
 
 
-_FIELDS_CHECKED_AFTER_ROUTING: Final = frozenset({"safety_identifier", "images", "assets", "audio", "videos"})
+_FIELDS_CHECKED_AFTER_ROUTING: Final = frozenset(
+    {"safety_identifier", "prompt_cache_key", "prompt_cache_options", "images", "assets", "audio", "videos"}
+)
 
 
 def _fields_checked_before_routing(data: Mapping[str, object], route_type: _RouteType) -> Mapping[str, object]:
     if route_type == "aextraction":
         return data
-    return MappingProxyType({key: value for key, value in data.items() if key not in _FIELDS_CHECKED_AFTER_ROUTING})
+    return MappingProxyType(
+        {
+            key: without_raw_prompt_cache_breakpoints(value) if key == "input" else value
+            for key, value in data.items()
+            if key not in _FIELDS_CHECKED_AFTER_ROUTING
+        }
+    )
 
 
-_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info"})
+_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy"})
+_FALLBACK_FIELDS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
 
 
-async def _request_data(request: Request, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName) -> dict[str, object]:
-    body: Final = await request.body()
+def _without_deployment_only_fields(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {
+        key: _routing_value_without_deployment_only_fields(key, value)
+        for key, value in params.items()
+        if key not in _DEPLOYMENT_ONLY_FIELDS
+    }
+
+
+def _routing_value_without_deployment_only_fields(key: str, value: JsonValue) -> JsonValue:
+    if key in _FALLBACK_FIELDS:
+        return _fallback_entries_without_deployment_only_fields(value)
+    if key == "router_settings_override" and isinstance(value, dict):
+        return dict(_without_deployment_only_fields(value))
+    return value
+
+
+def _fallback_entries_without_deployment_only_fields(entries: JsonValue) -> JsonValue:
+    if not isinstance(entries, list):
+        return entries
+    return [_fallback_entry_without_deployment_only_fields(entry) for entry in entries]
+
+
+def _fallback_entry_without_deployment_only_fields(entry: JsonValue) -> JsonValue:
+    if not isinstance(entry, dict):
+        return entry
+    if isinstance(entry.get("model"), str):
+        return dict(_without_deployment_only_fields(entry))
+    return {
+        group: _fallback_entries_without_deployment_only_fields(targets)
+        for group, targets in entry.items()
+        if group not in _DEPLOYMENT_ONLY_FIELDS
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _FormBody:
+    data: Mapping[str, JsonValue]
+    files: Mapping[str, UploadFile | bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class _InvalidFormBody:
+    message: str
+
+
+_SystemOneFormBody: TypeAlias = _FormBody | _InvalidFormBody | None
+
+
+async def _part_bytes(part: UploadFile | str) -> bytes:
+    if isinstance(part, str):
+        return part.encode()
+    return await part.read()
+
+
+def _form_charset(content_type: str) -> str:
+    _, params = parse_options_header(content_type)
+    charset: Final = params.get(b"charset")
+    return "utf-8" if charset is None else charset.decode("latin-1")
+
+
+def _encoded(text: str, charset: str) -> bytes | None:
     try:
-        data: Final = _REQUEST_DATA_ADAPTER.validate_json(body)
+        return text.encode(charset)
+    except (UnicodeError, LookupError):
+        return None
+
+
+def _decodes(data: bytes, charset: str) -> bool:
+    try:
+        data.decode(charset)
+    except (UnicodeError, LookupError):
+        return False
+    return True
+
+
+def _text_part_bytes(text: str, charset: str) -> bytes:
+    # Starlette decodes a part sent without a filename with the request's charset, or as Latin-1 when that fails
+    latin1: Final = _encoded(text, "latin-1")
+    if latin1 is not None and not _decodes(latin1, charset):
+        return latin1
+    declared: Final = _encoded(text, charset)
+    return text.encode() if declared is None else declared
+
+
+async def _asset_bytes(part: UploadFile | bytes) -> bytes:
+    return part if isinstance(part, bytes) else await part.read()
+
+
+def _claimed_part(asset: Mapping[str, JsonValue]) -> str | None:
+    part: Final = asset.get("part")
+    return part if isinstance(part, str) else None
+
+
+def _form_assets(assets: JsonValue) -> Mapping[str, Mapping[str, JsonValue]]:
+    try:
+        return _FORM_ASSETS_ADAPTER.validate_python(assets)
+    except ValidationError:
+        return {}
+
+
+async def _inline_asset(
+    asset: Mapping[str, JsonValue], files: Mapping[str, UploadFile | bytes]
+) -> Mapping[str, JsonValue]:
+    part: Final = _claimed_part(asset)
+    if part is None:
+        return asset
+    image: Final = await _asset_bytes(files[part])
+    detected_format: Final = get_image_type(image)
+    return {
+        **{key: value for key, value in asset.items() if key != "part"},
+        **({} if detected_format is None else {"format": detected_format}),
+        "data_base64": base64.b64encode(image).decode(),
+    }
+
+
+async def _inlined_form_data(
+    data: Mapping[str, JsonValue], files: Mapping[str, UploadFile | bytes]
+) -> Mapping[str, JsonValue]:
+    if len(files) == 0:
+        return data
+    assets: Final = _form_assets(data.get("assets"))
+    return {
+        **data,
+        "assets": {name: dict(await _inline_asset(asset, files)) for name, asset in assets.items()},
+    }
+
+
+def _paired_form_body(
+    body: Mapping[str, JsonValue], parts: tuple[tuple[str, UploadFile | bytes], ...]
+) -> _FormBody | _InvalidFormBody:
+    repeated: Final = sorted(name for name, count in Counter(name for name, _ in parts).items() if count > 1)
+    if len(repeated) > 0:
+        return _InvalidFormBody(f"every part after `{FORM_JSON_PART}` needs its own name, but {repeated} repeat")
+    assets: Final = _form_assets(body.get("assets"))
+    claimed: Final = tuple(part for asset in assets.values() if (part := _claimed_part(asset)) is not None)
+    if Counter(claimed) != Counter(name for name, _ in parts):
+        return _InvalidFormBody(
+            f"every part after `{FORM_JSON_PART}` must be named by exactly one asset's `part`, but the parts are "
+            + f"{sorted(name for name, _ in parts)} and the assets name {sorted(claimed)}"
+        )
+    return _FormBody(body, MappingProxyType(dict(parts)))
+
+
+async def _form_body(form: FormData, charset: str) -> _FormBody | _InvalidFormBody:
+    items: Final = form.multi_items()
+    request_parts: Final = tuple(value for name, value in items if name == FORM_JSON_PART)
+    if len(request_parts) != 1:
+        return _InvalidFormBody(f"a multipart body needs exactly one `{FORM_JSON_PART}` part holding the JSON")
+    try:
+        body: Final = _REQUEST_DATA_ADAPTER.validate_json(await _part_bytes(request_parts[0]))
+    except ValidationError as error:
+        return _InvalidFormBody(f"the `{FORM_JSON_PART}` part must be a JSON object: {error}")
+    parts: Final = tuple(
+        (name, value if isinstance(value, UploadFile) else _text_part_bytes(value, charset))
+        for name, value in items
+        if name != FORM_JSON_PART
+    )
+    return _paired_form_body(body, parts)
+
+
+async def _systemone_form_body(
+    request: Request,
+    api_key: Annotated[str | None, Security(api_key_header)],
+    custom_key_header: Annotated[str | None, Security(custom_litellm_key_header)],
+) -> _SystemOneFormBody:
+    if not is_multipart_content_type(request.headers.get("content-type", "")):
+        return None
+    await run_pre_body_auth_checks(request=request, api_key=api_key, custom_litellm_key_header=custom_key_header)
+    try:
+        await read_request_body(request, uncapped_form_fields=True)
+    except ProxyException as unreadable:
+        return _InvalidFormBody(unreadable.message)
+    form_body: Final = await _form_body(await request.form(), _form_charset(request.headers.get("content-type", "")))
+    if isinstance(form_body, _FormBody):
+        cache_form_as_served_body(request, copy.deepcopy(form_body.data))
+    return form_body
+
+
+async def _json_request_data(
+    request: Request, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+) -> Mapping[str, JsonValue]:
+    if is_form_content_type(request.headers.get("content-type", "")):
+        raise await _invalid_request(
+            raw_data={}, error="the body must be JSON", user_api_key_dict=user_api_key_dict, api_name=api_name
+        )
+    try:
+        return _REQUEST_DATA_ADAPTER.validate_json(await request.body())
     except ValidationError as error:
         raise await _invalid_request(raw_data={}, error=error, user_api_key_dict=user_api_key_dict, api_name=api_name)
-    return {key: value for key, value in data.items() if key not in _DEPLOYMENT_ONLY_FIELDS}
+
+
+def _with_authorized_model(
+    sent: Mapping[str, JsonValue], authorized: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue]:
+    if "model" not in authorized:
+        return sent
+    return {**sent, "model": authorized["model"]}
+
+
+async def _request_body(
+    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+) -> Mapping[str, JsonValue]:
+    match form_body:
+        case _FormBody(data=data, files=files):
+            authorized_data: Final = _REQUEST_DATA_ADAPTER.validate_python(await read_request_body(request))
+            return await _inlined_form_data(_with_authorized_model(data, authorized_data), files)
+        case _InvalidFormBody(message=message):
+            raise await _invalid_request(
+                raw_data={}, error=message, user_api_key_dict=user_api_key_dict, api_name=api_name
+            )
+        case None:
+            return await _json_request_data(request, user_api_key_dict, api_name)
+
+
+async def _request_data(
+    request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
+) -> Mapping[str, JsonValue]:
+    return _without_deployment_only_fields(await _request_body(request, form_body, user_api_key_dict, api_name))
 
 
 async def _process_decisions(
@@ -142,6 +389,7 @@ async def _process_decisions(
         TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
     ),
     route_type: _RouteType,
+    form_body: _SystemOneFormBody,
 ) -> object:
     from litellm.proxy.proxy_server import (
         general_settings as proxy_general_settings,
@@ -165,7 +413,7 @@ async def _process_decisions(
     )
 
     api_name: Final[_ApiName] = "Extraction" if route_type == "aextraction" else "Decisions"
-    data: Final = await _request_data(request, user_api_key_dict, api_name)
+    data: Final = await _request_data(request, form_body, user_api_key_dict, api_name)
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
@@ -175,7 +423,7 @@ async def _process_decisions(
     user_model: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_model)
     user_temperature: Final = _OPTIONAL_FLOAT_ADAPTER.validate_python(proxy_user_temperature)
     takes_generation_settings: Final = route_type != "aextraction"
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(data))
     try:
         return await processor.base_process_llm_request(
             request=request,
@@ -206,7 +454,7 @@ async def _process_decisions(
 
 @router.post(
     "/v1/systemone",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(_systemone_form_body), Depends(user_api_key_auth)],
     response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask named questions about a state (System One format)",
@@ -215,7 +463,7 @@ async def _process_decisions(
 )
 @router.post(
     "/systemone",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(_systemone_form_body), Depends(user_api_key_auth)],
     response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask named questions about a state (System One format)",
@@ -226,6 +474,7 @@ async def systemone(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    form_body: Annotated[_SystemOneFormBody, Depends(_systemone_form_body)],
 ):
     """
     Judge a `state` against one or more named `questions` and get one calibrated answer per question name.
@@ -233,7 +482,9 @@ async def systemone(
     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-    TypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break
+    TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+    body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
+    the file part holding its image in `part`. Requests that break
     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
 
@@ -245,6 +496,7 @@ async def systemone(
         user_api_key_dict=user_api_key_dict,
         body_adapter=_DECISIONS_REQUEST_BODY_ADAPTER,
         route_type="asystemone",
+        form_body=form_body,
     )
 
 
@@ -289,6 +541,7 @@ async def decisions(
         user_api_key_dict=user_api_key_dict,
         body_adapter=_OPENAI_DECISION_REQUEST_BODY_ADAPTER,
         route_type="adecisions",
+        form_body=None,
     )
 
 
@@ -339,4 +592,5 @@ async def extraction(
         user_api_key_dict=user_api_key_dict,
         body_adapter=_EXTRACTION_REQUEST_BODY_ADAPTER,
         route_type="aextraction",
+        form_body=None,
     )
