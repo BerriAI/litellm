@@ -6589,7 +6589,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
 
     def _keysets(self, reader, metric_name):
         """Attribute-key sets, one per recorded data point of `metric_name`."""
-        attributes = self._attributes(reader, metric_name)
+        attributes: Final = self._attributes(reader, metric_name)
         return None if attributes is None else [set(attrs) for attrs in attributes]
 
     def test_exclude_list_strips_high_cardinality_keys_across_metrics(self):
@@ -6636,14 +6636,14 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         attribute, so a bounded value inside requester_metadata can be kept on
         metrics without the per-request blob around it. Containers and missing
         paths are skipped rather than serialized."""
-        include = [
+        include: Final = [
             "gen_ai.request.model",
             "metadata.requester_metadata.component",
             "metadata.requester_metadata.context.platform",
             "metadata.requester_metadata.context",
             "metadata.requester_metadata.missing",
         ]
-        reader = self._record(
+        reader: Final = self._record(
             OTELMetricAttributeFilter(include_list=include),
             requester_metadata={
                 "component": "gateway",
@@ -6652,7 +6652,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             },
         )
 
-        duration_attributes = self._attributes(reader, self.DURATION_METRIC)
+        duration_attributes: Final = self._attributes(reader, self.DURATION_METRIC)
         self.assertTrue(duration_attributes, "duration metric was not recorded")
         for attrs in duration_attributes:
             self.assertEqual(
