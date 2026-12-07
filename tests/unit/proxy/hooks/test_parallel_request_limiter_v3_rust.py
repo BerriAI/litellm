@@ -931,7 +931,7 @@ async def test_a_rest_mcp_tool_request_and_its_tool_call_spend_one_request_of_th
     handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     monkeypatch.setattr(litellm, "callbacks", [handler])
-    caller: Final = UserAPIKeyAuth(api_key=hash_token("sk-rest-mcp-rpm"), rpm_limit=2)
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("rest-mcp-rpm"), rpm_limit=2)
 
     await ProxyBaseLLMRequestProcessing(
         data={"name": "add", "arguments": {"a": 1}, "server_id": "math"}

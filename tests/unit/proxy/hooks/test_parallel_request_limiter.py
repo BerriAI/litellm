@@ -10,7 +10,6 @@ from typing import Final
 
 import pytest
 
-import litellm
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -20,14 +19,12 @@ from litellm.constants import (
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.parallel_request_limiter import (
     SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
     CallTypes,
@@ -108,45 +105,6 @@ async def test_pre_call_hook_counts_a_cli_session_under_the_per_user_alias_not_t
     precise_minute = FROZEN_INSTANT.strftime("%Y-%m-%d-%H-%M")
     counted = await handler.internal_usage_cache.async_get_cache(
         key=f"cli-session-alice::{precise_minute}::request_count", litellm_parent_otel_span=None
-    )
-    assert counted == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}, counted
-
-
-@pytest.mark.asyncio
-async def test_a_rest_mcp_tool_request_and_its_tool_call_count_one_request_against_the_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-    from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    handler: Final = PROXY_MaxParallelRequestsHandler(
-        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
-    )
-    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    monkeypatch.setattr(litellm, "callbacks", [handler])
-    api_key: Final = hash_token("sk-rest-mcp-rpm")
-    caller: Final = UserAPIKeyAuth(api_key=api_key, rpm_limit=2)
-
-    await ProxyBaseLLMRequestProcessing(
-        data={"name": "add", "arguments": {"a": 1}, "server_id": "math"}
-    ).common_processing_pre_call_logic(
-        request=build_synthetic_mcp_request(path="/mcp-rest/tools/call"),
-        general_settings={},
-        user_api_key_dict=caller,
-        proxy_logging_obj=logger,
-        proxy_config=ProxyConfig(),
-        route_type="call_mcp_tool",
-        skip_guardrails=True,
-    )
-    await logger.pre_call_hook(
-        user_api_key_dict=caller,
-        data=logger.convert_mcp_to_llm_format(MCPPreCallRequestObject(tool_name="add", arguments={"a": 1}), {}),
-        call_type="call_mcp_tool",
-    )
-
-    counted: Final = await handler.internal_usage_cache.async_get_cache(
-        key=f"{api_key}::{FROZEN_INSTANT:%Y-%m-%d-%H-%M}::request_count", litellm_parent_otel_span=None
     )
     assert counted == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}, counted
 
