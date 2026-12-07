@@ -43,6 +43,8 @@ class _RunwayMLTask(TypedDict, total=False):
     failureCode: ReadOnly[str | None]
 
 
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
+
 _JSON_VALUE: Final = TypeAdapter(object)
 
 
@@ -476,7 +478,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
                 "1920x1080": "1920:1080",
                 "1080x1920": "1080:1920",
             }
-            optional_params["ratio"] = size_to_ratio_map.get(size, "1920:1080")
+            optional_params["ratio"] = size_to_ratio_map.get(size, RUNWAYML_DEFAULT_IMAGE_RATIO)
 
         for k in non_default_params:
             if k not in optional_params:
@@ -516,8 +518,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         if "ratio" in optional_params:
             runwayml_request_body["ratio"] = optional_params["ratio"]
         else:
-            # Set default ratio if not provided
-            runwayml_request_body["ratio"] = "1920:1080"
+            runwayml_request_body["ratio"] = RUNWAYML_DEFAULT_IMAGE_RATIO
 
         # Add any other optional parameters
         for k, v in optional_params.items():
