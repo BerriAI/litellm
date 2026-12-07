@@ -149,8 +149,8 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
-from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.proxy.auth.host import identity as auth_identity
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
     ImpersonatedUserNotFound,
