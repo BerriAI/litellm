@@ -5,6 +5,7 @@ import re
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1145,3 +1146,79 @@ async def test_account_key_reader_returns_the_log_without_waiting_for_its_client
         let_close_finish.set()
 
     assert found == {"id": "req-1"}, "the read returns before the close finishes, whatever the close does"
+
+
+async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogger, release: threading.Event) -> None:
+    """Runs 8 token requests on a 2 thread default executor, then proves a thread is still free for other work"""
+    loop: Final = asyncio.get_running_loop()
+    executor: Final = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(executor)
+    try:
+        waiting: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for _ in range(8)]
+        gave_up: Final = asyncio.create_task(asyncio.wait_for(logger.set_valid_azure_ad_token(), timeout=0.05))
+        with pytest.raises(asyncio.TimeoutError):
+            await gave_up
+        assert (
+            await asyncio.wait_for(asyncio.to_thread(lambda: "unrelated work ran"), timeout=5) == "unrelated work ran"
+        )
+        release.set()
+        await asyncio.gather(*waiting)
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_waiting_chain_token_readers_share_one_worker_thread(workload_identity_env_vars):
+    release: Final = threading.Event()
+    calls: Final[list[str]] = []
+
+    def slow_provider() -> str:
+        calls.append("called")
+        release.wait(timeout=5)
+        return "chain-token"
+
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=MagicMock(return_value=slow_provider))
+
+    await _threads_held_while_tokens_are_requested(logger, release)
+
+    assert calls == ["called"]
+    assert logger.azure_auth_token == "chain-token"
+
+
+@pytest.mark.asyncio
+async def test_waiting_service_principal_token_requests_share_one_worker_thread(mock_env_vars, monkeypatch):
+    release: Final = threading.Event()
+    calls: Final[list[str | None]] = []
+
+    def slow_token_request(tenant_id: str | None, client_id: str | None, client_secret: str | None) -> str:
+        calls.append(tenant_id)
+        release.wait(timeout=5)
+        return "service-principal-token"
+
+    logger: Final = AzureBlobStorageLogger()
+    monkeypatch.setattr(logger, "get_azure_ad_token_from_azure_storage", slow_token_request)
+
+    await _threads_held_while_tokens_are_requested(logger, release)
+
+    assert len(calls) == 1
+    assert logger.azure_auth_token == "service-principal-token"
+
+
+@pytest.mark.asyncio
+async def test_failed_chain_token_request_fails_every_waiter_and_the_next_caller_asks_again(workload_identity_env_vars):
+    answers: Final = iter([RuntimeError("no identity"), "chain-token"])
+
+    def provider() -> str:
+        answer: Final = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=MagicMock(return_value=provider))
+
+    failed: Final = await asyncio.gather(*(logger.set_valid_azure_ad_token() for _ in range(3)), return_exceptions=True)
+    await logger.set_valid_azure_ad_token()
+
+    assert [str(error) for error in failed] == ["no identity"] * 3
+    assert logger.azure_auth_token == "chain-token"
