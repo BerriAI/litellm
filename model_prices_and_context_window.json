@@ -31427,33 +31427,6 @@
         "successor_model": "friendliai/zai-org/GLM-5.3",
         "deprecation_date": "2026-11-20"
     },
-    "friendliai/zai-org/GLM-5.4": {
-        "litellm_provider": "friendliai",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
-        "input_cost_per_token": 1.4e-06,
-        "output_cost_per_token": 4.4e-06,
-        "cache_read_input_token_cost": 2.6e-07,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "reasoning_effort_levels": [
-            "low",
-            "high",
-            "max"
-        ],
-        "supports_function_calling": true,
-        "supports_parallel_function_calling": true,
-        "supports_response_schema": true,
-        "supports_native_structured_output": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": true,
-        "supports_image_input": true,
-        "supports_video_input": true,
-        "mode": "chat",
-        "comment": "GLM 5.4",
-        "source": "https://api.friendli.ai/serverless/v1/models"
-    },
     "ft:babbage-002": {
         "deprecation_date": "2026-09-28",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
