@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -285,17 +286,25 @@ def test_keyless_guardrail_names_the_missing_dependency_at_startup(
 @pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
 @pytest.mark.parametrize("build_error", [KeyError("AZURE_CLIENT_ID"), AttributeError("NoSuchCredential")])
 def test_keyless_guardrail_with_an_unbuildable_credential_is_a_skippable_config_error(
-    guardrail_class: GuardrailClass, build_error: Exception, api_base: str, monkeypatch: pytest.MonkeyPatch
+    guardrail_class: GuardrailClass,
+    build_error: Exception,
+    api_base: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     def _cannot_build(azure_scope: str) -> Callable[[], str]:
         raise build_error
 
     monkeypatch.setattr(base, "get_azure_ad_token_provider", _cannot_build)
 
-    with pytest.raises(ValueError, match="could not build a Microsoft Entra credential") as exc_info:
+    with (
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+        pytest.raises(ValueError, match="could not build a Microsoft Entra credential") as exc_info,
+    ):
         guardrail_class(guardrail_name="azure-guard", api_base=api_base)
 
     assert str(build_error.args[0]) not in str(exc_info.value)
+    assert [record.exc_info[1] for record in caplog.records if record.exc_info] == [build_error]
 
 
 @pytest.mark.asyncio

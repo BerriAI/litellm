@@ -87,6 +87,7 @@ def _default_entra_token_provider(scope: str) -> Callable[[], str]:
             "Set api_key, or install azure-identity to authenticate with Microsoft Entra ID"
         ) from e
     except Exception as e:
+        verbose_proxy_logger.exception("Azure Content Safety: building the Entra credential failed")
         raise ValueError(
             "Azure Content Safety: api_key is not set and the Azure credential environment could not "
             f"build a Microsoft Entra credential ({type(e).__name__}). Set api_key, or fix the AZURE_* "
