@@ -1361,16 +1361,14 @@ def bedrock_rejects_stop_sequences(model: str) -> bool:
     return _bedrock_runtime_chat_completions_default_family(model)
 
 
-def bedrock_runtime_chat_completions_serves_tools_with_reasoning(
-    model: str, model_info: Mapping[str, object] | None = None
-) -> bool:
+def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
     """Whether AWS's native Chat Completions serves this model's function tools with any ``reasoning_effort``.
 
-    An explicit deployment flag takes precedence over the price map.
+    Data-driven from the price-map ``supports_bedrock_runtime_chat_completions_tools_with_reasoning``
+    flag (gpt-oss, Grok). Without it AWS only takes tools with ``reasoning_effort="none"``
+    (the GPT-5.6 family), and Converse serves tools with any effort, so those requests fall back to it.
     """
-    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
-    declared: Final = (model_info or {}).get(flag)
-    return declared if isinstance(declared, bool) else _bedrock_price_map_flag(model, flag)
+    return _bedrock_price_map_flag(model, "supports_bedrock_runtime_chat_completions_tools_with_reasoning")
 
 
 def bedrock_runtime_chat_completions_enforces_response_format(model: str) -> bool:
@@ -1473,6 +1471,17 @@ def _response_format_needs_converse(model: str, response_format: object) -> bool
     return not (is_json_schema and bedrock_runtime_chat_completions_enforces_response_format(model))
 
 
+def _bedrock_body_needs_converse(model: str, params: Mapping[str, object]) -> bool:
+    converse_only_keys: Final = (
+        BEDROCK_CONVERSE_ONLY_REQUEST_KEYS - {"stop"}
+        if bedrock_rejects_stop_sequences(model)
+        else BEDROCK_CONVERSE_ONLY_REQUEST_KEYS
+    )
+    return any(params.get(key) is not None for key in converse_only_keys) or _response_format_needs_converse(
+        model, params.get("response_format")
+    )
+
+
 def bedrock_request_needs_converse(
     model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None = None
 ) -> bool:
@@ -1499,23 +1508,18 @@ def bedrock_request_needs_converse(
     handling everywhere, since AWS's native surface rejects that type with a 400 unless the prompt
     mentions json.
     """
-    converse_only_keys: Final = (
-        BEDROCK_CONVERSE_ONLY_REQUEST_KEYS - {"stop"}
-        if bedrock_rejects_stop_sequences(model)
-        else BEDROCK_CONVERSE_ONLY_REQUEST_KEYS
-    )
-    if any(request_params.get(key) is not None for key in converse_only_keys):
+    if bedrock_request_metadata_is_owned() or _bedrock_body_needs_converse(model, request_params):
         return True
-    if bedrock_request_metadata_is_owned():
-        return True
-    if _response_format_needs_converse(model, request_params.get("response_format")):
-        return True
-    if not (request_params.get("tools") or request_params.get("functions")):
+    if (
+        not (request_params.get("tools") or request_params.get("functions"))
+        or request_params.get("reasoning_effort") == "none"
+    ):
         return False
-    return (
-        not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model, model_info)
-        and request_params.get("reasoning_effort") != "none"
-    )
+    declared: Final = (model_info or {}).get("supports_bedrock_runtime_chat_completions_tools_with_reasoning")
+    if isinstance(declared, bool):
+        extra_body: Final = as_str_mapping(request_params.get("extra_body"))
+        return not declared or (extra_body is not None and _bedrock_body_needs_converse(model, extra_body))
+    return not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
 
 
 def _chat_completions_unless_converse_needed(

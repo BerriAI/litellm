@@ -1841,14 +1841,18 @@ def test_capability_flags_are_read_from_the_cost_map(monkeypatch, capability_fla
 @pytest.mark.parametrize("provider_kwargs", [{}, {"custom_llm_provider": "bedrock"}])
 @pytest.mark.parametrize("catalog_flag", [False, True])
 def test_deployment_tools_with_reasoning_controls_wire_route(
-    local_cost_map, fake_aws_env, monkeypatch, provider_kwargs, catalog_flag
-):
-    flag = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
-    model_id = "us.moonshotai.kimi-k3.1"
+    local_cost_map: None,
+    fake_aws_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_kwargs: dict[str, str],
+    catalog_flag: bool,
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
     monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
-    model = f"chat_completions/{model_id}" if provider_kwargs else f"bedrock/chat_completions/{model_id}"
-    openai_reply = _chat_completion_json("ok", model_id)
-    reply = {**CONVERSE_JSON, **openai_reply, "usage": {**CONVERSE_JSON["usage"], **openai_reply["usage"]}}
+    model: Final = f"chat_completions/{model_id}" if provider_kwargs else f"bedrock/chat_completions/{model_id}"
+    openai_reply: Final = _chat_completion_json("ok", model_id)
+    reply: Final = {**CONVERSE_JSON, **openai_reply, "usage": {**CONVERSE_JSON["usage"], **openai_reply["usage"]}}
     requests, client = _recording_client(json=reply)
     for deployment, native in (({flag: True}, True), ({}, catalog_flag), ({flag: False}, False)):
         litellm.completion(
@@ -1860,8 +1864,8 @@ def test_deployment_tools_with_reasoning_controls_wire_route(
             client=client,
             **provider_kwargs,
         )
-        request = requests[-1]
-        body = json.loads(request.content)
+        request: Final = requests[-1]
+        body: Final = json.loads(request.content)
         assert "model_info" not in body
         if native:
             assert request.url.path == "/openai/v1/chat/completions"
@@ -1874,12 +1878,18 @@ def test_deployment_tools_with_reasoning_controls_wire_route(
 
 @pytest.mark.parametrize(
     "route, extra",
-    [("converse", {}), ("chat_completions", {"response_format": {"type": "json_object"}})],
+    [
+        ("converse", {}),
+        ("chat_completions", {"response_format": {"type": "json_object"}}),
+        ("chat_completions", {"extra_body": {"performanceConfig": {"latency": "standard"}}}),
+    ],
 )
-def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(local_cost_map, route, extra):
-    model = f"{route}/us.moonshotai.kimi-k3.1"
-    params = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
-    model_info = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(
+    local_cost_map: None, route: str, extra: dict[str, object]
+) -> None:
+    model: Final = f"{route}/us.moonshotai.kimi-k3.1"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
     assert bedrock_route_for_request(model, params, None, model_info) == "converse"
 
 
