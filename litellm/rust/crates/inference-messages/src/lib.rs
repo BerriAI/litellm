@@ -38,7 +38,7 @@ pub use host_services::{
 pub use interrupted::OutputCount;
 pub use litellm_inference::Error;
 pub use pre_request::PreRequestHooks;
-pub use pricing::{PricedCall, Pricing, PricingIdentity, billable_tier, price_call};
+pub use pricing::{PricedCall, Pricing, billable_tier};
 pub use safeguards::Safeguards;
 pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
@@ -139,7 +139,7 @@ impl MessagesRoute {
         }
     }
 
-    /// Prices each call that carries a pricing identity, see [`PricingIdentity`]
+    /// Prices each call that carries a pricing identity, see [`litellm_inference::pricing::PricingIdentity`]
     #[must_use]
     pub fn with_pricing(self, pricing: Arc<dyn Pricing>) -> Self {
         Self {
@@ -299,7 +299,7 @@ pub fn has_price(
     pricing: &dyn Pricing,
     model: &str,
     custom_llm_provider: Option<&str>,
-    identity: PricingIdentity,
+    identity: litellm_inference::pricing::PricingIdentity,
     request: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     let Some((provider, model)) = resolve_llm_provider(model, custom_llm_provider, "messages")
@@ -317,29 +317,31 @@ pub fn has_price(
         text: 1,
         ..litellm_cost::query::Modalities::default()
     };
+    let call = PricedCall {
+        provider: provider.as_str().to_owned(),
+        request_model: provider.config().logged_model(model),
+        response_model: None,
+        identity,
+        usage: litellm_cost::query::TokenUsage {
+            prompt_tokens: 1,
+            input: one_token,
+            output: one_token,
+            web_search: usage::searches(request).then_some(litellm_cost::query::WebSearchUse {
+                requests: 1,
+                context: None,
+            }),
+            ..litellm_cost::query::TokenUsage::default()
+        },
+        service_tier: None,
+    };
     pricing
-        .price(&PricedCall {
-            provider: provider.as_str().to_owned(),
-            request_model: provider.config().logged_model(model),
-            response_model: None,
-            identity,
-            usage: litellm_cost::query::TokenUsage {
-                prompt_tokens: 1,
-                input: one_token,
-                output: one_token,
-                web_search: usage::searches(request).then_some(litellm_cost::query::WebSearchUse {
-                    requests: 1,
-                    context: None,
-                }),
-                ..litellm_cost::query::TokenUsage::default()
-            },
-            service_tier: None,
-        })
+        .price(call.token_call(jiff::Timestamp::now()))
         .is_some()
 }
 
 #[cfg(test)]
 mod tests {
+    use litellm_cost::candidates::{Named, TokenCall, TokenPricing};
     use rstest::rstest;
     use serde_json::json;
 
@@ -366,9 +368,14 @@ mod tests {
 
     struct PricesOnly(&'static str, &'static str);
 
-    impl super::Pricing for PricesOnly {
-        fn price(&self, call: &super::PricedCall) -> Option<litellm_cost::receipt::Receipt> {
-            (call.provider == self.0 && call.request_model == self.1)
+    impl super::Pricing for PricesOnly {}
+
+    impl TokenPricing for PricesOnly {
+        fn price(&self, call: TokenCall) -> Option<litellm_cost::receipt::Receipt> {
+            let Named::Call(identity) = call.named else {
+                return None;
+            };
+            (identity.provider == self.0 && identity.request_model.as_deref() == Some(self.1))
                 .then(|| litellm_cost::receipt::Receipt::of_total(0.0))
         }
     }
@@ -390,7 +397,7 @@ mod tests {
                 &pricing,
                 model,
                 custom_llm_provider,
-                super::PricingIdentity::default(),
+                litellm_inference::pricing::PricingIdentity::default(),
                 &serde_json::Map::new()
             ),
             expected
@@ -399,8 +406,10 @@ mod tests {
 
     struct PricesNoSearch;
 
-    impl super::Pricing for PricesNoSearch {
-        fn price(&self, call: &super::PricedCall) -> Option<litellm_cost::receipt::Receipt> {
+    impl super::Pricing for PricesNoSearch {}
+
+    impl TokenPricing for PricesNoSearch {
+        fn price(&self, call: TokenCall) -> Option<litellm_cost::receipt::Receipt> {
             call.usage
                 .web_search
                 .is_none()
@@ -426,7 +435,7 @@ mod tests {
                 &PricesNoSearch,
                 "anthropic/claude-haiku-4-5",
                 None,
-                super::PricingIdentity::default(),
+                litellm_inference::pricing::PricingIdentity::default(),
                 request.as_object().unwrap()
             ),
             expected

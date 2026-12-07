@@ -33,6 +33,10 @@ pub(super) enum Rule {
     },
     Vertex,
     AzureAi,
+    /// A Decisions call Python prices by `generic_cost_per_token`: over the row's `_decisions` rates when it has
+    /// any, whatever the provider, and otherwise for a provider `cost_per_token` has no branch of its own for, when
+    /// that provider is openai or the row has token pricing
+    Decisions,
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -46,6 +50,10 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
     "gemini-2",
 ];
 
+/// The Decisions providers `CostProvider` admits that `cost_per_token` prices by a branch of their own rather than
+/// `generic_cost_per_token`
+const OWN_BRANCH: [&str; 2] = ["fireworks_ai", "perplexity"];
+
 const OVER_128K: Band = Band::OverPromptTokens(NonZeroU64::new(128_000).unwrap());
 
 impl Rule {
@@ -57,8 +65,19 @@ impl Rule {
         lookup: Lookup,
         query: &TokensQuery,
     ) -> Result<Self, Kind> {
+        let decisions = query.header.basis.channel == Channel::Decisions;
+        if decisions && prices_decisions(row) {
+            return Ok(Self::Decisions);
+        }
         if bills_seconds(row) {
             return Err(Kind::Tokens);
+        }
+        if decisions
+            && let Provider::Other(provider) = &candidate.provider
+            && !OWN_BRANCH.contains(&provider.as_str())
+            && (provider == "openai" || prices_tokens(row))
+        {
+            return Ok(Self::Decisions);
         }
         let model = &*candidate.model;
         let web_search = query.usage.web_search.is_some();
@@ -126,6 +145,12 @@ impl Rule {
                 ..base
             }),
             Self::Bedrock { geo: false } | Self::AzureAi => Some(base),
+            Self::Decisions => Some(CallContext {
+                channel: Channel::Decisions,
+                residency: basis.residency(),
+                fedramp_endpoint: basis.fedramp(),
+                ..base
+            }),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -146,6 +171,8 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
+            // Decisions calls bill no web search fee
+            Self::Decisions => Ok(Usd::ZERO),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 let calls = used.requests.max(1);
@@ -185,23 +212,40 @@ fn is_model_router(model: &str) -> bool {
         || model == "azure-model-router"
 }
 
-/// `_per_second_pricing_cost`: a row without a positive token price or tiers, in a wall-clock mode, with a
-/// per-second price bills response time, not tokens
-fn bills_seconds(row: &impl LoweredRow) -> bool {
+/// The row prices a meter for Decisions calls (`decisions_pricing_fields`)
+fn prices_decisions(row: &impl LoweredRow) -> bool {
+    let prices = row.prices();
+    [Some(prices.flat()), prices.tiers()]
+        .into_iter()
+        .flatten()
+        .any(|prices| {
+            prices
+                .iter()
+                .any(|(price, _)| price.channel == Channel::Decisions)
+        })
+}
+
+/// `has_token_or_tiered_pricing`: a positive text token price or tiers
+fn prices_tokens(row: &impl LoweredRow) -> bool {
     let prices = row.prices();
     let flat = prices.flat();
     let positive = |meter: Meter| {
         flat.get(&crate::price::Price::online(meter, Default::default()))
             .is_some_and(|rate| rate.get() > 0.0)
     };
+    positive(Meter::TEXT_INPUT) || positive(Meter::TEXT_OUTPUT) || prices.tiers().is_some()
+}
+
+/// `_per_second_pricing_cost`: a row without token pricing, in a wall-clock mode, with a per-second price bills
+/// response time, not tokens
+fn bills_seconds(row: &impl LoweredRow) -> bool {
+    let flat = row.prices().flat();
     let per_second = [
         Meter::WallClockSecond,
         Meter::Input(InputUnit::Second),
         Meter::Output(OutputUnit::Second(None)),
     ];
-    !positive(Meter::TEXT_INPUT)
-        && !positive(Meter::TEXT_OUTPUT)
-        && prices.tiers().is_none()
+    !prices_tokens(row)
         && flat.billing().wall_clock != WallClock::Never
         && per_second.into_iter().any(|meter| {
             flat.get(&crate::price::Price::online(meter, Default::default()))

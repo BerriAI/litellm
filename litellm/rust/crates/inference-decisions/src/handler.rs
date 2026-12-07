@@ -17,11 +17,13 @@ use litellm_host::interceptors::{
 use litellm_host::lifecycle::{CallEvent, ExecutionEvent};
 use litellm_host::observation::ObservationSender;
 
+use litellm_cost::candidates::TokenPricing;
 use litellm_secret_value::SecretValue;
 
 use crate::{
     Error,
     prepare::{CallerFormat, PreparedCall},
+    pricing::PricedDecision,
     refuse,
     types::{DecisionsReply, DecisionsResponseBody},
 };
@@ -30,6 +32,7 @@ pub(crate) async fn send(
     http: &litellm_http::Client,
     interceptors: &impl Interceptors<Error>,
     observers: Option<&ObservationSender>,
+    pricing: Option<&dyn TokenPricing>,
     call: PreparedCall,
 ) -> Result<DecisionsReply, Error> {
     let provider = call.provider_name();
@@ -100,8 +103,9 @@ pub(crate) async fn send(
         .map_err(|error| {
             Error::invalid_response(ErrorDetail::invalid("Decisions response", error)).after_send()
         })?;
-    let reply = reply(response, call);
-    let reported = reply.provider_cost.and_then(serde_json::Number::from_f64);
+    let provider_cost = call.config.provider_reported_cost(&response);
+    let cost = cost(&call, &response, provider_cost, pricing);
+    let reply = reply(response, call, provider_cost);
     interceptors
         .result_ready(ExecutionFacts {
             provider: ProviderIdentity {
@@ -109,14 +113,43 @@ pub(crate) async fn send(
                 provider: provider.to_owned(),
             },
             source: ResultSource::Provider,
-            cost: Cost::settle(&ResultSource::Provider, reported),
+            cost,
         })
         .await?;
     Ok(reply)
 }
 
-fn reply(response: DecisionsIRResponse, call: PreparedCall) -> DecisionsReply {
-    let provider_cost = call.config.provider_reported_cost(&response);
+/// The provider's own figure, or the call priced over the host's price table
+fn cost(
+    call: &PreparedCall,
+    response: &DecisionsIRResponse,
+    provider_cost: Option<f64>,
+    pricing: Option<&dyn TokenPricing>,
+) -> Cost {
+    let reported = provider_cost.and_then(serde_json::Number::from_f64);
+    if reported.is_some() {
+        return Cost::settle(&ResultSource::Provider, reported);
+    }
+    let (Some(pricing), Some(identity), Some(usage)) = (pricing, &call.pricing, &response.usage)
+    else {
+        return Cost::Deferred;
+    };
+    PricedDecision {
+        provider: call.provider_name(),
+        request_model: &call.model,
+        response_model: response.model.as_deref(),
+        identity,
+        usage,
+        format: call.format,
+    }
+    .cost(pricing, jiff::Timestamp::now())
+}
+
+fn reply(
+    response: DecisionsIRResponse,
+    call: PreparedCall,
+    provider_cost: Option<f64>,
+) -> DecisionsReply {
     let custom_llm_provider = call.provider_name();
     let answers = caller_answers(
         &call.caller_questions,

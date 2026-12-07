@@ -1,8 +1,14 @@
 //! Decisions calls through the route, against a scripted upstream
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use litellm_cost::candidates::{TokenCall, TokenPricing, price_token_call};
+use litellm_cost::receipt::Receipt;
+use litellm_host::interceptors::{
+    Cost, ExecutionFacts, Interceptors, RawResponse, RequestContext, WireRequest,
+};
 use litellm_http::media::MediaFetcher;
+use litellm_inference::pricing::PricingIdentity;
 use litellm_inference_decisions::{
     DecisionsRoute, Error,
     types::{
@@ -71,6 +77,7 @@ fn call() -> DecisionsRequest {
         drop_params: false,
         deployment: DeploymentCapabilities::default(),
         catalog: CatalogFacts::default(),
+        pricing: None,
     }
 }
 
@@ -466,4 +473,137 @@ async fn observers_hear_the_provider_response_as_well_as_the_call_start_and_end(
         }
     }
     assert!(raw.unwrap().body.contains("judge-1"));
+}
+
+/// Prices over a catalog with two hosted vLLM rows, each with a Decisions input rate over its plain one
+struct CatalogPricing(litellm_model_catalog::Catalog);
+
+impl TokenPricing for CatalogPricing {
+    fn price(&self, call: TokenCall) -> Option<Receipt> {
+        let context = litellm_model_catalog::PricingContext {
+            rules: self.0.capability_rules().clone(),
+            names: litellm_model_catalog::KnownNames {
+                providers: ["hosted_vllm".to_owned()].into(),
+                renamed_models: Default::default(),
+            },
+            config: Default::default(),
+        };
+        let lookup = litellm_model_catalog::CostLookup::new(&self.0, &context);
+        price_token_call(
+            &lookup,
+            call,
+            None::<fn(&str) -> litellm_model_catalog::LoweredRow>,
+        )
+    }
+}
+
+#[fixture]
+fn catalog_pricing() -> Arc<CatalogPricing> {
+    let rates = |decisions_input: f64| {
+        json!({
+            "litellm_provider": "hosted_vllm",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_token_decisions": decisions_input,
+            "output_cost_per_token": 4e-6,
+        })
+    };
+    let catalog = json!({"hosted_vllm/judge-1": rates(5e-7), "hosted_vllm/judge-2": rates(2e-7)});
+    Arc::new(CatalogPricing(
+        litellm_model_catalog::Catalog::parse(catalog.to_string().as_bytes())
+            .unwrap()
+            .value,
+    ))
+}
+
+/// Keeps the cost each finished call settles
+#[derive(Default)]
+struct Settled(Mutex<Vec<Cost>>);
+
+impl Interceptors<Error> for Settled {
+    async fn result_ready(&self, facts: ExecutionFacts) -> Result<(), Error> {
+        self.0.lock().unwrap().push(facts.cost);
+        Ok(())
+    }
+
+    async fn before_provider_request(
+        &self,
+        wire: WireRequest,
+        _: RequestContext,
+    ) -> Result<WireRequest, Error> {
+        Ok(wire)
+    }
+
+    async fn after_provider_response(&self, _: RawResponse) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+fn priced_total(cost: &Cost) -> Option<f64> {
+    match cost {
+        Cost::Priced(priced) => Some(priced.receipt.total),
+        _ => None,
+    }
+}
+
+const JUDGE_1: f64 = 1000.0 * 5e-7 + 20.0 * 4e-6;
+const JUDGE_2: f64 = 1000.0 * 2e-7 + 20.0 * 4e-6;
+
+#[rstest]
+#[case::priced_at_the_decisions_rates("judge-1", json!("judge-1"), Some(PricingIdentity::default()), Some(JUDGE_1))]
+#[case::left_to_python_without_an_identity("judge-1", json!("judge-1"), None, None)]
+#[case::at_the_served_model_its_row_prices("judge-1", json!("judge-2"), Some(PricingIdentity::default()), Some(JUDGE_2))]
+#[case::at_the_sent_model_when_the_served_one_has_no_row(
+    "judge-1",
+    json!("judge-9"),
+    Some(PricingIdentity::default()),
+    Some(JUDGE_1)
+)]
+#[case::at_the_served_model_when_the_sent_one_has_no_row(
+    "judge-9",
+    json!("judge-2"),
+    Some(PricingIdentity::default()),
+    Some(JUDGE_2)
+)]
+#[case::at_the_sent_model_when_the_answer_names_none(
+    "judge-1",
+    Value::Null,
+    Some(PricingIdentity::default()),
+    Some(JUDGE_1)
+)]
+#[tokio::test]
+async fn a_finished_call_is_priced_from_its_usage_on_the_decisions_channel(
+    mut call: DecisionsRequest,
+    catalog_pricing: Arc<CatalogPricing>,
+    #[case] sent_model: &str,
+    #[case] served_model: Value,
+    #[case] identity: Option<PricingIdentity>,
+    #[case] expected: Option<f64>,
+) {
+    let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
+        "model": served_model,
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+        "usage": {"input_tokens": 1000, "output_tokens": 20},
+    })))
+    .await;
+    call.model = format!("hosted_vllm/{sent_model}");
+    call.api_base = Some(format!("{}/v1", server.uri()));
+    call.pricing = identity;
+    let settled = Settled::default();
+
+    route(RecordingSecrets::empty())
+        .with_pricing(catalog_pricing)
+        .execute(call, &settled, None)
+        .await
+        .unwrap();
+
+    let costs = settled.0.into_inner().unwrap();
+    let [cost] = <[Cost; 1]>::try_from(costs).unwrap();
+    match expected {
+        Some(expected) => {
+            let total = priced_total(&cost).expect("the call is priced");
+            assert!((total - expected).abs() < 1e-12, "{total} vs {expected}");
+        }
+        None => assert_eq!(cost, Cost::Deferred),
+    }
 }

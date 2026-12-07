@@ -126,7 +126,7 @@ pub struct MessagesSettings {
     pub connect_retry: bool,
     /// The deployment facts the route prices the call with. Absent when the host prices the call itself
     #[serde(default)]
-    pub pricing: Option<crate::pricing::PricingIdentity>,
+    pub pricing: Option<litellm_inference::pricing::PricingIdentity>,
     /// Each streamed usage event carries its cost as `usage.cost`
     #[serde(default)]
     pub inject_stream_cost: bool,

@@ -4,6 +4,7 @@
 - This crate is the shared base every format crate builds on
   - `Error` (`src/error.rs`), `CallOptions` (`src/lib.rs`), `CallContext` (`src/context.rs`)
   - diagnostic spans (`src/diagnostic.rs`), outbound send and signing (`src/outbound.rs`), provider resolution (`src/provider.rs`), `CoreResources` (`src/resources.rs`)
+  - `PricingIdentity` (`src/pricing.rs`), the deployment facts every route that prices its own calls is sent
   - response caching (`src/caching.rs`): `Cachable`, `StreamCachable`, `CacheRequest`, `CallCache`, `execute_unary`, `execute_streaming`, stream capture
   - Shared test helpers belong in litellm-inference-testing, used only as a dev dependency
 - Nothing here names an API format. Format-specific code, constants, tests and test builders live in their `inference-<fmt>` crate

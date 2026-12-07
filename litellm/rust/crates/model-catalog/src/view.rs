@@ -130,6 +130,10 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
         self.table.contains(key)
     }
 
+    fn cost_key(&self, name: &str) -> Option<String> {
+        self.table.find_key(name)
+    }
+
     fn lookup(&self, model: &str, provider: &str) -> candidates::ModelInfoLookup {
         match lookup(self.table, &self.context.rules, model, provider) {
             ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row(key),
