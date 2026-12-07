@@ -20,6 +20,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_inference::Error as InferenceError;
 use litellm_llms::anthropic::common_utils::is_raw_encrypted_reasoning_block;
+use litellm_python_compat::{flags::lax_bool, json::from_json};
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
     RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
@@ -602,6 +603,36 @@ pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
         .map(|key| key.expose().to_owned())
 }
 
+/// `lax_bool(value) is True`, the rule Python reads a call's `drop_params` by.
+pub(crate) fn is_on(value: &Value) -> bool {
+    lax_bool(&from_json(value.clone())) == Some(true)
+}
+
+/// A deployment's `drop_params` read by the same rule.
+pub(crate) fn is_set(flag: Option<&Spelled<bool>>) -> bool {
+    match flag {
+        Some(Spelled::Value(on)) => *on,
+        Some(Spelled::Text(text)) => lax_bool(&text.as_str().into()) == Some(true),
+        None => false,
+    }
+}
+
+/// Python's `_caller_drops_params` over a call's kwargs, which the router builds as
+/// `{**deployment, **request}`: the request's own `drop_params` when it sends one, the
+/// deployment's otherwise.
+pub(crate) fn caller_drops_params(requested: Option<&Value>, deployment: &Deployment) -> bool {
+    requested.map_or_else(|| is_set(deployment.params.drop_params.as_ref()), is_on)
+}
+
+/// Python's `_drops_params`: `litellm_settings.drop_params` or the caller's.
+pub(crate) fn drops_params(
+    global: bool,
+    requested: Option<&Value>,
+    deployment: &Deployment,
+) -> bool {
+    global || caller_drops_params(requested, deployment)
+}
+
 #[cfg(test)]
 mod tests {
     use futures_util::stream;
@@ -653,6 +684,34 @@ mod tests {
             refused_ids: Vec::new(),
             provider_refused_window: false,
         }
+    }
+
+    #[rstest]
+    #[case::request_on_over_deployment_off(Some(json!(true)), json!(false), false, true)]
+    #[case::request_word_over_unset_deployment(Some(json!(" yes ")), Value::Null, false, true)]
+    #[case::request_off_over_deployment_on(Some(json!(false)), json!(true), false, false)]
+    #[case::request_null_over_deployment_on(Some(Value::Null), json!(true), false, false)]
+    #[case::absent_request_reads_deployment_on(None, json!(true), false, true)]
+    #[case::absent_request_reads_deployment_word(None, json!("True"), false, true)]
+    #[case::absent_request_reads_deployment_off(None, json!(false), false, false)]
+    #[case::absent_everywhere(None, Value::Null, false, false)]
+    #[case::global_over_request_off(Some(json!(false)), json!(false), true, true)]
+    #[case::global_over_deployment_off(None, json!(false), true, true)]
+    fn a_requests_drop_params_lays_over_the_deployments_and_global_keeps_it_on(
+        #[case] requested: Option<Value>,
+        #[case] deployment_drop_params: Value,
+        #[case] global: bool,
+        #[case] drops: bool,
+    ) {
+        let attempt = attempt(
+            json!({"model": "a/b", "drop_params": deployment_drop_params}),
+            None,
+        );
+
+        assert_eq!(
+            drops_params(global, requested.as_ref(), &attempt.deployment),
+            drops
+        );
     }
 
     #[rstest]

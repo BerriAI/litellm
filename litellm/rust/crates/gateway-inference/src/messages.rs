@@ -5,7 +5,6 @@ use std::time::Duration;
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
 use futures_util::StreamExt;
 use litellm_cache_response::CachePolicy;
-use litellm_config::Spelled;
 use litellm_framer::sse;
 use litellm_host::call::CallOutput;
 use litellm_host_http::Sse;
@@ -22,7 +21,7 @@ use litellm_llms_types::formats::messages::{
 };
 use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
 use litellm_model_catalog::Catalog;
-use litellm_python_compat::{flags::lax_bool, json::from_json};
+use litellm_python_compat::flags::lax_bool;
 use litellm_router_core::{Attempt, Deployment, Op};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -34,7 +33,7 @@ use crate::{
     observed_stream::ObservedStream,
     pricing,
     record::{self, Recorder, ServedMessage},
-    routing::{self, Host, Prompt, RouteAttempt, RouteChunks},
+    routing::{self, Host, Prompt, RouteAttempt, RouteChunks, is_on, is_set},
     serve::{self, Call, Endpoint},
     stream_event::{Counts, Kind, Reading},
     stream_outcome::{self, RouteOutput, Streamed},
@@ -248,14 +247,6 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     }
 }
 
-fn is_set(flag: Option<&Spelled<bool>>) -> bool {
-    match flag {
-        Some(Spelled::Value(on)) => *on,
-        Some(Spelled::Text(text)) => lax_bool(&text.as_str().into()) == Some(true),
-        None => false,
-    }
-}
-
 /// How the messages route shapes a call to `deployment`: the `configured` settings under its own
 /// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model_info`
 /// declare, and for Claude on Vertex AI the model's `supported_regions`, which route the call as
@@ -385,11 +376,6 @@ fn with_header_stream_cost(shaping: MessagesShaping, headers: &HeaderMap) -> Mes
         },
         ..shaping
     }
-}
-
-/// `lax_bool(value) is True`, the rule Python reads a call's `drop_params` by.
-fn is_on(value: &Value) -> bool {
-    lax_bool(&from_json(value.clone())) == Some(true)
 }
 
 /// `additional_drop_paths`: the text entries of a list, and none for any other value.
