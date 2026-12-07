@@ -217,6 +217,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_video_input: ReadOnly[bool | None]
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     supports_part_media_resolution: ReadOnly[bool | None]

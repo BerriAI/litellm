@@ -4374,6 +4374,14 @@ def supports_embedding_image_input(model: str, custom_llm_provider: str | None =
     )
 
 
+def supports_embedding_dimensions(model: str, custom_llm_provider: str | None = None) -> bool:
+    return supports_factory(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        key="supports_embedding_dimensions",
+    )
+
+
 ####### HELPER FUNCTIONS ################
 def update_dictionary(existing_dict: dict[str, object], new_dict: Mapping[str, object]) -> dict[str, object]:
     for k, v in new_dict.items():
@@ -8418,6 +8426,7 @@ def _look_up_model_info(
                 supports_audio_output=_model_info.get("supports_audio_output", None),
                 supports_pdf_input=_model_info.get("supports_pdf_input", None),
                 supports_embedding_image_input=_model_info.get("supports_embedding_image_input", None),
+                supports_embedding_dimensions=_model_info.get("supports_embedding_dimensions", None),
                 supports_native_streaming=_model_info.get("supports_native_streaming", None),
                 supports_native_structured_output=native_structured_output_support(_model_info),
                 supports_bedrock_native_structured_output=_model_info.get(

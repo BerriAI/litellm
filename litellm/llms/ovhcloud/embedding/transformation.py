@@ -17,6 +17,7 @@ from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
+from litellm.utils import supports_embedding_dimensions
 
 from ..utils import OVHCloudException
 
@@ -66,7 +67,7 @@ class OVHCloudEmbeddingConfig(BaseEmbeddingConfig):
         return {**default_headers, **headers}
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        return ["dimensions"] if model.lower().startswith("qwen3-embedding") else []
+        return ["dimensions"] if supports_embedding_dimensions(model, custom_llm_provider="ovhcloud") else []
 
     def map_openai_params(
         self,
