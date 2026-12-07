@@ -1,4 +1,4 @@
-//! What the gateway prices a Messages call with: the installed cost map, read the way the Python
+//! What the gateway prices a Messages or Decisions call with: the installed cost map, read the way the Python
 //! host's cost map reads it, and each deployment's pricing identity, as Python's
 //! `_pricing_identity` sends it.
 //!
@@ -10,7 +10,7 @@
 //!    `MessagesSettings.pricing` to [`priced_as`], or `None` to leave it unpriced.
 //! 3. The route (`inference-messages` `handler.rs`, `execute` and `execution_facts`) settles a
 //!    `Cost`: the provider's own figure, a cache hit, a message body it prices now through
-//!    `Pricing::price` (this module's `price_call` over the cost map), or a `StreamMeter` for a
+//!    `TokenPricing::price` (this module's `price_token_call` over the cost map), or a `StreamMeter` for a
 //!    stream. Anything it cannot price stays `Deferred`.
 //! 4. `Recorder::result_ready` (`record/attempt.rs`) keeps that cost in the attempt's
 //!    `AttemptRecord`, and only the served attempt's record reaches the call's record.
@@ -31,10 +31,13 @@ use std::sync::{Arc, LazyLock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
 use litellm_cost::adjust::CostConfig;
-use litellm_cost::candidates::{CallIdentity, Named, PricingTable, TokenCall, price_token_call};
+use litellm_cost::candidates::{
+    CallIdentity, Named, PricingTable, TokenCall, TokenPricing, price_token_call,
+};
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
-use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity};
+use litellm_inference::pricing::PricingIdentity;
+use litellm_inference_messages::{OutputCount, Pricing};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
 use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext};
@@ -133,25 +136,23 @@ fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
     }
 }
 
-impl Pricing for CostMapPricing {
-    fn price(&self, call: &PricedCall) -> Option<Receipt> {
+impl TokenPricing for CostMapPricing {
+    fn price(&self, call: TokenCall) -> Option<Receipt> {
         let read = self.read();
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        let token_call = call.token_call(jiff::Timestamp::now());
-        let named = match token_call.named {
+        let named = match call.named {
             Named::Call(identity) => Named::Call(billed_as_its_base_model(identity, &lookup)?),
             named @ Named::Model { .. } => named,
         };
         price_token_call(
             &lookup,
-            TokenCall {
-                named,
-                ..token_call
-            },
+            TokenCall { named, ..call },
             None::<fn(&str) -> LoweredRow>,
         )
     }
+}
 
+impl Pricing for CostMapPricing {
     fn output_count(&self) -> Option<&dyn OutputCount> {
         Some(self)
     }
@@ -354,8 +355,14 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
+    use litellm_inference_messages::PricedCall;
+
     use super::*;
     use crate::test_support::deployment;
+
+    fn priced(pricing: &CostMapPricing, call: PricedCall) -> Option<Receipt> {
+        pricing.price(call.token_call(jiff::Timestamp::now()))
+    }
 
     fn call(model: &str) -> PricedCall {
         PricedCall {
@@ -422,7 +429,7 @@ mod tests {
             CostConfig::default(),
         );
 
-        let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
+        let receipt = priced(&pricing, call("claude-opus-5-5")).unwrap();
 
         assert!((receipt.total - listed).abs() < 1e-12);
     }
@@ -496,7 +503,7 @@ mod tests {
             CostConfig::default(),
         );
 
-        let receipt = pricing.price(&call_with_base_model(provider, model, base_model));
+        let receipt = priced(&pricing, call_with_base_model(provider, model, base_model));
 
         assert_eq!(receipt.map(|receipt| rounded(receipt.total)), total);
     }
@@ -517,13 +524,11 @@ mod tests {
             },
         );
 
-        let receipt = pricing
-            .price(&call_with_base_model(
-                "bedrock",
-                "anthropic.claude-served-9",
-                "claude-own-9",
-            ))
-            .unwrap();
+        let receipt = priced(
+            &pricing,
+            call_with_base_model("bedrock", "anthropic.claude-served-9", "claude-own-9"),
+        )
+        .unwrap();
 
         assert_eq!(rounded(receipt.total), total);
     }
@@ -606,9 +611,7 @@ mod tests {
             CostConfig::default(),
         );
 
-        let receipt = pricing
-            .price(&mantle_call(model, region, call(model).usage))
-            .unwrap();
+        let receipt = priced(&pricing, mantle_call(model, region, call(model).usage)).unwrap();
 
         assert!(
             (receipt.total - listed).abs() < 1e-12,
@@ -635,9 +638,7 @@ mod tests {
             Arc::new(ArcSwap::from_pointee(cost_map)),
             CostConfig::default(),
         );
-        let without = pricing
-            .price(&mantle_call(model, "us-east-1", call(model).usage))
-            .unwrap();
+        let without = priced(&pricing, mantle_call(model, "us-east-1", call(model).usage)).unwrap();
         let searched = TokenUsage {
             web_search: Some(WebSearchUse {
                 requests,
@@ -646,9 +647,7 @@ mod tests {
             ..call(model).usage
         };
 
-        let receipt = pricing
-            .price(&mantle_call(model, "us-east-1", searched))
-            .unwrap();
+        let receipt = priced(&pricing, mantle_call(model, "us-east-1", searched)).unwrap();
 
         assert!((receipt.total - without.total - calls * per_search).abs() < 1e-12);
     }
@@ -658,7 +657,7 @@ mod tests {
     fn a_call_is_priced_over_the_cost_map_installed_last() {
         let installed = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
         let pricing = CostMapPricing::new(installed.clone(), CostConfig::default());
-        pricing.price(&call("claude-opus-5-5")).unwrap();
+        priced(&pricing, call("claude-opus-5-5")).unwrap();
         installed.store(Arc::new(
             CostMap::read(
                 br#"{"claude-opus-5-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.01}}"#,
@@ -668,7 +667,7 @@ mod tests {
             .unwrap(),
         ));
 
-        let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
+        let receipt = priced(&pricing, call("claude-opus-5-5")).unwrap();
 
         assert!((receipt.total - 2.0).abs() < 1e-12);
     }
@@ -757,7 +756,7 @@ mod tests {
             },
         );
 
-        let receipt = pricing.price(&call("claude-opus-5-5")).unwrap();
+        let receipt = priced(&pricing, call("claude-opus-5-5")).unwrap();
 
         assert!((receipt.total - listed * (1.0 - fraction)).abs() < 1e-12);
     }

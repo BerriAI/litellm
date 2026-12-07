@@ -12,13 +12,12 @@ use litellm_cost::bound::{
     BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
 };
 use litellm_cost::candidates::{
-    PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
+    PricingRows, PricingTable, TokenCall, TokenPricing, price_token_call, priced_ref, pricing_rows,
 };
 use litellm_cost::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_cost::rates::{Pricing, RatesQuery};
 use litellm_cost::receipt::Receipt;
 use litellm_host_python::{from_py_argument, json_from_py};
-use litellm_inference_messages::PricedCall;
 use litellm_model_catalog::{CatalogView, CostLookup, LoweredRow};
 use litellm_python_compat::number::float_of;
 use pyo3::prelude::*;
@@ -134,7 +133,7 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
 }
 
 /// The Messages route's pricing over the snapshot taken when the call was set up. Each call reads that snapshot
-/// through one `CostLookup`, and `litellm_inference_messages::price_call` reads the call the way `completion_cost`
+/// through one `CostLookup`, and `price_token_call` reads the call the way `completion_cost`
 /// reads a Rust `/v1/messages` result in Python
 pub(crate) struct RoutePricing {
     snapshot: Arc<CostSnapshot>,
@@ -146,13 +145,14 @@ impl RoutePricing {
     }
 }
 
-impl litellm_inference_messages::Pricing for RoutePricing {
-    fn price(&self, call: &PricedCall) -> Option<Receipt> {
-        self.snapshot.lookup(|lookup| {
-            litellm_inference_messages::price_call(lookup, call, jiff::Timestamp::now())
-        })
+impl TokenPricing for RoutePricing {
+    fn price(&self, call: TokenCall) -> Option<Receipt> {
+        self.snapshot
+            .lookup(|lookup| price_token_call(lookup, call, None::<fn(&str) -> LoweredRow>))
     }
 }
+
+impl litellm_inference_messages::Pricing for RoutePricing {}
 
 /// The legacy budget hold and input floor, `(None, None)` when no shape prices. `rows` are the model info mappings
 /// the shapes read, as Python read them, so they are priced for this call alone

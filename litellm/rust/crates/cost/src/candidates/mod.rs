@@ -18,7 +18,9 @@ const OTHER_PATHS: [&str; 5] = [
     "replicate",
 ];
 
-/// The providers whose calls this module resolves, the ones `/v1/messages` prices Claude through
+/// The providers whose calls this module resolves: the ones `/v1/messages` prices Claude through, and the
+/// Decisions providers whose model info Python reads from the cost map alone (not Ollama, whose model info it asks the
+/// server for)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 pub enum CostProvider {
     #[strum(serialize = "anthropic")]
@@ -31,6 +33,32 @@ pub enum CostProvider {
     AzureAi,
     #[strum(serialize = "vertex_ai")]
     VertexAi,
+    #[strum(serialize = "bespoke")]
+    Bespoke,
+    #[strum(serialize = "cloudflare")]
+    Cloudflare,
+    #[strum(serialize = "empiriolabs")]
+    EmpirioLabs,
+    #[strum(serialize = "eu_jev")]
+    EuJev,
+    #[strum(serialize = "fireworks_ai")]
+    FireworksAi,
+    #[strum(serialize = "hosted_vllm")]
+    HostedVllm,
+    #[strum(serialize = "laya")]
+    Laya,
+    #[strum(serialize = "litellm_proxy")]
+    LiteLlmProxy,
+    #[strum(serialize = "lm_studio")]
+    LmStudio,
+    #[strum(serialize = "openai")]
+    OpenAi,
+    #[strum(serialize = "openrouter")]
+    OpenRouter,
+    #[strum(serialize = "perplexity")]
+    Perplexity,
+    #[strum(serialize = "vercel_ai_gateway")]
+    VercelAiGateway,
 }
 
 /// The facts of a finished call that pick its row, as `Logging.response_cost_calculator` hands them to
@@ -127,6 +155,8 @@ pub struct NameForms {
 pub trait CandidateTable {
     /// The table has exactly `key`, as `key in litellm.model_cost`
     fn contains(&self, key: &str) -> bool;
+    /// The key `name` is stored under, itself or one that differs only in case (`get_model_cost_key`)
+    fn cost_key(&self, name: &str) -> Option<String>;
     /// `get_model_info(model, provider)`'s lookup
     fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup;
     /// The row under exactly `key` declares a rate (`cost_map_entry_prices_anything`)
@@ -168,6 +198,20 @@ enum Step {
 /// The rows Python would try to price `call` with, in its order
 pub fn candidates<T: CandidateTable + ?Sized>(table: &T, call: &CallIdentity) -> CandidateRows {
     Walk { table }.candidates(call)
+}
+
+/// Port of `decisions/call.py` `_pricing_model`, the `provider_response_model` a Decisions response carries: the
+/// provider-relative key the response's model names when its row prices anything, otherwise the model the route sent
+pub fn decisions_pricing_model<T: CandidateTable + ?Sized>(
+    table: &T,
+    call: &CallIdentity,
+) -> Option<String> {
+    let provider = &call.provider;
+    call.response_model
+        .as_ref()
+        .and_then(|model| table.cost_key(&format!("{provider}/{model}")))
+        .filter(|key| table.prices_anything(key))
+        .or_else(|| Some(format!("{provider}/{}", call.request_model.as_ref()?)))
 }
 
 /// The row the router registered under deployment id `id`, exactly as stored, billed as `provider`

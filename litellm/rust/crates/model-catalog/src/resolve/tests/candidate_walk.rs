@@ -322,7 +322,7 @@ fn a_custom_priced_deployment_row_comes_first_as_registered() {
 }
 
 #[rstest]
-#[case::other_provider(call("openai", "gpt-4o", "gpt-4o"), RustRefusal::Provider)]
+#[case::other_provider(call("groq", "llama-3", "llama-3"), RustRefusal::Provider)]
 #[case::bedrock_inference_profile(
     CallIdentity {
         invoked_model_id: Some("arn:aws:bedrock:us-east-1:1:application-inference-profile/x".to_owned()),

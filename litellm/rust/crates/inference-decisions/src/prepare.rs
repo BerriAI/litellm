@@ -47,6 +47,7 @@ pub(crate) struct PreparedCall {
     pub headers: Vec<(String, String)>,
     pub timeout: Option<Duration>,
     pub drop_params: bool,
+    pub pricing: Option<litellm_inference::pricing::PricingIdentity>,
 }
 
 impl PreparedCall {
@@ -85,6 +86,7 @@ pub(crate) fn prepare(
         drop_params,
         deployment,
         catalog,
+        pricing,
     } = request;
     let provider_name: &'static str = provider.into();
     if upstream_model.is_empty() {
@@ -153,6 +155,7 @@ pub(crate) fn prepare(
         headers,
         timeout,
         drop_params,
+        pricing,
     })
 }
 

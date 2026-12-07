@@ -5,9 +5,12 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{CallIdentity, CandidateTable, RowProvenance, RowRef, Tried, candidates, priced_row};
+use super::{
+    CallIdentity, CandidateTable, RowProvenance, RowRef, Tried, candidates,
+    decisions_pricing_model, priced_row,
+};
 use crate::adjust::{CostConfig, Discounts, Margins};
-use crate::price::ServiceTier;
+use crate::price::{Channel, ServiceTier};
 use crate::query::{
     AdjustmentPolicy, Basis, Candidate, DataResidency, Header, PriceQuery, PriceSource, Provider,
     TokenUsage, TokensQuery,
@@ -152,6 +155,14 @@ pub struct TokenCall {
     /// The discount and margin key, absent where Python applies neither (`cost_per_token`)
     #[cfg_attr(feature = "serde", serde(default))]
     pub adjust: Option<AdjustFacts>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub channel: Channel,
+}
+
+/// Prices a finished call over a host's price table, `None` when no row prices it. Only the host knows how to take one
+/// consistent view of its table per call, so each host implements it, usually over [`price_token_call`]
+pub trait TokenPricing: Send + Sync {
+    fn price(&self, call: TokenCall) -> Option<Receipt>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -172,7 +183,8 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
     call: TokenCall,
     per_call: Option<impl FnOnce(&str) -> T::Row>,
 ) -> Option<Receipt> {
-    let (candidates, named) = named_candidates(table, &call.named, per_call.is_some())?;
+    let (candidates, named) =
+        named_candidates(table, &call.named, call.channel, per_call.is_some())?;
     let rows = pricing_rows(table, named, []);
     let (rows, source) = match (per_call, candidates.first()) {
         (Some(lower), Some(first)) => {
@@ -197,6 +209,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
                 data_residency: data_residency(call.data_residency.as_deref()),
                 vertex_location: call.vertex_location,
                 at: call.at,
+                channel: call.channel,
             },
             adjustments: call.adjust.map_or(AdjustmentPolicy::None, |key| {
                 AdjustmentPolicy::Apply {
@@ -224,12 +237,22 @@ type CallCandidates = (Vec<Candidate>, Vec<(Candidate, RowRef)>);
 fn named_candidates<T: CandidateTable + ?Sized>(
     table: &T,
     named: &Named,
+    channel: Channel,
     per_call_row: bool,
 ) -> Option<CallCandidates> {
     match named {
         Named::Call(call) => {
             let provider: Provider = call.provider.parse().ok()?;
-            let found = candidates(table, call);
+            let found = match channel {
+                Channel::Decisions => candidates(
+                    table,
+                    &CallIdentity {
+                        response_model: decisions_pricing_model(table, call),
+                        ..call.clone()
+                    },
+                ),
+                _ => candidates(table, call),
+            };
             let named: Vec<(Candidate, RowRef)> = found
                 .rows
                 .into_iter()

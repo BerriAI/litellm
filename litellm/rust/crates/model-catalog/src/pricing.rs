@@ -140,6 +140,7 @@ mod tests {
         AdjustFacts, CallIdentity, Named, PricingRows, TokenCall, Tried, candidates,
         price_token_call, pricing_rows,
     };
+    use litellm_cost::price::Channel;
     use litellm_cost::query::{
         AdjustmentPolicy, Basis, Candidate, Header, Modalities, PriceQuery, PriceSource, Provider,
         TokenUsage, TokensQuery,
@@ -180,6 +181,7 @@ mod tests {
                     data_residency: None,
                     vertex_location: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    channel: Default::default(),
                 },
                 adjustments: AdjustmentPolicy::Apply {
                     provider: Some("anthropic".into()),
@@ -350,6 +352,7 @@ mod tests {
                     provider: Some(provider.into()),
                     ..AdjustFacts::default()
                 }),
+                channel: Default::default(),
             },
             None::<fn(&str) -> LoweredRow>,
         )
@@ -361,6 +364,128 @@ mod tests {
             "{} vs {listed}",
             receipt.total
         );
+    }
+
+    /// A Decisions call's facts, as the Decisions route sends them
+    struct Decision {
+        provider: &'static str,
+        sent: &'static str,
+        served: Option<&'static str>,
+        residency: Option<&'static str>,
+        channel: Channel,
+    }
+
+    fn decision(provider: &'static str, model: &'static str) -> Decision {
+        Decision {
+            provider,
+            sent: model,
+            served: Some(model),
+            residency: None,
+            channel: Channel::Decisions,
+        }
+    }
+
+    impl Decision {
+        fn token_call(&self) -> TokenCall {
+            TokenCall {
+                named: Named::Call(CallIdentity {
+                    provider: self.provider.to_owned(),
+                    request_model: Some(self.sent.to_owned()),
+                    response_model: self.served.map(str::to_owned),
+                    ..CallIdentity::default()
+                }),
+                usage: usage(),
+                requested_model: Some(self.sent.into()),
+                service_tier: None,
+                data_residency: self.residency.map(str::to_owned),
+                vertex_location: None,
+                at: jiff::Timestamp::UNIX_EPOCH,
+                adjust: Some(AdjustFacts {
+                    provider: Some(self.provider.into()),
+                    ..AdjustFacts::default()
+                }),
+                channel: self.channel,
+            }
+        }
+    }
+
+    const PLAIN: f64 = 1000.0 * 1e-6 + 100.0 * 2e-6;
+
+    /// A Decisions call prices by `generic_cost_per_token` as Python's `cost_per_token` does: over the row's
+    /// `_decisions` rates whatever the provider and before its per-second price (`decisions_cost` runs first), and
+    /// over its plain rates only for a provider with no branch of its own once the per-second price did not apply,
+    /// and then only for openai or a row with token pricing. Fireworks AI and Perplexity's own branches, rows Python
+    /// prices at zero, and any call off the Decisions routes stay with Python
+    #[rstest]
+    #[case::openai_plain_rates(decision("openai", "judge"), Some(PLAIN))]
+    #[case::hosted_vllm_decisions_rates(decision("hosted_vllm", "tuned"), Some(1000.0 * 5e-7 + 100.0 * 4e-6))]
+    #[case::perplexity_decisions_rates(decision("perplexity", "sonar-judge"), Some(1000.0 * 3e-6 + 100.0 * 3e-6))]
+    #[case::perplexity_plain_rates_are_its_own_branch(decision("perplexity", "sonar"), None)]
+    #[case::fireworks_plain_rates_are_its_own_branch(decision("fireworks_ai", "judge"), None)]
+    #[case::per_second_row_with_decisions_rates(decision("hosted_vllm", "timed-judge"), Some(1000.0 * 5e-7 + 100.0 * 4e-6))]
+    #[case::openai_per_second_row(decision("openai", "timed"), None)]
+    #[case::hosted_vllm_per_second_row(decision("hosted_vllm", "timed"), None)]
+    #[case::row_without_a_token_price(decision("hosted_vllm", "unpriced"), None)]
+    #[case::row_with_only_cache_prices(decision("hosted_vllm", "cache-only"), None)]
+    #[case::openai_off_the_decisions_routes(Decision { channel: Channel::Online, ..decision("openai", "judge") }, None)]
+    #[case::eu_residency(Decision { residency: Some("eu"), ..decision("openai", "judge") }, Some(1.5 * PLAIN))]
+    #[case::fedramp(Decision { residency: Some("fedramp"), ..decision("openai", "judge") }, Some(2.0 * PLAIN))]
+    #[case::served_model_without_a_provider_key_prices_at_the_sent_one(
+        Decision { served: Some("judge-2"), ..decision("openai", "judge") },
+        Some(PLAIN)
+    )]
+    #[case::served_model_whose_provider_key_prices(
+        Decision { served: Some("tuned"), ..decision("hosted_vllm", "unlisted") },
+        Some(1000.0 * 5e-7 + 100.0 * 4e-6)
+    )]
+    #[case::sent_model_when_the_served_one_has_no_row(
+        Decision { served: Some("unlisted"), ..decision("hosted_vllm", "tuned") },
+        Some(1000.0 * 5e-7 + 100.0 * 4e-6)
+    )]
+    #[case::sent_model_when_the_answer_names_none(
+        Decision { served: None, ..decision("hosted_vllm", "tuned") },
+        Some(1000.0 * 5e-7 + 100.0 * 4e-6)
+    )]
+    fn a_decisions_call_prices_as_python_prices_its_provider(
+        #[case] call: Decision,
+        #[case] expected: Option<f64>,
+    ) {
+        let catalog = Catalog::parse(
+            json!({
+                "judge": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6, "regional_processing_uplift_multiplier_eu": 1.5, "fedramp_uplift_multiplier": 2.0},
+                "judge-2": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 9e-6, "output_cost_per_token": 9e-6},
+                "timed": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_second": 1e-4},
+                "hosted_vllm/timed": {"litellm_provider": "hosted_vllm", "mode": "chat", "input_cost_per_second": 1e-4},
+                "hosted_vllm/timed-judge": {"litellm_provider": "hosted_vllm", "mode": "chat", "input_cost_per_second": 1e-4, "input_cost_per_token_decisions": 5e-7, "output_cost_per_token_decisions": 4e-6},
+                "hosted_vllm/tuned": {"litellm_provider": "hosted_vllm", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 4e-6, "input_cost_per_token_decisions": 5e-7},
+                "hosted_vllm/unpriced": {"litellm_provider": "hosted_vllm", "mode": "chat", "max_tokens": 1000},
+                "hosted_vllm/cache-only": {"litellm_provider": "hosted_vllm", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0, "cache_read_input_token_cost": 1e-6},
+                "fireworks_ai/judge": {"litellm_provider": "fireworks_ai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "perplexity/sonar-judge": {"litellm_provider": "perplexity", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 3e-6, "input_cost_per_token_decisions": 3e-6},
+                "perplexity/sonar": {"litellm_provider": "perplexity", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .value;
+        let context = PricingContext {
+            rules: catalog.capability_rules().clone(),
+            names: names(&["openai", "hosted_vllm", "fireworks_ai", "perplexity"]),
+            config: Arc::new(CostConfig::default()),
+        };
+        let lookup = CostLookup::new(&catalog, &context);
+
+        let receipt = price_token_call(&lookup, call.token_call(), None::<fn(&str) -> LoweredRow>);
+
+        match (receipt, expected) {
+            (Some(receipt), Some(expected)) => assert!(
+                (receipt.total - expected).abs() < 1e-12,
+                "{} vs {expected}",
+                receipt.total
+            ),
+            (receipt, expected) => assert_eq!(receipt.map(|receipt| receipt.total), expected),
+        }
     }
 
     fn fields(row: Value) -> Fields {
