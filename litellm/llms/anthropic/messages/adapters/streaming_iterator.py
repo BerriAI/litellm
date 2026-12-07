@@ -330,6 +330,10 @@ class _CombinedChunkSplitter:
             "list[AllMessageValues] | None", getattr(self._stream, "messages", None)
         )
 
+    @property
+    def chat_stream(self) -> object:
+        return self._stream
+
     @staticmethod
     def _is_combined(chunk: "ModelResponseStream") -> bool:
         """True if ``chunk`` carries response content AND a finish_reason."""
@@ -777,6 +781,10 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
     @property
     def messages(self) -> "list[AllMessageValues] | None":
         return self._combined_chunk_splitter.messages
+
+    @property
+    def chat_stream(self) -> object:
+        return self._combined_chunk_splitter.chat_stream
 
     def _merge_usage_into_held_stop_reason_chunk(self, chunk: "ModelResponseStream") -> MessageBlockDelta:
         """Merge usage data from ``chunk`` into the held ``message_delta`` chunk.
@@ -1707,6 +1715,11 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     @property
     def messages(self) -> "list[AllMessageValues] | None":
         return self._anthropic_wrapper.messages
+
+    @property
+    def chat_stream(self) -> object:
+        """The chat completion stream this view translates, which a disconnect drain reads to the provider's usage."""
+        return self._anthropic_wrapper.chat_stream
 
     @property
     def model(self) -> str:

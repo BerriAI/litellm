@@ -1376,6 +1376,25 @@ def wrap_chat_stream_sync(
 # --- /v1/messages -------------------------------------------------------------------------------
 
 
+def _bridged_chat_stream(source: object) -> object:
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicSSEStream
+
+    return source.chat_stream if isinstance(source, AnthropicSSEStream) else None
+
+
+def _disconnect_drain_target(chat_stream: object) -> CustomStreamWrapper | None:
+    return chat_stream.disconnect_drain_target() if isinstance(chat_stream, CustomStreamWrapper) else None
+
+
+async def _close_unless_disconnect_drainable(
+    wrapper: "FallbackAwareAnthropicMessagesStream", close: Callable[[], Awaitable[None]]
+) -> None:
+    """A bridged attempt the proxy can still drain after a client disconnect stays open, the wrapper's aclose
+    closes it once the drain is done."""
+    if _disconnect_drain_target(wrapper.chat_stream) is None:
+        await close()
+
+
 class FallbackAwareAnthropicMessagesStream:
     """A ``/v1/messages`` byte stream that carries the ``_hidden_params`` the proxy reads its response
     headers off, through retries and fallbacks of the stream it wraps."""
@@ -1424,6 +1443,11 @@ class FallbackAwareAnthropicMessagesStream:
     def model(self) -> object:
         return getattr(self._source_iterator, "model", None)
 
+    @property
+    def chat_stream(self) -> object:
+        """The chat completion stream a bridged attempt translates, None once a fallback took over."""
+        return None if self.fallback_headers_adopted else _bridged_chat_stream(self._source_iterator)
+
     def adopt_fallback_source(self, fallback_response: object) -> None:
         self._source_iterator = fallback_response
         self.fallback_headers_adopted = True
@@ -1453,7 +1477,10 @@ class FallbackAwareAnthropicMessagesStream:
         return await self._async_generator.__anext__()
 
     async def aclose(self) -> None:
-        await self._async_generator.aclose()
+        try:
+            await self._async_generator.aclose()
+        finally:
+            await aclose_if_supported(self._source_iterator)
 
     def merge_fallback_hidden_params(
         self, fallback_hidden_params: Mapping[str, object], fallback_headers: Mapping[str, object]
@@ -1833,7 +1860,7 @@ def wrap_anthropic_stream(
             ):
                 yield item
         finally:
-            await close_source(reads)
+            await _close_unless_disconnect_drainable(wrapper, lambda: close_source(reads))
 
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
     return wrapper

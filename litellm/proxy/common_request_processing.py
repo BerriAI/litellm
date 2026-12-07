@@ -152,6 +152,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicSSEStream
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -252,6 +253,7 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
+from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
@@ -711,7 +713,10 @@ _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: s
 
 
 def _unwrapped_stream(response: object) -> object:
-    return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+    stream: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+    return (
+        stream.chat_stream if isinstance(stream, (AnthropicSSEStream, FallbackAwareAnthropicMessagesStream)) else stream
+    )
 
 
 def arm_disconnect_drain(response: object) -> None:
@@ -6271,6 +6276,7 @@ class ProxyBaseLLMRequestProcessing:
         event in place of the provider's model, matching what the non-streaming
         response reports.
         """
+        arm_disconnect_drain(response)
         restamper: Final = AnthropicStreamModelRestamper(restamp_model) if restamp_model else None
         return ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
             response=response,
