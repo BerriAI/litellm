@@ -3026,6 +3026,7 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
     (re.compile(r"^(?:/v1beta)?/models/(.*):countTokens$"), "model_name", "path"),
     (re.compile(r"^/openai/deployments/(.+)/images/generations$"), "model", "image_generation"),
     (re.compile(r"^/openai/deployments/(.+)/images/edits$"), "model", "image_edit"),
+    (re.compile(r"^/engines/(.+)/(?:chat/completions|completions|embeddings)/?$"), "model", "completion"),
 )
 
 

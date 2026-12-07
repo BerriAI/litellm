@@ -1840,6 +1840,9 @@ def test_get_model_from_request_follows_the_handlers_path_param_over_route_and_b
         ("/openai/deployments/url-model/images/edits", {"completion_model": "configured"}, "cli", "configured"),
         ("/openai/deployments/url-model/images/edits", {}, "cli", "cli"),
         ("/openai/deployments/url-model/images/edits", {"image_generation_model": "configured"}, None, "url-model"),
+        ("/engines/url-model/chat/completions", {"completion_model": "configured"}, None, "configured"),
+        ("/engines/url-model/completions", {}, "cli", "cli"),
+        ("/engines/url-model/embeddings", {}, None, "url-model"),
     ],
 )
 def test_get_model_from_request_applies_the_handlers_server_model_precedence(
