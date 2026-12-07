@@ -615,6 +615,24 @@ def _check_banned_params(
         _reject_params_without_clientside_opt_in(
             body, proxy_wide_opt_in, llm_router, group, _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS, frozenset()
         )
+        if proxy_wide_opt_in or llm_router is None:
+            continue
+        if any(
+            _refuses_caller_project(deployment, body.get("vertex_project"))
+            for deployment in _deployments_named(group, llm_router)
+        ):
+            raise _param_needs_clientside_opt_in("vertex_project")
+
+
+def _param_needs_clientside_opt_in(param: str) -> ValueError:
+    return ValueError(
+        f"Rejected Request: {param} is not allowed in request body. "
+        "Clientside passthrough requires explicit admin opt-in via "
+        "either `general_settings.allow_client_side_credentials = true` "
+        "(proxy-wide) or `configurable_clientside_auth_params` on the "
+        "deployment in your proxy config.yaml. "
+        "Relevant Issue: https://huntr.com/bounties/4001e1a2-7b7a-4776-a3ae-e6692ec3d997",
+    )
 
 
 def _reject_params_without_clientside_opt_in(
@@ -649,14 +667,7 @@ def _reject_params_without_clientside_opt_in(
             # ``api_base`` with an unallowed ``langfuse_host`` is still
             # rejected for the second field.
             continue
-        raise ValueError(
-            f"Rejected Request: {param} is not allowed in request body. "
-            "Clientside passthrough requires explicit admin opt-in via "
-            "either `general_settings.allow_client_side_credentials = true` "
-            "(proxy-wide) or `configurable_clientside_auth_params` on the "
-            "deployment in your proxy config.yaml. "
-            "Relevant Issue: https://huntr.com/bounties/4001e1a2-7b7a-4776-a3ae-e6692ec3d997",
-        )
+        raise _param_needs_clientside_opt_in(param)
 
 
 _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
@@ -983,10 +994,18 @@ def _refuses_caller_project(deployment: DeploymentTypedDict, project: object) ->
     )
 
 
+def _deployments_named(model: str, llm_router: Router) -> tuple[DeploymentTypedDict, ...]:
+    teams: Final = frozenset(team for team, name in llm_router.team_model_to_deployment_indices if name == model)
+    team_named: Final = chain.from_iterable(
+        llm_router.get_model_list(model_name=model, team_id=team) or () for team in teams
+    )
+    return (*(llm_router.get_model_list(model_name=model) or ()), *team_named)
+
+
 def _may_reach_claude_on_google_cloud(model: str, project: object, llm_router: Router) -> bool:
     if _is_claude_on_google_cloud({"model": model}):
         return True
-    deployments: Final = llm_router.get_model_list(model_name=model) or ()
+    deployments: Final = _deployments_named(model, llm_router)
     if deployments:
         return any(_is_claude_on_google_cloud(deployment["litellm_params"]) for deployment in deployments)
     return any(_refuses_caller_project(deployment, project) for deployment in llm_router.get_model_list() or ())

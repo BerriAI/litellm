@@ -297,6 +297,37 @@ def test_a_claude_on_google_cloud_deployment_can_opt_in_to_a_caller_chosen_proje
     )
 
 
+
+@pytest.mark.parametrize("shared_group_opt_in", [(), ("vertex_project",)], ids=["no-opt-in", "shared-group-opted-in"])
+def test_a_team_claude_on_google_cloud_deployment_refuses_a_caller_project_behind_a_shared_name(
+    shared_group_opt_in: tuple[str, ...],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared-name",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-3.5-pro",
+                    "configurable_clientside_auth_params": list(shared_group_opt_in),
+                },
+            },
+            {
+                "model_name": "model_name_team-a_1",
+                "litellm_params": {"model": "anthropic_google_cloud/claude-opus-5-5", "workspace_id": "wrkspc_team"},
+                "model_info": {"team_id": "team-a", "team_public_model_name": "shared-name"},
+            },
+        ]
+    )
+
+    with pytest.raises(ValueError, match="vertex_project is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "shared-name", "vertex_project": "caller-project"},
+            general_settings={},
+            llm_router=router,
+            model="shared-name",
+            route="/v1/chat/completions",
+        )
+
 @pytest.mark.parametrize("param", _AZURE_ENTRA_CREDENTIAL_PARAMS)
 @pytest.mark.parametrize("container", (None, "extra_body", "litellm_embedding_config"))
 def test_azure_entra_credential_params_in_request_body_are_rejected(param: str, container: str | None) -> None:

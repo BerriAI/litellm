@@ -1,13 +1,16 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
+import httpx
 from pydantic import TypeAdapter
 
+from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 from litellm.llms.anthropic.chat.transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
     AnthropicConfig,
     JsonModeRequest,
 )
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -21,10 +24,20 @@ from ..common_utils import (
     without_route_owned_headers,
 )
 
-if TYPE_CHECKING:
-    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
-
 _TOOL_NAME_REVERSE_MAP: Final = TypeAdapter[dict[str, str] | None](dict[str, str] | None)
+
+
+class _ResponseOwningIterator(ModelResponseIterator, BaseModelResponseIterator):
+    http_response: httpx.Response | None = None
+
+    def close(self) -> None:
+        BaseModelResponseIterator.close(self)
+
+    async def aclose(self) -> None:
+        if self.sync_stream:
+            self.close()
+            return
+        await BaseModelResponseIterator.aclose(self)
 
 
 class AnthropicGoogleCloudConfig(AnthropicConfig):
@@ -86,7 +99,7 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
         json_mode: bool | None = False,
-    ) -> "ModelResponseIterator":
+    ) -> ModelResponseIterator:
         return self.get_model_response_iterator_for_request(
             streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode, optional_params={}
         )
@@ -98,10 +111,8 @@ class AnthropicGoogleCloudConfig(AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object] | None = None,
-    ) -> "ModelResponseIterator":
-        from litellm.llms.anthropic.chat.handler import ModelResponseIterator
-
-        return ModelResponseIterator(
+    ) -> ModelResponseIterator:
+        return _ResponseOwningIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=bool(json_mode),
