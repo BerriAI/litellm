@@ -41,6 +41,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     previous_response_not_found,
     previous_response_refusal,
     with_compaction_items_as_params,
+    with_unpaired_tool_outputs_after_answered_ones,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -51,6 +52,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _BRIDGE_TRANSFORM_KEYWORDS: Final = frozenset({"caller_input", "names_non_string_fields"})
 
 
@@ -288,11 +290,23 @@ class LiteLLMCompletionTransformationHandler:
                 previous_response_client_ids or (previous_response_id,), model, custom_llm_provider
             )
         _log_full_tool_names(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), echoed_request, bridged_input)
+        sent_request: Final = (
+            {
+                **litellm_completion_request,
+                "messages": list(
+                    with_unpaired_tool_outputs_after_answered_ones(
+                        _OBJECT_LIST_ADAPTER.validate_python(litellm_completion_request["messages"])
+                    )
+                ),
+            }
+            if previous_response_id
+            else litellm_completion_request
+        )
         with error_param_named_as_a_responses_field(_REQUEST_KWARGS_ADAPTER.validate_python(kwargs), bridged_request):
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
                 **{
                     **kwargs,
-                    **litellm_completion_request,
+                    **sent_request,
                     **with_caller_message_count(
                         _REQUEST_KWARGS_ADAPTER.validate_python(kwargs), responses_input_message_count(input)
                     ),

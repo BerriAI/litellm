@@ -1766,7 +1766,6 @@ class TestFunctionCallTransformation:
         try:
             fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                 messages=messages_missing_tool_calls,
-                tools=None,
             )
         finally:
             TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
@@ -1822,7 +1821,6 @@ class TestFunctionCallTransformation:
         try:
             fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                 messages=messages_missing_tool_calls,
-                tools=None,
             )
         finally:
             TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
@@ -9404,6 +9402,63 @@ def _reasoning(item_id: str) -> dict[str, object]:
 
 
 _LIST_FILES: Final = {"type": "message", "role": "user", "content": "list the files"}
+
+
+def test_a_heartbeat_before_a_real_tool_result_reaches_the_model_after_the_result() -> None:
+    items: Final = cast(
+        ResponseInputParam, [_LIST_FILES, _shell_call("a"), _heartbeat_output(None), _shell_output("a")]
+    )
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5", input=items, responses_api_request={}, custom_llm_provider="anthropic"
+    )
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        ("tool", "output of a"),
+        ("user", _HEARTBEAT),
+    ]
+
+
+def test_a_stored_follow_up_keeps_real_results_without_inventing_calls_for_stale_outputs() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "list the files"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{}"}}],
+                },
+            ],
+            litellm_session_id=None,
+        )
+
+    items: Final = cast(ResponseInputParam, [_shell_output("stale"), _heartbeat_output(None), _shell_output("a")])
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=items,
+        responses_api_request={
+            "previous_response_id": "resp_stored",
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+        },
+        custom_llm_provider="anthropic",
+    )
+    follow_up: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=items,
+        )
+    )
+    assert _roles_and_texts(follow_up["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        ("tool", "output of a"),
+        ("user", "output of stale"),
+        ("user", _HEARTBEAT),
+    ]
 
 
 @pytest.mark.parametrize(
