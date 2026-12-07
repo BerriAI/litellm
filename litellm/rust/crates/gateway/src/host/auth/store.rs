@@ -1,12 +1,12 @@
-//! A virtual key, the team, project, membership and user a caller belongs to, and the end user a
-//! request names, read through the auth cache like the proxy's `get_key_object` and its siblings:
-//! the cache, then the database on a miss, which caches the row in the shape every pod reads, for
-//! every pod when the cache has the shared Redis attached. Nothing guards that write against an
-//! eviction that lands during the database read. A user is the one row written here: a sign-in
-//! links its SSO id, fills its email and under `user_id_upsert` creates it, like
-//! `get_user_object`, through the repository Python writes through. Authentication only reads
-//! the user (`found`), and the sign-in is made (`signed_in`) once the request is certain to be
-//! served here.
+//! A virtual key, the team, project, membership and user a caller belongs to, the end user a
+//! request names and the proxy's customer app definition, read through the auth cache like the
+//! proxy's `get_key_object` and its siblings: the cache, then the database on a miss, which caches
+//! the row in the shape every pod reads, for every pod when the cache has the shared Redis
+//! attached. Nothing guards that write against an eviction that lands during the database read. A
+//! user is the one row written here: a sign-in links its SSO id, fills its email and under
+//! `user_id_upsert` creates it, like `get_user_object`, through the repository Python writes
+//! through. Authentication only reads the user (`found`), and the sign-in is made (`signed_in`)
+//! once the request is certain to be served here.
 
 use std::{
     future::Future,
@@ -15,22 +15,22 @@ use std::{
 };
 
 use litellm_auth_store::{
-    AliasMatch, EndUserDatabase, Error, KeyDatabase, OrganizationDatabase, ProjectDatabase,
-    SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
+    AliasMatch, AppDefinitionDatabase, EndUserDatabase, Error, KeyDatabase, OrganizationDatabase,
+    ProjectDatabase, SignedIn, TeamDatabase, TeamMembershipDatabase, UserDatabase,
 };
 use litellm_gateway_auth_core::{KeyHash, authn::jwt::MappedClaim};
 use litellm_redis_store::{
     FromValue, IntoValue,
     auth_cache::{
-        AuthCache, AuthObject, EndUserEntry, KeyEntry, OrganizationEntry, ProjectEntry,
-        RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry, TeamMembershipReservation,
-        UserEntry,
+        AppDefinitionEntry, AuthCache, AuthObject, EndUserEntry, KeyEntry, OrganizationEntry,
+        ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
+        TeamMembershipReservation, UserEntry,
     },
 };
 use litellm_repositories::{
-    Database, EndUserRepository, Inserted, JwtKeyMappingRepository, KeyRepository, NewUserDefaults,
-    ObjectPermissionRepository, OrganizationRepository, ProjectRepository, Side, SignIn,
-    TeamMembershipRepository, TeamRepository, UserRepository,
+    ConfigRepository, Database, EndUserRepository, Inserted, JwtKeyMappingRepository,
+    KeyRepository, NewUserDefaults, ObjectPermissionRepository, OrganizationRepository,
+    ProjectRepository, Side, SignIn, TeamMembershipRepository, TeamRepository, UserRepository,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -64,6 +64,7 @@ pub struct AuthStore {
     /// The users and emails a backfill was tried for within [`EMAIL_BACKFILL_TTL`].
     email_backfills_tried: moka::future::Cache<(String, String), ()>,
     end_users: EndUserDatabase,
+    app_definitions: AppDefinitionDatabase,
     /// Lets one request at a time load the restricted end-user ids (`_END_USER_REGISTRY_LOAD_LOCK`).
     restricted_ids_loading: Mutex<()>,
     lookup_deadline: Duration,
@@ -105,7 +106,8 @@ impl AuthStore {
                 .max_capacity(EMAIL_BACKFILLS_KEPT)
                 .time_to_live(EMAIL_BACKFILL_TTL)
                 .build(),
-            end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database))),
+            end_users: EndUserDatabase::new(Arc::new(EndUserRepository::new(database.clone()))),
+            app_definitions: AppDefinitionDatabase::new(Arc::new(ConfigRepository::new(database))),
             restricted_ids_loading: Mutex::new(()),
             lookup_deadline: LOOKUP_DEADLINE,
         }
@@ -412,6 +414,22 @@ impl AuthStore {
             Some(None) => EndUserRead::NoRow,
             None => EndUserRead::Unread,
         }
+    }
+
+    /// `AppStore.definition`: the cached app definition, else the database's, which it caches.
+    /// `None` when the database did not give it in time or holds one its model refuses, which
+    /// tells nothing about whether apps are defined.
+    pub async fn find_app_definition(&self) -> Option<AppDefinitionEntry> {
+        let object = AuthObject::CustomerAppDefinition;
+        if let Some(definition) = self.read(&object).await {
+            return Some(definition);
+        }
+        let read = self.app_definitions.find_definition();
+        let definition = self
+            .bounded_db_lookup("customer_app_definition", read)
+            .await?;
+        self.write(&object, definition.clone(), None).await;
+        Some(definition)
     }
 
     /// `_load_end_user_restricted_registry`: the ids of the end users whose row restricts

@@ -4,9 +4,10 @@
 //! [`Admit`] holds what the Rust app was built from, and each request is put to the three stages
 //! of checks in `checks`. This is the only part that does IO: it authenticates the caller before
 //! the `CALLER` stage, reads the body with `body` before the `BODY` stage, or before it
-//! authenticates when the caller presents a JWT, and reads the end user the body names once every
-//! check has passed. A body that names a model id listed for Claude Code is read as naming the route
-//! the id stands for, so authentication, every check and the Rust call see that route.
+//! authenticates when the caller presents a JWT, reads the proxy's customer app definition once the
+//! caller checks have passed, and reads the end user the body names once every check has passed. A
+//! body that names a model id listed for Claude Code is read as naming the route the id stands for,
+//! so authentication, every check and the Rust call see that route.
 
 mod body;
 mod checks;
@@ -63,6 +64,9 @@ pub enum Refused {
     #[error("the gateway has not loaded the config the proxy stores in its database yet")]
     #[strum(serialize = "db_config_not_loaded")]
     DbConfigNotLoaded,
+    #[error("the proxy maps callers to customer apps, which the gateway does not read")]
+    #[strum(serialize = "customer_apps")]
+    CustomerApps,
 }
 
 /// One deployment the router holds: its model group and its provider, or the provider's name when
@@ -92,7 +96,7 @@ pub struct Admit {
     /// The proxy's address and route allowlists, read by the rule the Python proxy reads them with.
     allowlists: Allowlists,
     auth: Auth<RustRows>,
-    end_users: EndUsers,
+    stored_rows: StoredRows,
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
     unauthenticated_body_limit: usize,
@@ -105,14 +109,15 @@ pub struct Admit {
     companion: Companion,
 }
 
-/// Where the end user a body names is read from.
-enum EndUsers {
+/// Where the rows the proxy reads beside the caller, the end user a body names and the customer
+/// app definition, are read from.
+enum StoredRows {
     /// The store a virtual key is read from.
     Store(Arc<AuthStore>),
-    /// The proxy reads no database either, so no end user has a row.
+    /// The proxy reads no database either, so no such row exists.
     NoDatabase,
-    /// The proxy reads a database the gateway does not, so only the proxy knows what an end
-    /// user's row holds.
+    /// The proxy reads a database the gateway does not, so only the proxy knows what those rows
+    /// hold.
     Unread,
 }
 
@@ -177,10 +182,10 @@ impl Admit {
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
-            end_users: match (&state.auth_store, state.database_unread) {
-                (Some(store), _) => EndUsers::Store(store.clone()),
-                (None, false) => EndUsers::NoDatabase,
-                (None, true) => EndUsers::Unread,
+            stored_rows: match (&state.auth_store, state.database_unread) {
+                (Some(store), _) => StoredRows::Store(store.clone()),
+                (None, false) => StoredRows::NoDatabase,
+                (None, true) => StoredRows::Unread,
             },
             unauthenticated_body_limit: body_limit::max_bytes(
                 &config.general_settings,
@@ -211,7 +216,7 @@ impl Admit {
             router,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
-            end_users: EndUsers::NoDatabase,
+            stored_rows: StoredRows::NoDatabase,
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
@@ -309,10 +314,10 @@ impl Admit {
         let Some(end_user_id) = checks::end_user_id(fields) else {
             return Ok(caller);
         };
-        let store = match &self.end_users {
-            EndUsers::Store(store) => Some(store.as_ref()),
-            EndUsers::NoDatabase => None,
-            EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
+        let store = match &self.stored_rows {
+            StoredRows::Store(store) => Some(store.as_ref()),
+            StoredRows::NoDatabase => None,
+            StoredRows::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
         let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
             return Err(Reason::new(Refused::Body, "end_user"));
@@ -324,6 +329,25 @@ impl Admit {
             end_user: Some(end_user),
             ..Caller::clone(&caller)
         }))
+    }
+
+    /// Once the proxy's app definition names a resource type, Python maps every inference caller
+    /// to an app by its team, project or key and holds the call to that app's budgets
+    /// (`resolve_app_hierarchy`). The gateway reads no app, so every request then goes to Python,
+    /// and so does every request while the definition is unread, since it may name one.
+    async fn customer_apps(&self) -> Option<Reason> {
+        let unread = || Reason::new(Refused::CustomerApps, "customer_app_definition unread");
+        let store = match &self.stored_rows {
+            StoredRows::Store(store) => store,
+            StoredRows::NoDatabase => return None,
+            StoredRows::Unread => return Some(unread()),
+        };
+        match Box::pin(store.find_app_definition()).await {
+            None => Some(unread()),
+            Some(definition) => definition
+                .resource_type
+                .map(|_| Reason::new(Refused::CustomerApps, "customer_app_definition")),
+        }
     }
 
     /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
@@ -395,6 +419,9 @@ impl Admit {
             .iter()
             .find_map(|check| check(&self, &parts, &authenticated))
         {
+            return Err(refuse(parts, body, reason));
+        }
+        if let Some(reason) = self.customer_apps().await {
             return Err(refuse(parts, body, reason));
         }
         let (body, fields) = match read_first {

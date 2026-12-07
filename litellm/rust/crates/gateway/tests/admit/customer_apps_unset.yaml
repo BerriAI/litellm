@@ -1,0 +1,35 @@
+# A definition the proxy stored with no resource type, as it stores one the first time the app
+# definition is written, maps no caller to an app, so Python's app step changes nothing and the
+# Rust app serves the request. Only `x-litellm-app` still goes to Python, which may answer it 403.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {resource_type: null}}
+
+requests:
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in no team
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key naming an app in the header
+    headers: {authorization: Bearer sk-bare, x-litellm-app: app-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: proxy_header

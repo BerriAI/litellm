@@ -1,0 +1,47 @@
+# Once the proxy's app definition (the `customer_app_definition` row of `LiteLLM_Config`) names a
+# resource type, Python maps every inference caller to an app by its team, project or key, holds
+# the call to that app's budgets and answers 403 when `x-litellm-app` names another app. The gateway
+# reads no app, so while a definition names a resource type every request goes to Python, after
+# its caller is authenticated.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {resource_type: team}}
+
+requests:
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: customer_apps
+    over: customer_app_definition
+
+  - name: a key in no team
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: customer_apps
+    over: customer_app_definition
+
+  - name: a key the database does not hold goes over its credential first
+    headers: {authorization: Bearer sk-unknown}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+
+  - name: a key naming an app in the header
+    headers: {authorization: Bearer sk-bare, x-litellm-app: app-1}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: proxy_header

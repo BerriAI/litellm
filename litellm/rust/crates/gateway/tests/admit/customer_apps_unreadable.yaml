@@ -1,0 +1,24 @@
+# A definition the gateway cannot read is not read as no definition, since it may name a resource
+# type, so every request goes to Python, which reads it itself.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {resource_type: galaxy}}
+
+requests:
+  - name: a key in no team
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: customer_apps
+    over: customer_app_definition unread

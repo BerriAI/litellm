@@ -681,3 +681,57 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
     assert_eq!(held.key_reads(), 1);
     assert!(received.try_recv().is_err());
 }
+
+#[rstest]
+#[case::a_definition_naming_a_resource_type(
+    serde_json::json!({"resource_type": "team"}),
+    None,
+    "python; reason=customer_apps"
+)]
+#[case::a_definition_naming_none(serde_json::json!({"resource_type": null}), None, "rust")]
+#[case::an_app_named_in_the_header(
+    serde_json::json!({"resource_type": null}),
+    Some("app-1"),
+    "python; reason=headers"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn python_answers_every_call_while_the_proxy_maps_callers_to_apps(
+    #[case] definition: serde_json::Value,
+    #[case] app: Option<&str>,
+    #[case] served_by: &str,
+) {
+    let (python, mut received) = python().await;
+    let provider = provider().await;
+    let held = keys::Held::holding("sk-virtual", serde_json::json!({})).await;
+    held.insert_named(
+        "LiteLLM_Config",
+        &serde_json::json!({"param_name": "customer_app_definition", "param_value": definition}),
+    )
+    .await;
+    let keys = AuthStore::new(keys::memory_cache(), held.database());
+    let gateway = holding_keys(python, &serving(&provider, ""), Some(keys)).await;
+    let request = app
+        .into_iter()
+        .fold(
+            Request::post(format!("http://{gateway}/v1/messages"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer sk-virtual"),
+            |request, app| request.header("x-litellm-app", app),
+        )
+        .body(Body::from(CLAUDE))
+        .unwrap();
+
+    let response = Client::builder(TokioExecutor::new())
+        .build_http()
+        .request(request)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap(),
+            received.try_recv().is_ok()
+        ),
+        (served_by, served_by != "rust")
+    );
+}

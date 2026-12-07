@@ -8,7 +8,7 @@ Database reads and writes for `gateway-auth-core`'s store ports. Each `*Database
 - No decision lives here. The core decides who may call what and whether a write happens, and this crate only carries it out. A caller that must refuse on what a read found, such as a writer read whose object permission row is gone, gets the facts back and refuses itself
 - No cache is touched here. The value is the family's typed record in `redis-store/src/auth_cache/types/`, and reading, writing and evicting the cache stay with the host
 - No query is written here. A row comes from its repository
-- It covers only objects the core asks a host for. The object permission is read here because a cached key, a cached team and a cached end user nest it
+- It covers only objects the core asks a host for, and the customer app definition the gateway's admit reads. The object permission is read here because a cached key, a cached team and a cached end user nest it
 - Concrete structs, never a trait. A test drives them against real Postgres
 - No cache key or byte format is defined here. `AuthObject` and each entry's `IntoValue`/`FromValue` live in `redis-store`, and a read returns the entry itself, so the host caches it with no conversion. `FromValue` is used here only on a JSON column already stored in an entry's shape, such as `members_with_roles`
 - A row is refused only where the Python model that dumps its entry would refuse it, as `Error::Row` naming the column. Every other check belongs to the core
@@ -77,6 +77,11 @@ Each object has one entry here, its writes included, in the same form, and a lat
 - Nested: each organization membership, as `LiteLLM_OrganizationMembershipTable` dumps it (`OrganizationMembershipEntry`). The model requires `spend` and both times, which the columns let be NULL, so a membership missing one refuses the whole user as `organization_memberships.<column>`. The model types the membership's `user` as any object, so it stays plain data, while an organization's `users` is a list of `UserEntry`
 - Writes: `UserDatabase::insert` creates the user under `user_id_upsert` with the `NewUserDefaults` the host resolved from `default_internal_user_params` (`UserRepository::insert`), and returns `Inserted` with the entry for the row that won a concurrent sign-in. `UserDatabase::backfill_email` stores a sign-in's email on a row with none (`backfill_email_returning`), and `UserDatabase::set_role` sets the role the JWT role sync maps (`set_role`). Both return the entry for the row as stored. Python caches the row it already held with the email copied in, so its `updated_at` is the one before the backfill. Joining `default_internal_user_params.teams` after an insert is `TeamMembershipDatabase::add_member_as`, once per team
 - Not read: the object permission the user points at, and each membership's budget and user
+
+### App definition
+
+- Query: `AppDefinitionDatabase::find_definition`, the `customer_app_definition` row of `LiteLLM_Config` (`ConfigRepository::find_many`), one query
+- Entry: `AppDefinitionEntry` under `AuthObject::CustomerAppDefinition`, the `AppDefinition` dump `AppStore.definition` caches. No row is the model's defaults. The stored value is `_DefinitionState`, so a JSON text is read as the object it holds and every other field, `locked` among them, is dropped, since `AppDefinition` refuses one. A null or refused value fails the read as `param_value`
 
 ## The cached shape
 
