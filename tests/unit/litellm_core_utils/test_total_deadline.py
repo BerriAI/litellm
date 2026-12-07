@@ -44,18 +44,20 @@ def test_an_invalid_total_timeout_header_is_invalid(value: str) -> None:
     assert isinstance(total_timeout_from_request(value, {}), InvalidTotalTimeout)
 
 
-async def _sleep_past_the_deadline_inside_a_hold_that_wraps_a_finished_hold(finished: asyncio.Event) -> None:
-    async with total_deadline(0.01, from_body=True):
+async def _yield_to_the_event_loop_inside_a_hold_that_wraps_a_finished_hold(finished: asyncio.Event) -> None:
+    async with total_deadline(0, from_body=True):
         async with total_timeout_held():
             async with total_timeout_held():
                 pass
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
             finished.set()
+        await asyncio.sleep(0)
         await asyncio.sleep(0)
 
 
 async def test_a_nested_hold_keeps_the_deadline_off_until_the_outermost_hold_exits() -> None:
     finished = asyncio.Event()
     with pytest.raises(TotalTimeoutExpired):
-        await _sleep_past_the_deadline_inside_a_hold_that_wraps_a_finished_hold(finished)
+        await _yield_to_the_event_loop_inside_a_hold_that_wraps_a_finished_hold(finished)
     assert finished.is_set(), "the outer hold was interrupted after the inner hold exited"
