@@ -99,6 +99,18 @@ def _mask_flag(value: object) -> bool:
     return bool(value) if parsed is None else parsed
 
 
+def _replaced_string_tags(metadata: Mapping[str, object]) -> tuple[str, ...]:
+    """The tags a caller sent as a string, when the proxy put its own list in their place.
+
+    A string ``metadata["tags"]`` is the caller's own value or a ``langfuse_tags`` header that overrides the body,
+    so nothing was replaced.
+    """
+    sent_tags: Final = (_as_gettable(metadata.get("requester_metadata")) or _NOTHING).get("tags")
+    if not isinstance(sent_tags, str) or isinstance(metadata.get("tags"), str):
+        return ()
+    return tuple(tag for tag in _caller_tag_list(sent_tags) if not tag.startswith(SYSTEM_TAG_PREFIX))
+
+
 def _caller_tag_list(value: object) -> tuple[str, ...]:
     parsed: Final = (
         safe_json_loads(value, default=value) if isinstance(value, str) and value.strip().startswith("[") else value
@@ -413,7 +425,6 @@ class LangfuseOtelLogger(OpenTelemetry):
     @staticmethod
     def _trace_tags(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[str, ...]:
         caller_tags: Final = metadata.get("tags")
-        sent_tags: Final = (_as_gettable(metadata.get("requester_metadata")) or _NOTHING).get("tags")
         request_tags: Final = (_as_gettable(kwargs.get("standard_logging_object")) or {}).get("request_tags")
         default_tags: Final = litellm.langfuse_default_tags
 
@@ -437,11 +448,7 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         expanded: Final = tuple(_default_tag(key) for key in default_tags) if isinstance(default_tags, list) else ()
         candidates: Final = (
-            (
-                tuple(tag for tag in _caller_tag_list(sent_tags) if not tag.startswith(SYSTEM_TAG_PREFIX))
-                if isinstance(sent_tags, str) and not isinstance(caller_tags, str)
-                else ()
-            )
+            _replaced_string_tags(metadata)
             + _caller_tag_list(caller_tags)
             + (tuple(tag for tag in request_tags if isinstance(tag, str)) if isinstance(request_tags, list) else ())
             + tuple(tag for tag in expanded if tag is not None)
@@ -498,6 +505,11 @@ class LangfuseOtelLogger(OpenTelemetry):
             LangfuseOtelLogger._set_trace_fields(
                 span=span, kwargs=kwargs, metadata=metadata, input_json=input_json, output_json=output_json
             )
+            return
+        replaced_tags: Final = _replaced_string_tags(metadata)
+        if replaced_tags:
+            joined_tags: Final = dict.fromkeys(replaced_tags + _caller_tag_list(metadata.get("tags")))
+            safe_set_attribute(span, LangfuseSpanAttributes.TAGS.value, json.dumps(list(joined_tags)))
 
     @staticmethod
     def _set_trace_fields(

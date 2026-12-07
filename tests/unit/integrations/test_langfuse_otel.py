@@ -1367,6 +1367,31 @@ class TestDerivedTraceFields:
 
         assert json.loads(str(attributes["langfuse.trace.tags"])) == expected
 
+    @pytest.mark.parametrize(
+        ("sent_tags", "expected"),
+        [("c1, c2", ["c1", "c2", "litellm:ai-tool:claude-code"]), (["listed"], ["litellm:ai-tool:claude-code"])],
+    )
+    def test_string_caller_tags_survive_on_a_span_joining_an_existing_trace_without_derived_fields(
+        self, monkeypatch: pytest.MonkeyPatch, sent_tags: object, expected: Sequence[str]
+    ) -> None:
+        monkeypatch.setattr(litellm, "langfuse_default_tags", ["cache_hit"])
+        attributes: Final = _emitted(
+            {
+                **CHAT_KWARGS,
+                "litellm_params": {
+                    "metadata": {
+                        "existing_trace_id": "abc123",
+                        "tags": ["litellm:ai-tool:claude-code"],
+                        "requester_metadata": {"tags": sent_tags},
+                    }
+                },
+                "standard_logging_object": {"request_tags": ["injected"]},
+            },
+            _chat_response("hi"),
+        )
+
+        assert _trace_fields(attributes) == {"langfuse.trace.tags": json.dumps(expected)}
+
     def test_a_string_tags_value_that_replaced_the_body_tags_is_not_joined_by_the_body_tags(self) -> None:
         attributes: Final = _emitted(
             {
