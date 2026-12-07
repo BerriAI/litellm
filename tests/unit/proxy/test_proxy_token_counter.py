@@ -4729,6 +4729,7 @@ _THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "together-allows-thinking": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["thinking"]},
     "empiriolabs": {"model": "empiriolabs/deepseek-v4-1-flash-1017"},
     "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "inferenceapis": {"model": "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash"},
 }
 
 
@@ -4821,7 +4822,8 @@ async def _responses_route_thinking_count(
 # (Fireworks deepseek-v4p1-flash-1017 and DeepInfra). On /v1/messages it is usage.input_tokens plus
 # cache_read_input_tokens. A host that thinks by default bills its hidden prompt unless the request it is sent turns
 # thinking off, and DeepInfra bills it only when the request turns thinking on. Fireworks ignores the reasoning object
-# and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05)
+# and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
+# natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07)
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4896,6 +4898,8 @@ async def _responses_route_thinking_count(
         (_messages_route_thinking_count, "together-1017", _THINKING_DISABLED, (_GET_WEATHER,), 280),
         (_messages_route_thinking_count, "fireworks", _THINKING_DISABLED, (_GET_WEATHER,), 280),
         (_messages_route_thinking_count, "fireworks-template-off", _THINKING_ENABLED, (), 37),
+        (_messages_route_thinking_count, "inferenceapis", {}, (), 11),
+        (_messages_route_thinking_count, "inferenceapis", {}, (_GET_WEATHER,), 280),
         (_responses_route_thinking_count, "baseten", {}, (), 38),
         (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
         (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "high"}}, (), 38),

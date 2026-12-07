@@ -391,6 +391,7 @@ mod tests {
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
     #[case::negative_non_thinking_framing("token_count_non_thinking_framing", json!(-3), false)]
+    #[case::non_thinking_framing_written_as_text("token_count_non_thinking_framing", json!("23"), false)]
     #[case::count_thinking_on_by_default("token_count_thinking_on_by_default", json!(true), true)]
     #[case::count_thinking_on_by_default_not_a_flag("token_count_thinking_on_by_default", json!("yes"), false)]
     #[case::thinking_switches(
