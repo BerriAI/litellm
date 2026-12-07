@@ -74,6 +74,7 @@ from litellm.types.llms.vertex_ai import (
     PartType,
     RequestBody,
     SafetSettingsConfig,
+    SpeechMetadataType,
     SystemInstructions,
     ToolConfig,
     Tools,
@@ -81,13 +82,16 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.utils import GenericImageParsingChunk, LlmProviders
 
 from ..common_utils import (
+    SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
     normalize_youtube_url,
+    raise_speech_metadata_rejected,
     youtube_video_mime_type,
 )
 
@@ -1083,6 +1087,46 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _speech_metadata(value: object) -> SpeechMetadataType | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None or not fields.keys() <= {"style", "speaker"}:
+        return None
+    style: Final = fields.get("style")
+    speaker: Final = fields.get("speaker")
+    if not isinstance(style, str | None) or not isinstance(speaker, str | None):
+        return None
+    if style and speaker:
+        return SpeechMetadataType(style=style, speaker=speaker)
+    if speaker:
+        return SpeechMetadataType(speaker=speaker)
+    return SpeechMetadataType(style=style) if style else SpeechMetadataType()
+
+
+_ASSISTANT_SPEECH_METADATA_REJECTED: Final = SpeechMetadataRejected(
+    "speech_metadata goes only on user messages. Move it, or set drop_params to ignore it."
+)
+
+
+def _gemini_user_text_part(
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
+) -> PartType | SpeechMetadataRejected:
+    text_part: Final = PartType(text=element["text"])
+    if element.get("speech_metadata") is None or model is None:
+        return text_part
+    metadata: Final = _speech_metadata(element.get("speech_metadata"))
+    if metadata is not None and not metadata:
+        return text_part
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider, drop_params):
+        return PartType(text=element["text"], speechMetadata=metadata)
+    if drop_params:
+        return text_part
+    return SpeechMetadataRejected(
+        f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+        if metadata is not None
+        else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
+    )
+
+
 def gemini_convert_messages_with_history(
     messages: list[AllMessageValues],
     model: str | None = None,
@@ -1136,7 +1180,9 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = PartType(text=element["text"])
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
+                            if isinstance(_part, SpeechMetadataRejected):
+                                raise_speech_metadata_rejected(_part, model, custom_llm_provider)
                             _parts.append(_part)
                         elif element["type"] == "image_url":
                             element = cast(ChatCompletionImageObject, element)
@@ -1305,6 +1351,10 @@ def gemini_convert_messages_with_history(
                     for element in _message_content:
                         if isinstance(element, dict):
                             if element["type"] == "text":
+                                if element.get("speech_metadata") is not None and not drop_params:
+                                    raise_speech_metadata_rejected(
+                                        _ASSISTANT_SPEECH_METADATA_REJECTED, model, custom_llm_provider
+                                    )
                                 _part = PartType(text=element["text"])
                                 _parts.append(_part)
                             elif (video_part := _assistant_video_url_part(element, video_url_part)) is not None:

@@ -5025,3 +5025,69 @@ def test_get_session_iterator_reuses_one_session_per_background_loop(
     assert len(sessions) == 10
     assert all(session is sessions[0] for session in sessions)
     assert presidio_guardrail._http_session is None
+
+
+def _speech_style_request() -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-3.8-flash-tts",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "call John Smith about the order",
+                        "speech_metadata": {"style": "read like Alice Brown", "speaker": "Bob Jones"},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+_SPEECH_STYLE_MASKED_MESSAGES: Final = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "call <PERSON> about the order",
+                "speech_metadata": {"style": "read like <PERSON>", "speaker": "Bob Jones"},
+            }
+        ],
+    }
+]
+
+
+@asynccontextmanager
+async def _person_masking_guardrail() -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
+    async with TestServer(_fake_presidio_app()) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+        )
+        yield guardrail
+        await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_pre_call_masks_pii_in_speech_metadata_style_but_keeps_the_speaker(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    async with _person_masking_guardrail() as guardrail:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key, cache=mock_cache, data=_speech_style_request(), call_type="completion"
+        )
+
+    assert result["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_speaker() -> None:
+    async with _person_masking_guardrail() as guardrail:
+        logged, _ = await guardrail.async_logging_hook(
+            kwargs=_speech_style_request(), result=None, call_type="completion"
+        )
+
+    assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES

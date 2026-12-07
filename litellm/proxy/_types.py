@@ -3424,6 +3424,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     """
 
     tools: list[dict] | None = None
+    drop_params: bool | None = None
     system: Any | None = None
 
 

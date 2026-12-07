@@ -2,12 +2,13 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from itertools import accumulate, chain, starmap
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypeVar, cast, get_type_hints
+from typing import Any, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -17,6 +18,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -41,7 +43,7 @@ from litellm.types.llms.vertex_ai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
-from litellm.utils import supports_response_schema, supports_system_messages
+from litellm.utils import is_gemini_tts_model, supports_response_schema, supports_system_messages
 
 GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
     {"fps": "fps", "start_offset": "startOffset", "end_offset": "endOffset"}
@@ -93,6 +95,22 @@ def gemini_media_capability(
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
+    return is_gemini_tts_model(model) and not drop_params if flag is None else flag
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechMetadataRejected:
+    message: str
+
+
+def raise_speech_metadata_rejected(
+    rejection: SpeechMetadataRejected, model: str | None, custom_llm_provider: str | None
+) -> NoReturn:
+    raise UnsupportedParamsError(message=rejection.message, model=model, llm_provider=custom_llm_provider)
 
 
 def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:

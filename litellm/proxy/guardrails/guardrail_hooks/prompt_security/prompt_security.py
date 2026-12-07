@@ -15,7 +15,11 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, message_with_slot_texts
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_slot_texts,
+    message_with_slot_texts,
+    message_with_speech_styles_as_texts,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -256,7 +260,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
         # If we have structured messages, use them (they contain role information)
         # Otherwise, convert texts to simple user messages
         if structured_messages:
-            messages = list(structured_messages)
+            messages = [message_with_speech_styles_as_texts(message) for message in structured_messages]
         else:
             messages = [{"role": "user", "content": text} for text in texts]
 

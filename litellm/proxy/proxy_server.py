@@ -14858,7 +14858,22 @@ async def token_counter(request: TokenCountRequest, call_endpoint: bool = False)
     Returns:
         TokenCountResponse
     """
-    return await count_request_tokens(request=request, call_endpoint=call_endpoint)
+    return await count_request_tokens(
+        request=request,
+        call_endpoint=call_endpoint,
+        request_litellm_params=MappingProxyType(
+            {} if request.drop_params is None else {"drop_params": request.drop_params}
+        ),
+    )
+
+
+def _deployment_with_request_drop_params(
+    deployment: Mapping[str, object] | None, request_litellm_params: Mapping[str, JsonValue]
+) -> Mapping[str, object] | None:
+    if deployment is None or "drop_params" not in request_litellm_params:
+        return deployment
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    return {**deployment, "litellm_params": {**params, "drop_params": request_litellm_params["drop_params"]}}
 
 
 def _deployment_for_messages_responses_count(
@@ -14982,7 +14997,7 @@ async def count_request_tokens(
                 deployment=(
                     _deployment_for_messages_responses_count(deployment, llm_router, request_litellm_params)
                     if messages_format == "anthropic" and custom_llm_provider == litellm.LlmProviders.OPENAI.value
-                    else deployment
+                    else _deployment_with_request_drop_params(deployment, request_litellm_params)
                 ),
                 request_model=request.model,
                 tools=tools,

@@ -2824,6 +2824,53 @@ async def _count_through_the_messages_endpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("body_drop_params", "counted"), (({}, False), ({"drop_params": True}, True)))
+async def test_utils_token_counter_drops_a_style_the_model_cannot_take_when_the_body_sets_drop_params(
+    body_drop_params: dict[str, JsonValue], counted: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
+
+    peer: Final = _GeminiCountTokensPeer()
+    styled_message: Final[dict[str, JsonValue]] = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Say hello", "speech_metadata": {"style": "Say it calmly"}}],
+    }
+    body: Final[dict[str, JsonValue]] = {"model": "gemini-text", "messages": [styled_message], **body_drop_params}
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gemini-text", "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "test-key"}}
+        ]
+    )
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            gemini_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(peer)),
+        ),
+    ):
+        try:
+            response: object = await token_counter(request=TokenCountRequest.model_validate(body), call_endpoint=True)
+        except ProxyException as rejected:
+            response = rejected
+
+    if not counted:
+        assert isinstance(response, ProxyException)
+        assert response.code == "400"
+        assert "speech_metadata" in response.message
+        assert peer.request_bodies == ()
+        return
+    assert isinstance(response, TokenCountResponse)
+    assert response.total_tokens == 41
+    assert len(peer.request_bodies) == 1
+    sent: Final = json.dumps(json.loads(peer.request_bodies[0]))
+    assert "Say hello" in sent
+    assert "speechMetadata" not in sent and "Say it calmly" not in sent
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("as_blocks", [False, True])
 async def test_gemini_provider_count_removes_only_the_first_billing_block(as_blocks: bool) -> None:
     first: Final = "x-anthropic-billing-header: cc_version=2; cc_entrypoint=cli; cch=A;"
