@@ -51,13 +51,16 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     OPENAI_TOOL_CHOICE_TOKENS,
     ChatTemplateToolSection,
     ToolChoiceTokens,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+)
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    convert_custom_tool_format_to_responses_shape,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
@@ -88,7 +91,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolParam,
     OpenAIMessageContentListBlock,
 )
-from litellm.types.utils import Message, SelectTokenizerResponse
+from litellm.types.utils import Message, SelectTokenizerResponse, is_custom_tool_fields
 
 
 class UnsupportedContentTypeError(ValueError):
@@ -1124,16 +1127,38 @@ def _count_function_call_tokens(
             raise ValueError(f"Unsupported type {type(value)} for key tool_calls in message {message}")
         total = 0
         for tool_call in value:
-            if "function" not in tool_call:
-                raise ValueError(f"Unsupported tool call {tool_call} must contain a function key")
-            function_arguments = tool_call["function"].get("arguments", "")
-            total += count_function(str(function_arguments))
+            if (fields := _tool_call_fields(tool_call)) is None or (
+                "function" not in fields and "custom" not in fields
+            ):
+                raise ValueError(f"Unsupported tool call {tool_call} must contain a function or custom key")
+            total += sum(count_function(text) for text in _tool_call_texts(fields) if text)
         return total
     if key == "function_call":
         if not isinstance(value, Mapping):
             raise ValueError(f"Unsupported type {type(value)} for key function_call in message {message}")
         return count_function(str(value.get("arguments", "")))
     raise ValueError(f"Unexpected key {key!r}; expected 'tool_calls' or 'function_call'")
+
+
+class _ToolCallFields(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
+
+def _tool_call_fields(value: object) -> _ToolCallFields | None:
+    return value if has_attributes(value, _ToolCallFields, "get", "__contains__") else None
+
+
+def _payload_text(payload: object, text_key: str) -> str:
+    fields: Final = _tool_call_fields(payload)
+    if fields is None:
+        return "" if payload is None else str(payload)
+    return str(fields.get(text_key, ""))
+
+
+def _tool_call_texts(tool_call: _ToolCallFields) -> tuple[str, str]:
+    return _payload_text(tool_call.get("function"), "arguments"), _payload_text(tool_call.get("custom"), "input")
 
 
 def _count_messages(
@@ -2480,6 +2505,10 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if isinstance(function, Mapping):
         yield function
         return
+    custom: Final = as_str_mapping(tool.get("custom")) or None
+    if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
+        yield _custom_tool_definition(custom if custom is not None else tool)
+        return
     declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")
     if isinstance(declarations, list):
         for declaration in declarations:
@@ -2501,6 +2530,18 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
         "parameters": {**normalized_parameters, **unmapped_anthropic_keys},
         **({"description": description} if description is not None else {}),
         **({"strict": bool(strict)} if strict is not None else {}),
+    }
+
+
+def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object]:
+    format_obj: Final = as_str_mapping(custom.get("format"))
+    grammar: Final = (
+        convert_custom_tool_format_to_responses_shape(format_obj).get("definition") if format_obj is not None else None
+    )
+    description_parts: Final = tuple(str(part) for part in (custom.get("description"), grammar) if part)
+    return {
+        "name": custom.get("name"),
+        **({"description": "\n".join(description_parts)} if description_parts else {}),
     }
 
 
