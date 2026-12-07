@@ -42,6 +42,10 @@ import {
   setCallbacksCall,
 } from "./networking";
 import { LoggingCallbacksTable } from "./Settings/LoggingAndAlerts/LoggingCallbacks/LoggingCallbacksTable";
+import {
+  findCallbackConfig,
+  getDynamicParamsForCallback,
+} from "./Settings/LoggingAndAlerts/LoggingCallbacks/callbackConfig";
 import { callbackToForm, callbackToPayload, slackToPayload } from "./Settings/LoggingAndAlerts/LoggingCallbacks/mapper";
 import { callbackSchema, slackSchema } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import type {
@@ -278,39 +282,6 @@ export const CallbackSelector: React.FC<CallbackSelectorProps> = ({
       )}
     />
   );
-};
-
-const CALLBACK_CONFIG_ALIASES: Record<string, string> = { s3_v2: "s3" };
-const CALLBACK_UNSUPPORTED_PARAMS: Record<string, readonly string[]> = { s3: ["s3_partition_granularity"] };
-
-const findCallbackConfig = <T extends { id: string }>(
-  callbackConfigs: readonly T[],
-  callbackName: string | null,
-): T | undefined => {
-  if (!callbackName) {
-    return undefined;
-  }
-  const configId = CALLBACK_CONFIG_ALIASES[callbackName] ?? callbackName;
-  return callbackConfigs.find((config) => config.id === configId);
-};
-
-// Shared helper function to get dynamic params for a callback
-const getDynamicParamsForCallback = (
-  callbackName: string | null,
-  callbackConfigs: any[],
-  fallbackVariables?: Record<string, any>,
-): string[] => {
-  if (!callbackName) {
-    return fallbackVariables ? Object.keys(fallbackVariables) : [];
-  }
-
-  const callbackConfig = findCallbackConfig(callbackConfigs, callbackName);
-  if (callbackConfig?.dynamic_params) {
-    const unsupportedParams = CALLBACK_UNSUPPORTED_PARAMS[callbackName] ?? [];
-    return Object.keys(callbackConfig.dynamic_params).filter((param) => !unsupportedParams.includes(param));
-  }
-
-  return fallbackVariables ? Object.keys(fallbackVariables) : [];
 };
 
 const requiredCallbackFields = (params: string[], config: CallbackConfigOption | undefined, t: TFunction) =>
