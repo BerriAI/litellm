@@ -16,7 +16,7 @@ pub(crate) async fn resolve_agent_id(
     let Some(claim) = claims::agent_claim(claims, settings) else {
         return Ok(None);
     };
-    match host.registered_agent(&claim).await? {
+    match host.find_registered_agent(&claim).await? {
         Some(agent)
             if !agent.identity_managed && !agent.has_identity && !agent.has_legacy_identity =>
         {
@@ -36,13 +36,15 @@ pub(crate) async fn resolve_agent_id(
 
 /// The caller a JWT's claims name: a managed agent, a proxy admin or anyone else, with the role
 /// and scopes the route policy decides on. An autonomous agent's other claims are never read.
-pub(crate) async fn caller<H: AuthHost>(
+pub(crate) async fn resolve_caller<H: AuthHost>(
     host: &H,
     claims: &Claims,
     settings: &JwtSettings,
 ) -> Result<Caller<H::Rows>, Error> {
     let issuer = claims.0.get("iss").cloned().unwrap_or(Value::Null);
-    let agent = host.managed_agent(&Value::Object(claims.0.clone())).await?;
+    let agent = host
+        .resolve_managed_agent(&Value::Object(claims.0.clone()))
+        .await?;
     if let Some(agent) = agent {
         let kind = CallerKind::ManagedAgent(agent.mode);
         let scopes = match agent.mode {

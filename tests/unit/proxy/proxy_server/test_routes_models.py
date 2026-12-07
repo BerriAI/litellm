@@ -612,6 +612,36 @@ def test_codex_reasoning_levels_are_the_ones_the_requesting_codex_parses(client,
     ] * 2
 
 
+def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_send(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    """Codex sends the catalog's default level on every turn, and Opus 5.5 refuses the
+    thinking.type.disabled that ``none`` maps to, so an unmapped Claude 5+ group must not default to it."""
+    model: Final = "anthropic/claude-newfamily-7"
+    assert model.split("/", 1)[1] not in litellm.model_cost
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "new-claude", "litellm_params": {"model": model, "api_key": "sk-ant-test"}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        response: Final = client.get("/v1/models", params={"client_version": "0.166.0"})
+
+    (entry,) = response.json()["models"]
+    assert entry["default_reasoning_level"] == "medium"
+    assert [level["effort"] for level in entry["supported_reasoning_levels"]] == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
 def test_codex_service_tiers_are_read_for_the_key_team(client, auth_as, patched_models, params):
     """A tier and the upstream model that picks Codex's stock entry are read off the deployments the

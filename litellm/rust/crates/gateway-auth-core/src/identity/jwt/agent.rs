@@ -47,5 +47,5 @@ pub(crate) async fn delegated_team<H: AuthHost>(
             .as_ref()
             .filter(|_| !settings.config.fallback_to_db_teams),
     };
-    host.delegated_agent_team(&delegated).await
+    host.find_delegated_agent_team(&delegated).await
 }

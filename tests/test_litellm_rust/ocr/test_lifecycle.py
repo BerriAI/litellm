@@ -312,7 +312,7 @@ def test_sync_pre_call_can_make_nested_native_request(server: RecordingServer) -
 
 def test_unstarted_native_coroutine_releases_input_without_reading_file(server: RecordingServer) -> None:
     from litellm.ocr.dispatch import _public_request
-    from litellm.rust_bridge import _native
+    from litellm.rust_bridge import _rust
 
     server.expected_requests = 0
     effects: Final = []
@@ -325,7 +325,7 @@ def test_unstarted_native_coroutine_releases_input_without_reading_file(server: 
     def create():
         file: Final = File()
         kwargs: Final = {"model": "mistral/mistral-ocr-latest", "document": {"type": "file", "file": file}}
-        execution: Final = _native.aocr(_public_request("aocr", (), kwargs))
+        execution: Final = _rust.aocr(_public_request("aocr", (), kwargs))
         file.owner = execution
         execution.close()
         return weakref.ref(file)

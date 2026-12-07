@@ -30,16 +30,18 @@ helper runs for real against genuinely-encoded ids, so the provider assertions
 reflect production.
 """
 
-import datetime
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import MagicMock, patch
 
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
+import httpx
 import pytest
+import respx
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import BaseModel
@@ -576,7 +578,7 @@ def _proxy_logging_obj(route_type: str, data: dict[str, object]) -> Logging:
     logging_obj, _ = function_setup(
         original_function=route_type,
         rules_obj=Rules(),
-        start_time=datetime.datetime(2026, 11, 27),
+        start_time=datetime(2026, 11, 27),
         litellm_call_id="proxy-call",
         **data,
     )
@@ -650,3 +652,44 @@ async def test_a_video_remixed_through_the_proxy_bills_the_deployment_price(monk
         video: Final = await router.avideo_remix(**data, litellm_logging_obj=_proxy_logging_obj("avideo_remix", data))
 
     assert video._hidden_params["response_cost"] == pytest.approx(8 * 0.37), video._hidden_params
+
+
+@pytest.mark.asyncio
+async def test_routed_video_generation_on_a_caller_made_logging_object_bills_the_deployment_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    price_per_second: Final = 0.017
+    seconds: Final = 5
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="avideo_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 1),
+        is_async_call=True,
+        model="scripted-video-group",
+        prompt="clip",
+        seconds=str(seconds),
+        size="480p",
+        litellm_call_id="caller-made-call",
+    )
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "scripted-video-group",
+                "litellm_params": {
+                    "model": "fal_ai/fal-ai/scripted-unpriced-video/text-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": price_per_second,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post("https://queue.fal.run/fal-ai/scripted-unpriced-video/text-to-video").mock(
+            return_value=httpx.Response(200, json={"request_id": "caller-made-clip"})
+        )
+        video: Final = await router.avideo_generation(**request, litellm_logging_obj=logging_obj)
+    assert upstream.call_count == 1
+    assert video._hidden_params["response_cost"] == pytest.approx(seconds * price_per_second)

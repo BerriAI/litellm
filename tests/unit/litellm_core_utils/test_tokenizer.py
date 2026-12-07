@@ -560,3 +560,14 @@ def test_openai_encoding_is_special_token_accepts_numpy_ids_from_encode_to_numpy
     assert encoding.is_special_token(numpy.int64(encoding.eot_token)) is True
     assert encoding.is_special_token(numpy.int64(-1)) is False
     assert encoding.is_special_token(numpy.uint64(2**32)) is False
+
+
+def test_huggingface_encoding_pickled_under_the_native_module_loads_under_rust() -> None:
+    encoding: Final = HuggingFaceTokenizer.from_str(TOKENIZER_JSON).encode("Hello World")
+    pickled: Final = pickle.dumps(encoding, protocol=2)
+    old_pickle: Final = pickled.replace(b"litellm.rust_bridge._rust\n", b"litellm.rust_bridge._native\n")
+
+    restored: Final = pickle.loads(old_pickle)
+
+    assert old_pickle != pickled
+    assert (restored.ids, restored.offsets) == (encoding.ids, encoding.offsets)

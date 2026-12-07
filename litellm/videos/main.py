@@ -55,12 +55,6 @@ def _unsupported_video_call(
 llm_http_handler: BaseLLMHTTPHandler = BaseLLMHTTPHandler()
 
 
-def _deployment_pricing(litellm_params: GenericLiteLLMParams) -> Mapping[str, object]:
-    """The proxy builds the logging object before routing, so the deployment's prices only reach cost tracking
-    through what each billed video call logs."""
-    return litellm_params.model_dump(include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True)
-
-
 ##### Video Generation #######################
 @client
 async def avideo_generation(
@@ -270,7 +264,7 @@ def video_generation(
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 **video_generation_request_params,
-                **_deployment_pricing(litellm_params),
+                **litellm_params.model_dump(include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True),
             },
             custom_llm_provider=custom_llm_provider,
         )
@@ -656,7 +650,7 @@ def video_remix(
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 **video_remix_request_params,
-                **_deployment_pricing(litellm_params),
+                **litellm_params.model_dump(include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True),
             },
             custom_llm_provider=custom_llm_provider,
         )
