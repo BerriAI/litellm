@@ -26,6 +26,10 @@ _CHAT_COMPLETION: Final = {
     ],
     "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
 }
+_COST_MAP_ROWS: Final = json.loads(
+    (Path(litellm.__file__).parent.parent / "model_prices_and_context_window.json").read_text()
+)
+_0G_ROWS: Final = frozenset(name for name in _COST_MAP_ROWS if name.startswith("0g/"))
 _EXPECTED_ENDPOINTS: Final = {
     "chat_completions": True,
     "messages": True,
@@ -245,3 +249,92 @@ def test_0g_missing_key_never_falls_back_to_openai_key(
     assert route.call_count == 0
     assert "ZG_API_KEY" in str(excinfo.value)
     assert "0G_API_KEY" not in str(excinfo.value)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_chat_cost_uses_the_cost_map_row():
+    row: Final = _COST_MAP_ROWS["0g/glm-5.3-flash"]
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        response: Final = litellm.completion(
+            model="0g/glm-5.3-flash", messages=[{"role": "user", "content": "Say hello"}], api_key="0g-test-key"
+        )
+
+    expected: Final = 4 * row["input_cost_per_token"] + 3 * row["output_cost_per_token"]
+    assert expected > 0
+    assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_chat_cost_bills_cache_writes_at_the_cache_write_rate():
+    row: Final = _COST_MAP_ROWS["0g/claude-opus-5.5"]
+    completion: Final = {
+        **_CHAT_COMPLETION,
+        "model": "claude-opus-5.5",
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 3,
+            "total_tokens": 13,
+            "cache_creation_input_tokens": 4,
+        },
+    }
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=completion)
+        response: Final = litellm.completion(
+            model="0g/claude-opus-5.5", messages=[{"role": "user", "content": "Say hello"}], api_key="0g-test-key"
+        )
+
+    expected: Final = (
+        6 * row["input_cost_per_token"] + 4 * row["cache_creation_input_token_cost"] + 3 * row["output_cost_per_token"]
+    )
+    assert row["cache_creation_input_token_cost"] > row["input_cost_per_token"]
+    assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", sorted(name for name in _0G_ROWS if "supports_reasoning" not in _COST_MAP_ROWS[name])[:3])
+def test_0g_row_without_a_reasoning_flag_still_sends_reasoning_effort(model: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Say hello"}],
+            reasoning_effort="high",
+            api_key="0g-test-key",
+        )
+
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "high"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_rows_never_turn_reasoning_off():
+    assert not [name for name in _0G_ROWS if _COST_MAP_ROWS[name].get("supports_reasoning") is False]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["0g/glm-5", "0g/gemini-3.1-pro-preview", "0g/glm-5.3-flash"])
+def test_0g_row_sends_tools(model: str):
+    tools: Final = [
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}
+    ]
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Say hello"}],
+            tools=tools,
+            tool_choice="auto",
+            api_key="0g-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["tools"] == tools
+    assert body["tool_choice"] == "auto"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_wildcard_lists_every_0g_row():
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+
+    assert _0G_ROWS
+    assert set(get_known_models_from_wildcard("0g/*")) == _0G_ROWS
