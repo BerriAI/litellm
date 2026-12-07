@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -317,15 +317,18 @@ async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResul
 
     A caller awaited through asyncio.gather inside a cancelled AnyIO scope gets Task.cancel on every pass of
     the event loop, which keeps breaking the stdio teardown's shield and spins the loop. The session is
-    cancelled once through its own scope instead and finishes closing the server process in the background."""
+    cancelled once through its own scope instead. A caller cancelled once, like a timeout, still waits for the
+    server process to close, and one cancelled again leaves the session closing in the background."""
     scope: Final = anyio.CancelScope()
     session: Final = asyncio.create_task(_run_in_cancel_scope(scope, call))
     try:
         return await asyncio.shield(session)
     except asyncio.CancelledError:
+        scope.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((session,))
         if not session.done():
             _ABANDONED_STDIO_SESSIONS.add(session)
-            scope.cancel()
         session.add_done_callback(_forget_abandoned_stdio_session)
         raise
 

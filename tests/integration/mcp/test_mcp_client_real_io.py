@@ -1677,3 +1677,30 @@ async def test_cancelled_stdio_request_returns_and_lets_the_server_process_exit(
     assert handler.done()
     await manager.close_all_upstream_sessions()
     assert server_exited.exists()
+
+
+@pytest.mark.asyncio
+async def test_stdio_request_cancelled_once_waits_for_the_server_process_to_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    call_received: Final = tmp_path / "call_received"
+    server_exited: Final = tmp_path / "server_exited"
+    upstream: Final = MCPServer(
+        server_id="slow-stdio",
+        name="slow_stdio",
+        url=None,
+        transport=MCPTransport.stdio,
+        command=sys.executable,
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
+        env={},
+    )
+    handler: Final = asyncio.create_task(_call_tool_on(MCPServerManager(), upstream))
+    with anyio.fail_after(10):
+        while not call_received.exists():
+            await anyio.sleep(0.01)
+    handler.cancel()
+    await asyncio.wait((handler,), timeout=5)
+
+    assert handler.cancelled()
+    assert server_exited.exists()
