@@ -77,13 +77,21 @@ def test_transform_text_to_speech_response_reports_api_status_errors(payload: di
         ({"status_code": 1000, "status_msg": "unknown error"}, 500, "MiniMax TTS error 1000: unknown error"),
         ({"status_code": 1024}, 500, "MiniMax TTS error 1024: Unknown error"),
         ({"status_code": "1004", "status_msg": ""}, 401, "MiniMax TTS error 1004: Unknown error"),
-        ({"status_code": 1008, "status_msg": "insufficient balance"}, 402, "MiniMax TTS error 1008: insufficient balance"),
+        (
+            {"status_code": 1008, "status_msg": "insufficient balance"},
+            402,
+            "MiniMax TTS error 1008: insufficient balance",
+        ),
         ({"status_code": 2042, "status_msg": "no access"}, 403, "MiniMax TTS error 2042: no access"),
         ({"status_code": 2022, "status_msg": "model is not exist"}, 404, "MiniMax TTS error 2022: model is not exist"),
         ({"status_code": 1026, "status_msg": "sensitive"}, 400, "MiniMax TTS error 1026: sensitive"),
         ({"status_code": 2069, "status_msg": "model gone"}, 404, "MiniMax TTS error 2069: model gone"),
         ({"status_code": 2068, "status_msg": "plan tier"}, 403, "MiniMax TTS error 2068: plan tier"),
-        ({"status_code": 2057, "status_msg": "not token plan token"}, 401, "MiniMax TTS error 2057: not token plan token"),
+        (
+            {"status_code": 2057, "status_msg": "not token plan token"},
+            401,
+            "MiniMax TTS error 2057: not token plan token",
+        ),
         ({"status_code": 2064, "status_msg": "high load"}, 503, "MiniMax TTS error 2064: high load"),
     ],
 )
@@ -163,6 +171,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="session")
 def event_loop():
     try:
@@ -171,6 +180,7 @@ def event_loop():
         loop = asyncio.new_event_loop()
     yield loop
     loop.close()
+
 
 @pytest.fixture(scope="function")
 def setup_and_teardown(event_loop):
@@ -205,6 +215,7 @@ def setup_and_teardown(event_loop):
     if pending:
         event_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
+
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
     "set_verbose": getattr(litellm, "set_verbose", False),
@@ -218,6 +229,7 @@ _SCALAR_DEFAULTS = {
     "api_key": getattr(litellm, "api_key", None),
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestMinimaxTextToSpeechConfig:
@@ -415,6 +427,7 @@ class TestMinimaxTextToSpeechConfig:
 
         assert url == "https://custom.api.com/v1/t2a_v2"
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestMinimaxSpeechIntegration:
     """Integration tests for MiniMax TTS via litellm.speech()"""
@@ -457,6 +470,7 @@ class TestMinimaxSpeechIntegration:
             # Verify the mock was called
             assert mock_tts.called
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 class TestMinimaxProviderRegistration:
     """Test that MiniMax is properly registered as a provider"""
@@ -493,6 +507,12 @@ class TestMinimaxProviderRegistration:
         assert model == "speech-2.6-hd"
         assert provider == "minimax"
 
+
+@pytest.mark.parametrize("base_resp", [{"status_code": "0", "status_msg": "success"}, "ok", None, {}])
+def test_transform_text_to_speech_response_returns_audio_when_base_resp_reports_no_error(base_resp: object):
+    assert _transform({"base_resp": base_resp, "data": {"audio": _AUDIO.hex()}}).content == _AUDIO
+
+
 if __name__ == "__main__":
     # Run basic tests
     test_config = TestMinimaxTextToSpeechConfig()
@@ -511,8 +531,3 @@ if __name__ == "__main__":
     test_registration.test_get_llm_provider_minimax()
 
     print("All basic tests passed!")
-
-
-@pytest.mark.parametrize("base_resp", [{"status_code": "0", "status_msg": "success"}, "ok", None, {}])
-def test_transform_text_to_speech_response_returns_audio_when_base_resp_reports_no_error(base_resp: object):
-    assert _transform({"base_resp": base_resp, "data": {"audio": _AUDIO.hex()}}).content == _AUDIO
