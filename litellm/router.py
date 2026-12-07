@@ -127,6 +127,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
     get_service_tier_timeout,
 )
+from litellm.litellm_core_utils.scheduled_pricing import ScheduleCheckedCache
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
@@ -417,6 +418,7 @@ from litellm.utils import (
     lookup_model_info_for_registration,
     pricing_with_overrides,
     provider_rejectable_params,
+    refresh_scheduled_pricing,
     set_live_deployment_replay,
 )
 from litellm.vector_stores.search_query import store_search_params
@@ -1563,8 +1565,20 @@ class Router:
         # ``id()``-reuse risk after GC). See
         # ``litellm.proxy.auth.auth_checks._is_model_cost_zero``.
         self._zero_cost_cache: dict[str, bool] = {}
-        self.cached_deployment_model_info = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
-            self.get_deployment_model_info
+        self._scheduled_pricing_version: int = refresh_scheduled_pricing()
+        uncached_deployment_info: Final = self.get_deployment_model_info
+
+        @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+        def deployment_info(schedule_version: int, model_id: str, model_name: str) -> ModelInfo | None:
+            return uncached_deployment_info(model_id, model_name)
+
+        self.cached_deployment_model_info = ScheduleCheckedCache(
+            deployment_info,
+            deployment_info.cache_clear,
+            deployment_info.cache_info,
+            deployment_info.cache_parameters,
+            uncached_deployment_info,
+            self.refresh_scheduled_price_caches,
         )
         self._ptu_share_teams = lru_cache(maxsize=1)(self._collect_ptu_share_teams)
         self._cached_team_ptu_ceiling = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._resolve_team_ptu_ceiling)
@@ -12141,6 +12155,7 @@ class Router:
         """
         from litellm.utils import cost_map_omits_token_price, update_dictionary
 
+        refresh_scheduled_pricing()
         model_info: ModelInfo | None = None
         custom_model_info: dict | None = None
         litellm_model_name_model_info: ModelInfo | None = None
@@ -12484,6 +12499,7 @@ class Router:
         - ModelGroupInfo if able to construct a model group
         - None if error constructing model group info or hidden model group (unless include_hidden)
         """
+        refresh_scheduled_pricing()
         ## Check if model group alias
         if model_group in self.model_group_alias:
             item: Final = self.model_group_alias[model_group]
@@ -12625,7 +12641,7 @@ class Router:
         return total_itpm, total_otpm
 
     @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-    def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
+    def _cached_get_model_group_info(self, model_group: str, schedule_version: int = 0) -> ModelGroupInfo | None:
         """
         Cached version of get_model_group_info, uses @lru_cache wrapper
 
@@ -12634,10 +12650,10 @@ class Router:
         return self.get_model_group_info(model_group)
 
     def cached_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
-        return self._cached_get_model_group_info(model_group)
+        return self._cached_get_model_group_info(model_group, self.refresh_scheduled_price_caches())
 
     async def get_remaining_model_group_usage(self, model_group: str) -> dict[str, int]:
-        model_group_info: Final = self._cached_get_model_group_info(model_group)
+        model_group_info: Final = self.cached_model_group_info(model_group)
 
         returned_dict: Final[dict[str, int]] = {}
 
@@ -13499,6 +13515,19 @@ class Router:
             for deployment in self.get_model_list(model_name=model_name, team_id=team_id) or ()
             if isinstance(litellm_model := deployment.get("litellm_params", {}).get("model"), str) and litellm_model
         )
+
+    def get_zero_cost_cache(self) -> dict[str, bool]:  # mutable-ok: auth memoizes decisions in this per-Router cache.
+        self.refresh_scheduled_price_caches()
+        return self._zero_cost_cache
+
+    def refresh_scheduled_price_caches(self) -> int:
+        version: Final = refresh_scheduled_pricing()
+        if version != self._scheduled_pricing_version:
+            # Requests already checking an older price must write to the old cache.
+            self._zero_cost_cache = {}
+            self._invalidate_model_group_info_cache()
+            self._scheduled_pricing_version = version
+        return version
 
     def _invalidate_model_group_info_cache(self) -> None:
         """Invalidate the cached model group info.

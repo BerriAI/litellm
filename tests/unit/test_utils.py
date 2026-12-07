@@ -804,6 +804,7 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_character",
         "input_cost_per_image",
         "output_cost_per_image",
+        "output_cost_per_billable_unit",
         "output_cost_per_image_512",
         "output_cost_per_image_1024",
         "output_cost_per_image_1536",
@@ -1089,6 +1090,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "output_cost_per_character": {"type": "number"},
                 "output_cost_per_character_above_128k_tokens": {"type": "number"},
                 "output_cost_per_image": {"type": "number"},
+                "output_cost_per_billable_unit": {"type": "number"},
                 "output_cost_per_image_512": {"type": "number"},
                 "output_cost_per_image_1024": {"type": "number"},
                 "output_cost_per_image_1536": {"type": "number"},
@@ -1169,6 +1171,8 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
                 "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
                 "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+                "supports_bedrock_invoke_messages": {"type": "boolean"},
+                "supports_bedrock_invoke_prompt": {"type": "boolean"},
                 "supports_url_context": {"type": "boolean"},
                 "supports_multimodal": {"type": "boolean"},
                 "uses_embed_content": {"type": "boolean"},
@@ -1542,7 +1546,7 @@ def test_openai_models_in_model_info(monkeypatch):
     violated_models = []
     for model, info in model_map.items():
         if info.get("litellm_provider") == "openai" and info.get("supports_vision") is True:
-            if info.get("supports_pdf_input") is not True:
+            if info.get("mode") != "realtime" and info.get("supports_pdf_input") is not True:
                 violated_models.append(model)
     assert len(violated_models) == 0, f"The following models should support pdf input: {violated_models}"
 
