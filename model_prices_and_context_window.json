@@ -130994,5 +130994,39 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "runwayml/happywan": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 5/10/20 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 5/10/20 credits per input second is not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/happywan_prime": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 4.08/8.4/16.8 credits per input second is not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.28,
+        "output_cost_per_second_480p": 0.068,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
