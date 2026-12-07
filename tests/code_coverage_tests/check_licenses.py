@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+import argparse
 import configparser
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -16,6 +17,8 @@ if sys.version_info >= (3, 11):
     import tomllib
 else:
     import tomli as tomllib
+
+DEFAULT_CACHE_FILE: Final = Path(__file__).with_name("dependency_license_cache.json")
 
 DEFAULT_TRANSITIVE_PIN_PACKAGES = (
     "aiofiles",
@@ -67,6 +70,7 @@ class LicenseChecker:
         config_file: Path = Path("./tests/code_coverage_tests/liccheck.ini"),
         http_get: Optional[_HttpGet] = None,
         sleep: Optional[Callable[[float], None]] = None,
+        cache_file: Path = DEFAULT_CACHE_FILE,
     ):
         if not config_file.exists():
             print(f"Error: Config file {config_file} not found")
@@ -87,7 +91,7 @@ class LicenseChecker:
         self.authorized_packages = self._parse_authorized_packages()
 
         # Initialize cache
-        self.cache_file = Path(__file__).with_name("dependency_license_cache.json")
+        self.cache_file = cache_file
         self.license_cache: Dict[str, str] = {}
         if self.cache_file.exists():
             with open(self.cache_file) as f:
@@ -418,7 +422,7 @@ class LicenseChecker:
                 f"Error parsing requirements from {source}: {str(e)}"
             ) from e
 
-    def check_requirements(self, requirements_file: Optional[Path] = None) -> bool:
+    def check_requirements(self, requirements_file: Optional[Path] = None, update_cache: bool = False) -> bool:
         """Check all packages from a requirements file or the default repo deps."""
         source = requirements_file or "pyproject.toml + uv.lock"
         print(f"\nChecking licenses for packages in {source}...")
@@ -455,19 +459,30 @@ class LicenseChecker:
             if not self.check_package(req.name, version):
                 all_compliant = False
 
-        # Save updated cache
-        with open(self.cache_file, "w") as f:
-            json.dump(self.license_cache, f, indent=2)
+        if update_cache:
+            with open(self.cache_file, "w") as f:
+                json.dump(self.license_cache, f, indent=2)
 
         return all_compliant
 
 
+def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    parser: Final = argparse.ArgumentParser(description="Check that every dependency has an authorized license.")
+    _ = parser.add_argument("requirements_file", nargs="?", type=Path, help="defaults to pyproject.toml + uv.lock")
+    _ = parser.add_argument(
+        "--update-cache",
+        action="store_true",
+        help=f"write newly resolved licenses back to {DEFAULT_CACHE_FILE.name}",
+    )
+    return parser.parse_args(argv)
+
+
 def main():
-    req_file = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    args: Final = _parse_args(sys.argv[1:])
     checker = LicenseChecker()
 
     # Check requirements
-    if not checker.check_requirements(req_file):
+    if not checker.check_requirements(args.requirements_file, update_cache=args.update_cache):
         if not checker.package_results:
             sys.exit(1)
 

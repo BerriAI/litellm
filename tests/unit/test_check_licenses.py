@@ -8,6 +8,7 @@ fall back to trove classifiers) instead of reporting "Unknown license".
 PyPI HTTP responses are mocked — these tests never hit the network.
 """
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -348,3 +349,33 @@ def test_license_cli_fails_when_requirements_cannot_be_parsed(
 
     assert result.value.code == 1
     assert "Error parsing requirements" in capsys.readouterr().out
+
+
+def test_check_requirements_writes_the_cache_file_only_when_asked(tmp_path: Path) -> None:
+    cache: Final = tmp_path / "dependency_license_cache.json"
+    _ = cache.write_text("{}")
+    requirements: Final = tmp_path / "requirements.txt"
+    _ = requirements.write_text("fresh-pkg==1.0\n")
+    checker: Final = check_licenses.LicenseChecker(
+        config_file=_LICCHECK_INI,
+        http_get=lambda url, timeout=None: _FakeResponse({"info": {"license_expression": "MIT"}}),
+        cache_file=cache,
+    )
+
+    assert checker.check_requirements(requirements)
+    assert cache.read_text() == "{}"
+
+    assert checker.check_requirements(requirements, update_cache=True)
+    assert json.loads(cache.read_text()) == {"fresh-pkg:1.0": "MIT"}
+
+
+@pytest.mark.parametrize(
+    ("argv", "requirements_file", "update_cache"),
+    (([], None, False), (["reqs.txt"], Path("reqs.txt"), False), (["reqs.txt", "--update-cache"], Path("reqs.txt"), True)),
+)
+def test_cli_reads_the_requirements_file_and_the_update_cache_flag(
+    argv: list[str], requirements_file: Path | None, update_cache: bool
+) -> None:
+    args: Final = check_licenses._parse_args(argv)
+
+    assert (args.requirements_file, args.update_cache) == (requirements_file, update_cache)
