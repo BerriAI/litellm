@@ -12015,6 +12015,15 @@
         "delete": "删除"
       },
       "configDeleteHint": "此护栏由配置文件定义，无法在管理后台删除。",
+      "shadow": {
+        "modeFor": "{{name}} 的模式",
+        "enforce": "强制执行",
+        "label": "影子模式",
+        "loading": "正在加载影子模式用量",
+        "unavailable": "影子模式用量不可用",
+        "usage": "本会阻止 {{evaluated}} 个请求中的 {{wouldBlock}} 个，实际阻止 {{blocked}} 个（过去 24 小时）",
+        "updateError": "无法更新护栏模式"
+      },
       "unnamed": "未命名护栏"
     },
     "deleteModal": {

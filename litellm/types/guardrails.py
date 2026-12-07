@@ -1054,6 +1054,9 @@ GuardrailNumRetries: TypeAlias = Annotated[
 
 
 class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch update guardrails
+    shadow_mode: bool = Field(
+        default=False, description="Evaluate the guardrail at its configured stages without enforcing its verdict."
+    )
     mcp_block_behavior: Literal["tool_result", "raise"] | None = Field(
         default=None,
         description=(

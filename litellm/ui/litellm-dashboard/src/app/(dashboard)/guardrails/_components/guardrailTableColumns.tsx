@@ -17,7 +17,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
 
-import { formatGuardrailMode, getGuardrailLogoAndName } from "./guardrail_info_helpers";
+import { getGuardrailLogoAndName } from "./guardrail_info_helpers";
+import { GuardrailTableModeCell } from "./GuardrailTableModeCell";
 import { Logo } from "@/components/molecules/logo/Logo";
 
 const CONFIG_DELETE_HINT_KEY: ParseKeys = "guardrails.table.configDeleteHint";
@@ -71,12 +72,14 @@ function GuardrailRowActions({ guardrail, onDeleteClick }: GuardrailRowActionsPr
 interface GuardrailTableColumnsDeps {
   onGuardrailClick: (guardrailId: string) => void;
   onDeleteClick: (guardrailId: string, guardrailName: string) => void;
+  onShadowModeChange?: (id: string, shadowMode: boolean) => Promise<void>;
   t: TFunction;
 }
 
 export const getGuardrailTableColumns = ({
   onGuardrailClick,
   onDeleteClick,
+  onShadowModeChange,
   t,
 }: GuardrailTableColumnsDeps): ColumnDef<Guardrail>[] => [
   {
@@ -122,16 +125,9 @@ export const getGuardrailTableColumns = ({
     id: "mode",
     meta: { title: t("guardrails.table.columns.mode") },
     header: t("guardrails.table.columns.mode"),
-    size: 130,
+    size: 260,
     enableSorting: false,
-    cell: ({ row }) => {
-      const mode = formatGuardrailMode(row.original.litellm_params.mode);
-      return (
-        <span className="font-mono text-xs text-muted-foreground" title={mode || undefined}>
-          {mode || "-"}
-        </span>
-      );
-    },
+    cell: ({ row }) => <GuardrailTableModeCell guardrail={row.original} onShadowModeChange={onShadowModeChange} />,
   },
   {
     id: "default_on",

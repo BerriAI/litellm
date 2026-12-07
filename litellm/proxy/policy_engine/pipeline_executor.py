@@ -31,6 +31,7 @@ from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_g
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
 )
+from litellm.proxy.guardrails.shadow_guardrail import ShadowGuardrail
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.policy_engine.pipeline_types import (
     DETECT_ONLY_PIPELINE_ACTIONS,
@@ -38,7 +39,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     PipelineStep,
     PipelineStepResult,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
+from litellm.types.utils import GenericGuardrailAPIInputs, LLMResponseTypes, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -376,6 +377,20 @@ async def _run_pre_call_hook(
     return payload
 
 
+async def _run_post_call_hook(
+    target: CustomLogger,
+    hook_input: dict[str, object],  # mutable-ok: same request-payload shape the hooks mutate
+    user_api_key_dict: "UserAPIKeyAuth",
+) -> object:
+    response: Final = cast(LLMResponseTypes, hook_input.get("response"))  # cast-ok: the proxy supplies the LLM response
+    result: Final[object] = await target.async_post_call_success_hook(
+        user_api_key_dict=user_api_key_dict,
+        data=hook_input,
+        response=response,
+    )
+    return result
+
+
 def _name_step_that_ran(
     request_data: dict[str, object],  # mutable-ok: the request payload the step's name is recorded on
     metadata_key: Literal["metadata", "litellm_metadata"],
@@ -621,7 +636,7 @@ class PipelineExecutor:
             _name_step_that_ran(hook_input, metadata_key, step.guardrail)
 
     @staticmethod
-    async def _run_step(
+    async def _run_step(  # noqa: C901  # shares setup and verdict propagation across pipeline execution paths
         step: PipelineStep,
         mode: str,
         data: dict,
@@ -663,13 +678,40 @@ class PipelineExecutor:
         snapshot_entries_before: Final = len(recorded_guardrail_information(hook_input))
 
         # Use unified_guardrail path if callback implements apply_guardrail
-        target: CustomLogger = callback
         use_unified: Final = PipelineExecutor.supports_unified_execution(callback)
+        target: Final[CustomLogger] = UnifiedLLMGuardrails() if use_unified and streaming_chunks is None else callback
         if use_unified and streaming_chunks is None:
             hook_input["guardrail_to_apply"] = callback
-            target = UnifiedLLMGuardrails()
 
         try:
+            if callback.shadow_mode is True:
+
+                async def scan(scratch: dict[str, object]) -> object:  # mutable-ok: disposable hook payload
+                    if use_unified:
+                        scratch["guardrail_to_apply"] = callback  # rebind-ok: unified dispatch uses this scratch key
+                    if mode == "pre_call":
+                        return await _run_pre_call_hook(
+                            target, callback, scratch, scratch, user_api_key_dict, call_type
+                        )
+                    if streaming_chunks is None:
+                        return await _run_post_call_hook(target, scratch, user_api_key_dict)
+                    if endpoint_translation is not None:
+                        await PipelineExecutor._run_streaming_step(
+                            step=step,
+                            callback=callback,
+                            endpoint_translation=endpoint_translation,
+                            streaming_chunks=copy.deepcopy(streaming_chunks),
+                            hook_input=scratch,
+                            user_api_key_dict=user_api_key_dict,
+                            litellm_logging_obj=None,
+                            stream_already_sent=True,
+                            metadata_key=metadata_key,
+                        )
+                    return None
+
+                await ShadowGuardrail.run(callback, hook_input, GuardrailEventHooks(mode), scan)
+                _name_step_that_ran(hook_input, metadata_key, step.guardrail)
+                return ("skip", None, None, None)
             if mode == "pre_call":
                 response = await _run_pre_call_hook(target, callback, data, hook_input, user_api_key_dict, call_type)
             elif mode == "post_call" and streaming_chunks is not None:
@@ -698,11 +740,8 @@ class PipelineExecutor:
                     metadata_key,
                     step.guardrail,
                 )
-                response = await target.async_post_call_success_hook(
-                    user_api_key_dict=user_api_key_dict,
-                    data=data,
-                    response=data.get("response"),
-                )
+                post_call_input: Final = cast(dict[str, object], data)  # cast-ok: the request payload is str-keyed
+                response = await _run_post_call_hook(target, post_call_input, user_api_key_dict)
             else:
                 return ("error", None, f"Unsupported pipeline mode: {mode}", None)
 

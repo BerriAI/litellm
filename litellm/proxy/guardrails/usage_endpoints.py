@@ -8,15 +8,15 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeVar, overload
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, TypeAdapter
 from typing_extensions import NotRequired, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, iter_items, require_get
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action
 from litellm.repositories.prisma_protocols import TableActions
@@ -429,6 +429,53 @@ async def _defined_guardrail(prisma_client: "PrismaClient", id_or_name: str) -> 
             None,
         )
     )
+
+
+class ShadowUsageCounts(BaseModel, frozen=True):
+    requests_evaluated: int = 0
+    would_have_blocked: int = 0
+    blocked: int = 0
+
+
+_SHADOW_USAGE_SQL: Final = """
+    SELECT count(DISTINCT s.request_id) AS requests_evaluated,
+           count(DISTINCT s.request_id) FILTER (
+               WHERE verdict->>'guardrail_status' = 'shadow_would_block'
+           ) AS would_have_blocked
+    FROM "LiteLLM_SpendLogGuardrailIndex" AS idx
+    JOIN "LiteLLM_SpendLogs" AS s USING (request_id)
+    CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(s.metadata->'guardrail_information') = 'array'
+             THEN s.metadata->'guardrail_information' ELSE '[]'::jsonb END
+    ) AS verdict
+    WHERE idx.guardrail_id = $1
+      AND idx.start_time >= $2::text::timestamptz
+      AND verdict->>'guardrail_id' = idx.guardrail_id
+      AND verdict->>'guardrail_status' IN ('shadow_passed', 'shadow_would_block')
+"""
+
+
+@router.get("/guardrails/{guardrail_id}/shadow-usage", tags=["Guardrails"], response_model=ShadowUsageCounts)
+async def guardrail_shadow_usage(
+    guardrail_id: str,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> ShadowUsageCounts:
+    """Count requests with a Shadow verdict in the last 24 hours."""
+    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.utils import query_raw_within_statement_timeout
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Admin access required to view guardrail Shadow usage")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Guardrail Shadow usage requires spend log storage")
+    rows: Final = await query_raw_within_statement_timeout(
+        prisma_client,
+        _SHADOW_USAGE_SQL,
+        guardrail_id,
+        (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),
+        what="Guardrail Shadow usage",
+    )
+    return ShadowUsageCounts.model_validate(rows[0]) if rows else ShadowUsageCounts()
 
 
 _GUARDRAIL_DESCRIPTION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
