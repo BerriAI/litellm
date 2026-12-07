@@ -154,7 +154,11 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
         payload: Final = _JSON_OBJECT.validate_python(response_json)
         text: Final = payload.get("text") or payload.get("transcript") or ""
-        response: Final = TranscriptionResponse(text=text)
+        response: Final = (
+            TranscriptionResponse(text=text, diarization=payload["diarization"])
+            if "diarization" in payload
+            else TranscriptionResponse(text=text)
+        )
 
         # OVHCloud field migration (deadline: 2026-05-11):
         # `duration` is replaced by `seconds` in STT responses.
