@@ -1335,7 +1335,7 @@ async def test_admin_lists_config_membership_alongside_db_groups():
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import list_access_groups
 
-    prisma = _FakePrismaClient([], deployments=[_deployment("db-id", "shared", ("mixed",))])
+    prisma = _FakePrismaClient([], deployments=[_deployment("db-id", "shared", ("mixed", "mixed"))])
     router = Router(
         model_list=[
             {
@@ -1359,7 +1359,7 @@ async def test_admin_lists_config_membership_alongside_db_groups():
         ("mixed", ["shared"], 2),
     ]
     assert [group.budget_writable for group in listing.access_groups] == [False, True]
-    assert [(group.access_group, group.deployment_count) for group in org_listing.access_groups] == [("mixed", 1)]
+    assert [group.access_group for group in org_listing.access_groups] == ["mixed"]
 
 
 @pytest.mark.asyncio

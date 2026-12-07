@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, json_contains, require_attributes
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
@@ -777,14 +777,12 @@ class _ConfigMembership:
 
 def _config_memberships(router: "Router") -> Iterator[_ConfigMembership]:
     for row in router.registry().deployments(source="config"):
-        name: Final = row.get("model_name")
-        info: Final = model_info_as_mapping(row.get("model_info"))
-        if not info or not isinstance(name, str) or not isinstance(model_id := info.get("id"), str):
+        if not (info := model_info_as_mapping(row.get("model_info"))):
             continue
-        groups: Final = info.get("access_groups")
-        if isinstance(groups, list) and groups:
-            labels: Final = frozenset(group for group in groups if isinstance(group, str))
-            yield _ConfigMembership(model_id, name, {"access_groups": labels})
+        if not isinstance(model_id := info.get("id"), str) or not isinstance(name := row.get("model_name"), str):
+            continue
+        if groups := as_object_list(info.get("access_groups")):
+            yield _ConfigMembership(model_id, name, {"access_groups": tuple(g for g in groups if isinstance(g, str))})
 
 
 async def _listed_access_groups(prisma_client: PrismaClient, router: "Router | None") -> Mapping[str, AccessGroupInfo]:
@@ -793,17 +791,13 @@ async def _listed_access_groups(prisma_client: PrismaClient, router: "Router | N
     stored: Final = await ModelRepository(prisma_client).table.find_many()
     stored_ids: Final = frozenset(row.model_id for row in stored)
     config: Final = {row.model_id: row for row in _config_memberships(router) if row.model_id not in stored_ids}
-    stored_groups: Final = _access_groups_of_deployments(stored)
-    if not config:
-        return stored_groups
-    combined: Final = _access_groups_of_deployments((*stored, *config.values()))
-    return {
-        name: group.model_copy(update={"budget_writable": name in stored_groups}) for name, group in combined.items()
-    }
+    return _access_groups_of_deployments((*stored, *config.values()), stored_ids=stored_ids)
 
 
-def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapping[str, AccessGroupInfo]:
-    model_names_by_group: Final[dict[str, list[str]]] = {}
+def _access_groups_of_deployments(
+    deployments: Sequence[_DeploymentRow], *, stored_ids: frozenset[str] | None = None
+) -> Mapping[str, AccessGroupInfo]:
+    members_by_group: Final[dict[str, list[tuple[str, str]]]] = {}
 
     for deployment in deployments:
         model_info = deployment.model_info or {}
@@ -813,19 +807,20 @@ def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapp
         model_name = deployment.model_name
 
         for access_group in access_groups:
-            if access_group not in model_names_by_group:
-                model_names_by_group[access_group] = []
+            if access_group not in members_by_group:
+                members_by_group[access_group] = []
 
-            model_names_by_group[access_group].append(model_name)
+            members_by_group[access_group].append((deployment.model_id, model_name))
 
     # Convert to AccessGroupInfo objects
     return {
         access_group: AccessGroupInfo(
             access_group=access_group,
-            model_names=sorted(frozenset(model_names)),
-            deployment_count=len(model_names),
+            model_names=sorted({name for _, name in members}),
+            deployment_count=len(members) if stored_ids is None else len({model_id for model_id, _ in members}),
+            budget_writable=stored_ids is None or any(model_id in stored_ids for model_id, _ in members),
         )
-        for access_group, model_names in model_names_by_group.items()
+        for access_group, members in members_by_group.items()
     }
 
 
