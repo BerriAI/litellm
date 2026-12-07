@@ -4,8 +4,9 @@ from collections.abc import Mapping
 from typing import Final
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
+from litellm.constants import DEFER_PYDANTIC_BUILD
 from litellm.integrations.arize.arize import ArizeLogger as _V1ArizeLogger
 from litellm.integrations.otel.model.config import (
     ExporterOwner,
@@ -14,6 +15,7 @@ from litellm.integrations.otel.model.config import (
 )
 from litellm.integrations.otel.presets.utils import credential_gated_exporters, dynamic_param_text, ensure_mappers
 from litellm.types.integrations.arize import ArizeConfig
+from litellm.types.llms.base_model import LiteLLMBaseSettings
 
 #: Arize routes an export to a project by the ``model_id`` resource attribute and
 #: rejects one that names none, so this is the project when ``ARIZE_PROJECT_NAME``
@@ -21,8 +23,8 @@ from litellm.types.integrations.arize import ArizeConfig
 ARIZE_DEFAULT_PROJECT: Final = "litellm"
 
 
-class _ArizeSettings(BaseSettings):
-    model_config = SettingsConfigDict(case_sensitive=False, extra="ignore")
+class _ArizeSettings(LiteLLMBaseSettings):
+    model_config = SettingsConfigDict(case_sensitive=False, extra="ignore", defer_build=DEFER_PYDANTIC_BUILD)
 
     # Standard OTLP headers env var, used as the fallback when no Arize
     # credentials are configured.

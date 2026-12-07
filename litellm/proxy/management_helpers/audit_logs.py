@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, TypeVar
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -26,6 +26,7 @@ from litellm.proxy._types import (
 )
 from litellm.repositories.table_repositories import AuditLogRepository, NewAuditLog
 from litellm.rust_bridge._rust import RustDatabaseFailure
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.utils import StandardAuditLogPayload
 
 if TYPE_CHECKING:
@@ -40,7 +41,7 @@ _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
 
 
-class _AuditValues(BaseModel):
+class _AuditValues(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     updated_values: str | None = None
@@ -454,7 +455,7 @@ def _json_encoded(request_data: LiteLLM_AuditLogs) -> LiteLLM_AuditLogs:
     )
 
 
-class _AuditLogColumns(BaseModel):
+class _AuditLogColumns(LiteLLMBaseModel):
     """An audit log's columns read off `LiteLLM_AuditLogs`, whose actor and two values are loosely typed."""
 
     model_config = ConfigDict(frozen=True, from_attributes=True)

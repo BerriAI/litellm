@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
+
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 AppBudgetScope: TypeAlias = Literal[
     "app", "app_customer_org", "app_customer_member", "app_group", "app_group_customer_org"
@@ -10,7 +12,7 @@ CustomerBudgetScope: TypeAlias = Literal["customer_org", "customer_team", "custo
 CustomerBudgetEventType: TypeAlias = Literal["soft_budget_crossed", "budget_crossed"]
 
 
-class CustomerBudgetEvent(BaseModel):
+class CustomerBudgetEvent(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: CustomerBudgetEventType

@@ -4,7 +4,7 @@ from typing import Annotated, Final
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel, BeforeValidator, ConfigDict
+from pydantic import BeforeValidator, ConfigDict
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -14,6 +14,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import TokenLimit, get_cached_model_limits
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
 
 _DEFAULT_API_BASE: Final = "https://openrouter.ai/api/v1"
@@ -32,13 +33,13 @@ def _mapping_or_none(value: object) -> object:
     return value if issubclass(type(value), Mapping) else None
 
 
-class _TopProvider(BaseModel):
+class _TopProvider(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     max_completion_tokens: TokenLimit = None
 
 
-class _CatalogModel(BaseModel):
+class _CatalogModel(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
@@ -60,7 +61,7 @@ class _CatalogModel(BaseModel):
         )
 
 
-class _Catalog(BaseModel):
+class _Catalog(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     data: tuple[_CatalogModel, ...]
