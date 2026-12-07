@@ -13,8 +13,8 @@ import respx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
+from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import RerankResponse
 
 
@@ -128,9 +128,7 @@ class TestFireworksAIRerankTransform:
         }
 
         with pytest.raises(ValueError, match="query is required"):
-            self.config.transform_rerank_request(
-                model=self.model, optional_rerank_params=optional_params, headers={}
-            )
+            self.config.transform_rerank_request(model=self.model, optional_rerank_params=optional_params, headers={})
 
     def test_transform_rerank_request_missing_documents(self):
         """Test that transform_rerank_request raises error for missing documents."""
@@ -139,9 +137,7 @@ class TestFireworksAIRerankTransform:
         }
 
         with pytest.raises(ValueError, match="documents is required"):
-            self.config.transform_rerank_request(
-                model=self.model, optional_rerank_params=optional_params, headers={}
-            )
+            self.config.transform_rerank_request(model=self.model, optional_rerank_params=optional_params, headers={})
 
     def test_transform_rerank_response_success(self):
         """Test successful response transformation."""
@@ -191,9 +187,7 @@ class TestFireworksAIRerankTransform:
         assert len(result.results) == 2
         assert result.results[0]["index"] == 0
         assert result.results[0]["relevance_score"] == 0.95
-        assert (
-            result.results[0]["document"]["text"] == "Paris is the capital of France."
-        )
+        assert result.results[0]["document"]["text"] == "Paris is the capital of France."
         assert result.results[1]["index"] == 1
         assert result.results[1]["relevance_score"] == 0.75
         assert result.results[1]["document"]["text"] == "France is a country in Europe."
@@ -303,7 +297,7 @@ class TestFireworksAIRerankTransform:
         mock_logging = MagicMock()
         model_response = RerankResponse()
 
-        with pytest.raises(Exception, match='Failed to parse response: Invalid JSON: line') as exc_info:
+        with pytest.raises(Exception, match="Failed to parse response: Invalid JSON: line") as exc_info:
             self.config.transform_rerank_response(
                 model=self.model,
                 raw_response=mock_response,
@@ -321,7 +315,8 @@ class TestFireworksAIRerankTransform:
         assert "documents" in supported_params
         assert "top_n" in supported_params
         assert "return_documents" in supported_params
-        assert len(supported_params) == 4
+        assert "instruction" in supported_params
+        assert len(supported_params) == 5
 
     def test_validate_environment_missing_api_key(self):
         """Test that validate_environment raises error when API key is missing."""
@@ -441,3 +436,44 @@ def test_rerank_sends_full_fireworks_model_paths_unchanged(
 
     sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
     assert sent["model"] == sent_model
+
+
+def _fireworks_request_body(instruction: str | None) -> dict[str, object]:
+    config: Final = FireworksAIRerankConfig()
+    model: Final = "fireworks/qwen3-reranker-8b"
+    optional_rerank_params: Final = get_optional_rerank_params(
+        rerank_provider_config=config,
+        model=model,
+        drop_params=False,
+        query="apple",
+        documents=["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        custom_llm_provider="fireworks_ai",
+        top_n=1,
+        return_documents=False,
+        instruction=instruction,
+    )
+    return config.transform_rerank_request(model=model, optional_rerank_params=optional_rerank_params, headers={})
+
+
+def test_rerank_instruction_is_sent_to_fireworks_as_task():
+    instruction: Final = "Given a query about food, retrieve passages about the edible fruit"
+
+    assert _fireworks_request_body(instruction) == {
+        "model": "fireworks/qwen3-reranker-8b",
+        "query": "apple",
+        "documents": ["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        "top_n": 1,
+        "return_documents": False,
+        "task": instruction,
+    }
+
+
+@pytest.mark.parametrize("instruction", [None, "", "   "])
+def test_rerank_with_missing_or_blank_instruction_sends_no_task_to_fireworks(instruction: str | None):
+    assert _fireworks_request_body(instruction) == {
+        "model": "fireworks/qwen3-reranker-8b",
+        "query": "apple",
+        "documents": ["Apple unveiled a new iPhone.", "Apples are a crunchy fruit."],
+        "top_n": 1,
+        "return_documents": False,
+    }
