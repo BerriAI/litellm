@@ -34,6 +34,11 @@ pub enum Error {
     HostFailed,
     #[error("authentication database is unavailable")]
     DatabaseUnavailable,
+    /// The database was unavailable for the read of the key the request presented, so nothing
+    /// says whose it is. A host whose operator allows requests then serves the request as
+    /// [`crate::Caller::database_unavailable`].
+    #[error("authentication database is unavailable, so the presented key was not read")]
+    KeyUnread,
     #[error("authentication database read failed")]
     DatabaseFault,
     /// The host holds what a step asked for and does not serve it, so its caller answers the
@@ -49,9 +54,12 @@ impl Error {
         read: Result<Option<T>, Self>,
     ) -> Result<Option<T>, Self> {
         match read {
-            Err(error @ (Self::NeedsPython | Self::DatabaseUnavailable | Self::DatabaseFault)) => {
-                Err(error)
-            }
+            Err(
+                error @ (Self::NeedsPython
+                | Self::DatabaseUnavailable
+                | Self::KeyUnread
+                | Self::DatabaseFault),
+            ) => Err(error),
             read => Ok(read.ok().flatten()),
         }
     }
@@ -60,6 +68,7 @@ impl Error {
     pub fn is_host_failure(&self) -> bool {
         match self {
             Self::DatabaseUnavailable
+            | Self::KeyUnread
             | Self::DatabaseFault
             | Self::HostFailed
             | Self::NeedsPython => true,
@@ -79,6 +88,7 @@ impl Error {
             Self::Jwt(denial) => denial.failed_authentication(),
             Self::BudgetExceeded(_)
             | Self::DatabaseUnavailable
+            | Self::KeyUnread
             | Self::DatabaseFault
             | Self::HostFailed
             | Self::NeedsPython => false,

@@ -33,6 +33,11 @@ pub enum Error {
     #[error("authentication service unavailable")]
     #[strum(serialize = "unavailable")]
     Unavailable(#[source] Source),
+    /// The database was unavailable for the read of the presented key, which a server whose
+    /// operator allows requests then serves as the core's restricted caller.
+    #[error("authentication service unavailable")]
+    #[strum(serialize = "key_unread")]
+    KeyUnread,
     #[error("authentication database read failed")]
     #[strum(serialize = "database_fault")]
     DatabaseFault,
@@ -51,7 +56,7 @@ impl Error {
                 StatusCode::UNAUTHORIZED
             }
             Self::Forbidden(_) | Self::NeedsPython => StatusCode::FORBIDDEN,
-            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable(_) | Self::KeyUnread => StatusCode::SERVICE_UNAVAILABLE,
             Self::DatabaseFault | Self::Unconfigured | Self::MissingIdentity => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -66,6 +71,7 @@ impl Error {
             | Self::Forbidden(_)
             | Self::NeedsPython => true,
             Self::Unavailable(_)
+            | Self::KeyUnread
             | Self::DatabaseFault
             | Self::Unconfigured
             | Self::MissingIdentity => false,
@@ -81,6 +87,7 @@ impl Error {
             | Self::Forbidden(raised) => raised.as_deref(),
             Self::NeedsPython
             | Self::Unavailable(_)
+            | Self::KeyUnread
             | Self::DatabaseFault
             | Self::Unconfigured
             | Self::MissingIdentity => None,
@@ -96,6 +103,7 @@ impl From<auth_core::Error> for Error {
         match error {
             auth_core::Error::NeedsPython => Self::NeedsPython,
             auth_core::Error::DatabaseFault => Self::DatabaseFault,
+            auth_core::Error::KeyUnread => Self::KeyUnread,
             auth_core::Error::DatabaseUnavailable | auth_core::Error::HostFailed => {
                 Self::Unavailable(Source::new(error))
             }
@@ -247,6 +255,7 @@ mod tests {
     #[rstest]
     #[case::a_host_that_failed(auth_core::Error::HostFailed, "unavailable")]
     #[case::a_key_the_host_does_not_serve(auth_core::Error::NeedsPython, "needs_python")]
+    #[case::a_key_unread_during_an_outage(auth_core::Error::KeyUnread, "key_unread")]
     #[case::an_expired_key(expired(), "expired")]
     #[case::a_route_for_the_master_key_alone(master_key_only(), "forbidden")]
     #[case::a_feature_the_license_lacks(PremiumRequired::Jwt.into(), "forbidden")]

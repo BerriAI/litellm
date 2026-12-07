@@ -176,9 +176,9 @@ impl<R: Rows> FromRequestParts<Auth<R>> for RequireMasterKey {
                 parts.extensions.insert(caller);
                 Ok(Self)
             }
-            auth_core::Credential::Key { .. } | auth_core::Credential::Jwt { .. } => {
-                Err(Error::InvalidToken(None))
-            }
+            auth_core::Credential::DatabaseUnavailable
+            | auth_core::Credential::Key { .. }
+            | auth_core::Credential::Jwt { .. } => Err(Error::InvalidToken(None)),
         }
     }
 }

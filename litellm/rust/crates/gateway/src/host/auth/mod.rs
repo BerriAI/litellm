@@ -840,6 +840,37 @@ mod tests {
     /// [`FAR_FUTURE`] as the NumericDate a JWT's `exp` holds.
     const FAR_FUTURE_SECONDS: i64 = 4_102_444_800;
 
+    /// A key whose row was read before the database went away under the read of its object
+    /// permission is still judged by its row, so a blocked one is refused as blocked. It is never
+    /// served as a key the outage left unread, which would drop its blocked flag.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocked_key_whose_permission_read_fails_during_an_outage_is_refused_as_blocked() {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        held.key(
+            VIRTUAL_KEY,
+            json!({"blocked": true, "object_permission_id": "permission"}),
+        )
+        .await;
+        let config = config(&format!(
+            "  master_key: {MASTER_KEY}\n  allow_requests_on_db_unavailable: true\n"
+        ));
+        let auth = auth(&config, Some(memory_only(held.database())), true);
+        let stalled = held.locking("LiteLLM_ObjectPermissionTable").await;
+
+        let presented = tokio::spawn(async move { bearing(&auth, VIRTUAL_KEY).await });
+        while !presented.is_finished() {
+            held.end_reads_waiting_on("LiteLLM_ObjectPermissionTable")
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stalled.rollback().await.unwrap();
+
+        let refused = presented.await.unwrap().err();
+        assert_eq!(refused.map(<&'static str>::from), Some("invalid_token"));
+    }
+
     /// The rows a key's column may point at.
     const PARENTS: &str = r#"
         INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES ('budget', 'test', 'test');
@@ -1179,7 +1210,9 @@ mod tests {
         let budget = match authenticated {
             Ok(caller) => match &caller.credential {
                 Credential::Key { key, .. } => Some(key.budget().max),
-                Credential::MasterKey | Credential::Jwt { .. } => {
+                Credential::MasterKey
+                | Credential::DatabaseUnavailable
+                | Credential::Jwt { .. } => {
                     panic!("the key authenticated as something else")
                 }
             },

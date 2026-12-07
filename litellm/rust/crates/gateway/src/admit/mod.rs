@@ -465,7 +465,12 @@ impl Admit {
             false => (body, None),
         };
         let model = read_first.as_ref().map_or(Model::Unread, model_from_body);
-        let authenticated = self.auth.authenticate_parts(&parts, model).await;
+        let authenticated = match self.auth.authenticate_parts(&parts, model).await {
+            Err(AuthError::KeyUnread) if verified => {
+                Ok(Authenticated::from(Caller::database_unavailable()))
+            }
+            authenticated => authenticated,
+        };
         if verified
             && let Err(error) = &authenticated
             && (!body_first || matches!(error, AuthError::DatabaseFault))
