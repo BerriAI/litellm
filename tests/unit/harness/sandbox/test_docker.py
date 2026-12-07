@@ -194,3 +194,36 @@ async def test_missing_docker_binary(monkeypatch):
 
 def test_parse_sha256sum_ignores_junk():
     assert parse_sha256sum("garbage\n\n") == {}
+
+
+async def test_docker_kills_handle_on_cancel(fake):
+    class BlockingHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.returncode = None
+            self.killed = False
+
+        async def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+    box = sandbox.docker("img")
+    await box.start()
+
+    blocking = BlockingHandle()
+    fake.responses["exec"] = blocking
+
+    task = asyncio.create_task(box.read("a.txt"))
+    while blocking not in fake.handles:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert blocking.killed is True
