@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -58,6 +58,7 @@ MOCK_TESTING_CONFIG_KEY: Final = "dangerously_allow_mock_testing_request_params"
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
+    from litellm.types.router import DeploymentTypedDict
 
     LitellmRouter = _Router
 else:
@@ -162,12 +163,33 @@ def _is_a2a_agent_model(model_name: object) -> bool:
     return isinstance(model_name, str) and model_name.startswith("a2a/")
 
 
+def _model_info_field(deployment: Mapping[str, object], field: str) -> object:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    return model_info.get(field) if model_info is not None else None
+
+
+def _proxy_wide_wildcard_winner(
+    llm_router: LitellmRouter, model_name: str, team_id: str | None, listed: "Sequence[DeploymentTypedDict]"
+) -> "Sequence[DeploymentTypedDict]":
+    """The listed proxy-wide wildcard route a lower ``wildcard_order`` serves the team by in place of its own listed
+    wildcard route, so its pause is read as it is where it is the only route. Empty in every other case."""
+    if team_id is None or all(_model_info_field(deployment, "team_id") is None for deployment in listed):
+        return ()
+    serving: Final = llm_router.registry().deployments(model_name, source="wildcard", team_id=team_id)
+    if any(_model_info_field(deployment, "team_id") is not None for deployment in serving):
+        return ()
+    serving_ids: Final = {_model_info_field(deployment, "id") for deployment in serving}
+    winner: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "id") in serving_ids)
+    return winner if len(winner) == len(serving_ids) else ()
+
+
 def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object, team_id: str | None) -> None:
     if not isinstance(model_name, str) or not model_name:
         return
     if not isinstance(llm_router, litellm.Router):
         return
-    deployments: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
+    listed: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
+    deployments: Final = _proxy_wide_wildcard_winner(llm_router, model_name, team_id, listed) or listed
     if llm_router.health().all_blocked(deployments):
         raise litellm.PermissionDeniedError(
             message="Model is blocked",
