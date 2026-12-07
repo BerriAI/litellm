@@ -27636,6 +27636,11 @@ export interface components {
             /** Access Group */
             access_group: string;
             budget?: components["schemas"]["AccessGroupBudget"] | null;
+            /**
+             * Budget Writable
+             * @default true
+             */
+            budget_writable: boolean;
             /** Deployment Count */
             deployment_count: number;
             /** Model Names */

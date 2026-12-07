@@ -34,6 +34,7 @@ const writeBlockedReason = (
   t: TFunction = i18n.t.bind(i18n),
 ): string | undefined => {
   if (!canWrite) return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.notAdmin");
+  if (accessGroup.budget_writable === false) return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.configOnly");
   if (!isBudgetAddressable(accessGroup.access_group)) {
     return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.slashInName");
   }

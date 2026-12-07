@@ -24,7 +24,7 @@ export const useModelAccessGroups = () => {
   const { accessToken, userRole } = useAuthorized();
 
   return useQuery<ModelAccessGroup[]>({
-    queryKey: modelAccessGroupKeys.list({}),
+    queryKey: modelAccessGroupKeys.list({ filters: { userRole: userRole ?? "" } }),
     queryFn: fetchModelAccessGroups,
     enabled: Boolean(accessToken) && all_admin_roles.includes(userRole || ""),
   });

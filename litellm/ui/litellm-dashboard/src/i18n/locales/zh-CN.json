@@ -20359,6 +20359,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "仅代理管理员可修改访问组预算",
+        "configOnly": "只有包含数据库中部署的访问组才能更改预算",
         "slashInName": "名称含斜杠的访问组无法设置预算"
       },
       "actions": {

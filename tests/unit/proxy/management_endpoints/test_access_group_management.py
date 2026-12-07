@@ -1330,6 +1330,39 @@ async def test_list_access_groups_carries_each_group_budget_and_spend():
 
 
 @pytest.mark.asyncio
+async def test_admin_lists_config_membership_alongside_db_groups():
+    from litellm import Router
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import list_access_groups
+
+    prisma = _FakePrismaClient([], deployments=[_deployment("db-id", "shared", ("mixed",))])
+    router = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/test"},
+                "model_info": {"id": deployment_id, "access_groups": groups},
+            }
+            for deployment_id, name, groups in (
+                ("db-id", "old-name", ["stale"]),
+                ("config-id", "shared", ["mixed", "config-only", "mixed"]),
+            )
+        ]
+    )
+
+    with _proxy(prisma), patch("litellm.proxy.proxy_server.llm_router", router):
+        listing = await list_access_groups(user_api_key_dict=_admin())
+        org_listing = await list_access_groups(user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN))
+
+    assert [(group.access_group, group.model_names, group.deployment_count) for group in listing.access_groups] == [
+        ("config-only", ["shared"], 1),
+        ("mixed", ["shared"], 2),
+    ]
+    assert [group.budget_writable for group in listing.access_groups] == [False, True]
+    assert [(group.access_group, group.deployment_count) for group in org_listing.access_groups] == [("mixed", 1)]
+
+
+@pytest.mark.asyncio
 async def test_list_access_groups_reports_a_budgetless_group_as_unbudgeted_rather_than_omitting_it():
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         list_access_groups,

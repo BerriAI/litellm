@@ -18,6 +18,7 @@ import itertools
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -28,7 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -296,13 +297,7 @@ async def _model_access_group_budget_rows(
 def _with_budget(info: AccessGroupInfo, row: _ModelAccessGroupBudgetRow | None) -> AccessGroupInfo:
     """The group as listed, plus whatever budget hangs off it. A group with no row has spent
     nothing, because clearing a budget drops the row that recorded the spend."""
-    return AccessGroupInfo(
-        access_group=info.access_group,
-        model_names=info.model_names,
-        deployment_count=info.deployment_count,
-        spend=row.spend if row is not None else 0.0,
-        budget=_budget_or_none(row),
-    )
+    return info.model_copy(update={"spend": row.spend if row is not None else 0.0, "budget": _budget_or_none(row)})
 
 
 def _budget_or_none(row: _ModelAccessGroupBudgetRow | None) -> AccessGroupBudget | None:
@@ -773,6 +768,40 @@ async def get_all_access_groups_from_db(
     return dict(_access_groups_of_deployments(await ModelRepository(prisma_client).table.find_many()))
 
 
+@dataclass(frozen=True, slots=True)
+class _ConfigMembership:
+    model_id: str
+    model_name: str
+    model_info: Mapping[str, object]
+
+
+def _config_memberships(router: "Router") -> Iterator[_ConfigMembership]:
+    for row in router.registry().deployments(source="config"):
+        name: Final = row.get("model_name")
+        info: Final = model_info_as_mapping(row.get("model_info"))
+        if not info or not isinstance(name, str) or not isinstance(model_id := info.get("id"), str):
+            continue
+        groups: Final = info.get("access_groups")
+        if isinstance(groups, list) and groups:
+            labels: Final = frozenset(group for group in groups if isinstance(group, str))
+            yield _ConfigMembership(model_id, name, {"access_groups": labels})
+
+
+async def _listed_access_groups(prisma_client: PrismaClient, router: "Router | None") -> Mapping[str, AccessGroupInfo]:
+    if router is None:
+        return await get_all_access_groups_from_db(prisma_client)
+    stored: Final = await ModelRepository(prisma_client).table.find_many()
+    stored_ids: Final = frozenset(row.model_id for row in stored)
+    config: Final = {row.model_id: row for row in _config_memberships(router) if row.model_id not in stored_ids}
+    stored_groups: Final = _access_groups_of_deployments(stored)
+    if not config:
+        return stored_groups
+    combined: Final = _access_groups_of_deployments((*stored, *config.values()))
+    return {
+        name: group.model_copy(update={"budget_writable": name in stored_groups}) for name, group in combined.items()
+    }
+
+
 def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapping[str, AccessGroupInfo]:
     model_names_by_group: Final[dict[str, list[str]]] = {}
 
@@ -969,7 +998,7 @@ async def list_access_groups(
     Returns:
     - ListAccessGroupsResponse with all access groups
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None:
         raise HTTPException(
@@ -978,7 +1007,9 @@ async def list_access_groups(
         )
 
     try:
-        access_groups_map: Final = await get_all_access_groups_from_db(prisma_client=prisma_client)
+        access_groups_map: Final = await _listed_access_groups(
+            prisma_client, llm_router if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN else None
+        )
         budget_rows: Final = await _model_access_group_budget_rows(prisma_client)
 
         access_groups_list: Final = sorted(
