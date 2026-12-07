@@ -4300,26 +4300,23 @@ def test_gemini_preserves_tool_parameter_constraints_with_parameters_json_schema
     ]
 
 
-def test_vertex_sends_a_union_root_tool_schema_built_with_tuples_as_parameters_json_schema() -> None:
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"anyOf": ({**_LOOKUP_BY_A, "required": ("a",)}, _LOOKUP_BY_B)},
+        {"properties": {"labels": {"anyOf": ({"type": "object", "additionalProperties": {"type": "integer"}},)}}},
+    ],
+    ids=["root-union", "nested-typed-map"],
+)
+def test_vertex_sends_tool_schemas_built_with_tuples_as_parameters_json_schema(parameters: Mapping[str, object]) -> None:
     request_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "lookup",
-                        "parameters": {"anyOf": ({**_LOOKUP_BY_A, "required": ("a",)}, _LOOKUP_BY_B)},
-                    },
-                }
-            ]
-        },
+        non_default_params={"tools": [{"type": "function", "function": {"name": "lookup", "parameters": parameters}}]},
         optional_params={},
         model="gemini-2.5-flash",
         drop_params=False,
     )
-
     assert request_params["tools"] == [
-        {"function_declarations": [{"name": "lookup", "parametersJsonSchema": {"anyOf": [_LOOKUP_BY_A, _LOOKUP_BY_B]}}]}
+        {"function_declarations": [{"name": "lookup", "parametersJsonSchema": json.loads(json.dumps(parameters))}]}
     ]
 
 
