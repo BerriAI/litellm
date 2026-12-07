@@ -2391,9 +2391,9 @@ async def pass_through_request(
         # responses; response_body itself is parsed unconditionally so the
         # failure-hook log payload below still reflects upstream error bodies.
         _content_modified = False
-        upstream_body: Final = get_response_body(response)
-        await HostedResponseOwner.observe_body(hosted_response, response, upstream_body)
-        response_body: dict | None = upstream_body
+        parsed_response: Final = get_response_body(response)
+        await HostedResponseOwner.observe_body(hosted_response, response, parsed_response)
+        response_body: dict | None = parsed_response
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
