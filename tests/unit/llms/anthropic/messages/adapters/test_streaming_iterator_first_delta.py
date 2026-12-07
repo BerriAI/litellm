@@ -1831,14 +1831,17 @@ async def test_openrouter_signature_only_first_choice_keeps_the_other_choice_tex
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("combined", [False, True])
-async def test_separated_commentary_is_a_distinct_streamed_text_block(async_mode: bool, combined: bool) -> None:
+@pytest.mark.parametrize("separate_finish", [False, True])
+async def test_separated_commentary_is_a_distinct_streamed_text_block(
+    async_mode: bool, combined: bool, separate_finish: bool
+) -> None:
     from litellm.types.utils import ModelResponseStream
 
     answer: Final = ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Paris"))])
     terminal: Final = ModelResponseStream(
         choices=[
             StreamingChoices(
-                finish_reason="stop",
+                finish_reason=None if separate_finish else "stop",
                 delta=Delta(
                     content="Paris" if combined else None, provider_specific_fields={"commentary": "Checking."}
                 ),
@@ -1846,7 +1849,11 @@ async def test_separated_commentary_is_a_distinct_streamed_text_block(async_mode
         ],
         usage=Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10),
     )
-    chunks: Final = (terminal,) if combined else (answer, terminal)
+    finish: Final = ModelResponseStream(
+        choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+        usage=Usage(prompt_tokens=3, completion_tokens=7, total_tokens=10),
+    )
+    chunks: Final = ((terminal,) if combined else (answer, terminal)) + ((finish,) if separate_finish else ())
 
     async def async_chunks() -> AsyncIterator[ModelResponseStream]:
         for chunk in chunks:

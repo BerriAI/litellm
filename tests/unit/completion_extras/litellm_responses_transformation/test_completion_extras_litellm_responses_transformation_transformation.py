@@ -8414,11 +8414,19 @@ def test_commentary_annotations_follow_only_kept_content(raw: bool, has_answer: 
         tuple(item.model_dump() for item in items) if raw else items,
         handle_raw_dict_callback=handler._handle_raw_dict_response_item,
     )
-    offset: Final = 0 if has_answer else len("Note one.\n\n")
+    commentary_offset: Final = len("Note one.\n\n")
+    offset: Final = 0 if has_answer else commentary_offset
     assert choices[0].message.content == ("Done" if has_answer else "Note one.\n\nNote two.")
     assert choices[0].message.annotations == [{**annotation, "start_index": offset, "end_index": offset + 4}]
     assert choices[0].message.provider_specific_fields == (
-        {"commentary": "Note one.\n\nNote two."} if has_answer else None
+        {
+            "commentary": "Note one.\n\nNote two.",
+            "commentary_annotations": [
+                {**annotation, "start_index": commentary_offset, "end_index": commentary_offset + 4}
+            ],
+        }
+        if has_answer
+        else None
     )
 
 

@@ -1671,7 +1671,9 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         ):
             self.current_thinking_block_index = thinking_block_index
 
-        is_commentary: Final = message_commentary(chunk.choices[0].delta) is not None
+        is_commentary: Final = message_commentary(chunk.choices[0].delta) is not None or (
+            self._current_text_is_commentary and _is_blank_delta(chunk)
+        )
         changes_text_phase: Final = block_type == "text" and is_commentary != self._current_text_is_commentary
         self._current_text_is_commentary = is_commentary
         if block_type != self.current_content_block_type or changes_text_phase:
