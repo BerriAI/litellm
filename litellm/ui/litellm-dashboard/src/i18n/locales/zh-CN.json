@@ -15553,6 +15553,8 @@
       },
       "toolbar": {
         "customRange": "自定义范围",
+        "browserLocal": "浏览器本地时间",
+        "timeZone": "时区",
         "rangeSeparator": "至",
         "export": "导出",
         "exportCapped": "仅导出前 {{count}} 条日志。",

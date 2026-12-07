@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import anthropicLogo from "../../../public/assets/logos/anthropic.svg";
 import openaiLogo from "../../../public/assets/logos/openai_small.svg";
-import { getProxyBaseUrl } from "@/components/networking";
+import { getGatewayBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import { productNames } from "@/i18n/untranslated/productNames";
@@ -47,7 +47,7 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
   const [copied, setCopied] = useState(false);
   const [instructionsCopied, setInstructionsCopied] = useState(false);
   const [showInstructions, setShowInstructions] = useState(false);
-  const baseUrl = getProxyBaseUrl().replace(/\/+$/, "");
+  const baseUrl = getGatewayBaseUrl().replace(/\/+$/, "");
   const instructions = buildAgentInstructions(baseUrl, apiKey);
 
   const handleCopy = () => {
