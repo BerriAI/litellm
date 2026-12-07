@@ -42749,6 +42749,30 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "kado/kado": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "kado",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://kado.so/docs/products/llm",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "kado/kado-overflow": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "kado",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://kado.so/docs/products/llm",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "groq/meta-llama/llama-prompt-guard-2-22m": {
         "input_cost_per_token": 3e-08,
         "litellm_provider": "groq",
