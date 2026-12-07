@@ -1209,7 +1209,6 @@ async def _raise_if_team_write_leaves_projects_short(
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
-    routed_params: Final = None if "*" in public_name and write.adds_no_route else written_params
     served: Final = sorted(
         model for model in listed if team_write_serves(llm_router, team_id, public_name, model, write)
     )
@@ -1219,7 +1218,7 @@ async def _raise_if_team_write_leaves_projects_short(
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, routed_params, model, write
+                    policy, llm_router, team_id, public_name, replaced_id, written_params, model, write
                 )
             )
             and (short := _projects_short_on(projects, model, added))
@@ -1272,7 +1271,6 @@ async def _raise_if_team_update_leaves_projects_short(
     remaining_params: GenericLiteLLMParams,
     incoming_model_info: ModelInfo | None,
     clears_wildcard_order: bool,
-    incoming_blocked: bool | None,
 ) -> None:
     if written_team_id is None and existing.model_info.team_id is None:
         return
@@ -1285,13 +1283,8 @@ async def _raise_if_team_update_leaves_projects_short(
         public_name=written_name,
         replaced_id=existing.model_info.id,
         written_params=_written_routing_params(incoming_params, remaining_params),
-        written_model_info=MappingProxyType(
-            {
-                **model_info_after_update(
-                    existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
-                ),
-                "blocked": existing.blocked is True if incoming_blocked is None else incoming_blocked,
-            }
+        written_model_info=model_info_after_update(
+            existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
         ),
     )
     if (written_team_id, written_name) == (existing.model_info.team_id, stored_name):
@@ -2139,7 +2132,6 @@ async def patch_model(
             remaining_params=remaining_params,
             incoming_model_info=effective_patch.model_info,
             clears_wildcard_order=_patch_clears_wildcard_order(effective_patch.model_info),
-            incoming_blocked=effective_patch.blocked,
         )
 
         effective_params: Final = _effective_complexity_router_params(incoming_params, remaining_params)
@@ -2255,7 +2247,6 @@ async def _set_model_blocked_status(
     litellm_changed_by: str | None,
 ) -> LiteLLM_ProxyModelTable | None:
     from litellm.proxy.proxy_server import (
-        general_settings_view,
         litellm_proxy_admin_name,
         llm_router,
         prisma_client,
@@ -2304,20 +2295,6 @@ async def _set_model_blocked_status(
                 code=status.HTTP_404_NOT_FOUND,
                 param=None,
             )
-
-        await _raise_if_team_update_leaves_projects_short(
-            prisma_client=prisma_client,
-            general_settings=general_settings_view(),
-            llm_router=llm_router,
-            existing=db_model,
-            written_team_id=db_model.model_info.team_id,
-            written_name=db_model.model_info.team_public_model_name or db_model.model_name,
-            incoming_params=None,
-            remaining_params=db_model.litellm_params,
-            incoming_model_info=None,
-            clears_wildcard_order=False,
-            incoming_blocked=blocked,
-        )
 
         updated_model: Final = await ModelRepository(prisma_client).table.update(
             where={"model_id": data.model_id},
@@ -3571,9 +3548,7 @@ async def add_new_model(
             public_name=model_params.model_name,
             replaced_id=None,
             written_params=_written_routing_params(model_params.litellm_params, None),
-            written_model_info=MappingProxyType(
-                {**_dump_without_none(model_params.model_info), "blocked": model_params.blocked is True}
-            ),
+            written_model_info=_dump_without_none(model_params.model_info),
         )
 
         clean_model_info: Final = ModelInfo.model_validate(
@@ -3796,7 +3771,6 @@ async def update_model(
             remaining_params=deployment.litellm_params,
             incoming_model_info=model_params.model_info,
             clears_wildcard_order=False,
-            incoming_blocked=None,
         )
         effective_params: Final = _effective_complexity_router_params(
             model_params.litellm_params, deployment.litellm_params

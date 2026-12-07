@@ -1723,42 +1723,6 @@ def test_team_model_write_adds_only_the_limits_its_new_route_requires(
     ) == frozenset(added)
 
 
-@pytest.mark.parametrize(
-    ("public_name", "model", "providers"),
-    [
-        pytest.param(
-            "media-latest", "media-latest", {"runwayml", "vertex_ai"}, id="a-named-route-keeps-its-paused-row"
-        ),
-        pytest.param("media-*", "media-latest", {"runwayml"}, id="a-wildcard-route-leaves-its-paused-row-out"),
-    ],
-)
-def test_team_route_after_a_write_counts_a_paused_sibling_only_on_a_named_route(
-    public_name: str, model: str, providers: set[str]
-):
-    from litellm.proxy.management_helpers.model_quota_policy import team_route_after_write
-
-    router: Final = litellm.Router(
-        model_list=[
-            _team_deployment(public_name, "t1", _RUNWAY_PARAMS),
-            {
-                "model_name": "model_name_media-team_t2",
-                "litellm_params": dict(_VERTEX_PARAMS),
-                "model_info": {
-                    "id": "t2",
-                    "team_id": "media-team",
-                    "team_public_model_name": public_name,
-                    "blocked": True,
-                },
-            },
-        ]
-    )
-
-    after: Final = team_route_after_write(router, "media-team", public_name, None, None, model)
-
-    assert after is not None
-    assert {deployment.provider for deployment in after.team_deployments} == providers
-
-
 def test_quota_route_of_an_alias_reads_the_team_deployments_its_target_routes_to():
     router: Final = litellm.Router(
         model_list=[
@@ -2018,9 +1982,6 @@ async def test_new_project_requires_the_limits_of_the_team_wildcard_serving_a_ba
 
 
 _PausableRow: TypeAlias = tuple[str, str, str | None, str, int | None, bool]
-_TEAM_RUNWAY_ROUTE: Final = ModelRoute(
-    team_deployments=frozenset({TeamDeployment(provider="runwayml", called_model="google/gemini")})
-)
 
 
 def _pausable_router(rows: Iterable[_PausableRow]) -> "litellm.Router":
@@ -2043,174 +2004,167 @@ def _pausable_router(rows: Iterable[_PausableRow]) -> "litellm.Router":
 
 
 @pytest.mark.parametrize(
-    ("rows", "route"),
+    ("rows", "replaced_id", "written_model_info", "served"),
     [
         pytest.param(
-            (("or/*", "a", "media-team", "runwayml", None, False), ("or/google/*", "b", None, "openai", 1, False)),
-            ModelRoute(providers=frozenset({"openai"})),
-            id="nothing-paused-lower-proxy-wide-order-is-the-route",
-        ),
-        pytest.param(
-            (("or/*", "a", "media-team", "runwayml", None, False), ("or/google/*", "b", None, "openai", 1, True)),
-            _TEAM_RUNWAY_ROUTE,
-            id="proxy-wide-route-wholly-paused",
-        ),
-        pytest.param(
             (
-                ("or/*", "a", "media-team", "runwayml", 3, False),
-                ("or/google/*", "b", None, "openai", 1, True),
-                ("or/google/*", "c", None, "cohere", 5, False),
+                ("audio-hd-*", "shared", None, "runwayml", None, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", None, False),
             ),
-            _TEAM_RUNWAY_ROUTE,
-            id="paused-best-rank-of-a-mixed-proxy-wide-route",
-        ),
-        pytest.param(
-            (("or/*", "a", "media-team", "runwayml", 1, True), ("or/google/*", "b", None, "openai", None, False)),
-            ModelRoute(providers=frozenset({"openai"})),
-            id="team-route-wholly-paused",
-        ),
-        pytest.param(
-            (
-                ("or/*", "a", "media-team", "runwayml", None, False),
-                ("or/google/*", "b", None, "openai", 1, True),
-                ("or/*", "c", None, "cohere", 1, False),
-            ),
-            ModelRoute(providers=frozenset({"cohere"})),
-            id="paused-narrower-proxy-wide-pattern-over-a-broader-one",
-        ),
-        pytest.param(
-            (("or/*", "a", "media-team", "runwayml", 1, True), ("or/google/*", "b", None, "openai", 1, True)),
-            ModelRoute(),
-            id="both-routes-wholly-paused",
-        ),
-    ],
-)
-def test_quota_route_leaves_paused_wildcard_deployments_out_like_a_model_list_without_them(
-    rows: tuple[_PausableRow, ...], route: ModelRoute
-):
-    model: Final = "or/google/gemini"
-
-    with_paused: Final = router_model_routes(_pausable_router(rows), "media-team")(model)
-    unpaused_rows: Final = tuple(row for row in rows if not row[5])
-    without_paused: Final = router_model_routes(_pausable_router(unpaused_rows), "media-team")(model)
-
-    assert (with_paused, without_paused) == (route, route)
-
-
-@pytest.mark.parametrize(
-    ("shared_paused", "team_rows", "replaced_id", "written_model_info", "served"),
-    [
-        pytest.param(
-            True,
-            (("audio-*", "t5", 5, False),),
             "t5",
-            {"wildcard_order": 5},
-            True,
-            id="a-paused-proxy-wide-route-does-not-outrank",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 0, True), ("audio-*", "t6", None, False)),
-            "t6",
             {},
-            False,
-            id="a-paused-team-member-lends-no-order",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 0, False),),
-            "t5",
-            {"wildcard_order": 0, "blocked": True},
             True,
-            id="a-write-pausing-the-only-member-is-checked-like-removing-it",
+            id="no-order-anywhere",
         ),
         pytest.param(
-            False,
-            (("audio-*", "t5", 0, False), ("audio-*", "t4", 0, True)),
+            (
+                ("audio-hd-*", "shared", None, "runwayml", None, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", None, True),
+            ),
             "t5",
-            {"wildcard_order": 0, "blocked": True},
-            True,
-            id="a-write-pausing-the-only-active-member-beside-a-paused-one-is-checked",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 5, False),),
-            None,
-            {"wildcard_order": 0, "blocked": True},
-            False,
-            id="a-paused-added-member-lends-no-order",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 0, False), ("audio-*", "t6", None, False)),
-            "t5",
-            {"wildcard_order": 0, "blocked": True},
-            True,
-            id="a-write-pausing-the-best-ranked-member-beside-an-unranked-one-is-checked",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 0, False), ("audio-*", "t6", None, False)),
-            "t5",
-            {"wildcard_order": 5},
-            True,
-            id="a-write-moving-the-route-behind-the-proxy-wide-order-is-checked",
-        ),
-        pytest.param(
-            False,
-            (("audio-*", "t5", 5, False), ("audio-*", "t6", None, False)),
-            "t6",
             {"blocked": True},
-            False,
-            id="a-write-on-a-route-the-proxy-wide-order-already-outranks-is-not",
+            True,
+            id="no-order-anywhere-and-the-only-member-paused",
         ),
         pytest.param(
-            False,
-            (("audio-*", "t5", 0, True),),
+            (
+                ("audio-hd-*", "shared", None, "runwayml", 1, True),
+                ("audio-*", "t5", "media-team", "vertex_ai", 5, False),
+            ),
             "t5",
-            {"wildcard_order": 0, "blocked": False},
-            True,
-            id="a-write-resuming-the-only-member",
+            {"wildcard_order": 5},
+            False,
+            id="a-paused-proxy-wide-winner-keeps-its-order",
         ),
         pytest.param(
+            (
+                ("audio-hd-*", "shared", None, "runwayml", 1, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", 0, True),
+                ("audio-*", "t6", "media-team", "vertex_ai", None, False),
+            ),
+            "t6",
+            {},
             True,
-            (("audio-hd-*", "t9", None, True), ("audio-*", "t5", None, False)),
+            id="a-paused-team-winner-keeps-its-order",
+        ),
+        pytest.param(
+            (
+                ("video-*", "shared", None, "runwayml", 1, False),
+                ("audio-*", "other", "other-team", "vertex_ai", 1, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", None, False),
+            ),
             "t5",
             {},
             True,
-            id="a-paused-narrower-team-pattern-does-not-take-the-model",
+            id="orders-on-another-pattern-and-another-team",
         ),
         pytest.param(
+            (
+                ("audio-hd-*", "shared", None, "runwayml", 1, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", 0, False),
+                ("audio-*", "t6", "media-team", "vertex_ai", None, False),
+            ),
+            "t5",
+            {"wildcard_order": 5},
             True,
-            (("audio-hd-*", "t9", None, False), ("audio-*", "t5", None, False)),
+            id="moving-the-route-behind-the-proxy-wide-order",
+        ),
+        pytest.param(
+            (
+                ("audio-hd-*", "shared", None, "runwayml", 1, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", 0, False),
+            ),
             "t5",
             {},
+            True,
+            id="clearing-the-last-order",
+        ),
+        pytest.param(
+            (
+                ("audio-hd-*", "shared", None, "runwayml", 1, False),
+                ("audio-*", "t5", "media-team", "vertex_ai", 5, False),
+                ("audio-*", "t6", "media-team", "vertex_ai", None, False),
+            ),
+            "t6",
+            {},
             False,
-            id="an-active-narrower-team-pattern-takes-the-model",
+            id="a-route-the-proxy-wide-order-outranks-before-and-after",
         ),
     ],
 )
-def test_team_write_serves_counts_only_unpaused_deployments_on_either_route(
-    shared_paused: bool,
-    team_rows: tuple[tuple[str, str, int | None, bool], ...],
-    replaced_id: str,
-    written_model_info: Mapping[str, object],
-    served: bool,
+def test_team_write_serves_reads_a_wildcard_order_from_paused_and_active_deployments_alike(
+    rows: tuple[_PausableRow, ...], replaced_id: str, written_model_info: Mapping[str, object], served: bool
 ):
     from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
 
-    router: Final = _pausable_router(
-        (
-            ("audio-hd-*", "shared", None, "runwayml", 1, shared_paused),
-            *(
-                (pattern, model_id, "media-team", "runwayml", order, paused)
-                for pattern, model_id, order, paused in team_rows
-            ),
-        )
-    )
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
 
-    assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is served
+    assert team_write_serves(_pausable_router(rows), "media-team", "audio-*", "audio-hd-1", write) is served
+
+
+_PROVIDER_SPELLED_SHARED: Final[_PausableRow] = ("openai/gpt-*", "shared", None, "openai", 1, False)
+
+
+def _provider_spelled_rows(shared: _PausableRow, orders: Mapping[str, int | None]) -> tuple[_PausableRow, ...]:
+    return (
+        shared,
+        *(("openai/gpt-*", model_id, "media-team", "azure", order, False) for model_id, order in orders.items()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored_orders", "written_order"),
+    [
+        pytest.param({"t9": 0}, 5, id="moved-behind-the-proxy-wide-order"),
+        pytest.param({"t9": 0}, None, id="its-last-order-cleared"),
+        pytest.param({"t9": 5}, 0, id="moved-ahead-of-the-proxy-wide-order"),
+        pytest.param({"t9": None}, 0, id="given-its-first-order"),
+        pytest.param({"t9": 0, "t8": 0}, 5, id="moved-behind-with-a-member-keeping-the-order"),
+        pytest.param({"t9": 0, "t8": None}, 5, id="moved-behind-with-an-unordered-member-left"),
+    ],
+)
+def test_a_wildcard_order_write_checks_a_bare_model_the_route_serves_under_its_provider(
+    stored_orders: Mapping[str, int | None], written_order: int | None
+):
+    from litellm.proxy.management_helpers.model_quota_policy import (
+        TeamRouteWrite,
+        team_route_after_write,
+        team_write_serves,
+    )
+
+    router: Final = _pausable_router(_provider_spelled_rows(_PROVIDER_SPELLED_SHARED, stored_orders))
+    written: Final = _pausable_router(
+        _provider_spelled_rows(_PROVIDER_SPELLED_SHARED, {**stored_orders, "t9": written_order})
+    )
+    write: Final = TeamRouteWrite(
+        replaced_id="t9", model_info={} if written_order is None else {"wildcard_order": written_order}
+    )
+
+    after: Final = team_route_after_write(
+        router, "media-team", "openai/gpt-*", "t9", {"model": "azure/*"}, "gpt-4o-mini", write
+    )
+
+    assert team_write_serves(router, "media-team", "openai/gpt-*", "gpt-4o-mini", write) is True
+    assert after == router_model_routes(written, "media-team")("gpt-4o-mini")
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        pytest.param(("openai/gpt-*", "shared", None, "openai", None, False), id="no-order-anywhere"),
+        pytest.param(("openai/o-*", "shared", None, "openai", 1, False), id="an-order-on-another-pattern"),
+    ],
+)
+def test_a_write_without_a_wildcard_order_at_stake_leaves_a_bare_model_under_its_provider_unchecked(
+    shared: _PausableRow,
+):
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
+
+    router: Final = _pausable_router(_provider_spelled_rows(shared, {"t9": None}))
+    write: Final = TeamRouteWrite(replaced_id="t9", model_info={})
+
+    assert team_write_serves(router, "media-team", "openai/gpt-*", "gpt-4o-mini", write) is False
+    assert team_write_serves(router, "media-team", "openai/gpt-*", "openai/gpt-4o-mini", write) is True
 
 
 _TEAM_AUDIO_ROUTE: Final = ModelRoute(
@@ -2224,16 +2178,16 @@ _TEAM_AUDIO_ROUTE: Final = ModelRoute(
         pytest.param(
             "t5",
             {"wildcard_order": 0, "blocked": True},
-            ModelRoute(providers=frozenset({"openai"})),
-            id="pausing-the-best-ranked-member-hands-the-model-to-the-proxy-wide-route",
+            _TEAM_AUDIO_ROUTE,
+            id="pausing-the-best-ranked-member-keeps-its-order-and-the-team-route",
         ),
+        pytest.param("t5", {}, ModelRoute(providers=frozenset({"openai"})), id="clearing-the-last-order"),
         pytest.param(
             "t5",
             {"wildcard_order": 5},
             ModelRoute(providers=frozenset({"openai"})),
             id="a-worse-order-hands-the-model-to-the-proxy-wide-route",
         ),
-        pytest.param("t6", {"blocked": True}, _TEAM_AUDIO_ROUTE, id="pausing-the-unranked-member-keeps-the-team-route"),
         pytest.param("t5", {"wildcard_order": 1}, _TEAM_AUDIO_ROUTE, id="a-tied-order-keeps-the-team-route"),
     ],
 )
@@ -2249,11 +2203,10 @@ def test_team_route_after_a_wildcard_write_is_the_route_the_router_serves(
             ("audio-*", "t6", "media-team", "runwayml", None, False),
         )
     )
-    paused: Final = written_model_info.get("blocked") is True
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
 
     after: Final = team_route_after_write(
-        router, "media-team", "audio-*", replaced_id, None if paused else {"model": "runwayml/*"}, "audio-hd-1", write
+        router, "media-team", "audio-*", replaced_id, {"model": "runwayml/*"}, "audio-hd-1", write
     )
 
     assert after == route
@@ -2289,76 +2242,13 @@ def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_op
             ),
         ]
     )
-    write: Final = TeamRouteWrite(replaced_id="t5", model_info={"wildcard_order": 0, "blocked": True})
+    write: Final = TeamRouteWrite(replaced_id="t5", model_info={"wildcard_order": 5})
 
-    after: Final = team_route_after_write(router, "media-team", "audio-*", "t5", None, "audio-hd-1", write)
+    after: Final = team_route_after_write(
+        router, "media-team", "audio-*", "t5", {"model": "runwayml/*"}, "audio-hd-1", write
+    )
 
     assert after == ModelRoute(providers=frozenset({"openai"}))
-
-
-def test_a_broader_team_route_taking_over_after_a_pause_counts_only_deployments_open_to_the_team():
-    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
-
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": f"model_name_media-team_{model_id}",
-                "litellm_params": {"model": f"{provider}/*"},
-                "model_info": {
-                    "id": model_id,
-                    "team_id": "media-team",
-                    "team_public_model_name": pattern,
-                    "access_windows": access_windows,
-                },
-            }
-            for pattern, model_id, provider, access_windows in (
-                ("audio-hd-*", "t9", "runwayml", None),
-                ("audio-*", "open", "azure", None),
-                ("audio-*", "reserved", "anthropic", _ALL_DAY_FOR_ANOTHER_TEAM),
-            )
-        ]
-    )
-    write: Final = TeamRouteWrite(replaced_id="t9", model_info={"blocked": True})
-
-    after: Final = team_route_after_write(router, "media-team", "audio-hd-*", "t9", None, "audio-hd-1", write)
-
-    assert after == ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="hd-1")}))
-
-
-@pytest.mark.parametrize(
-    ("shared_order", "written_model_info", "route"),
-    [
-        pytest.param(
-            None,
-            {"blocked": True},
-            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="hd-1")})),
-            id="pausing-it-leaves-the-broader-team-route",
-        ),
-        pytest.param(
-            1,
-            {"blocked": True},
-            ModelRoute(providers=frozenset({"openai"})),
-            id="pausing-it-leaves-a-proxy-wide-route-ordered-ahead-of-the-broader-team-route",
-        ),
-    ],
-)
-def test_team_route_after_pausing_the_last_narrower_team_wildcard_member(
-    shared_order: int | None, written_model_info: Mapping[str, object], route: ModelRoute
-):
-    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
-
-    router: Final = _pausable_router(
-        (
-            ("audio-hd-*", "shared", None, "openai", shared_order, False),
-            ("audio-hd-*", "t9", "media-team", "runwayml", None, False),
-            ("audio-*", "t5", "media-team", "azure", None, False),
-        )
-    )
-    write: Final = TeamRouteWrite(replaced_id="t9", model_info=written_model_info)
-
-    after: Final = team_route_after_write(router, "media-team", "audio-hd-*", "t9", None, "audio-hd-1", write)
-
-    assert after == route
 
 
 @pytest.mark.parametrize(
@@ -2994,57 +2884,3 @@ async def test_update_project_rejects_a_budget_id_that_does_not_exist(monkeypatc
 
     assert error.value.code == "400"
     mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("other_rows", "route"),
-    [
-        pytest.param(
-            (("openai/gpt-*", "shared", None, "openai", None, False),),
-            ModelRoute(providers=frozenset({"openai"})),
-            id="a-proxy-wide-route-under-the-provider",
-        ),
-        pytest.param(
-            (
-                ("openai/gpt-*", "shared", None, "openai", None, False),
-                ("openai/*", "t5", "media-team", "azure", None, False),
-            ),
-            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="gpt-4o-mini")})),
-            id="a-team-route-under-the-provider",
-        ),
-        pytest.param(
-            (
-                ("openai/gpt-*", "shared", None, "openai", 1, False),
-                ("openai/*", "t5", "media-team", "azure", None, False),
-            ),
-            ModelRoute(providers=frozenset({"openai"})),
-            id="a-proxy-wide-route-under-the-provider-ordered-ahead-of-the-team-route",
-        ),
-        pytest.param(
-            (
-                ("openai/gpt-*", "shared", None, "openai", 1, False),
-                ("gpt-*", "t5", "media-team", "azure", None, False),
-            ),
-            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="4o-mini")})),
-            id="a-broader-team-route-as-spelled-keeps-the-provider-spelling-untried",
-        ),
-    ],
-)
-def test_team_route_after_pausing_the_last_team_wildcard_member_is_the_route_the_paused_router_serves(
-    other_rows: tuple[_PausableRow, ...], route: ModelRoute
-):
-    from litellm.proxy.management_helpers.model_quota_policy import (
-        TeamRouteWrite,
-        router_model_routes,
-        team_route_after_write,
-    )
-
-    def router(paused: bool) -> "litellm.Router":
-        return _pausable_router((("gpt-4o-*", "t9", "media-team", "runwayml", None, paused), *other_rows))
-
-    write: Final = TeamRouteWrite(replaced_id="t9", model_info={"blocked": True})
-
-    after: Final = team_route_after_write(router(False), "media-team", "gpt-4o-*", "t9", None, "gpt-4o-mini", write)
-
-    assert after == route
-    assert router_model_routes(router(True), "media-team")("gpt-4o-mini") == route

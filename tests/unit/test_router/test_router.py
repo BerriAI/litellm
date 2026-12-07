@@ -6117,25 +6117,11 @@ def _wildcard_route_of(expected_ids: tuple[str, ...]) -> tuple[object, ...]:
 
 
 @pytest.mark.parametrize(
-    ("rows", "expected_ids"),
+    "rows",
     [
         pytest.param(
-            (
-                ("or/*", "a", "team-a", 3, False),
-                ("or/google/*", "b", None, 1, True),
-                ("or/google/*", "c", None, 5, False),
-            ),
-            ("a",),
-            id="paused-best-rank-of-a-mixed-proxy-wide-route",
-        ),
-        pytest.param(
-            (
-                ("or/*", "a", "team-a", 3, False),
-                ("or/google/*", "b", None, 1, False),
-                ("or/google/*", "c", None, 0, True),
-            ),
-            ("b",),
-            id="paused-member-beside-the-proxy-wide-best-rank",
+            (("or/*", "a", "team-a", 3, False), ("or/google/*", "b", None, 1, True)),
+            id="ranked-proxy-wide-winner",
         ),
         pytest.param(
             (
@@ -6143,80 +6129,29 @@ def _wildcard_route_of(expected_ids: tuple[str, ...]) -> tuple[object, ...]:
                 ("or/*", "b", "team-a", None, False),
                 ("or/google/*", "c", None, 2, False),
             ),
-            ("c",),
-            id="paused-best-rank-of-a-mixed-team-route",
+            id="ranked-team-winner-beside-an-unranked-member",
         ),
         pytest.param(
-            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True)),
-            ("a",),
-            id="proxy-wide-route-wholly-paused",
-        ),
-        pytest.param(
-            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, None, False)),
-            ("b",),
-            id="team-route-wholly-paused",
-        ),
-        pytest.param(
-            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, 1, True)),
-            (),
-            id="both-routes-wholly-paused",
-        ),
-        pytest.param(
-            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True), ("or/*", "c", None, 1, False)),
-            ("c",),
-            id="paused-narrower-proxy-wide-pattern-over-a-broader-one",
+            (("or/*", "a", "team-a", None, True), ("or/google/*", "b", None, None, False)),
+            id="no-order-anywhere-team-route",
         ),
         pytest.param(
             (("or/google/*", "a", "team-a", None, True), ("or/*", "b", "team-a", None, False)),
-            ("b",),
-            id="paused-narrower-team-pattern-over-a-broader-one",
+            id="narrower-team-pattern-over-a-broader-one",
         ),
         pytest.param(
-            (("or/*", "a", "team-a", 1, False), ("or/google/*", "b", None, 1, False)),
-            ("a",),
-            id="nothing-paused-tie-stays-with-the-team",
-        ),
-        pytest.param(
-            (("or/*", "a", "team-a", 2, False), ("or/google/*", "b", None, 1, False)),
-            ("b",),
-            id="nothing-paused-lower-proxy-wide-order-serves",
+            (("or/google/*", "a", None, None, True), ("or/*", "b", None, 1, False)),
+            id="narrower-proxy-wide-pattern-over-a-broader-ranked-one",
         ),
     ],
 )
-def test_a_paused_wildcard_deployment_routes_like_a_model_list_without_it(
-    rows: tuple[_WildcardRow, ...], expected_ids: tuple[str, ...]
-):
+def test_pausing_a_wildcard_deployment_leaves_the_wildcard_route_chosen_as_before(rows: tuple[_WildcardRow, ...]):
     requested: Final = "or/google/gemini"
 
-    with_paused: Final = _wildcard_route_seen(_wildcard_router(rows), requested, "team-a")
-    without_paused: Final = _wildcard_route_seen(
-        _wildcard_router(row for row in rows if not row[4]), requested, "team-a"
-    )
+    paused: Final = _wildcard_route_seen(_wildcard_router(rows), requested, "team-a")
+    active: Final = _wildcard_route_seen(_wildcard_router((*row[:4], False) for row in rows), requested, "team-a")
 
-    assert (with_paused, without_paused) == (_wildcard_route_of(expected_ids), _wildcard_route_of(expected_ids))
-
-
-def test_resuming_a_paused_wildcard_deployment_restores_its_wildcard_order():
-    requested: Final = "or/google/gemini"
-    shared_row: Final = ("or/google/*", "shared", None, 1, False)
-    router: Final = _wildcard_router((("or/*", "team", "team-a", None, False), shared_row))
-    request: Final = {"metadata": {"user_api_key_team_id": "team-a"}}
-
-    def now_serving() -> tuple[object, ...]:
-        picked: Final = router.get_available_deployment(model=requested, request_kwargs=request)
-        return (picked["model_info"]["id"], *_wildcard_route_seen(router, requested, "team-a"))
-
-    before: Final = now_serving()
-    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([(*shared_row[:4], True)])]))
-    paused: Final = now_serving()
-    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([shared_row])]))
-    resumed: Final = now_serving()
-
-    assert (before, paused, resumed) == (
-        ("shared", *_wildcard_route_of(("shared",))),
-        ("team", *_wildcard_route_of(("team",))),
-        ("shared", *_wildcard_route_of(("shared",))),
-    )
+    assert paused[:4] == active[:4]
 
 
 @pytest.mark.parametrize(

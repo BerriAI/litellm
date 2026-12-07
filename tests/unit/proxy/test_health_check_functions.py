@@ -1252,36 +1252,6 @@ def test_public_wildcard_children_get_an_id_that_is_stable_and_differs_per_wildc
     assert not {"wildcard-us-east-1", "wildcard-us-west-2"} & set(first)
 
 
-@pytest.mark.parametrize(
-    "broader_paused",
-    [
-        pytest.param(False, id="an-active-broader-wildcard-is-the-one-checked"),
-        pytest.param(True, id="paused-wildcards-alone-are-still-offered"),
-    ],
-)
-def test_public_wildcard_children_offer_paused_wildcards_only_when_nothing_active_routes(broader_paused: bool):
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "openai/gpt-*",
-                "litellm_params": {"model": "openai/gpt-*", "organization": "narrow"},
-                "model_info": {"id": "narrow", "blocked": True, "db_model": True},
-            },
-            {
-                "model_name": "openai/*",
-                "litellm_params": {"model": "openai/*", "organization": "broad"},
-                "model_info": {"id": "broad", "blocked": broader_paused},
-            },
-        ]
-    )
-
-    children: Final = public_wildcard_children(["openai/gpt-5.5"], router, None)
-
-    assert [
-        (params["model"], params["organization"]) for params in (_field(c, "litellm_params") for c in children)
-    ] == [("openai/gpt-5.5", "narrow" if broader_paused else "broad")]
-
-
 def test_public_wildcard_children_resolve_each_probe_mode_from_its_own_model():
     router: Final = litellm.Router(
         model_list=[

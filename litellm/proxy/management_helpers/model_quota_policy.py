@@ -218,11 +218,6 @@ def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
     return _deployment_owner(deployment) is not None
 
 
-def _is_paused(deployment: Mapping[str, object]) -> bool:
-    model_info: Final = deployment.get("model_info")
-    return is_str_keyed_mapping(model_info) and model_info.get("blocked") is True
-
-
 def router_model_routes(llm_router: "Router | None", team_id: str | None) -> RouteOf:
     if llm_router is None:
         return no_route
@@ -251,12 +246,6 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
     return model_info.get("id") if is_str_keyed_mapping(model_info) else None
 
 
-def _public_name(deployment: Mapping[str, object]) -> object:
-    model_info: Final = deployment.get("model_info")
-    named: Final = model_info.get("team_public_model_name") if is_str_keyed_mapping(model_info) else None
-    return named or deployment.get("model_name")
-
-
 def _routable_name(llm_router: "Router | None", model: str) -> str:
     return model if llm_router is None else llm_router.registry().resolve(model)
 
@@ -275,35 +264,25 @@ def _route_as_spelled(pattern_router: PatternMatchRouter, model: str) -> Sequenc
 @dataclass(frozen=True, slots=True)
 class TeamRouteWrite:
     """What a team model write does to its route: the deployment it replaces or removes, and the ``model_info``
-    the written deployment is stored with (its pause flag as ``blocked``), ``None`` when the write only removes one."""
+    the written deployment is stored with, ``None`` when the write only removes one."""
 
     replaced_id: str | None
     model_info: Mapping[str, object] | None
-
-    @property
-    def adds_no_route(self) -> bool:
-        """A removal or a paused write: the router leaves a paused deployment out of the route, as if removed."""
-        return self.model_info is None or self.model_info.get("blocked") is True
 
 
 _NO_WRITE: Final = TeamRouteWrite(replaced_id=None, model_info=None)
 
 
 def _team_route_after(
-    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
+    llm_router: "Router", team_id: str, pattern: str, write: TeamRouteWrite
 ) -> Sequence[Mapping[str, object]]:
-    written: Final = () if write.adds_no_route else ({"model_info": write.model_info},)
+    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
     kept: Final = tuple(
         deployment
         for deployment in llm_router.registry().deployments(pattern, source="all", team_id=team_id)
-        if _is_team_deployment(deployment)
-        and _deployment_id(deployment) != write.replaced_id
-        and not _is_paused(deployment)
+        if _is_team_deployment(deployment) and _deployment_id(deployment) != write.replaced_id
     )
-    team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
-    if kept or written or team_router is None:
-        return (*kept, *written)
-    return _route_as_spelled(team_router, model)
+    return (*kept, *written)
 
 
 def _team_patterns(llm_router: "Router", team_id: str) -> Sequence[str]:
@@ -330,101 +309,62 @@ def _proxy_wide_route_outranks(
     return wildcard_rank(proxy_wide) < wildcard_rank(open_to_team)
 
 
-def _patterns_in_order(pattern_router: PatternMatchRouter) -> Sequence[tuple[str, Sequence[object]]]:
-    return tuple(pattern_router.patterns.items())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportUnknownVariableType]  # patterns is annotated with a bare list
-
-
 @dataclass(frozen=True, slots=True)
-class _TeamPatternRoute:
+class _TeamPatternRequest:
+    """How a team `*` pattern is asked for a model: the spelling the pattern matches, and the spellings the
+    proxy-wide patterns are tried with."""
+
     request: str
-    regex: str
-    deployments: Sequence[Mapping[str, object]]
+    proxy_wide_requests: Sequence[str]
 
 
-def _left_by(write: TeamRouteWrite, deployments: Sequence[object]) -> Sequence[Mapping[str, object]]:
-    stored: Final = (deployment for deployment in deployments if is_str_keyed_mapping(deployment))
-    return tuple(
-        deployment
-        for deployment in stored
-        if _deployment_id(deployment) != write.replaced_id and not _is_paused(deployment)
-    )
+def _has_wildcard_order(route: Sequence[Mapping[str, object]]) -> bool:
+    return not wildcard_rank(route)[0]
 
 
-def _team_route_left_for(
-    patterns: Sequence[tuple[str, Sequence[object]]], request: str, write: TeamRouteWrite
-) -> _TeamPatternRoute | None:
-    matching: Final = (
-        _TeamPatternRoute(request, regex, _left_by(write, deployments))
-        for regex, deployments in patterns
-        if re.match(regex, request) is not None
-    )
-    return next((route for route in matching if route.deployments), None)
-
-
-def _team_route_left(
-    llm_router: "Router", team_id: str, requests: Sequence[str], write: TeamRouteWrite
-) -> _TeamPatternRoute | None:
-    """The team's `*` route once ``write`` applies: for the first of ``requests`` a team pattern still serves, the
-    most specific such pattern with the deployments it keeps."""
+def _team_pattern_request(
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
+) -> _TeamPatternRequest | None:
+    """``model`` as spelled where the pattern matches it. Where a ``wildcard_order`` on the team route, the write, or
+    the proxy-wide route decides between the scopes, also ``model`` under its provider when the team has no `*`
+    route for the spelling, as the router resolves it."""
+    regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
+    if re.match(regex, model) is not None:
+        return _TeamPatternRequest(model, (model,))
+    provider: Final = inferred_provider(model)
+    requests: Final = (model, f"{provider}/{model}")
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
-    patterns: Final = () if team_router is None else _patterns_in_order(team_router)
-    routes: Final = (_team_route_left_for(patterns, request, write) for request in requests)
-    return next((route for route in routes if route is not None), None)
-
-
-def _route_once_team_pattern_gives_way(
-    llm_router: "Router", team_id: str, model: str, write: TeamRouteWrite, tries_other_team_patterns: bool
-) -> ModelRoute | None:
-    """The route for ``model`` as spelled, then under its provider where the team has no `*` route for the
-    spelling, as the router resolves it."""
-    requests: Final = (model, f"{inferred_provider(model)}/{model}")
-    team: Final = _team_route_left(llm_router, team_id, requests, write) if tries_other_team_patterns else None
-    team_serves_as_spelled: Final = not tries_other_team_patterns or (team is not None and team.request == model)
-    proxy_wide: Final = _proxy_wide_route_for_team(
-        llm_router, team_id, requests[:1] if team_serves_as_spelled else requests
-    )
-    if team is not None and not _proxy_wide_route_outranks(team_id, proxy_wide, team.deployments):
-        open_to_team: Final = filter_reserved_deployments(team.deployments, team_id, datetime.now(timezone.utc))
-        return ModelRoute(
-            team_deployments=frozenset(
-                team_deployment(_served_under(deployment.get("litellm_params"), team.regex, team.request))
-                for deployment in open_to_team.deployments
-            )
-        )
-    if not proxy_wide:
+    if provider is None or re.match(regex, requests[1]) is None:
         return None
-    return ModelRoute(
-        providers=frozenset(
-            provider
-            for deployment in proxy_wide
-            if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
-        )
+    if team_router is not None and _route_as_spelled(team_router, model):
+        return None
+    ordered: Final = (
+        _has_wildcard_order(_team_route_after(llm_router, team_id, pattern, write))
+        or _has_wildcard_order(_team_route_after(llm_router, team_id, pattern, _NO_WRITE))
+        or _has_wildcard_order(_proxy_wide_route_for_team(llm_router, team_id, requests))
     )
+    return _TeamPatternRequest(requests[1], requests) if ordered else None
 
 
 def _proxy_wide_pattern_serves_instead(
-    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
+    llm_router: "Router", team_id: str, pattern: str, asked: _TeamPatternRequest, write: TeamRouteWrite
 ) -> bool:
-    team_route: Final = _team_route_after(llm_router, team_id, pattern, model, write)
+    team_route: Final = _team_route_after(llm_router, team_id, pattern, write)
     return not team_route or _proxy_wide_route_outranks(
-        team_id, _proxy_wide_route_for_team(llm_router, team_id, (model,)), team_route
+        team_id, _proxy_wide_route_for_team(llm_router, team_id, asked.proxy_wide_requests), team_route
     )
 
 
 def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite) -> bool:
-    regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
-    if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
+    asked: Final = _team_pattern_request(llm_router, team_id, pattern, model, write)
+    if asked is None or _named_deployments(llm_router, model, team_id):
         return False
-    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, model, write):
+    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, asked, write):
         return False
-    team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
-    if team_router is None:
-        return True
-    tried_before: Final = _patterns_tried_before(_team_patterns(llm_router, team_id), regex)
-    return not any(
-        isinstance(rival := _public_name(deployment), str) and _ROUTER_PATTERNS.pattern_to_regex(rival) in tried_before
-        for deployment in _route_as_spelled(team_router, model)
+    tried_before: Final = _patterns_tried_before(
+        _team_patterns(llm_router, team_id), _ROUTER_PATTERNS.pattern_to_regex(pattern)
     )
+    return not any(re.match(rival, asked.request) is not None for rival in tried_before)
 
 
 def team_write_serves(
@@ -432,9 +372,8 @@ def team_write_serves(
 ) -> bool:
     """Whether a request from the team for ``model`` reaches the team route named ``public_name`` before or once
     ``write`` applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows,
-    no team pattern the router tries first takes, and no proxy-wide pattern matching the model as spelled outranks by
-    ``wildcard_order``. Paused deployments count on neither side, as the router leaves them out of a wildcard route.
-    A model the team route serves only before the write counts, as the write hands it to another route."""
+    no team pattern the router tries first takes, and no proxy-wide pattern outranks by ``wildcard_order``. A model
+    the team route serves only before the write counts, as the write hands it to another route."""
     target: Final = _routable_name(llm_router, model)
     if "*" not in public_name or llm_router is None:
         return target == public_name
@@ -466,6 +405,31 @@ def _served_under(litellm_params: object, regex: str, model: str) -> object:
     )
 
 
+def _team_wildcard_route_after(
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite, team_params: Sequence[object]
+) -> ModelRoute:
+    """What serves ``model`` once ``write`` leaves ``team_params`` on the team's `*` route: the proxy-wide
+    deployments open to the team where their ``wildcard_order`` is ahead of the team's, the team route otherwise."""
+    asked: Final = _team_pattern_request(llm_router, team_id, pattern, model, write)
+    proxy_wide: Final = (
+        () if asked is None else _proxy_wide_route_for_team(llm_router, team_id, asked.proxy_wide_requests)
+    )
+    if _proxy_wide_route_outranks(team_id, proxy_wide, _team_route_after(llm_router, team_id, pattern, write)):
+        return ModelRoute(
+            providers=frozenset(
+                provider
+                for deployment in proxy_wide
+                if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
+            )
+        )
+    request: Final = model if asked is None else asked.request
+    return ModelRoute(
+        team_deployments=frozenset(
+            team_deployment(_served_params(litellm_params, pattern, request)) for litellm_params in team_params
+        )
+    )
+
+
 def team_route_after_write(
     llm_router: "Router | None",
     team_id: str,
@@ -476,38 +440,28 @@ def team_route_after_write(
     write: TeamRouteWrite | None = None,
 ) -> ModelRoute | None:
     """The route ``model`` has for the team once the write applies. With ``write``, a `*` team route a proxy-wide
-    pattern outranks after the write gives way to the proxy-wide deployments open to the team, and one whose last
-    member the write pauses gives way to the team's next `*` route or those proxy-wide deployments, whichever the
-    router serves. A write removing the last member reads the proxy-wide route as a caller with no team does."""
+    pattern outranks after the write gives way to the proxy-wide deployments open to the team. A write removing
+    the last member reads the proxy-wide route as a caller with no team does."""
     deployments: Final = (
         () if llm_router is None else llm_router.registry().deployments(public_name, source="all", team_id=team_id)
     )
     kept: Final = tuple(
         deployment.get("litellm_params")
         for deployment in deployments
-        if _is_team_deployment(deployment)
-        and _deployment_id(deployment) != replaced_id
-        and not ("*" in public_name and _is_paused(deployment))
+        if _is_team_deployment(deployment) and _deployment_id(deployment) != replaced_id
     )
     team_params: Final = kept if written_params is None else (*kept, written_params)
     target: Final = _routable_name(llm_router, model)
-    wildcard_write: Final = write if "*" in public_name else None
-    outranked: Final = (
-        wildcard_write is not None
-        and llm_router is not None
-        and _proxy_wide_pattern_serves_instead(llm_router, team_id, public_name, target, wildcard_write)
-    )
-    if team_params and not outranked:
+    ranked_write: Final = write if "*" in public_name else None
+    if team_params and llm_router is not None and ranked_write is not None:
+        return _team_wildcard_route_after(llm_router, team_id, public_name, target, ranked_write, team_params)
+    if team_params:
         return ModelRoute(
             team_deployments=frozenset(
                 team_deployment(_served_params(litellm_params, public_name, target)) for litellm_params in team_params
             )
         )
-    if llm_router is None:
-        return None
-    if wildcard_write is not None and (team_params or wildcard_write.model_info is not None):
-        return _route_once_team_pattern_gives_way(llm_router, team_id, target, wildcard_write, not team_params)
-    if not _routed_deployments(llm_router, model, None):
+    if llm_router is None or not _routed_deployments(llm_router, model, None):
         return None
     return router_model_routes(llm_router, None)(model)
 
