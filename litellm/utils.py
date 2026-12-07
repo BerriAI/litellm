@@ -5257,6 +5257,7 @@ def get_optional_params_transcription(
         passed_params=passed_params,
         custom_llm_provider=custom_llm_provider,
         openai_params=list(default_params) if custom_llm_provider == "bedrock" else transcription_params,
+        use_json_provider_transport=provider_config is None or not provider_config.has_native_transcription_endpoint,
         additional_drop_params=kwargs.get("additional_drop_params", None),
     )
     extra_body: Final = optional_params.get("extra_body")
@@ -7035,6 +7036,8 @@ def add_provider_specific_params_to_optional_params(
     custom_llm_provider: str,
     openai_params: list[str],
     additional_drop_params: Sequence[object] | None = None,
+    *,
+    use_json_provider_transport: bool = True,
 ) -> dict:
     """
     Add provider specific params to optional_params
@@ -7047,7 +7050,7 @@ def add_provider_specific_params_to_optional_params(
         "text-completion-openai",
         "bigmodel",
         *litellm.openai_compatible_providers,
-    ] or JSONProviderRegistry.exists(custom_llm_provider)
+    ] or (use_json_provider_transport and JSONProviderRegistry.exists(custom_llm_provider))
     vector_store_params_withheld: Final = vector_store_params_withheld_from(custom_llm_provider)
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46
