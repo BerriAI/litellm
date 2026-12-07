@@ -447,10 +447,9 @@ def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PERPLEXITYAI_API_KEY", "test-key")
-    sent_bodies: Final[list[object]] = []
 
     def perplexity_api(request: httpx.Request) -> httpx.Response:
-        sent_bodies.append(json.loads(request.content))
+        assert json.loads(request.content) == {"model": "pplx-embed-v1-0.6b", "input": ["hi"]}
         return httpx.Response(
             200,
             json={
@@ -468,5 +467,4 @@ def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(perplexity_api))),
     )
 
-    assert sent_bodies == [{"model": "pplx-embed-v1-0.6b", "input": ["hi"]}]
     assert response.data[0]["embedding"] == [1.0, 0.0]
