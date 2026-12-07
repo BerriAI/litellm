@@ -89,10 +89,8 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
-_HOSTED_RESOURCE_ROUTES: Final = (
-    *LiteLLMRoutes.agent_routes.value,
-    *LiteLLMRoutes.mcp_routes.value,
-    *LiteLLMRoutes.skill_hub_routes.value,
+_NON_MODEL_LLM_ROUTES: Final = (
+    *LiteLLMRoutes.agent_inference_routes.value,
     *LiteLLMRoutes.trace_telemetry_routes.value,
     *ANTHROPIC_SKILL_ROUTES,
     *GOOGLE_AGENT_ROUTES,
@@ -231,7 +229,7 @@ class RouteChecks:
             method: Final = RouteChecks.get_request_method(request)
             if method and hosted.allows_resource(method, route):
                 return True
-            if RouteChecks.check_route_access(route, _HOSTED_RESOURCE_ROUTES):
+            if RouteChecks.check_route_access(route, _NON_MODEL_LLM_ROUTES):
                 raise HTTPException(403, "This operation is outside the scope of the Gateway sign-in")
             if auth_managed_route(route) == "model":
                 if not auth_managed_agent_route_allowed(route, method):
