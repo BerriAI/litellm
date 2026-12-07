@@ -249,6 +249,96 @@
       }
     ]
   },
+  "clear_thinking_retry": {
+    "status": 400,
+    "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+    "thinking": {
+      "type": "adaptive"
+    },
+    "cases": [
+      {
+        "name": "clear_thinking_edit_keeps_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            },
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "any_clear_thinking_version_keeps_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20990101"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "other_edits_drop_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "edits_not_a_list_drop_thinking",
+        "context_management": {
+          "edits": {
+            "type": "clear_thinking_20251015"
+          }
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "clear_thinking_edit_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": false,
+        "retried": false
+      },
+      {
+        "name": "other_edits_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": false,
+        "retried": true
+      }
+    ]
+  },
   "claude_strict_tools_rejection": [
     {
       "name": "too_many_strict_tools",

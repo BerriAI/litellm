@@ -30,6 +30,7 @@ import pytest
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
+from litellm.types.llms.openai import AllMessageValues
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -295,3 +296,42 @@ async def test_langgraph_async_stream_delivers_every_step_of_the_run_before_its_
     streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) async for chunk in response]
 
     assert streamed == [("25 * 4", None), (" is 100", None), (None, "stop")]
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_langgraph_estimated_usage_leaves_out_the_audio_it_never_sends():
+    from litellm.llms.langgraph.chat.transformation import LangGraphConfig
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            LangGraphConfig()
+            .transform_response(
+                model="langgraph/agent",
+                raw_response=httpx.Response(200, json={"messages": [{"type": "ai", "content": "It asks for Friday."}]}),
+                model_response=ModelResponse(),
+                logging_obj=None,
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

@@ -296,6 +296,37 @@ async def test_invoke_agent_a2a_handles_none_agent_card_params():
         assert "no URL configured" in body["error"]["message"]
 
 
+def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_carry() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/busy")
+    async def busy() -> None:
+        raise ProxyException(
+            message="busy",
+            type="rate_limit_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "3", "X-Busy-Reason": "queue full \u2192 retry"},
+        )
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app).post("/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"})
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert "x-busy-reason" not in response.headers
+    assert response.json()["error"]["code"] == -32000
+
+
 @pytest.mark.parametrize(
     "provider, model, key, subject, verified, expected_prefix",
     [
