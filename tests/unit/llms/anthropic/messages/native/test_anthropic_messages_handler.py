@@ -4503,3 +4503,74 @@ async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_
     assert rejected.status_code == 400
     assert rejected.message == f"litellm.BadRequestError: {error}"
     assert provider_calls == 0
+
+
+class TestOpenaiThinkingRoutesToResponsesChatOptOut:
+    """#56800: /v1/messages with thinking enabled must not force openai/responses/
+    when the deployment is pinned to chat or uses a non-OpenAI api_base."""
+
+    def test_custom_api_base_not_routed_to_responses(self):
+        """A non-OpenAI api_base (e.g. DeepSeek) cannot serve /responses."""
+        from litellm.llms.anthropic.messages.adapters.handler import (
+            LiteLLMMessagesToCompletionTransformationHandler,
+        )
+
+        thinking = {"type": "enabled", "budget_tokens": 5000}
+        completion_kwargs = {
+            "model": "openai/deepseek-flash",
+            "custom_llm_provider": "openai",
+            "api_base": "https://api.deepseek.com",
+            "reasoning_effort": "medium",
+        }
+        LiteLLMMessagesToCompletionTransformationHandler._route_openai_thinking_to_responses_api_if_needed(
+            completion_kwargs, thinking=thinking
+        )
+        assert completion_kwargs["model"] == "openai/deepseek-flash"
+
+    def test_chat_completions_opt_out_not_routed(self):
+        """litellm.use_chat_completions_url_for_anthropic_messages opts out."""
+        import litellm
+        from litellm.llms.anthropic.messages.adapters.handler import (
+            LiteLLMMessagesToCompletionTransformationHandler,
+        )
+
+        original = litellm.use_chat_completions_url_for_anthropic_messages
+        try:
+            litellm.use_chat_completions_url_for_anthropic_messages = True
+            thinking = {"type": "enabled", "budget_tokens": 5000}
+            completion_kwargs = {"model": "openai/gpt-5.1", "reasoning_effort": "medium"}
+            LiteLLMMessagesToCompletionTransformationHandler._route_openai_thinking_to_responses_api_if_needed(
+                completion_kwargs, thinking=thinking
+            )
+            assert completion_kwargs["model"] == "openai/gpt-5.1"
+        finally:
+            litellm.use_chat_completions_url_for_anthropic_messages = original
+
+    def test_pinned_chat_mode_not_routed(self):
+        """A deployment with model_info.mode == 'chat' stays on chat/completions."""
+        from litellm.llms.anthropic.messages.adapters.transformation import (
+            openai_thinking_routes_to_responses,
+        )
+
+        assert (
+            openai_thinking_routes_to_responses(
+                "openai/gpt-5.1",
+                "openai",
+                {"type": "enabled"},
+                deployment_model_info={"mode": "chat"},
+            )
+            is False
+        )
+
+    def test_openai_default_still_routed(self):
+        """Control: plain OpenAI model without opt-outs still routes to Responses."""
+        from litellm.llms.anthropic.messages.adapters.handler import (
+            LiteLLMMessagesToCompletionTransformationHandler,
+        )
+
+        thinking = {"type": "enabled", "budget_tokens": 5000}
+        completion_kwargs = {"model": "openai/gpt-5.1", "reasoning_effort": "medium"}
+        LiteLLMMessagesToCompletionTransformationHandler._route_openai_thinking_to_responses_api_if_needed(
+            completion_kwargs, thinking=thinking
+        )
+        assert completion_kwargs["model"] == "openai/responses/gpt-5.1"

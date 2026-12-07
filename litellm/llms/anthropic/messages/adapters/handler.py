@@ -588,8 +588,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         custom_llm_provider: Final = completion_kwargs.get("custom_llm_provider")
         if not isinstance(model, str) or thinking is None:
             return
+        api_base: Final = completion_kwargs.get("api_base")
         if not openai_thinking_routes_to_responses(
-            model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, thinking
+            model,
+            custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            thinking,
+            api_base=api_base if isinstance(api_base, str) else None,
+            deployment_model_info=model_info_with_request_base_model(completion_kwargs),
         ):
             return
 
