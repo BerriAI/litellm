@@ -1,12 +1,18 @@
 import re
 from collections.abc import Collection, Iterable, Mapping
+from types import MappingProxyType
 from typing import Final, cast
 
+import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import AZURE_SPEECH_FAST_TRANSCRIPTION_PATH, AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX
 from litellm.proxy._types import (
+    ANTHROPIC_MESSAGE_ROUTES,
+    GOOGLE_MODEL_ROUTES,
     MODEL_LIST_ROUTES,
+    OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES,
     UI_TEAM_ID,
     CommonProxyErrors,
     KeyManagementRoutes,
@@ -17,14 +23,18 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.dpop import is_dpop_session
+from litellm.proxy.common_utils.http_parsing_utils import read_request_path_params
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
+    auth_managed_route,
     auth_route_matches_denied,
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
 )
+from litellm.types.llms.watsonx import WatsonXAIEndpoint
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -130,6 +140,148 @@ def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object
     return (metadata or {}).get("allowed_passthrough_routes")
 
 
+_BUILTIN_OPENAI_ROUTES: Final = frozenset(LiteLLMRoutes.openai_routes.value).intersection(
+    LiteLLMRoutes.llm_api_routes.value
+)
+_OPENAI_V1_ROUTES: Final = frozenset(path for path in _BUILTIN_OPENAI_ROUTES if path.startswith("/v1/"))
+_NATIVE_MODELS: Final = _BUILTIN_OPENAI_ROUTES.union(
+    ANTHROPIC_MESSAGE_ROUTES,
+    GOOGLE_MODEL_ROUTES,
+    LiteLLMRoutes.apply_guardrail_routes.value,
+    (path for path in LiteLLMRoutes.litellm_native_routes.value if path.startswith(("/rag/", "/v1/rag/"))),
+)
+_MODEL_READS: Final = frozenset(
+    (
+        *MODEL_LIST_ROUTES,
+        *LiteLLMRoutes.model_info_routes.value,
+        "/auto_router/session",
+        "/cursor/models",
+        "/cursor/v1/models",
+    )
+)
+_PROVIDER_PREDICTIONS: Final = frozenset(
+    (
+        "/nvidia_nim/{model:path}/v1/infer",
+        "/nvidia_nim/v2/models/{model}/infer",
+        "/cohere/v1/chat",
+        "/cohere/v2/chat",
+        "/cohere/v1/embed",
+        "/cohere/v2/embed",
+        "/cohere/v1/generate",
+        "/cohere/v1/rerank",
+        "/cohere/v2/rerank",
+        *(f"/anthropic{path}" for path in ANTHROPIC_MESSAGE_ROUTES if path.startswith("/v1/")),
+        "/anthropic/v1/chat/completions",
+        "/anthropic/v1/count_tokens",
+        "/gemini/countTokens",
+        "/deepgram/v1/listen",
+        "/deepgram/v1/speak",
+        "/assemblyai/v2/transcript",
+        "/eu.assemblyai/v2/transcript",
+        f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}{AZURE_SPEECH_FAST_TRANSCRIPTION_PATH}",
+        "/azure_speech/speech/recognition/{mode}/cognitiveservices/v1",
+        "/laya/v1/systemone",
+        "/bespoke/v1/systemone",
+        *(f"/watsonx{path.value}" for path in WatsonXAIEndpoint if "/text/" in path.value),
+    )
+)
+_VERTEX_PREDICTION: Final = re.compile(
+    r"/(?:vertex_ai|vertex-ai)/v1(?:beta1)?/projects/[^/]+/locations/[^/]+/(?:publishers/[^/]+/models|endpoints)/[^/]+:"
+    r"(?:countTokens|generateContent|streamGenerateContent|embedContent|batchEmbedContents|predict|predictLongRunning|"
+    r"rawPredict|streamRawPredict)"
+)
+_PROVIDER_PREFIX_BY_HOST: Final = MappingProxyType(
+    {
+        "api.anthropic.com": "/anthropic",
+        "api.assemblyai.com": "/assemblyai",
+        "api.eu.assemblyai.com": "/eu.assemblyai",
+        "api.cohere.ai": "/cohere",
+        "api.cohere.com": "/cohere",
+        "api.deepgram.com": "/deepgram",
+        "generativelanguage.googleapis.com": "/gemini",
+    }
+)
+
+
+def _model_api_method_allowed(route: str, method: str) -> bool:
+    if route in _MODEL_READS:
+        return method == "GET"
+    return method == "POST" or auth_managed_route(route) != "model"
+
+
+def _is_deployment_model_path(route: str) -> bool:
+    return route.startswith(("/engines/", "/openai/deployments/")) and auth_managed_route(route) == "model"
+
+
+def _provider_model_operation(prefix: str, upstream: str, method: str) -> bool:
+    if prefix in OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES:
+        if prefix in ("/azure", "/azure_ai") and upstream.startswith("/openai/deployments/"):
+            return method == "POST" and auth_managed_route(upstream) == "model"
+        path: Final = (
+            upstream.removeprefix("/openai")
+            if prefix in ("/azure", "/azure_ai") and upstream.startswith("/openai/v1/")
+            else upstream
+        )
+        versioned: Final = path if path.startswith("/v1/") else f"/v1{path}"
+        return RouteChecks.check_route_access(versioned, _OPENAI_V1_ROUTES) and _model_api_method_allowed(
+            versioned, method
+        )
+    if prefix in ("/anthropic", "/cohere") and upstream == "/v1/models":
+        return method == "GET"
+    if prefix == "/gemini":
+        google_path: Final = upstream.removeprefix("/v1") if upstream.startswith("/v1/models/") else upstream
+        if google_path in ("/models", "/v1/models", "/v1beta/models"):
+            return method == "GET"
+        if RouteChecks.check_route_access(google_path, GOOGLE_MODEL_ROUTES):
+            return _model_api_method_allowed(google_path, method)
+    if prefix == "/backend-api/codex":
+        return (method, upstream) in (("GET", "/models"), ("POST", "/responses"))
+    if prefix == "/bedrock" and upstream.startswith("/model/"):
+        from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BEDROCK_ENDPOINT_ACTIONS
+
+        model, _, action = upstream[len("/model/") :].rpartition("/")
+        return method == "POST" and bool(model) and action in BEDROCK_ENDPOINT_ACTIONS
+    route: Final = prefix + upstream
+    if method == "GET":
+        return route == f"/watsonx{WatsonXAIEndpoint.AVAILABLE_MODELS.value}"
+    return method == "POST" and (
+        RouteChecks.check_route_access(route, _PROVIDER_PREDICTIONS) or bool(_VERTEX_PREDICTION.fullmatch(route))
+    )
+
+
+def _configured_model_operation(route: str, method: str, request: Request) -> bool:
+    """Recognize the operation at the configured HTTP target using the subpath captured by the router."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+        InitPassThroughEndpointHelpers,
+    )
+
+    registration: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
+    if registration is None or registration.get("auth") is not True:
+        return False
+    target: Final = (registration.get("passthrough_params") or {}).get("target")
+    subpath: Final = (read_request_path_params(request) or {}).get("subpath", "")
+    if not isinstance(target, str) or not isinstance(subpath, str):
+        return False
+    try:
+        url: Final = httpx.URL(
+            HttpPassThroughEndpointHelpers.construct_target_url_with_subpath(target, subpath, bool(subpath))
+        )
+    except httpx.InvalidURL:
+        return False
+    if url.scheme not in ("http", "https") or not url.host:
+        return False
+    provider: Final = _PROVIDER_PREFIX_BY_HOST.get(url.host)
+    if provider is not None:
+        return url.scheme == "https" and url.port is None and _provider_model_operation(provider, url.path, method)
+    path: Final = url.path.removeprefix("/openai") if url.path.startswith("/openai/v1/") else url.path
+    if method == "POST" and auth_managed_route(path) == "model":
+        return True
+    from litellm.proxy.pass_through_endpoints.managed_id_rewriter import response_operation
+
+    return (method == "GET" and path in ("/models", "/v1/models")) or response_operation(path, method) is not None
+
+
 class RouteChecks:
     @staticmethod
     def check_route_enabled(route: str) -> None:
@@ -165,9 +317,27 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
+        if valid_token.allowed_routes == ["hosted_model_routes"] and is_dpop_session(valid_token):
+            RouteChecks.require_model_operation(route, valid_token, request)
+            return True
         if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
+
+    @staticmethod
+    def require_model_operation(route: str, caller: UserAPIKeyAuth, request: Request | None) -> None:
+        from .auth_utils import request_dispatched_to_pass_through_endpoint
+
+        method: Final = RouteChecks.get_request_method(request)
+        configured: Final = request_dispatched_to_pass_through_endpoint(request)
+        if method is None or not (
+            _configured_model_operation(route, method, request)
+            if configured and request is not None
+            else RouteChecks.is_model_operation(route, method)
+        ):
+            raise HTTPException(403, "This operation is outside the scope of the Gateway sign-in")
+        if configured or RouteChecks.is_auth_enforced_pass_through_route(route, method):
+            RouteChecks._require_auth_pass_through_access(route, caller)
 
     @staticmethod
     def password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
@@ -509,6 +679,22 @@ class RouteChecks:
         return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
+    def is_model_operation(route: str, method: str) -> bool:
+        """Classify the model operation served by the dispatched route."""
+        if any(segment in (".", "..") for segment in route.split("/")):
+            return False
+        if _is_deployment_model_path(route):
+            return method == "POST"
+        if route in _MODEL_READS or RouteChecks.check_route_access(route, _NATIVE_MODELS):
+            return _model_api_method_allowed(route, method)
+        if method == "POST" and RouteChecks.is_builtin_eu_jev_decision_route(route):
+            return True
+        prefix: Final = next(
+            (p for p in LiteLLMRoutes.mapped_pass_through_routes.value if route.startswith(p + "/")), None
+        )
+        return prefix is not None and _provider_model_operation(prefix, route[len(prefix) :], method)
+
+    @staticmethod
     def is_llm_api_route(route: str) -> bool:
         """
         Helper to checks if provided route is an OpenAI route
@@ -522,50 +708,17 @@ class RouteChecks:
         if not isinstance(route, str):
             return False
 
-        if route in LiteLLMRoutes.openai_routes.value:
-            return True
-
-        if route in LiteLLMRoutes.anthropic_routes.value:
-            return True
-
-        if route in LiteLLMRoutes.google_routes.value:
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.agent_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
-            return True
-
-        # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
-        # Check for routes with placeholders or wildcard patterns
-        for openai_route in LiteLLMRoutes.openai_routes.value:
-            # Replace placeholders with regex pattern
-            # placeholders are written as "/threads/{thread_id}"
-            if "{" in openai_route:
-                if RouteChecks._route_matches_pattern(route=route, pattern=openai_route):
-                    return True
-            # Check for wildcard patterns like "/containers/*"
-            if RouteChecks.is_wildcard_pattern(pattern=openai_route):
-                if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=openai_route):
-                    return True
-
-        # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"
-        for google_route in LiteLLMRoutes.google_routes.value:
-            if "{" in google_route:
-                if RouteChecks._route_matches_pattern(route=route, pattern=google_route):
-                    return True
-
-        # Check for Anthropic routes with placeholders
-        for anthropic_route in LiteLLMRoutes.anthropic_routes.value:
-            if "{" in anthropic_route:
-                if RouteChecks._route_matches_pattern(route=route, pattern=anthropic_route):
-                    return True
-
-        if RouteChecks._is_azure_openai_route(route=route):
+        if _is_deployment_model_path(route) or any(
+            RouteChecks.check_route_access(route, group.value)
+            for group in (
+                LiteLLMRoutes.openai_routes,
+                LiteLLMRoutes.anthropic_routes,
+                LiteLLMRoutes.google_routes,
+                LiteLLMRoutes.mcp_inference_routes,
+                LiteLLMRoutes.agent_inference_routes,
+                LiteLLMRoutes.litellm_native_routes,
+            )
+        ):
             return True
 
         for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
@@ -630,25 +783,6 @@ class RouteChecks:
         return team_id == UI_TEAM_ID and RouteChecks.is_info_route(route)
 
     @staticmethod
-    def _is_azure_openai_route(route: str) -> bool:
-        """
-        Check if route is a route from AzureOpenAI SDK client
-
-        eg.
-        route='/openai/deployments/vertex_ai/gemini-1.5-flash/chat/completions'
-        """
-        # Ensure route is a string before attempting regex matching
-        if not isinstance(route, str):
-            return False
-        # Add support for deployment and engine model paths
-        deployment_pattern: Final = r"^/openai/deployments/[^/]+/[^/]+/chat/completions$"
-        engine_pattern: Final = r"^/engines/[^/]+/chat/completions$"
-
-        if re.match(deployment_pattern, route) or re.match(engine_pattern, route):
-            return True
-        return False
-
-    @staticmethod
     def _route_matches_pattern(route: str, pattern: str) -> bool:
         """
         Check if route matches the pattern placed in proxy/_types.py
@@ -667,31 +801,16 @@ class RouteChecks:
         if not isinstance(route, str):
             return False
 
-        def _placeholder_to_regex(match: re.Match[str]) -> str:
-            placeholder: Final = match.group(0).strip("{}")
-            if not placeholder.endswith(":path"):
-                return r"[^/]+"
-            # A ":path" placeholder takes whatever the router's own path
-            # converter takes, slashes and colons alike, so an id spelled with
-            # either (or both) still matches the template it was mounted under.
-            #
-            # Before a ":" literal of the template's own (the Google routes end
-            # in ":generateContent" and friends) the value may also be empty,
-            # since those routes then take the model from the body. The "$"
-            # anchor below keeps that suffix from matching a different verb.
-            #
-            # "[\s\S]" rather than ".", because "." stops at a newline and the
-            # path converter does not: a %0A anywhere in the value would leave
-            # the route unmatched here while still reaching the handler, which
-            # turns this gate into a bypass for the lists built on it.
-            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
+        pieces: Final = re.split(r"(\{[^}]+\})", pattern)
 
-        pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
-        # Anchor the pattern to match the entire string
-        pattern = f"^{pattern}$"
-        if re.match(pattern, route):
-            return True
-        return False
+        def expression(index: int, piece: str) -> str:
+            if index % 2 == 0:
+                return re.escape(piece)
+            if not piece.endswith(":path}"):
+                return r"[^/]+"
+            return r"[\s\S]*" if ":" in pieces[index + 1] else r"[\s\S]+"
+
+        return re.fullmatch("".join(expression(index, piece) for index, piece in enumerate(pieces)), route) is not None
 
     @staticmethod
     def is_wildcard_pattern(pattern: str) -> bool:
@@ -724,35 +843,13 @@ class RouteChecks:
         Returns:
             bool: True if route is allowed, False otherwise
         """
-        #########################################################
-        # exact match route is in allowed_routes
-        #########################################################
         if route in allowed_routes:
             return True
-
-        #########################################################
-        # wildcard match route is in allowed_routes
-        # e.g calling /anthropic/v1/messages is allowed if allowed_routes has /anthropic/*
-        #########################################################
-        if any(
-            RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
-            for allowed_route in allowed_routes
-            if RouteChecks.is_wildcard_pattern(pattern=allowed_route)
-        ):
-            return True
-
-        #########################################################
-        # pattern match route is in allowed_routes
-        # pattern: "/threads/{thread_id}"
-        # route: "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
-        # returns: True
-        #########################################################
-        if any(  # Check pattern match
-            RouteChecks._route_matches_pattern(route=route, pattern=allowed_route) for allowed_route in allowed_routes
-        ):
-            return True
-
-        return False
+        return any(
+            RouteChecks.route_matches_wildcard_pattern(route, entry)
+            for entry in allowed_routes
+            if RouteChecks.is_wildcard_pattern(entry)
+        ) or any(RouteChecks._route_matches_pattern(route, entry) for entry in allowed_routes if "{" in entry)
 
     @staticmethod
     def get_request_method(request: Request | None) -> str | None:

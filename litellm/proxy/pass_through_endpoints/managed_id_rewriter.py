@@ -32,7 +32,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -42,17 +43,19 @@ from typing import (
 )
 from urllib.parse import quote, unquote
 
+import httpx
 from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
     resolve_resource_owner_id,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth, hash_token
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.repositories.managed_file_repository import ManagedFileRepository
@@ -847,20 +850,12 @@ def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue
     return None
 
 
-class _StreamedResponseIdRewriter:
-    __slots__ = ("_is_create_route", "_pending", "_prisma_client", "_provider", "_replacement", "_user_api_key_dict")
+_AdvertiseResponseId = Callable[[str, Mapping[str, JsonValue]], Awaitable[str]]
 
-    def __init__(
-        self,
-        provider: str,
-        user_api_key_dict: UserAPIKeyAuth,
-        prisma_client: PrismaClient,
-        is_create_route: bool,
-    ) -> None:
-        self._provider: Final = provider
-        self._user_api_key_dict: Final = user_api_key_dict
-        self._prisma_client: Final = prisma_client
-        self._is_create_route: Final = is_create_route
+
+class _StreamedResponseIdRewriter:
+    def __init__(self, advertise: _AdvertiseResponseId) -> None:
+        self._advertise: Final = advertise
         self._pending = b""
         self._replacement: tuple[bytes, bytes] | None = None
 
@@ -882,22 +877,14 @@ class _StreamedResponseIdRewriter:
         if first is None:
             return None
         raw_id, snapshot = first
-        managed_id: Final = await _mint_or_reuse_object(
-            raw_id,
-            self._provider,
-            "response",
-            snapshot,
-            self._user_api_key_dict,
-            self._prisma_client,
-            self._is_create_route,
-        )
+        managed_id: Final = await self._advertise(raw_id, snapshot)
         return raw_id.encode(), managed_id.encode()
 
     def _rewrite(self, frames: bytes) -> bytes:
         if self._replacement is None:
             return frames
         raw_id, managed_id = self._replacement
-        return frames.replace(raw_id, managed_id)
+        return frames if raw_id == managed_id else frames.replace(raw_id, managed_id)
 
 
 async def rewrite_streamed_response_ids(
@@ -924,12 +911,19 @@ async def rewrite_streamed_response_ids(
             yield chunk
         return
 
-    rewriter: Final = _StreamedResponseIdRewriter(
-        provider=provider,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
-        is_create_route="{" not in canonical,
-    )
+    async def advertise(raw_id: str, snapshot: Mapping[str, JsonValue]) -> str:
+        return await _mint_or_reuse_object(
+            raw_id, provider, "response", snapshot, user_api_key_dict, prisma_client, "{" not in canonical
+        )
+
+    async for chunk in _stream_response_ids(stream, advertise):
+        yield chunk
+
+
+async def _stream_response_ids(
+    stream: AsyncGenerator[bytes, None], advertise: _AdvertiseResponseId
+) -> AsyncGenerator[bytes, None]:
+    rewriter: Final = _StreamedResponseIdRewriter(advertise)
     async for chunk in stream:
         rewritten_frames = await rewriter.feed(chunk)
         if rewritten_frames:
@@ -937,6 +931,85 @@ async def rewrite_streamed_response_ids(
     tail: Final = rewriter.flush()
     if tail:
         yield tail
+
+
+def response_operation(path: str, method: str) -> tuple[str, str | None] | None:
+    prefix, anchor, tail = path.partition("/responses")
+    if not anchor or prefix not in ("", "/v1", "/openai/v1") or (tail and not tail.startswith("/")):
+        return None
+    collection: Final = prefix + anchor
+    match method, tail.split("/"):
+        case "POST", [""] | ["", "compact" | "input_tokens"]:
+            return collection, None
+        case "GET", ["", response_id] | ["", response_id, "input_items"] if response_id:
+            return collection, response_id
+        case "POST", ["", response_id, "cancel"] if response_id:
+            return collection, response_id
+        case _:
+            raise HTTPException(403, "This Responses operation is outside the scope of the Gateway sign-in")
+
+
+@dataclass(frozen=True)
+class HostedResponseOwner:
+    target_digest: str
+    caller: UserAPIKeyAuth
+    prisma: PrismaClient
+
+    @classmethod
+    async def for_request(
+        cls, url: httpx.URL, method: str, body: Mapping[str, object], caller: UserAPIKeyAuth
+    ) -> HostedResponseOwner | None:
+        from litellm.proxy.proxy_server import prisma_client
+
+        op: Final = response_operation(url.path, method)
+        if op is None:
+            return None
+        if not caller.user_id or prisma_client is None:
+            raise HTTPException(503, "Gateway response ownership is unavailable")
+        collection, addressed = op
+        target: Final = url.copy_with(path=collection, query=None, fragment=None)
+        owner: Final = cls(hash_token(str(target)), caller, prisma_client)
+        if addressed is not None:
+            await owner._check_owner(addressed, record=False)
+            return None
+        options: Final = as_str_mapping(body.get("prompt_cache_options")) or {}
+        for response_id in (body.get("previous_response_id"), options.get("comparison_response_id")):
+            if isinstance(response_id, str) and response_id:
+                await owner._check_owner(response_id, record=False)
+        return owner if url.path == collection else None
+
+    async def _check_owner(self, response_id: str, *, record: bool) -> None:
+        key: Final = "hosted-response:" + hash_token(self.target_digest + "/" + response_id)
+        try:
+            table: Final = ManagedObjectRepository(self.prisma, use_writer=True).table
+            if record:
+                inserted: Final = await table.create_many(
+                    data=[
+                        {
+                            "unified_object_id": key,
+                            "model_object_id": key,
+                            "file_purpose": "hosted_response",
+                            "file_object": "{}",
+                            "created_by": self.caller.user_id,
+                            "team_id": self.caller.team_id,
+                        }
+                    ],
+                    skip_duplicates=True,
+                )
+                if inserted:
+                    return
+            row: Final = await table.find_unique(where={"model_object_id": key})
+        except Exception as exc:
+            raise HTTPException(503, "Gateway response ownership is unavailable") from exc
+        if row is None or row.created_by != self.caller.user_id or row.team_id != self.caller.team_id:
+            raise HTTPException(403, "This response does not belong to the signed-in user and team")
+
+    async def record(self, raw_id: str, _snapshot: Mapping[str, JsonValue]) -> str:
+        await self._check_owner(raw_id, record=True)
+        return raw_id
+
+    def observe_stream(self, stream: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
+        return _stream_response_ids(stream, self.record)
 
 
 # ---------------------------------------------------------------------------

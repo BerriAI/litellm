@@ -1,13 +1,14 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
-from fastapi import HTTPException, Request
-from starlette.routing import compile_path
+from fastapi import FastAPI, HTTPException, Request
+from starlette.routing import Match, compile_path
+from starlette.types import Scope
 
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
@@ -5117,6 +5118,7 @@ def test_is_llm_api_route():
     assert RouteChecks.is_llm_api_route("/v1/chat/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/embeddings") is True
+    assert RouteChecks.runs_inference_checks("/engines/provider/deployment/embeddings") is True
     assert RouteChecks.is_llm_api_route("/v1/images/generations") is True
     assert RouteChecks.is_llm_api_route("/v1/threads/thread_12345") is True
     assert RouteChecks.is_llm_api_route("/bedrock/model/invoke") is True
@@ -5417,3 +5419,208 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize(
+    "method,path,allowed",
+    [
+        ("GET", "/v1/models", True),
+        ("POST", "/v1/chat/completions", True),
+        ("POST", "/v1/messages/count_tokens", True),
+        ("POST", "/claude_code_gateway/v1/messages/count_tokens", True),
+        ("POST", "/v1/embeddings", True),
+        ("POST", "/engines/deployment/embeddings", True),
+        ("POST", "/engines/provider/deployment/embeddings", True),
+        ("POST", "/openai/deployments/group/provider/deployment/chat/completions", True),
+        ("POST", "/openai/deployments/deployment/images/generations", True),
+        ("POST", "/openai/deployments/provider/deployment/images/edits", True),
+        ("GET", "/openai/deployments/provider/deployment/images/edits", False),
+        ("POST", "/v1/audio/transcriptions", True),
+        ("POST", "/v1/images/generations", True),
+        ("POST", "/v2/rerank", True),
+        ("GET", "/v1/responses/previous/input_items", True),
+        ("POST", "/v1beta/models/publishers/google/models/example:countTokens", True),
+        ("POST", "/anthropic/v1/messages/count_tokens", True),
+        ("POST", "/nvidia_nim/nim-page-elements/v1/infer", True),
+        ("POST", "/eu_jev/v1/systemone", True),
+        ("POST", "/deepgram/v1/listen", True),
+        ("POST", "/bedrock/model/selected/converse", True),
+        ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", True),
+        ("POST", "/cohere/v2/embed", True),
+        ("POST", "/cohere/v2/rerank", True),
+        ("POST", "/mistral/v1/chat/completions", True),
+        ("POST", "/vllm/v1/completions", True),
+        ("POST", "/openrouter/v1/chat/completions", True),
+        ("POST", "/gigachat/chat/completions", True),
+        ("GET", "/openai_passthrough/v1/responses/previous/input_items", True),
+        ("POST", "/azure/openai/deployments/deployment/images/generations", True),
+        ("POST", "/azure_ai/openai/v1/chat/completions", True),
+        ("POST", "/gemini/v1beta/models/example:generateContent", True),
+        ("POST", "/laya/v1/systemone", True),
+        ("POST", "/bespoke/v1/systemone", True),
+        ("POST", "/backend-api/codex/responses", True),
+        ("GET", "/backend-api/codex/models", True),
+        ("GET", "/opensearch/v1/models", False),
+        ("POST", "/milvus/v1/chat/completions", False),
+        ("GET", "/opensearch/v1/files", False),
+        ("POST", "/bedrock/v1/chat/completions", False),
+        ("POST", "/deepgram/v1/embeddings", False),
+        ("GET", "/openai/v1/organization/projects", False),
+        ("GET", "/v1/embeddings", False),
+        ("GET", "/v1beta/agents", False),
+        ("GET", "/model_group/info", True),
+        ("GET", "/auto_router/session", True),
+        ("POST", "/auto_router/session", False),
+        ("GET", "/claude-code/plugins", False),
+        ("POST", "/v1/skills", False),
+        ("GET", "/v1/mcp/server", False),
+        ("GET", "/v1/traces", False),
+        ("POST", "/v1/messages", True),
+        ("GET", "/v1/messages", False),
+        ("POST", "/messages", False),
+        ("POST", "/responses", True),
+        ("POST", "/v1/responses/compact", True),
+        ("DELETE", "/skill-hub/skills/example", False),
+        ("POST", "/skill-hub/skills/example/publish", False),
+        ("GET", "/skill-hub/submissions", False),
+        ("GET", "/v1/agents", False),
+        ("POST", "/v1/agents", False),
+        ("POST", "/mcp", False),
+        ("POST", "/mcp-rest/tools/list", False),
+        ("GET", "/spend/logs", False),
+    ],
+)
+def test_hosted_model_routes(method: str, path: str, allowed: bool) -> None:
+    assert RouteChecks.is_model_operation(path, method) is allowed
+
+
+def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant() -> None:
+    path: Final = "/watsonx/ml/v1/text/generation"
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+    caller: Final = UserAPIKeyAuth()
+    with pytest.raises(HTTPException) as denied:
+        RouteChecks.require_model_operation(path, caller, request)
+    assert denied.value.status_code == 403
+    allowed: Final = caller.model_copy(update={"team_metadata": {"allowed_passthrough_routes": ["/watsonx"]}})
+    RouteChecks.require_model_operation(path, allowed, request)
+
+
+@pytest.fixture
+def configured_model_app() -> Iterator[FastAPI]:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    app: Final = FastAPI()
+    endpoint_id: Final = "hosted-route-policy-test"
+    exact: Final = InitPassThroughEndpointHelpers.add_exact_path_route
+    subpath: Final = InitPassThroughEndpointHelpers.add_subpath_route
+    try:
+        for register, path, methods, target, auth in (
+            (exact, "/policy-test/model", ["GET"], "https://upstream.example/status", True),
+            (exact, "/policy-test/model", ["POST"], "https://upstream.example/v1/embeddings", True),
+            (subpath, "/policy-test/cohere", ["POST"], "https://api.cohere.com/v2", True),
+            (exact, "/policy-test/custom-embed", ["POST"], "https://upstream.example/v2/embed", True),
+            (exact, "/policy-test/transcribe", ["POST"], "https://api.eu.assemblyai.com/v2/transcript", True),
+            (subpath, "/policy-test/relay", ["GET", "POST", "DELETE"], "https://upstream.example/v1", True),
+            (exact, "/policy-test/adapter", ["POST"], "custom_adapter.handler", True),
+            (exact, "/policy-test/public", ["POST"], "https://upstream.example/v1/embeddings", False),
+        ):
+            register(
+                app=app,
+                path=path,
+                target=target,
+                methods=methods,
+                auth=auth,
+                endpoint_id=endpoint_id,
+                custom_headers=None,
+                forward_headers=None,
+                merge_query_params=None,
+                dependencies=None,
+                cost_per_request=None,
+            )
+        yield app
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
+
+
+def _matched_request(app: FastAPI, method: str, path: str) -> Request:
+    scope: Final[Scope] = {"type": "http", "method": method, "path": path, "headers": []}
+    for route in app.router.routes:
+        match, child = route.matches(scope)
+        if match is Match.FULL:
+            return Request({**scope, **child})
+    pytest.fail(f"No route registered for {method} {path}")
+
+
+@pytest.mark.parametrize(
+    "method,path,operation",
+    [
+        ("POST", "/policy-test/model", "model"),
+        ("POST", "/policy-test/cohere/embed", "model"),
+        ("POST", "/policy-test/cohere/datasets", "denied"),
+        ("POST", "/policy-test/custom-embed", "denied"),
+        ("POST", "/policy-test/transcribe", "model"),
+        ("GET", "/policy-test/model", "denied"),
+        ("POST", "/policy-test/relay/chat/completions", "model"),
+        ("POST", "/policy-test/relay/responses", "model"),
+        ("GET", "/policy-test/relay/responses/reply-123", "model"),
+        ("GET", "/policy-test/relay/responses/reply-123/input_items", "model"),
+        ("POST", "/policy-test/relay/responses/reply-123/cancel", "model"),
+        ("POST", "/policy-test/relay/responses/reply-123/input_items", "denied"),
+        ("GET", "/policy-test/relay/responses/reply-123/cancel", "denied"),
+        ("DELETE", "/policy-test/relay/responses/reply-123", "denied"),
+        ("GET", "/policy-test/relay/responses/reply-123/metadata", "denied"),
+        ("POST", "/policy-test/relay/status", "denied"),
+        ("POST", "/policy-test/adapter", "denied"),
+        ("POST", "/policy-test/public", "denied"),
+    ],
+)
+def test_hosted_configured_passthrough_uses_the_registered_target(
+    configured_model_app: FastAPI, method: str, path: str, operation: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(team_metadata={"allowed_passthrough_routes": ["/policy-test"]})
+    request: Final = _matched_request(configured_model_app, method, path)
+    if operation == "model":
+        RouteChecks.require_model_operation(path, caller, request)
+    else:
+        with pytest.raises(HTTPException, match="outside the scope") as denied:
+            RouteChecks.require_model_operation(path, caller, request)
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "key_rules,team_rules,denial",
+    [
+        ({}, {}, "not allowed"),
+        ({"allowed_passthrough_routes": ["/policy-test"]}, {}, None),
+        ({"denied_passthrough_routes": ["/policy-test"]}, {"allowed_passthrough_routes": ["/policy-test"]}, "denied"),
+        ({"allowed_passthrough_routes": ["/policy-test"]}, {"denied_passthrough_routes": ["/policy-test"]}, "denied"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,path", [("POST", "/policy-test/model"), ("GET", "/policy-test/relay/responses/reply-123")]
+)
+def test_hosted_configured_inference_requires_passthrough_access(
+    configured_model_app: FastAPI,
+    key_rules: dict[str, object],
+    team_rules: dict[str, object],
+    denial: str | None,
+    method: str,
+    path: str,
+) -> None:
+    request: Final = _matched_request(configured_model_app, method, path)
+    caller: Final = UserAPIKeyAuth(metadata=key_rules, team_metadata=team_rules)
+    if denial is None:
+        RouteChecks.require_model_operation(path, caller, request)
+    else:
+        with pytest.raises(HTTPException, match=denial) as denied:
+            RouteChecks.require_model_operation(path, caller, request)
+        assert denied.value.status_code == 403
+
+
+def test_hosted_non_model_service_stays_outside_scope_with_a_passthrough_grant() -> None:
+    path: Final = "/langfuse/v1/chat/completions"
+    caller: Final = UserAPIKeyAuth(metadata={"allowed_passthrough_routes": ["/langfuse"]})
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+    with pytest.raises(HTTPException, match="outside the scope") as denied:
+        RouteChecks.require_model_operation(path, caller, request)
+    assert denied.value.status_code == 403

@@ -2235,3 +2235,51 @@ class TestListPassthroughIdsFromDb:
         where = pc.db.litellm_managedobjecttable.find_many.call_args.kwargs["where"]
         assert where["model_object_id"] == {"startswith": "passthrough:azure:"}
         assert pc.db.litellm_managedobjecttable.find_many.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hosted_response_owner_keeps_the_creating_user_team_and_upstream(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.managed_id_rewriter import HostedResponseOwner
+
+    rows = {}
+
+    async def create_many(*, data, skip_duplicates):
+        (record,) = data
+        key = record["model_object_id"]
+        if key in rows:
+            return 0
+        rows[key] = SimpleNamespace(**record)
+        return 1
+
+    table = SimpleNamespace(
+        create_many=create_many, find_unique=AsyncMock(side_effect=lambda where: rows.get(where["model_object_id"]))
+    )
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(litellm_managedobjecttable=table))
+    )
+    target = httpx.URL("https://gateway.example/v1/responses")
+    human = _user()
+    owner = await HostedResponseOwner.for_request(target, "POST", {}, human)
+    assert owner is not None
+    events = _response_stream_bytes()
+    assert await _collect(owner.observe_stream(_chunks(events, 13))) == events
+    assert await owner.record(RAW_RESPONSE_ID, {}) == RAW_RESPONSE_ID
+    addressed = target.join("responses/" + RAW_RESPONSE_ID)
+    assert await HostedResponseOwner.for_request(addressed, "GET", {}, human) is None
+    for other in (human.model_copy(update={"user_id": "other"}), human.model_copy(update={"team_id": None})):
+        duplicate = await HostedResponseOwner.for_request(target, "POST", {}, other)
+        assert duplicate is not None
+        with pytest.raises(HTTPException, match="does not belong"):
+            await duplicate.record(RAW_RESPONSE_ID, {})
+        with pytest.raises(HTTPException, match="does not belong"):
+            await HostedResponseOwner.for_request(
+                target.join("responses/compact"), "POST", {"previous_response_id": RAW_RESPONSE_ID}, other
+            )
+    with pytest.raises(HTTPException, match="does not belong"):
+        await HostedResponseOwner.for_request(addressed.copy_with(host="other.example"), "GET", {}, human)
