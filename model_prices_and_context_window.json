@@ -69528,7 +69528,7 @@
         "supports_web_search": true
     },
     "deepseek/deepseek-flash-latest": {
-        "alias_of": "deepseek/deepseek-v4-flash"
+        "alias_of": "deepseek/deepseek-flash"
     },
     "deepseek/deepseek-v4-flash-vision-exp": {
         "cache_creation_input_token_cost": 0.0,
@@ -85404,7 +85404,8 @@
             "/v1/chat/completions",
             "/v1/responses",
             "/v1/messages"
-        ]
+        ],
+        "supports_prompt_caching": true
     },
     "perplexity_orchestrator/google/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -85649,7 +85650,9 @@
             "/v1/chat/completions",
             "/v1/responses",
             "/v1/messages"
-        ]
+        ],
+        "supports_prompt_caching": true,
+        "supports_reasoning": true
     },
     "perplexity_orchestrator/perplexity/glm-5.3-flash": {
         "cache_read_input_token_cost": 0.0,
