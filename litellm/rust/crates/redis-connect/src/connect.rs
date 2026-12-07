@@ -28,8 +28,8 @@ pub struct HostServices {
 // litellm/constants.py REDIS_CLUSTER_HEALTH_CHECK_INTERVAL, the default _redis.py sets for cluster clients only
 const CLUSTER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(25);
 
-/// A breaker whose transitions are mirrored into `phase` and then reach `events`, for every client that talks to
-/// one Redis.
+/// A breaker whose transitions are mirrored into `phase` and then reach `events`, for every client
+/// that talks to one Redis.
 pub(crate) fn breaker(
     config: BreakerConfig,
     events: Option<Arc<dyn RedisEvents>>,

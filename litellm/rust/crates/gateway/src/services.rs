@@ -66,8 +66,13 @@ fn pre_call(services: &Services, took: Duration) {
 }
 
 fn record(services: &Services, call: &ServiceCall<'_>) {
-    if let Err(error) = services.record(call) {
-        tracing::warn!(service = ?call.service, %error, "recording a service call failed");
+    let service: &'static str = call.service.into();
+    recorded(services.record(call), service);
+}
+
+fn recorded(result: Result<(), StoreError>, what: &str) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "recording {what} failed");
     }
 }
 
@@ -148,8 +153,8 @@ impl Observer for DatabaseEvents {
     }
 }
 
-/// The Redis clients' calls and their breakers' transitions, handed to `logged` and recorded when `services` is
-/// set, with the breaker state gauge read from the breakers `hosts` holds.
+/// The Redis clients' calls and their breakers' transitions, handed to `logged` and recorded when
+/// `services` is set, with the breaker state gauge read from the breakers `hosts` holds.
 pub(crate) struct RedisCalls {
     pub(crate) logged: Arc<dyn RedisEvents>,
     pub(crate) services: Option<Arc<Services>>,
@@ -157,8 +162,8 @@ pub(crate) struct RedisCalls {
 }
 
 impl RedisCalls {
-    /// Sets the breaker state gauge from every breaker `hosts` holds, as Python's logger does when it starts and
-    /// on every breaker hook.
+    /// Sets the breaker state gauge from every breaker `hosts` holds, as Python's logger does when
+    /// it starts and on every breaker hook.
     pub(crate) fn record_breaker_phases(&self) {
         if let Some(services) = &self.services {
             recorded(
@@ -169,13 +174,8 @@ impl RedisCalls {
     }
 }
 
-fn recorded(result: Result<(), StoreError>, what: &str) {
-    if let Err(error) = result {
-        tracing::warn!(%error, "recording {what} failed");
-    }
-}
-
-/// The failure Python's breaker hook counts for a failed call. Only a Redis that did not answer counts.
+/// The failure Python's breaker hook counts for a failed call. Only a Redis that did not answer
+/// counts.
 fn breaker_failure(kind: FailureKind) -> Option<BreakerFailure> {
     match kind {
         FailureKind::Timeout => Some(BreakerFailure::Timeout),

@@ -15,8 +15,8 @@ pub struct RedisHosts {
     clients: Mutex<Vec<(ClientKey, WeakRedisClient)>>,
 }
 
-/// A breaker's server and the phase its transitions mirror, which is read without the breaker's own lock, so a
-/// transition observer, which runs under that lock, can read every breaker's phase.
+/// A breaker's server and the phase its transitions mirror, which is read without the breaker's own
+/// lock, so a transition observer, which runs under that lock, can read every breaker's phase.
 struct BreakerKey {
     endpoint: Option<Endpoint>,
     phase: Arc<Mutex<Phase>>,
@@ -86,8 +86,8 @@ impl RedisHosts {
             .collect()
     }
 
-    /// The phase of every breaker a caller still holds. It takes no breaker's lock, so a transition observer may
-    /// call it.
+    /// The phase of every breaker a caller still holds. It takes no breaker's lock, so a transition
+    /// observer may call it.
     pub fn breaker_phases(&self) -> Vec<Phase> {
         live(&self.breakers, WeakBreaker::upgrade)
             .iter()

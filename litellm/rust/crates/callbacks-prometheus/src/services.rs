@@ -8,8 +8,9 @@
 //! request and one failure under its error class and call type, and observes no latency, as
 //! `async_service_failure_hook` does.
 //!
-//! The Redis circuit breaker families are the ones `redis_breaker_hook` records: a gauge of how many breakers sit
-//! in each phase, the transitions counted by the phase moved to, and the Redis failures the breaker counts.
+//! The Redis circuit breaker families are the ones `redis_breaker_hook` records: a gauge of how
+//! many breakers sit in each phase, the transitions counted by the phase moved to, and the Redis
+//! failures the breaker counts.
 
 use std::{sync::Arc, time::Duration};
 
@@ -145,7 +146,8 @@ impl Services {
         })
     }
 
-    /// Sets the breaker state gauge to how many of `phases` sit in each phase, every phase included.
+    /// Sets the breaker state gauge to how many of `phases` sit in each phase, every phase
+    /// included.
     pub fn record_breaker_phases(&self, phases: &[Phase]) -> Result<(), StoreError> {
         Phase::VARIANTS.iter().try_for_each(|phase| {
             let count = phases.iter().filter(|seen| *seen == phase).count();
