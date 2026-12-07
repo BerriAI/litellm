@@ -1684,6 +1684,25 @@ async def test_auth_object_role_for_user_with_null_stored_role(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_auth_object_carries_the_key_owners_parallel_request_cap(cap: int | None) -> None:
+    from datetime import datetime
+
+    from litellm.proxy.auth.user_api_key_auth import return_user_api_key_auth_obj
+
+    auth_obj: Final = await return_user_api_key_auth_obj(
+        user_obj=LiteLLM_UserTable(user_id="1234", user_role="internal_user", max_parallel_requests=cap),
+        api_key="test-api-key",
+        parent_otel_span=None,
+        valid_token_dict={"token": "hash", "max_parallel_requests": 7},
+        route="/chat/completions",
+        start_time=datetime(2026, 1, 1),
+    )
+
+    assert (auth_obj.user_max_parallel_requests, auth_obj.max_parallel_requests) == (cap, 7)
+
+
+@pytest.mark.asyncio
 async def test_user_api_key_auth_websocket():
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
 

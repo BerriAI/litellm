@@ -242,6 +242,7 @@ _LIMIT_ATTRIBUTES: Final = (
     "budget_throttle_pct",
     "user_rpm_limit",
     "user_tpm_limit",
+    "user_max_parallel_requests",
     "team_rpm_limit",
     "team_tpm_limit",
     "team_member_rpm_limit",

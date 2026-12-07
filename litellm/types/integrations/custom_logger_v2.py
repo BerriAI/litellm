@@ -235,6 +235,7 @@ class KeyLimits(Record):
     budget_throttle_pct: Scalar | None = None
     user_rpm_limit: Scalar | None = None
     user_tpm_limit: Scalar | None = None
+    user_max_parallel_requests: Scalar | None = None
     team_rpm_limit: Scalar | None = None
     team_tpm_limit: Scalar | None = None
     team_member_rpm_limit: Scalar | None = None
