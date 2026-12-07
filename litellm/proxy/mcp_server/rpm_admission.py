@@ -6,13 +6,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 
 class RpmCharge(TypedDict):
     key: ReadOnly[str]
     value: ReadOnly[str]
     used: ReadOnly[int]
+    legacy_bucket: NotRequired[ReadOnly[str]]
 
 
 @dataclass(slots=True)

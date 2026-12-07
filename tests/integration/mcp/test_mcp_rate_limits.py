@@ -17,7 +17,56 @@ from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams
 
+from litellm.caching.dual_cache import DualCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+from litellm.proxy.mcp_server.rpm_admission import RpmCharge
+from litellm.proxy.utils import InternalUsageCache
+
 REMOVE_DATABASE: Final = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parallel_limit", "token_limit", "expected_slots"),
+    [(5, 100, 4), (3, 100, 3), (5, 75, 3)],
+    ids=["admitted", "parallel-limit", "token-limit"],
+)
+async def test_legacy_mcp_dispatch_preserves_the_shared_bucket_on_a_batch_miss(
+    tmp_path: Path, parallel_limit: int, token_limit: int, expected_slots: int
+) -> None:
+    with owned_redis(tmp_path) as server:
+        shared: Final = RedisCache(host=server.host, port=server.port, namespace="mcp")
+        cache: Final = DualCache(redis_cache=shared)
+        handler: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+        bucket: Final = "tool-key::2026-01-31-23-59::request_count"
+        await shared.async_set_cache(bucket, {"current_requests": 3, "current_tpm": 75, "current_rpm": 8}, ttl=60)
+        pending_writes: Final[list[tuple[str, object]]] = []
+        admission = handler.check_key_in_limits(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=cache,
+            data={},
+            call_type="call_mcp_tool",
+            max_parallel_requests=parallel_limit,
+            tpm_limit=token_limit,
+            rpm_limit=2,
+            current=None,
+            request_count_api_key=bucket,
+            rate_limit_type="key",
+            values_to_update_in_cache=pending_writes,
+            charge=RpmCharge(key="key", value="tool-key", used=2, legacy_bucket=bucket),
+        )
+        expected: Final = {"current_requests": expected_slots, "current_tpm": 75, "current_rpm": 8}
+        if expected_slots == 4:
+            assert await admission == expected
+            assert await cache.async_get_cache(bucket, local_only=True) == expected
+        else:
+            with pytest.raises(ProxyRateLimitError):
+                await admission
+        assert await shared.async_get_cache(bucket) == expected
+        assert pending_writes == []
 
 
 @asynccontextmanager

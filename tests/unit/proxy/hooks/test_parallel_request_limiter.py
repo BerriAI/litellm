@@ -282,6 +282,38 @@ async def test_legacy_mcp_dispatch_uses_the_original_key_charge_and_charges_a_ne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dispatch_at", "bucket_minute", "expected_rpm"),
+    [(FROZEN_INSTANT, LAST_MINUTE_OF_JANUARY, 2), (FIRST_MICROSECOND_OF_FEBRUARY, FIRST_MINUTE_OF_FEBRUARY, 0)],
+    ids=["arrival-bucket-evicted", "empty-next-minute"],
+)
+async def test_legacy_dispatch_recovers_only_the_rpm_paid_in_its_bucket(
+    dispatch_at: datetime, bucket_minute: str, expected_rpm: int
+) -> None:
+    cache: Final = DualCache()
+    envelope: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(cache), clock=_frozen_clock
+    )
+    key: Final = hash_token("mcp-tool")
+    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=2)
+    admission: Final = McpRpmAdmission()
+    await envelope.async_pre_call_hook(caller, cache, {}, "call_mcp_tool")
+    with mcp_rpm_step(admission):
+        await envelope.async_pre_call_hook(caller, cache, {}, "call_mcp_tool")
+    cold_cache: Final = DualCache()
+    usage: Final = InternalUsageCache(cold_cache)
+    dispatch: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=usage, clock=lambda: dispatch_at)
+    bucket: Final = f"{key}::{bucket_minute}::request_count"
+    with mcp_rpm_step(admission.take()):
+        await dispatch.async_pre_call_hook(caller, cold_cache, {}, "call_mcp_tool")
+    assert await usage.async_get_cache(bucket, None) == {
+        "current_requests": 1,
+        "current_tpm": 0,
+        "current_rpm": expected_rpm,
+    }
+
+
+@pytest.mark.asyncio
 async def test_mcp_dispatch_across_windows_charges_only_the_new_team_in_its_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

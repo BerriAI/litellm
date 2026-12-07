@@ -2,7 +2,7 @@ import asyncio
 import sys
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
@@ -14,6 +14,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_cache import RedisCache
 from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -119,6 +120,21 @@ def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
 
 _RateLimitScopeType: TypeAlias = Literal["key", "model_per_key", "user", "customer", "team"]
 _Counter: TypeAlias = Literal["current_requests", "current_tpm", "current_rpm"]
+
+# A batch miss can be a throttled Redis read. Reserve the dispatch slot against
+# the shared row without queuing a replacement snapshot from this worker.
+_RESERVE_MCP_SLOT: Final = """
+local stored = redis.call('GET', KEYS[1])
+local row = stored and cjson.decode(stored) or {current_requests=0, current_tpm=0, current_rpm=0}
+local requests = row.current_requests
+row.current_rpm = math.max(row.current_rpm, tonumber(ARGV[1]))
+if requests < tonumber(ARGV[2]) and row.current_tpm < tonumber(ARGV[3]) then
+    row.current_requests = requests + 1
+    redis.call('SET', KEYS[1], cjson.encode(row), 'EX', 60)
+end
+return {requests, row.current_tpm, row.current_rpm}
+"""
+_MCP_COUNTERS: Final = TypeAdapter(tuple[int, int, int])
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +244,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: Mapping[str, object],
         call_type: str,
         max_parallel_requests: int,
         tpm_limit: int,
@@ -237,8 +253,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         request_count_api_key: str,
         rate_limit_type: _RateLimitScopeType,
         values_to_update_in_cache: list[tuple[str, object]],
-        admitted_rpm: int | None = None,
-    ) -> dict[str, int]:
+        charge: RpmCharge | None = None,
+    ) -> Mapping[str, int]:
         verbose_proxy_logger.info("Current Usage of %s in this minute: %s", rate_limit_type, current)
         scope: Final = _RateLimitScope(
             rate_limit_type=rate_limit_type,
@@ -248,17 +264,29 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             tpm_limit=tpm_limit,
             rpm_limit=rpm_limit,
         )
+        admitted_rpm: Final = charge["used"] if charge is not None else None
+        model: Final = data.get("model") if data else None
+        requested_model: Final = model if isinstance(model, str) else None
         reached: Final = _reached_limit(scope, admitted_rpm)
         if reached is not None:
-            self._raise_limit_reached(scope, reached, data.get("model") if data else None)
-        rpm_increment: Final = int(admitted_rpm is None)
+            self._raise_limit_reached(scope, reached, requested_model)
+        rpm_increment: Final = int(charge is None)
+        # An evicted arrival bucket still contains at least the receipted charge.
+        # A dispatch in a later minute contributes no RPM to that minute.
+        rpm_floor: Final = (
+            charge["used"] if charge is not None and charge.get("legacy_bucket") == request_count_api_key else 0
+        )
+        if current is None and charge is not None:
+            redis: Final = self.internal_usage_cache.dual_cache.redis_cache
+            if redis is not None:
+                return await self._reserve_mcp_slot_on_redis(redis, scope, charge["used"], rpm_floor, requested_model)
         new_val: Final = (
-            {"current_requests": 1, "current_tpm": 0, "current_rpm": rpm_increment}
+            {"current_requests": 1, "current_tpm": 0, "current_rpm": rpm_floor + rpm_increment}
             if current is None
             else {
                 "current_requests": current["current_requests"] + 1,
                 "current_tpm": current["current_tpm"],
-                "current_rpm": current["current_rpm"] + rpm_increment,
+                "current_rpm": max(current["current_rpm"], rpm_floor) + rpm_increment,
             }
         )
         values_to_update_in_cache.append((request_count_api_key, new_val))
@@ -269,6 +297,24 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             local_only=True,
         )
         return new_val
+
+    async def _reserve_mcp_slot_on_redis(
+        self, redis: RedisCache, scope: _RateLimitScope, admitted_rpm: int, rpm_floor: int, model: str | None
+    ) -> Mapping[str, int]:
+        reserve: Final = redis.async_register_script(_RESERVE_MCP_SLOT)
+        requests, tokens, rpm = _MCP_COUNTERS.validate_python(
+            await reserve(keys=[scope.counter_key], args=[rpm_floor, scope.max_parallel_requests, scope.tpm_limit])
+        )
+        previous: Final = {"current_requests": requests, "current_tpm": tokens, "current_rpm": rpm}
+        shared_scope: Final = replace(scope, current=previous)
+        denied: Final = _reached_limit(shared_scope, admitted_rpm)
+        if denied is not None:
+            self._raise_limit_reached(shared_scope, denied, model)
+        reserved: Final = {**previous, "current_requests": requests + 1}
+        # Another local admission may have populated the cache while Redis was running.
+        if self.internal_usage_cache.get_cache(scope.counter_key, local_only=True) is None:
+            self.internal_usage_cache.set_cache(scope.counter_key, reserved, local_only=True, ttl=60)
+        return reserved
 
     def _raise_limit_reached(
         self, scope: _RateLimitScope, reached: RateLimitType, requested_model: str | None
@@ -527,7 +573,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
         step: Final = current_mcp_rpm_step() if call_type == CallTypes.call_mcp_tool.value else None
         admitted: Final = (
-            {(charge["key"], charge["value"]): charge["used"] for charge in step} if isinstance(step, tuple) else {}
+            {(charge["key"], charge["value"]): charge for charge in step} if isinstance(step, tuple) else {}
         )
         scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
         positions: Final = [
@@ -545,7 +591,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         ]
         if isinstance(step, McpRpmAdmission):
             step.charges = tuple(
-                RpmCharge(key=scope.rate_limit_type, value=scope.owner, used=used)
+                RpmCharge(key=scope.rate_limit_type, value=scope.owner, used=used, legacy_bucket=scope.counter_key)
                 for scope, used in zip(scopes, positions, strict=True)
             )
 
@@ -568,7 +614,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         scope: _RateLimitScope,
         model_limits: _KeyModelLimits | None,
         values_to_update_in_cache: list[tuple[str, object]],
-        admitted_rpm: int | None,
+        charge: RpmCharge | None,
     ) -> int:
         counted: Final = await self.check_key_in_limits(
             user_api_key_dict=user_api_key_dict,
@@ -582,7 +628,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             rpm_limit=scope.rpm_limit,
             rate_limit_type=scope.rate_limit_type,
             values_to_update_in_cache=values_to_update_in_cache,
-            admitted_rpm=admitted_rpm,
+            charge=charge,
         )
         if scope.rate_limit_type == "model_per_key" and model_limits is not None:
             if "metadata" not in data:
