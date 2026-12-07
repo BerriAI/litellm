@@ -25,6 +25,8 @@ use crate::url_utils::join_api_base;
 
 const RESERVED_HEADERS: [&str; 2] = ["authorization", "content-type"];
 const DATA_URL_PREFIX: &str = "data:";
+/// The key LiteLLM fills in for hosts that need none. A provider whose key is optional sends none
+pub const PLACEHOLDER_API_KEY: &str = "fake-api-key";
 
 /// A request a provider cannot send, and why
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +41,12 @@ pub enum DecisionsResponseError {
     Unreadable(#[from] serde_json::Error),
     #[error("Decisions provider returned a choice or score answer with no confidence")]
     MissingConfidence,
+    #[error("Decisions provider answered a question that was not asked: {name:?}")]
+    UnaskedAnswer { name: Option<String> },
+    #[error(
+        "Decisions provider returned answers out of order, and the name {name:?} is used more than once"
+    )]
+    AmbiguousAnswers { name: Option<String> },
 }
 
 /// Python's `BaseDecisionsConfig`. The defaults are the System One wire, so a System One
@@ -245,12 +253,33 @@ pub trait BaseDecisionsConfig: Send + Sync {
         body: &[u8],
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-        let response = self.parse_response(serde_json::from_slice(body)?, request)?;
-        if !self.confidence_optional() && response.answers.iter().any(lacks_confidence) {
-            return Err(DecisionsResponseError::MissingConfidence);
-        }
-        Ok(response)
+        read_decisions_response(self, body, request)
     }
+}
+
+/// The key a provider whose key is optional sends: the given or environment key, unless it is
+/// the placeholder LiteLLM fills in for keyless hosts
+pub fn resolve_api_key_without_placeholder(
+    api_key: Option<&str>,
+    api_key_env: &[&str],
+    secrets: &dyn Lookup,
+) -> Option<String> {
+    nonempty(api_key)
+        .or_else(|| first_secret(api_key_env, secrets))
+        .filter(|key| key != PLACEHOLDER_API_KEY)
+}
+
+/// Python's default `transform_decisions_response`, for a provider that adds to it
+pub fn read_decisions_response<C: BaseDecisionsConfig + ?Sized>(
+    config: &C,
+    body: &[u8],
+    request: &DecisionsIRRequest,
+) -> Result<DecisionsIRResponse, DecisionsResponseError> {
+    let response = config.parse_response(serde_json::from_slice(body)?, request)?;
+    if !config.confidence_optional() && response.answers.iter().any(lacks_confidence) {
+        return Err(DecisionsResponseError::MissingConfidence);
+    }
+    Ok(response)
 }
 
 /// The System One key of each question: its name when every question has a distinct one, its
@@ -1254,6 +1283,24 @@ mod tests {
 
         assert_eq!(
             SystemOne.resolve_api_key(api_key, &secrets).as_deref(),
+            resolved
+        );
+    }
+
+    #[rstest]
+    #[case::given(Some("key"), None, Some("key"))]
+    #[case::placeholder_given(Some(PLACEHOLDER_API_KEY), None, None)]
+    #[case::placeholder_in_env(None, Some(PLACEHOLDER_API_KEY), None)]
+    #[case::env(None, Some("env"), Some("env"))]
+    fn the_placeholder_key_means_no_key(
+        #[case] api_key: Option<&str>,
+        #[case] env: Option<&'static str>,
+        #[case] resolved: Option<&str>,
+    ) {
+        let secrets = |name: &str| (name == "KEY").then_some(env).flatten().map(str::to_owned);
+
+        assert_eq!(
+            resolve_api_key_without_placeholder(api_key, &["KEY"], &secrets).as_deref(),
             resolved
         );
     }
