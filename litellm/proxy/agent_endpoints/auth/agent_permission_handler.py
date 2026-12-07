@@ -143,13 +143,14 @@ class AgentRequestHandler:
         """The caller's grants, bounded by any invoking human or agent access group ceiling."""
         delegated: Final = user_api_key_auth is not None and user_api_key_auth.is_delegated_user is True
         fresh: Final = strict or delegated
+        subject_access: Final[AgentAccess]
         if delegated and user_api_key_auth is not None:
             human: Final = RestrictedAgentAccess(
                 await verified_human_agent_grants(user_api_key_auth.user_id, user_api_key_auth.team_id)
             )
             if managed_agent_policy(user_api_key_auth) is not None:
                 return _intersect_agent_access(human, await _managed_actor_agent_access(user_api_key_auth))
-            subject_access: AgentAccess = human
+            subject_access = human
         elif user_api_key_auth is not None and managed_agent_policy(user_api_key_auth) is not None:
             return await _managed_actor_agent_access(user_api_key_auth)
         else:

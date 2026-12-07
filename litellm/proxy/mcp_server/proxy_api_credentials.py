@@ -11,6 +11,7 @@ from typing import Final
 from fastapi import HTTPException, Request
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
 from litellm.proxy.auth.auth_utils import get_request_route
@@ -145,7 +146,7 @@ async def authorize_hosted_request(
         return caller
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_connected_moyai_url
 
-    metadata: Final = caller.metadata or {}
+    metadata: Final = as_str_mapping(attribute_or_none(caller, "metadata")) or {}
     if not is_connected_deployment(metadata.get(HOSTED_DEPLOYMENT_ID), await get_connected_moyai_url()):
         raise HTTPException(403, "This Moyai deployment is no longer connected")
     return await _current_resource_caller(caller)
