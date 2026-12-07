@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.exceptions import UnsupportedParamsError
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -114,15 +113,9 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             key: request_kwargs[key] for key in self.FORWARDED_REQUEST_FIELDS if request_kwargs.get(key) is not None
         }
         rejected_fields: Final = tuple(key for key in requested_params if self._model_rejects(model, key))
-        if rejected_fields and not drops_unsupported_params(request_kwargs.get("drop_params")):
-            raise UnsupportedParamsError(
-                message=(
-                    f"mistral does not support parameters: {list(rejected_fields)}, for model={model}. "
-                    "To drop these, set `litellm.drop_params=True` or for proxy:\n\n"
-                    "`litellm_settings:\n drop_params: true`\n"
-                ),
-                llm_provider="mistral",
-                model=model,
+        if rejected_fields:
+            verbose_logger.warning(
+                "Mistral model %s does not support %s, so LiteLLM is not sending them", model, list(rejected_fields)
             )
         forwarded_params: Final = {key: value for key, value in requested_params.items() if key not in rejected_fields}
         return mapped_voice, {**string_params, **forwarded_params}

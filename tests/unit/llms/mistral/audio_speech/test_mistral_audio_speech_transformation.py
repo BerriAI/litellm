@@ -376,30 +376,9 @@ def _model_that_rejects_expressiveness_and_phoneme_hints(monkeypatch: pytest.Mon
     return "tts-model-without-expressiveness"
 
 
-def test_speech_rejects_fields_the_cost_map_says_the_mistral_model_does_not_support(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
-    route: Final = _mistral_speech_route(respx_mock)
-    model: Final = _model_that_rejects_expressiveness_and_phoneme_hints(monkeypatch)
-
-    with pytest.raises(litellm.UnsupportedParamsError) as error:
-        litellm.speech(
-            model=f"mistral/{model}",
-            input="hello from litellm",
-            voice="en_paul_neutral",
-            expressiveness=2.0,
-            phoneme_hints={"LiteLLM": ["l", "aɪ", "t"]},
-            watermarking=True,
-        )
-
-    assert "['expressiveness', 'phoneme_hints']" in str(error.value)
-    assert "drop_params" in str(error.value)
-    assert not route.called
-
-
-def test_speech_with_drop_params_leaves_out_only_the_fields_the_mistral_model_does_not_support(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("drop_params", [None, True])
+def test_speech_leaves_out_only_the_fields_the_cost_map_says_the_mistral_model_does_not_support(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, drop_params: bool | None
 ) -> None:
     monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
     route: Final = _mistral_speech_route(respx_mock)
@@ -413,7 +392,7 @@ def test_speech_with_drop_params_leaves_out_only_the_fields_the_mistral_model_do
         phoneme_hints={"LiteLLM": ["l", "aɪ", "t"]},
         prompt_cache_key="greeting",
         watermarking=True,
-        drop_params=True,
+        drop_params=drop_params,
     )
 
     assert json.loads(route.calls.last.request.content) == {
