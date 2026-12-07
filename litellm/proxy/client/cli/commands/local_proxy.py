@@ -53,7 +53,7 @@ _LOCAL_KEY: Final = KeyringVault(account="local-proxy-key")
 _GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login")
 _PENDING_REVOCATIONS: Final = KeyringVault(account="local-proxy-pending-revocations")
 _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in again."
-_RECOVER: Final = "For a replacement gateway, run lite --base-url URL local-proxy --recover-login --show-key."
+_RECOVER: Final = "To recover sign-in, run lite --base-url URL local-proxy --recover-login --show-key."
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
@@ -213,7 +213,7 @@ def _revocation_to_retry(login: SecretFound) -> _PendingRevocation | None:
     return _PendingRevocation(base_url=record.base_url, client_id=client_id, refresh_token=record.refresh_token)
 
 
-def _recover_login(base_url: str) -> None:
+def _recover_login() -> None:
     marker: Final = _state_marker()
     login: Final = _GATEWAY_LOGIN.read()
     if not isinstance(login, (SecretFound, SecretMissing)):
@@ -225,8 +225,6 @@ def _recover_login(base_url: str) -> None:
         raise click.ClickException("Run lite logout before recovering the local proxy login.")
     entry: Final = _revocation_to_retry(login) if isinstance(login, SecretFound) else None
     if entry is not None:
-        if gateway_urls_match(entry.base_url, base_url):
-            raise click.ClickException("Pass a different gateway URL or run lite logout to retry revocation.")
         pending: Final = _pending_revocations()
         if entry not in pending:
             _save_pending_revocations((*pending, entry))
@@ -257,47 +255,57 @@ def _route_allowed(method: str, target: str) -> bool:
     return all(name in _MODEL_LIST_OPTIONS for name, _ in options)
 
 
+def _clear_current_login(marker: Path) -> bool:
+    login: Final = _GATEWAY_LOGIN.read()
+    if not marker.exists():
+        saved: Final = (login, _LOCAL_KEY.read())
+        if not any(isinstance(result, SecretFound) for result in saved):
+            if all(isinstance(result, SecretMissing) for result in saved):
+                return True
+            click.echo(
+                "Could not check for local proxy credentials in your OS keychain. "
+                "Restore access and run 'lite logout' again.",
+                err=True,
+            )
+            return False
+    # Retain the latest refresh token until the gateway confirms revocation.
+    _set_signed_out(marker)
+    record: Final = _parse_login(login)
+    if record is not None:
+        if _login_client_id(record) is None:
+            raise click.ClickException(
+                f"The local proxy is signed out, but its saved gateway login is invalid. {_RECOVER}"
+            )
+        with _oauth_session() as http:
+            if revoke_stored_credential(record.model_dump(), http) is not None:
+                raise click.ClickException(
+                    "The local proxy is signed out, but the gateway did not confirm revocation. "
+                    f"Run lite logout again. {_RECOVER}"
+                )
+        if not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
+            raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
+    if not isinstance(_LOCAL_KEY.erase(), SecretErased):
+        raise click.ClickException("Could not remove the local proxy key from your OS keychain. Run lite logout again.")
+    marker.unlink(missing_ok=True)
+    return True
+
+
 def clear_local_proxy_login() -> bool:
     """Sign out of the relay. Return false when an unmarked keychain could not be checked."""
-    marker: Final = _state_marker()
     try:
         with _lock("state", 15):
-            login: Final = _GATEWAY_LOGIN.read()
-            if not marker.exists():
-                saved: Final = (login, _LOCAL_KEY.read())
-                if not any(isinstance(result, SecretFound) for result in saved):
-                    if all(isinstance(result, SecretMissing) for result in saved):
-                        _retry_pending_revocations()
-                        return True
-                    click.echo(
-                        "Could not check for local proxy credentials in your OS keychain. "
-                        "Restore access and run 'lite logout' again.",
-                        err=True,
-                    )
-                    return False
-            # Retain the latest refresh token until the gateway confirms revocation.
-            _set_signed_out(marker)
-            record: Final = _parse_login(login)
-            if record is not None:
-                if _login_client_id(record) is None:
+            try:
+                cleared: Final = _clear_current_login(_state_marker())
+            except click.ClickException as current_error:
+                try:
+                    _retry_pending_revocations()
+                except click.ClickException as pending_error:
                     raise click.ClickException(
-                        f"The local proxy is signed out, but its saved gateway login is invalid. {_RECOVER}"
-                    )
-                with _oauth_session() as http:
-                    if revoke_stored_credential(record.model_dump(), http) is not None:
-                        raise click.ClickException(
-                            "The local proxy is signed out, but the gateway did not confirm revocation. "
-                            f"Run lite logout again. {_RECOVER}"
-                        )
-                if not isinstance(_GATEWAY_LOGIN.erase(), SecretErased):
-                    raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
-            if not isinstance(_LOCAL_KEY.erase(), SecretErased):
-                raise click.ClickException(
-                    "Could not remove the local proxy key from your OS keychain. Run lite logout again."
-                )
-            marker.unlink(missing_ok=True)
+                        f"{current_error.format_message()} {pending_error.format_message()}"
+                    ) from None
+                raise
             _retry_pending_revocations()
-            return True
+            return cleared
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
 
@@ -519,7 +527,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
 @click.command(name="local-proxy")
 @click.option("--port", type=click.IntRange(1024, 65535), default=8766, show_default=True)
 @click.option("--show-key", is_flag=True, help="Show the local API key to paste into your client.")
-@click.option("--recover-login", is_flag=True, help="Sign in to a replacement gateway after logout could not revoke.")
+@click.option("--recover-login", is_flag=True, help="Sign in again after logout could not revoke.")
 @click.pass_context
 def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bool) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
@@ -534,8 +542,8 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
     The local key stays the same through token renewal and relay restarts.
     If the gateway login expires after inactivity, run lite logout,
     then restart with --show-key to sign in and update the key in your client.
-    If logout cannot revoke a retired gateway's login, pass the replacement
-    --base-url before local-proxy and run with --recover-login --show-key.
+    If logout cannot revoke a previous login, pass the gateway's --base-url
+    before local-proxy and run with --recover-login --show-key.
     Update the key in your client after you sign in.
     """
     options: Final = cli_context_obj(ctx)
@@ -543,12 +551,12 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
         ctx.find_root().get_parameter_source("base_url") != ParameterSource.COMMANDLINE
         or not _secure_url(options["base_url"])
     ):
-        raise click.ClickException("Pass the replacement gateway URL with --base-url before local-proxy.")
+        raise click.ClickException("Pass the gateway URL with --base-url before local-proxy.")
     try:
         with _lock("run", 0):
             with _lock("state", 15):
                 if recover_login:
-                    _recover_login(options["base_url"])
+                    _recover_login()
                 saved: Final = _parse_login(_GATEWAY_LOGIN.read())
                 if (saved is not None or _state_marker().exists()) and not _login_active():
                     raise click.ClickException(f"{_RELOGIN} {_RECOVER}")

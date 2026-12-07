@@ -456,14 +456,16 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     assert local_proxy._key(state.local_key_vault) == next_key
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize(
+    ("corrupt", "replacement"),
+    [(False, "https://replacement.example"), (True, "https://replacement.example"), (False, _BASE)],
+)
 def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_retryable(
-    relay: _Relay, corrupt: bool
+    relay: _Relay, corrupt: bool, replacement: str
 ) -> None:
     state: Final = relay.state
     if corrupt:
         state.vault.write("{bad-json")
-    replacement: Final = "https://replacement.example"
     discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
     old_revocation: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
     args: Final = ["--base-url", replacement, "local-proxy", "--recover-login"]
@@ -488,6 +490,35 @@ def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_re
     assert CliRunner().invoke(logout).exit_code == 0
     assert retry.call_count == (0 if corrupt else 1)
     assert state.pending.read() == SecretMissing()
+
+
+def test_logout_retries_previous_revocation_even_when_current_gateway_fails(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
+    assert CliRunner().invoke(logout).exit_code == 1
+    replacement: Final = "https://replacement.example"
+    state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
+    CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+    current: Final = {
+        **state.record,
+        "base_url": replacement,
+        "resource": f"{replacement}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        "token_endpoint": f"{replacement}/token",
+        "revocation_endpoint": f"{replacement}/revoke",
+        "refresh_token": "replacement-refresh",
+    }
+    state.vault.write(json.dumps(current))
+    previous_revocation: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
+    current_revocation: Final = state.oauth.post(f"{replacement}/revoke", status_code=503)
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 1
+    assert "gateway did not confirm revocation" in result.output
+    assert current_revocation.call_count == previous_revocation.call_count == 1
+    assert state.vault.read() == SecretFound(json.dumps(current))
+    assert state.pending.read() == SecretMissing()
+    assert state.marker.read_text() == "signed-out"
 
 
 def test_recovery_leaves_saved_login_when_a_pending_revocation_cannot_be_saved(relay: _Relay) -> None:
