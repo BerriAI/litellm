@@ -47,6 +47,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
 )
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -1542,8 +1543,23 @@ def bedrock_route_for_request(
     Converse is mapped with the Converse config and sent to Converse, never one without the other.
     """
     dropped: Final = frozenset(additional_drop_params or ())
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) if "extra_body" not in dropped else None
+    nested_drops: Final = tuple(
+        path.removeprefix("extra_body.") for path in (additional_drop_params or ()) if path.startswith("extra_body.")
+    )
+    kept_extra_body: Final = (
+        delete_nested_values(extra_body, nested_drops) if extra_body is not None and nested_drops else extra_body
+    )
     return BedrockModelInfo.get_bedrock_route(
-        model, MappingProxyType({key: value for key, value in request_params.items() if key not in dropped}), model_info
+        model,
+        MappingProxyType(
+            {
+                key: kept_extra_body if key == "extra_body" and kept_extra_body is not None else value
+                for key, value in request_params.items()
+                if key not in dropped
+            }
+        ),
+        model_info,
     )
 
 
