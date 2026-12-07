@@ -4449,6 +4449,7 @@ dependencies = [
  "litellm-host-http",
  "litellm-http",
  "litellm-inference",
+ "litellm-inference-decisions",
  "litellm-inference-messages",
  "litellm-inference-ocr",
  "litellm-llms",

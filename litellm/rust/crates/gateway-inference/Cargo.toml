@@ -28,6 +28,7 @@ litellm-gateway-auth.workspace = true
 litellm-gateway-auth-core.workspace = true
 litellm-inference.workspace = true
 litellm-inference-messages.workspace = true
+litellm-inference-decisions.workspace = true
 litellm-inference-ocr.workspace = true
 litellm-host-http.workspace = true
 litellm-host.workspace = true
