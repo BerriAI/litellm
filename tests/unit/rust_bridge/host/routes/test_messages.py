@@ -1276,8 +1276,8 @@ def test_body_params_mark_the_turns_tools_and_deployment_the_handler_marks(
                 "content": [{"type": "text", "text": "again", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
             },
         ],
-        "system": [{"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral"}}],
-        "tools": [{**tool, "cache_control": {"type": "ephemeral"}}],
+        "system": [{"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        "tools": [{**tool, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
         "metadata": caller_metadata,
     }
     assert gateway == {"litellm_gateway_injected_cache": "deployment-1"}
