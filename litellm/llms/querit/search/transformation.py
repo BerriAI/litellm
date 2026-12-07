@@ -70,7 +70,7 @@ class _QueritHit(BaseModel):
 class _QueritResults(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    result: tuple[_QueritHit, ...]
+    result: tuple[_QueritHit, ...] = ()
 
 
 class _QueritCost(BaseModel):

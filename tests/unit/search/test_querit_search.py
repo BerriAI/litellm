@@ -98,6 +98,21 @@ async def test_asearch_passes_only_the_query_when_defaults_are_unset(
     assert response.model_dump() == {"object": "search", "results": []}
 
 
+def test_search_accepts_an_empty_querit_results_object(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ENDPOINT).respond(
+        json={"error_code": 200, "results": {}, "took": "25ms", "cost": {"currency": "USD", "total": 0}}
+    )
+
+    response: Final = litellm.search(query="orchards", search_provider="querit", api_key="test credential")
+
+    assert response.model_dump() == {
+        "object": "search",
+        "results": [],
+        "took": "25ms",
+        "cost": {"currency": "USD", "total": 0.0},
+    }
+
+
 @pytest.mark.parametrize(("http_status", "error_code"), [(200, 403), (503, 429)])
 def test_search_uses_querit_application_error_code(
     respx_mock: respx.MockRouter, http_status: int, error_code: int
