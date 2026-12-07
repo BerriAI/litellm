@@ -1,5 +1,6 @@
 import datetime
 import json
+from typing import Final
 from unittest.mock import patch
 
 import httpx
@@ -130,11 +131,13 @@ def test_ovhcloud_embedding_token_count_that_is_not_an_integer_is_rejected(usage
 
 
 def test_ovhcloud_embedding_sends_requested_dimensions_to_the_provider(respx_mock: respx.MockRouter):
-    route = respx_mock.post("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/embeddings").respond(
+    route: Final = respx_mock.post("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/embeddings").respond(
         json={"object": "list", "model": "Qwen3-Embedding-8B", "data": [EMBEDDING_ROW], "usage": {}}
     )
 
-    response = litellm.embedding(model="ovhcloud/Qwen3-Embedding-8B", input=["hi"], dimensions=256, api_key="unused")
+    response: Final = litellm.embedding(
+        model="ovhcloud/Qwen3-Embedding-8B", input=["hi"], dimensions=256, api_key="unused"
+    )
 
     assert response.data == [EMBEDDING_ROW]
     assert json.loads(route.calls.last.request.content) == {
@@ -142,3 +145,17 @@ def test_ovhcloud_embedding_sends_requested_dimensions_to_the_provider(respx_moc
         "model": "Qwen3-Embedding-8B",
         "dimensions": 256,
     }
+
+
+def test_ovhcloud_embedding_drops_dimensions_for_a_model_without_dimension_support(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/embeddings").respond(
+        json={"object": "list", "model": "bge-m3", "data": [EMBEDDING_ROW], "usage": {}}
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.embedding(model="ovhcloud/bge-m3", input=["hi"], dimensions=256, api_key="unused")
+    assert not route.called
+
+    litellm.embedding(model="ovhcloud/bge-m3", input=["hi"], dimensions=256, api_key="unused", drop_params=True)
+
+    assert json.loads(route.calls.last.request.content) == {"input": ["hi"], "model": "bge-m3"}
