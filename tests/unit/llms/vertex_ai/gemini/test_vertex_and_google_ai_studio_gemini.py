@@ -14701,7 +14701,7 @@ async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
 async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_googles_ids_on_the_error() -> None:
     reply: Final = httpx.Response(
         200,
-        headers={"x-goog-request-id": "request-1"},
+        headers={"x-goog-request-id": "request-1", "retry-after": "7"},
         json={"responseId": "response-1", "candidates": [_EMPTY_MALFORMED], "usageMetadata": _MALFORMED_USAGE},
     )
 
@@ -14714,13 +14714,16 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
         )
 
     assert raised.value.status_code == 500
-    assert raised.value.code == "MALFORMED_FUNCTION_CALL"
+    assert raised.value.code is None
     assert raised.value.body == {
-        "code": "MALFORMED_FUNCTION_CALL",
         "message": "Gemini finished with MALFORMED_FUNCTION_CALL and returned no output",
+        "finish_reason": "MALFORMED_FUNCTION_CALL",
         "response_id": "response-1",
     }
-    assert raised.value.response.headers["x-goog-request-id"] == "request-1"
+    assert dict(raised.value.response.headers) == {
+        "x-goog-request-id": "request-1",
+        "content-length": str(len(raised.value.response.content)),
+    }
 
 
 @pytest.mark.asyncio
