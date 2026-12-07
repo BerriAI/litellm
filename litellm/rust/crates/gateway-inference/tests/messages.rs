@@ -131,10 +131,11 @@ async fn forwarding_client_headers_sends_only_what_python_forwards_beside_the_de
         ))
         .unwrap();
 
-    let response = support::app_forwarding_client_headers(model, &upstream.uri(), forward)
-        .oneshot(request)
-        .await
-        .unwrap();
+    let response =
+        support::app_forwarding_client_headers(model, &upstream.uri(), json!({}), forward)
+            .oneshot(request)
+            .await
+            .unwrap();
 
     assert_eq!(response.status(), 200);
     let sent = &upstream.received_requests().await.unwrap()[0];

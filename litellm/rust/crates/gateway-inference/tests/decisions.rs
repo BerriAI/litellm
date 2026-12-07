@@ -1,0 +1,354 @@
+mod support;
+
+use std::collections::BTreeSet;
+
+use axum::{body::Body, http::Request};
+use rstest::rstest;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_json, header, method, path},
+};
+
+fn systemone_body() -> Value {
+    json!({
+        "model": "public/model",
+        "state": "the ticket",
+        "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+    })
+}
+
+#[rstest]
+#[case::versioned("/v1/systemone")]
+#[case::bare("/systemone")]
+#[tokio::test]
+async fn a_system_one_call_reaches_the_deployment_and_answers_in_system_one(#[case] route: &str) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .and(header("authorization", "Bearer test-key"))
+        .and(body_json(json!({
+            "model": "judge-1",
+            "state": "the ticket",
+            "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "judge-1",
+            "answers": {"urgent": {"type": "noul", "noul": 0.8}},
+            "usage": {"input_tokens": 9, "output_tokens": 2},
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let response = support::post(
+        support::app("hosted_vllm/judge-1", &upstream.uri()),
+        route,
+        systemone_body(),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        support::json(response).await["answers"],
+        json!({"urgent": {"type": "noul", "noul": 0.8}})
+    );
+}
+
+#[rstest]
+#[case::versioned("/v1/decisions")]
+#[case::bare("/decisions")]
+#[tokio::test]
+async fn an_openai_call_answers_in_the_openai_format(#[case] route: &str) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "gpt-decide",
+            "answers": [{"type": "predicate", "name": null, "probability": 0.75}],
+            "usage": {"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let response = support::post(
+        support::app("openai/gpt-decide", &upstream.uri()),
+        route,
+        json!({
+            "model": "public/model",
+            "input": "the ticket",
+            "questions": [{"type": "predicate", "instructions": "Is it urgent?"}],
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        support::json(response).await["answers"][0]["probability"],
+        json!(0.75)
+    );
+}
+
+fn openai_body() -> Value {
+    json!({
+        "model": "public/model",
+        "input": "the ticket",
+        "questions": [{"type": "predicate", "instructions": "Is it urgent?"}],
+    })
+}
+
+fn with_call_settings(body: Value) -> Value {
+    let Value::Object(body) = body else {
+        unreachable!()
+    };
+    Value::Object(
+        body.into_iter()
+            .chain(
+                json!({
+                    "drop_params": false,
+                    "metadata": {"trace": "t1"},
+                    "litellm_metadata": {"trace": "t1"},
+                    "user": "end-user",
+                    "timeout": 30,
+                    "stream": true,
+                    "tags": [],
+                    "fallbacks": [],
+                    "num_retries": 0,
+                    "model_info": {"id": "caller-chosen"},
+                    "use_litellm_proxy": true,
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            )
+            .collect(),
+    )
+}
+
+#[rstest]
+#[case::systemone_no_questions("/v1/systemone", json!({"model": "public/model", "state": "s", "questions": {}}))]
+#[case::systemone_unreadable("/v1/systemone", json!({"model": "public/model", "questions": "none"}))]
+#[case::openai_no_questions("/v1/decisions", json!({"model": "public/model", "input": "s", "questions": []}))]
+#[case::openai_unreadable("/v1/decisions", json!({"model": "public/model", "questions": [{"type": "predicate", "instructions": "?"}]}))]
+#[tokio::test]
+async fn an_invalid_decisions_request_is_a_400_without_a_provider_call(
+    #[case] route: &str,
+    #[case] body: Value,
+) {
+    let upstream = MockServer::start().await;
+
+    let response = support::post(
+        support::app("hosted_vllm/judge-1", &upstream.uri()),
+        route,
+        body,
+    )
+    .await;
+
+    assert_eq!(response.status(), 400);
+    assert!(support::json(response).await["error"]["message"].is_string());
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[case::systemone("hosted_vllm/judge-1", "/v1/systemone", systemone_body(), json!({"model": "judge-1", "answers": {"urgent": {"type": "noul", "noul": 0.8}}}), &["model", "questions", "state"])]
+#[case::openai("openai/gpt-decide", "/v1/decisions", openai_body(), json!({"model": "gpt-decide", "answers": [{"type": "predicate", "name": null, "probability": 0.75}], "usage": {"input_tokens": 4, "output_tokens": 1, "total_tokens": 5}}), &["input", "model", "questions"])]
+#[tokio::test]
+async fn the_proxys_call_settings_are_read_by_the_proxy_and_never_sent_upstream(
+    #[case] model: &str,
+    #[case] route: &str,
+    #[case] body: Value,
+    #[case] answer: Value,
+    #[case] sent_fields: &[&str],
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let response = support::post(
+        support::app(model, &upstream.uri()),
+        route,
+        with_call_settings(body),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"].to_str().unwrap(),
+        "application/json"
+    );
+    let sent: Value = upstream.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(
+        sent.as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        sent_fields.iter().copied().collect::<BTreeSet<_>>()
+    );
+}
+
+#[rstest]
+#[case::the_deployments_alone(json!({}), Some("deployment"), None)]
+#[case::the_requests_in_place_of_the_deployments(json!({"extra_headers": {"x-request": "request"}}), None, Some("request"))]
+#[case::none_when_the_request_sends_null(json!({"extra_headers": null}), None, None)]
+#[tokio::test]
+async fn a_requests_extra_headers_replace_the_deployments_and_client_headers_stay_behind(
+    #[case] request_settings: Value,
+    #[case] deployment_header: Option<&str>,
+    #[case] request_header: Option<&str>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "judge-1",
+            "answers": {"urgent": {"type": "noul", "noul": 0.8}},
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let Value::Object(body) = systemone_body() else {
+        unreachable!()
+    };
+    let body: serde_json::Map<String, Value> = body
+        .into_iter()
+        .chain(request_settings.as_object().cloned().unwrap())
+        .collect();
+    let request = Request::post("/v1/systemone")
+        .header("content-type", "application/json")
+        .header("x-client", "client")
+        .body(Body::from(Value::Object(body).to_string()))
+        .unwrap();
+
+    let response = support::app_forwarding_client_headers(
+        "hosted_vllm/judge-1",
+        &upstream.uri(),
+        json!({"extra_headers": {"x-deployment": "deployment"}}),
+        true,
+    )
+    .oneshot(request)
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), 200);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    let received = |name: &str| sent.headers.get(name).map(|value| value.to_str().unwrap());
+    assert_eq!(
+        (
+            received("x-deployment"),
+            received("x-request"),
+            received("x-client")
+        ),
+        (deployment_header, request_header, None)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_upstream_failure_keeps_its_status_in_an_openai_envelope() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+        .mount(&upstream)
+        .await;
+
+    let response = support::post(
+        support::app("hosted_vllm/judge-1", &upstream.uri()),
+        "/v1/systemone",
+        systemone_body(),
+    )
+    .await;
+
+    assert_eq!(response.status(), 503);
+    assert_eq!(support::json(response).await["error"]["code"], 503);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_fallback_target_sends_its_own_body_params() {
+    let failing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing)
+        .await;
+    let backup = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_json(json!({
+            "model": "judge-2",
+            "state": "the shorter ticket",
+            "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "judge-2",
+            "answers": {"urgent": {"type": "noul", "noul": 0.4}},
+        })))
+        .expect(1)
+        .mount(&backup)
+        .await;
+    let app = support::app_with_models(
+        json!([
+            {"model_name": "public/model", "litellm_params": {"model": "hosted_vllm/judge-1", "api_base": format!("{}/v1", failing.uri()), "api_key": "test-key"}},
+            {"model_name": "backup", "litellm_params": {"model": "hosted_vllm/judge-2", "api_base": format!("{}/v1", backup.uri()), "api_key": "test-key"}},
+        ]),
+        json!({
+            "num_retries": 0,
+            "fallbacks": [{"public/model": [{"model": "backup", "state": "the shorter ticket"}]}],
+        }),
+    );
+
+    let response = support::post(app, "/v1/systemone", systemone_body()).await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        support::json(response).await["answers"]["urgent"]["noul"],
+        json!(0.4)
+    );
+}
+
+#[rstest]
+#[case::the_deployments_when_the_request_sends_none(json!({}), "deployment-key")]
+#[case::the_requests_over_the_deployments(json!({"prompt_cache_key": "request-key"}), "request-key")]
+#[tokio::test]
+async fn a_deployments_decisions_params_sit_beneath_the_requests(
+    #[case] request: Value,
+    #[case] sent_key: &str,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "gpt-decide",
+            "answers": [{"type": "predicate", "name": null, "probability": 0.75}],
+            "usage": {"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut body = openai_body();
+    body.as_object_mut()
+        .unwrap()
+        .extend(request.as_object().unwrap().clone());
+
+    let response = support::post(
+        support::app_with_litellm_params(
+            "openai/gpt-decide",
+            &upstream.uri(),
+            json!({"prompt_cache_key": "deployment-key", "safety_identifier": "deployment-user"}),
+        ),
+        "/v1/decisions",
+        body,
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+    let sent: Value = upstream.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(sent["prompt_cache_key"], json!(sent_key));
+    assert_eq!(sent["safety_identifier"], json!("deployment-user"));
+}

@@ -10,6 +10,10 @@ pub fn call_type(path: &str) -> Option<CallType> {
         Some(CallType::AnthropicMessages)
     } else if path.ends_with("/ocr") {
         Some(CallType::Aocr)
+    } else if path.ends_with("/decisions") {
+        Some(CallType::Adecisions)
+    } else if path.ends_with("/systemone") {
+        Some(CallType::Asystemone)
     } else {
         None
     }
@@ -24,6 +28,8 @@ mod tests {
     #[rstest]
     #[case::messages("/v1/messages", "anthropic_messages")]
     #[case::ocr("/v1/ocr", "aocr")]
+    #[case::decisions("/decisions", "adecisions")]
+    #[case::systemone("/v1/systemone", "asystemone")]
     #[case::any_other("/v1/embeddings", "")]
     fn each_route_is_estimated_as_the_proxys_call_type(#[case] path: &str, #[case] expected: &str) {
         assert_eq!(call_type(path).map_or("", <&str>::from), expected);
