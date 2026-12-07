@@ -485,3 +485,24 @@ def test_regenerated_personal_key_stays_personal(gateway: Gateway) -> None:
         assert _denied_by_scope(gateway.request("GET", "/user/list", key=rotated))
         info: Final = gateway.request("GET", "/key/info", key=rotated)
         assert object_value(info.json()["info"])["allowed_scope"] == "personal"
+
+
+@pytest.mark.parametrize("path", ["/key/update", "/key/{key}/regenerate"])
+def test_service_account_key_stays_unscoped_when_an_update_replaces_its_metadata(gateway: Gateway, path: str) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        service_key: Final = str(gateway.post("/key/service-account/generate", {"team_id": scenario.team()})["key"])
+        scenario.cleanups.callback(scenario.delete_key, service_key)
+
+        refused: Final = gateway.request(
+            "POST",
+            path.format(key=service_key),
+            {"key": service_key, "allowed_scope": "personal", "user_id": owner, "metadata": {}},
+        )
+
+        assert refused.status_code == 400, refused.text
+        info: Final = object_value(gateway.request("GET", "/key/info", key=service_key).json()["info"])
+        assert (info["allowed_scope"], object_value(info["metadata"]).get("service_account_id") is not None) == (
+            None,
+            True,
+        )

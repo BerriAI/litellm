@@ -3546,12 +3546,17 @@ async def prepare_key_update_data(
             data.allowed_scope if "allowed_scope" in data.model_fields_set else existing_key_row.allowed_scope
         )
         owner_id: Final = data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id
+        reserved_metadata: Final = {
+            field: value
+            for field, value in _as_object_dict(existing_key_row.metadata or {}).items()
+            if field in LiteLLM_Reserved_Metadata_Fields
+        }
         check_allowed_scope_change(
             user_api_key_dict,
             scope != existing_key_row.allowed_scope,
             scope,
             owner_id,
-            data.metadata if "metadata" in data.model_fields_set else existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request and row models declare `metadata` as bare dict
+            {**_as_object_dict(data.metadata or {}), **reserved_metadata},
         )
         if scope is not None and data.model_fields_set & {"allowed_scope", "user_id"}:
             await _check_personal_scope_owner_is_stored(prisma_client, owner_id)
