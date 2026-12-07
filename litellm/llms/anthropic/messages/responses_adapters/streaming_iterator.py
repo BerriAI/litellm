@@ -205,7 +205,9 @@ class AnthropicResponsesStreamWrapper:
 
     @property
     def relayed_no_provider_output(self) -> bool:
-        return self._current_block_index < 0 and not (self._sent_message_stop or self._stream_failed)
+        return getattr(self.responses_stream, "relayed_no_billable_output", False) is True and not (
+            self._sent_message_stop or self._stream_failed
+        )
 
     def _next_block_index(self) -> int:
         self._current_block_index += 1
