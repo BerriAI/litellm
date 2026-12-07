@@ -519,6 +519,66 @@ async def test_acompletion_raises_a_422_without_resending_when_drop_params_is_of
     assert outbound.empty()
 
 
+def _rejecting_every_request(
+    outbound: asyncio.Queue[dict[str, object]], status_code: int, message: str
+) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        outbound.put_nowait(json.loads(request.content))
+        return httpx.Response(status_code, json={"error": {"message": message}})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_acompletion_raises_the_422_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async with httpx.AsyncClient(transport=_rejecting_every_request(outbound, 422, "still unprocessable")) as http_client:
+        with pytest.raises(litellm.BadRequestError, match="still unprocessable"):
+            await asyncio.wait_for(
+                litellm.acompletion(
+                    model="openai/gpt-5.6",
+                    api_key="transport-only",
+                    client=AsyncOpenAI(api_key="transport-only", http_client=http_client),
+                    messages=[{"role": "user", "content": "hi"}],
+                    stream=stream,
+                    num_retries=0,
+                    max_retries=0,
+                ),
+                timeout=10,
+            )
+
+    assert outbound.qsize() == 2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [(422, "still unprocessable"), (400, "Conversation roles must alternate user/assistant")],
+)
+def test_completion_raises_the_upstream_error_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    with httpx.Client(transport=_rejecting_every_request(outbound, status_code, message)) as http_client:
+        with pytest.raises(litellm.BadRequestError, match=message):
+            litellm.completion(
+                model="openai/gpt-5.6",
+                api_key="transport-only",
+                client=OpenAI(api_key="transport-only", http_client=http_client),
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=0,
+                max_retries=0,
+            )
+
+    assert outbound.qsize() == 2
+
+
 @pytest.mark.asyncio
 async def test_acompletion_skips_a_failing_agentic_gate_and_runs_the_next_hook(monkeypatch: pytest.MonkeyPatch):
     loop: Final = _AnsweringChatLoop()
