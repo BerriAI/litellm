@@ -90,7 +90,7 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         for k, v in non_default_params.items():
             if k == "dimensions":
                 optional_params["dimensions"] = v
-            elif k == "encoding_format":
+            elif k == "encoding_format" and v != "float":
                 optional_params["encoding_format"] = v
         return optional_params
 
