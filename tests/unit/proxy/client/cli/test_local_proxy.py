@@ -19,7 +19,7 @@ from requests import ConnectionError as GatewayConnectionError
 from typing_extensions import ReadOnly, override
 
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
-from litellm.litellm_core_utils.cli_keyring import SecretErased, SecretFound, SecretMissing, SecretStored
+from litellm.litellm_core_utils.cli_keyring import KeyringVault, SecretErased, SecretFound, SecretMissing, SecretStored
 from litellm.proxy.client.cli.commands import local_proxy
 from litellm.proxy.client.cli.commands.auth import logout
 
@@ -224,6 +224,9 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
         headers=(
             "Content-Type: application/json",
             "anthropic-version: 2023-06-01",
+            "User-Agent: GitHubCopilotChat/1.0",
+            "baggage: tenant=engineering",
+            "baggage: region=west",
             "x-litellm-api-key: ignored",
             "x-litellm-tags: team:inference, project:copilot",
             "x-litellm-tags: cost-center:engineering",
@@ -235,6 +238,8 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
     assert request.content == body
     assert request.headers["Authorization"] == f"Bearer {state.gateway_key}"
     assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["user-agent"] == "GitHubCopilotChat/1.0"
+    assert request.headers.get_list("baggage") == ["tenant=engineering", "region=west"]
     assert (
         request.headers["x-litellm-tags"]
         == "team:inference, project:copilot, cost-center:engineering, client=lite-local-proxy"
@@ -369,6 +374,36 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     next_key: Final = local_proxy._key(state.local_key_vault)
     assert next_key != relay.key
     assert local_proxy._key(state.local_key_vault) == next_key
+
+
+def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are_unavailable(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, secret_vault_factory
+) -> None:
+    state: Final = relay.state
+    state.marker.unlink()
+    ordinary_vault: Final = secret_vault_factory(blob=json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
+    with monkeypatch.context() as disabled:
+        disabled.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+        disabled.setattr(local_proxy, "_GATEWAY_LOGIN", KeyringVault(account="local-proxy-login"))
+        disabled.setattr(local_proxy, "_LOCAL_KEY", KeyringVault(account="local-proxy-key"))
+        result: Final = CliRunner().invoke(logout, obj={"secret_vault": ordinary_vault})
+
+    assert result.exit_code == 0, result.output
+    assert "Logged out successfully" not in result.output
+    assert "Could not check for local proxy credentials in your OS keychain" in result.output
+    assert ordinary_vault.blob is None
+    assert state.vault.blob is not None
+    assert state.local_key_vault.blob == relay.key
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
+    assert not state.oauth_requests
+
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
+    retried: Final = CliRunner().invoke(logout)
+    assert retried.exit_code == 0, retried.output
+    assert state.oauth_requests == (
+        ("/revoke", {"token": ["initial-refresh"], "token_type_hint": ["refresh_token"], "client_id": [_CLIENT_ID]}),
+    )
+    assert state.vault.read() == state.local_key_vault.read() == SecretMissing()
 
 
 def test_local_logout_reports_failure_when_the_state_lock_is_busy(

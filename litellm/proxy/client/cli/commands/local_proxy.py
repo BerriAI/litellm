@@ -51,7 +51,7 @@ _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in aga
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
-_REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta")
+_REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta", "user-agent")
 _RESPONSE_HEADERS: Final = (
     "content-encoding",
     "content-type",
@@ -132,17 +132,29 @@ def _route_allowed(method: str, target: str) -> bool:
     return all(name in _MODEL_LIST_OPTIONS for name, _ in options)
 
 
-def clear_local_proxy_login() -> None:
+def clear_local_proxy_login() -> bool:
+    """Sign out of the relay. Return false when an unmarked keychain could not be checked."""
     marker: Final = _state_marker()
     try:
-        if not marker.exists() and not any(
-            isinstance(vault.read(), SecretFound) for vault in (_GATEWAY_LOGIN, _LOCAL_KEY)
-        ):
-            return
+        if not marker.exists():
+            saved: Final = (_GATEWAY_LOGIN.read(), _LOCAL_KEY.read())
+            if not any(isinstance(result, SecretFound) for result in saved):
+                if all(isinstance(result, SecretMissing) for result in saved):
+                    return True
+                click.echo(
+                    "Could not check for local proxy credentials in your OS keychain. "
+                    "Restore access and run 'lite logout' again.",
+                    err=True,
+                )
+                return False
         with _lock("state", 15):
             login: Final = _GATEWAY_LOGIN.read()
-            if not (marker.exists() or isinstance(login, SecretFound) or isinstance(_LOCAL_KEY.read(), SecretFound)):
-                return
+            if (
+                not marker.exists()
+                and isinstance(login, SecretMissing)
+                and isinstance(_LOCAL_KEY.read(), SecretMissing)
+            ):
+                return True
             # Retain the latest refresh token until the gateway confirms revocation.
             marker.touch(mode=0o600)
             marker.write_text(_SIGNED_OUT, encoding="ascii")
@@ -162,6 +174,7 @@ def clear_local_proxy_login() -> None:
                     "Could not remove the local proxy key from your OS keychain. Run lite logout again."
                 )
             marker.unlink(missing_ok=True)
+            return True
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
 
@@ -315,11 +328,12 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
             return
         tags: Final = self.headers.get_all("x-litellm-tags", [])
         headers: Final = httpx.Headers(
-            {
-                **{name: self.headers[name] for name in _REQUEST_HEADERS if name in self.headers},
-                "Authorization": f"Bearer {key}",
-                "x-litellm-tags": ", ".join((*tags, "client=lite-local-proxy")),
-            },
+            [
+                *((name, self.headers[name]) for name in _REQUEST_HEADERS if name in self.headers),
+                *(("baggage", value) for value in self.headers.get_all("baggage", [])),
+                ("Authorization", f"Bearer {key}"),
+                ("x-litellm-tags", ", ".join((*tags, "client=lite-local-proxy"))),
+            ],
             encoding="latin-1",
         )
         with (

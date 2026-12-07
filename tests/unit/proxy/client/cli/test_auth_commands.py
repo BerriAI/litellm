@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
 )
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.commands import claude_settings as claude_settings_module
+from litellm.proxy.client.cli.commands import local_proxy
 from litellm.proxy.client.cli.commands.auth import (
     get_stored_api_key,
     login,
@@ -45,6 +46,12 @@ from litellm.proxy.client.cli.commands.claude_settings import (
     installed_executable,
     lite_api_key_helper,
 )
+
+
+@pytest.fixture(autouse=True)
+def empty_local_proxy_keychain(monkeypatch, secret_vault_factory):
+    monkeypatch.setattr(local_proxy, "_GATEWAY_LOGIN", secret_vault_factory())
+    monkeypatch.setattr(local_proxy, "_LOCAL_KEY", secret_vault_factory())
 
 
 @pytest.fixture

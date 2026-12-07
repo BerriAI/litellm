@@ -1116,13 +1116,14 @@ def logout(ctx: click.Context) -> None:
     """Logout and clear stored authentication"""
     from .local_proxy import clear_local_proxy_login
 
+    relay_cleared = False  # rebind-ok: ordinary cleanup reports whether relay cleanup completed
     try:
-        clear_local_proxy_login()
+        relay_cleared = clear_local_proxy_login()
     finally:
-        _clear_ordinary_cli_login(context_secret_vault(ctx))
+        _clear_ordinary_cli_login(context_secret_vault(ctx), relay_cleared=relay_cleared)
 
 
-def _clear_ordinary_cli_login(vault: SecretVault) -> None:
+def _clear_ordinary_cli_login(vault: SecretVault, *, relay_cleared: bool) -> None:
     http: Final = requests.Session()
     left: Final = _login_left_in_keychain(vault)
     current: Final = load_token(vault=vault)
@@ -1131,7 +1132,11 @@ def _clear_ordinary_cli_login(vault: SecretVault) -> None:
     path: Final = get_cli_token_file_path()
     match clear_cli_token(vault=vault):
         case SecretErased():
-            click.echo("Logged out successfully. Authentication token cleared.")
+            click.echo(
+                "Logged out successfully. Authentication token cleared."
+                if relay_cleared
+                else "Ordinary CLI authentication token cleared."
+            )
         case CredentialNotCleared(detail=detail):
             click.echo(f"Your credential is still in {path}, which could not be removed: {detail}.")
             click.echo("Delete that file, or make the directory writable and run 'lite logout' again.")
