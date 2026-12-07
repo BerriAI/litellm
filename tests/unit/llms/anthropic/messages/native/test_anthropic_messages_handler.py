@@ -961,6 +961,39 @@ class TestThinkingParameterTransformation:
         assert result == {"reasoning_effort": {"effort": "high", "summary": "concise"}}
 
 
+class TestThinkingRouteStaysOnChatForNonOpenAITargets:
+    """thinking.type=enabled must only rewrite to the Responses API when the request reaches OpenAI."""
+
+    @staticmethod
+    def _route(**completion_kwargs):
+        from litellm.llms.anthropic.messages.adapters.handler import (
+            LiteLLMMessagesToCompletionTransformationHandler,
+        )
+
+        kwargs = {"model": "openai/gpt-5.1", "reasoning_effort": "medium", **completion_kwargs}
+        LiteLLMMessagesToCompletionTransformationHandler._route_openai_thinking_to_responses_api_if_needed(
+            kwargs, thinking={"type": "enabled", "budget_tokens": 5000}
+        )
+        return kwargs
+
+    def test_custom_non_openai_api_base_stays_on_chat(self):
+        kwargs = self._route(api_base="https://llm-gateway.example.test/v1")
+        assert kwargs["model"] == "openai/gpt-5.1"
+        assert kwargs["reasoning_effort"] == "medium"
+
+    def test_deployment_pinned_to_chat_stays_on_chat(self):
+        kwargs = self._route(model_info={"mode": "chat"})
+        assert kwargs["model"] == "openai/gpt-5.1"
+
+    def test_openai_api_base_still_routes_to_responses(self):
+        kwargs = self._route(api_base="https://api.openai.com/v1")
+        assert kwargs["model"] == "openai/responses/gpt-5.1"
+
+    def test_default_api_base_still_routes_to_responses(self):
+        kwargs = self._route()
+        assert kwargs["model"] == "openai/responses/gpt-5.1"
+
+
 class TestThinkingSummaryPreservation:
     """Tests for thinking.summary preservation and reasoning_auto_summary flag."""
 
