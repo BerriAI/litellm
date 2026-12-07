@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { v4 as uuidv4 } from "uuid";
 import { toast } from "@/lib/toast";
 import {
-  buildMcpOAuthAuthorizeUrl,
+  startMcpOAuthAuthorization,
   cacheTemporaryMcpServer,
   exchangeMcpOAuthToken,
   getProxyBaseUrl,
@@ -208,7 +208,7 @@ export const useMcpOAuthFlow = ({
         : undefined;
 
       const { clientId } = oauthClientRequest(client);
-      const authorizeUrl = buildMcpOAuthAuthorizeUrl({
+      const authorizeUrl = await startMcpOAuthAuthorization(accessToken, {
         serverId,
         clientId,
         redirectUri: callbackUrl(),
