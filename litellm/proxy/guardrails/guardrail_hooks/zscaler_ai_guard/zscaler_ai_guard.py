@@ -7,6 +7,7 @@ import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
 from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import cast  # noqa: TID251  # Keep the legacy request data unchecked at runtime.
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -231,9 +232,10 @@ class ZscalerAIGuard(CustomGuardrail):
             zscaler_ai_guard_result = None
             direction: Final = "OUT" if input_type == "response" else "IN"
             verbose_proxy_logger.debug("direction: %s", direction)
-            tool_name: Final[object] = request_data.get("mcp_tool_name")
-            arguments: Final[object] = (
-                request_data.get("mcp_arguments") or request_data.get("arguments")
+            mcp_request: Final = cast("Mapping[str, object]", request_data)  # cast-ok: preserve the legacy request shape.
+            tool_name: Final = mcp_request.get("mcp_tool_name")
+            arguments: Final = (
+                mcp_request.get("mcp_arguments") or mcp_request.get("arguments")
                 if input_type == "request" and isinstance(tool_name, str) and tool_name
                 else None
             )
