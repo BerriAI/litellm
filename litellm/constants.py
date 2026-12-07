@@ -393,8 +393,8 @@ RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
 RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
     {
         "1024x1024": "1024:1024",
-        "1792x1024": "1792:1024",
-        "1024x1792": "1024:1792",
+        "1792x1024": "1920:1080",
+        "1024x1792": "1080:1920",
         "1920x1080": "1920:1080",
         "1080x1920": "1080:1920",
     }
