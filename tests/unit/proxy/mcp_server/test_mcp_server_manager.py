@@ -19421,7 +19421,8 @@ async def test_config_server_list_reports_whether_availability_is_editable(
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace() if database_connected else None)
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_objects})
     manager: Final = MCPServerManager()
-    await manager.load_servers_from_config({"configured": {"url": "https://upstream.example.test/mcp"}})
+    configured: Final = MCPServer(server_id="config-server", name="configured", transport=MCPTransport.http)
+    manager.config_mcp_servers = {configured.server_id: configured}
 
     (server,) = await manager.get_all_mcp_servers_unfiltered()
 
