@@ -165,8 +165,10 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         if user in {"not_a_member", "team_required"}:
             raise HTTPException(403, "Sign in again to select a current team")
         raise HTTPException(401 if user == "no_active_key" else 503, "Gateway identity is unavailable")
-    team: Final = (
-        await get_team_object(
+    if caller.team_id is None:
+        team = None
+    else:
+        team = await get_team_object(
             team_id=caller.team_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
@@ -174,13 +176,10 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             for_auth=True,
             auth_user_id=caller.user_id,
         )
-        if caller.team_id
-        else None
-    )
-    if caller.team_id is not None and (team is None or team.blocked or not is_team_member(caller, team)):
-        raise HTTPException(403, "The selected team is unavailable")
-    if team is not None and team.object_permission_id and team.object_permission is None:
-        raise HTTPException(503, "Team permissions are unavailable")
+        if team is None or team.blocked or not is_team_member(caller, team):
+            raise HTTPException(403, "The selected team is unavailable")
+        if team.object_permission_id and team.object_permission is None:
+            raise HTTPException(503, "Team permissions are unavailable")
     own: Final = (
         await get_object_permission(
             object_permission_id=user.object_permission_id,
