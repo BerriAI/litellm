@@ -4,9 +4,13 @@ Translate from OpenAI's `/v1/audio/transcriptions` to Groq's `/v1/audio/transcri
 
 import types
 from collections.abc import Mapping, Sequence
-from typing import Final
+from typing import Final, Literal
+
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
+
+_TIMESTAMP_GRANULARITIES: Final = TypeAdapter(tuple[Literal["word", "segment"], ...])
 
 
 class GroqSTTConfig:
@@ -76,6 +80,15 @@ class GroqSTTConfig:
     def get_supported_openai_response_formats_stt(self) -> list[str]:
         return ["json", "verbose_json", "text"]
 
+    def _groq_accepts_timestamp_granularities(self, value: object, response_format: object) -> bool:
+        if response_format != "verbose_json":
+            return False
+        try:
+            _TIMESTAMP_GRANULARITIES.validate_python([value] if isinstance(value, str) else value)
+        except ValidationError:
+            return False
+        return True
+
     def map_openai_params_stt(
         self,
         non_default_params: dict[str, object],
@@ -84,6 +97,7 @@ class GroqSTTConfig:
         drop_params: bool,
     ) -> dict[str, object]:
         response_formats: Final = self.get_supported_openai_response_formats_stt()
+        should_drop: Final = litellm.drop_params is True or drop_params is True
         for param, value in non_default_params.items():
             if param == "response_format":
                 if value in response_formats:
@@ -96,6 +110,14 @@ class GroqSTTConfig:
                             message=f"Groq doesn't support response_format={value}. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
                             status_code=400,
                         )
+            elif (
+                param == "timestamp_granularities"
+                and should_drop
+                and not self._groq_accepts_timestamp_granularities(value, non_default_params.get("response_format"))
+            ):
+                pass
             else:
-                optional_params[param] = value
+                optional_params[param] = (
+                    [value] if param == "timestamp_granularities" and isinstance(value, str) else value
+                )
         return optional_params

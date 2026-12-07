@@ -214,23 +214,54 @@ async def test_groq_transcription_looks_up_the_catalog_rate(use_async: bool, mon
     ) == pytest.approx(0.12)
 
 
-def test_groq_transcription_forwards_timestamp_granularities() -> None:
-    words: Final = [{"word": "four", "start": 0.0, "end": 0.64}]
-
+def _transcribe_with_groq_stub(expected_granularities: list[bytes], **params: object) -> dict[str, object]:
     def groq(request: httpx.Request) -> httpx.Response:
         granularities: Final = re.findall(rb'name="timestamp_granularities\[\]"\r\n\r\n(\w+)', request.read())
-        if granularities != [b"word", b"segment"]:
+        if granularities != expected_granularities:
             return httpx.Response(400, json={"error": {"message": f"groq received granularities {granularities}"}})
-        return httpx.Response(200, json={"text": "four score", "duration": 1.12, "words": words})
+        return httpx.Response(200, json={"text": f"heard {len(granularities)} granularities", "duration": 1.12})
 
     with httpx.Client(transport=httpx.MockTransport(groq)) as http_client:
-        response = litellm.transcription(
+        return litellm.transcription(
             model="groq/whisper-large-v3",
             file=("audio.wav", b"riff-bytes", "audio/wav"),
-            response_format="verbose_json",
-            timestamp_granularities=["word", "segment"],
             client=OpenAI(api_key="transport-only", http_client=http_client),
             api_key="transport-only",
-        )
+            **params,
+        ).model_dump()
 
-    assert response.model_dump()["words"] == words
+
+@pytest.mark.parametrize("granularities", [["word", "segment"], ["word"], "word"])
+def test_groq_transcription_forwards_timestamp_granularities(granularities: list[str] | str) -> None:
+    expected: Final = [granularity.encode() for granularity in ([granularities] if isinstance(granularities, str) else granularities)]
+
+    response: Final = _transcribe_with_groq_stub(
+        expected, response_format="verbose_json", timestamp_granularities=granularities
+    )
+
+    assert response["text"] == f"heard {len(expected)} granularities"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"timestamp_granularities": ["word"]},
+        {"timestamp_granularities": ["word"], "response_format": "text"},
+        {"timestamp_granularities": ["word"], "response_format": "vtt"},
+        {"timestamp_granularities": ["sentence"], "response_format": "verbose_json"},
+    ],
+)
+def test_groq_transcription_drops_timestamp_granularities_groq_would_reject_when_drop_params_is_on(
+    params: dict[str, object],
+) -> None:
+    response: Final = _transcribe_with_groq_stub([], drop_params=True, **params)
+
+    assert "heard 0 granularities" in str(response["text"])
+
+
+def test_groq_transcription_keeps_usable_timestamp_granularities_when_drop_params_is_on() -> None:
+    response: Final = _transcribe_with_groq_stub(
+        [b"word"], drop_params=True, response_format="verbose_json", timestamp_granularities=["word"]
+    )
+
+    assert response["text"] == "heard 1 granularities"
