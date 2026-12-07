@@ -277,6 +277,8 @@ pub enum ErrorDetail {
         "Bedrock does not support Anthropic's server-side web search tool (tool type '{tool_type}', model '{model}'). To use web search with this model, enable LiteLLM's web search interception so the proxy executes the search instead: https://docs.litellm.ai/docs/integrations/websearch_interception. Alternatively, remove the web_search tool from the request."
     )]
     UnsupportedBedrockWebSearchTool { tool_type: String, model: String },
+    #[error(transparent)]
+    Decisions(#[from] crate::base_llm::decisions::error::DecisionsRefusal),
     #[error("{operation} failed: {detail}")]
     RemoteFailure {
         operation: &'static str,

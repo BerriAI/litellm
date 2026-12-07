@@ -4632,6 +4632,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-inference-decisions"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "indexmap 2.14.0",
+ "litellm-auth",
+ "litellm-core-utils",
+ "litellm-env",
+ "litellm-error",
+ "litellm-host",
+ "litellm-http",
+ "litellm-inference",
+ "litellm-inference-testing",
+ "litellm-llms",
+ "litellm-llms-types",
+ "litellm-secret-value",
+ "litellm-secrets",
+ "mime_guess",
+ "reqwest",
+ "rstest",
+ "serde_json",
+ "strum",
+ "tokio",
+ "tracing",
+ "url",
+ "veil",
+ "wiremock",
+]
+
+[[package]]
 name = "litellm-inference-messages"
 version = "0.1.0"
 dependencies = [
