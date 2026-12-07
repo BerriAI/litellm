@@ -5816,16 +5816,15 @@ class TestCancelledBatchIsPickedUpByThePollQuery:
         )
 
     @pytest.mark.asyncio
-    async def test_batch_a_client_poll_stamped_cancelled_is_picked_up_without_the_batch_processed_column(self):
-        """Older schemas have no batch_processed column, so the fallback query carries the
-        same status exclusions and loses the same spend. Fixing only the primary query leaves
-        this path broken."""
+    async def test_batch_a_cancelled_row_is_left_alone_without_the_batch_processed_column(self):
+        """Without that column the stored status is the only retirement signal, and the poller
+        stamps a billed row with the provider status it just read. Admitting cancelled here
+        would select and bill the same batch again on every poll cycle, without bound, so the
+        fallback query still excludes it and that spend stays unrecovered on older schemas."""
         table, router, logging_obj = await self._poll_once({"stamped": "cancelled"}, has_batch_processed_column=False)
 
-        assert _batch_id("stamped") in self._polled(router), (
-            "the fallback pickup query never selected the cancelled batch, so its spend is lost"
-        )
-        logging_obj.async_success_handler.assert_awaited_once()
+        assert _batch_id("stamped") not in self._polled(router)
+        logging_obj.async_success_handler.assert_not_awaited()
         assert table.rows["job-stamped"].status == "cancelled"
 
     @pytest.mark.asyncio
