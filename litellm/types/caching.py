@@ -164,7 +164,7 @@ class CachedEmbedding(TypedDict):
 
 
 REQUESTED_DIMENSIONS_FIELD: Final = "requested_dimensions"
-_REQUESTED_DIMENSIONS: Final = TypeAdapter(PositiveInt)
+_REQUESTED_DIMENSIONS: Final[TypeAdapter[int]] = TypeAdapter(PositiveInt)
 
 
 def requested_embedding_dimensions(kwargs: Mapping[str, object]) -> int | None:
