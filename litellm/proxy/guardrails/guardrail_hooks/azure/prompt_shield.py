@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 from fastapi import HTTPException
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import (
+    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
+    azure_prompt_shield_guardrail_cost,
+)
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
-)
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
-    azure_prompt_shield_guardrail_cost,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks
@@ -40,9 +40,9 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.guardrails import LitellmParams
     from litellm.types.proxy.guardrails.guardrail_hooks.azure.azure_prompt_shield import (
+        AzurePromptShieldGuardrailConfigModel,
         AzurePromptShieldGuardrailResponse,
     )
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 
 
 # Per-invocation billing counters. A ContextVar rather than request metadata: the
@@ -389,7 +389,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         raise e
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[AzurePromptShieldGuardrailConfigModel]":
         """
         Get the config model for the Azure Prompt Shield guardrail.
         """

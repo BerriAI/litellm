@@ -240,7 +240,27 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
 #[rstest]
 #[case::disabled("?sslmode=disable", SslMode::Disable, None)]
 #[case::required("?sslmode=require", SslMode::Require, None)]
-#[case::libpq_verify_ca("?sslmode=verify-ca", SslMode::VerifyFull, None)]
+#[case::libpq_verify_ca("?sslmode=verify-ca", SslMode::VerifyCa, None)]
+#[case::libpq_verify_ca_root_cert(
+    "?sslmode=verify-ca&sslrootcert=/ca.pem",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_ca_kept_through_the_prisma_rewrite(
+    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-ca",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_ca_under_pinned_strict(
+    "?sslmode=verify-ca&sslaccept=strict&sslrootcert=/ca.pem",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_full_kept_through_the_prisma_rewrite(
+    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-full",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
 #[case::libpq_root_cert(
     "?sslmode=verify-full&sslrootcert=/ca.pem",
     SslMode::VerifyFull,
@@ -269,7 +289,7 @@ async fn tls_settings_are_read_in_both_dialects(
 #[case::server_offers(b'S', SslMode::VerifyFull)]
 #[tokio::test]
 async fn strict_tls_under_prefer_asks_the_server_once(
-    #[case] answer: u8,
+    #[case] reply_byte: u8,
     #[case] ssl_mode: SslMode,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,7 +298,7 @@ async fn strict_tls_under_prefer_asks_the_server_once(
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = [0u8; 8];
         stream.read_exact(&mut request).await.unwrap();
-        stream.write_all(&[answer]).await.unwrap();
+        stream.write_all(&[reply_byte]).await.unwrap();
         request
     });
 
