@@ -41,7 +41,7 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import _reaches_openai, chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
@@ -300,11 +300,20 @@ def openai_thinking_routes_to_responses(
     model: str | None,
     custom_llm_provider: str | None,
     thinking: Mapping[str, object] | None,
+    *,
+    api_base: str | None = None,
+    deployment_model_info: Mapping[str, object] | None = None,
 ) -> bool:
     if not model or thinking is None or thinking.get("type") != "enabled":
         return False
+    if litellm.use_chat_completions_url_for_anthropic_messages:
+        return False
     provider: Final = custom_llm_provider if custom_llm_provider is not None else _inferred_provider(model)
     if provider != "openai":
+        return False
+    if deployment_model_info is not None and deployment_model_info.get("mode") == "chat":
+        return False
+    if not _reaches_openai(provider, api_base):
         return False
     try:
         model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=provider)
@@ -322,7 +331,9 @@ def _keeps_encrypted_reasoning_for_responses(
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
     return openai_thinking_routes_to_responses(
-        model, custom_llm_provider, route.thinking
+        model, custom_llm_provider, route.thinking,
+        api_base=route.api_base,
+        deployment_model_info=deployment_model_info,
     ) or chat_completion_ends_in_responses_api(
         model,
         custom_llm_provider,
