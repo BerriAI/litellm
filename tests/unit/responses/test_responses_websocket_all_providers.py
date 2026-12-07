@@ -2479,6 +2479,58 @@ def _errors(websocket: _ClientSocket) -> list[tuple[object, object]]:
     return [(frame.get("status"), frame["error"]) for frame in websocket.sent if frame.get("type") == "error"]
 
 
+class _FollowUpClientSocket(_ClientSocket):
+    """A client that continues its completed turn once, sending ``follow_up`` as the next input."""
+
+    def __init__(self, follow_up: list[dict[str, object]]) -> None:
+        super().__init__()
+        self._follow_ups: Final = iter((follow_up,))
+
+    async def receive_text(self) -> str:
+        follow_up: Final = next(self._follow_ups, None)
+        if self.close_code is not None or follow_up is None:
+            raise RuntimeError("WebSocket is not connected")
+        completed: Final = next(frame for frame in reversed(self.sent) if frame.get("type") == "response.completed")
+        return json.dumps(
+            {"type": "response.create", "previous_response_id": completed["response"]["id"], "input": follow_up}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_follow_up_names_the_message_without_a_role_by_its_place_in_the_client_s_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    websocket: Final = _FollowUpClientSocket([{"content": "And tomorrow?"}])
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        first_message=json.dumps({"type": "response.create", "input": "What is the weather in SF?"}),
+    )
+
+    await handler.run()
+
+    assert [
+        (status, error["param"], str(error["message"]).endswith("Missing required parameter: 'input[0].role'."))
+        for status, error in _errors(websocket)
+    ] == [(400, "input[0].role", True)]
+
+
 _ITPM_350_DEPLOYMENT: Final = {
     "litellm_params": {"model": "openai/gpt-5-mini", "itpm": 350},
     "model_info": {"id": "ws-dep"},

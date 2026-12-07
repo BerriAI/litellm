@@ -7,8 +7,9 @@ Why separate file? Make it easy to see how transformation works
 import os
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -38,6 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
 )
@@ -76,6 +78,7 @@ from litellm.types.llms.vertex_ai import (
     PartType,
     RequestBody,
     SafetSettingsConfig,
+    SpeechMetadataType,
     SystemInstructions,
     ToolConfig,
     Tools,
@@ -83,13 +86,16 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import (
+    SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
     normalize_youtube_url,
+    raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
     youtube_video_mime_type,
@@ -161,9 +167,64 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[str, object] | None) -> bool:
-    return _convert_detail_to_media_resolution_enum(detail) is not None or bool(
-        gemini_video_metadata_from_openai(video_metadata or {})
+_HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
+
+
+def vertex_supported_media_source(
+    source: GeminiMediaSource,
+    *,
+    in_tool_result: bool,
+    is_video_url: bool,
+    model: str | None,
+    custom_llm_provider: str,
+    drop_params: bool,
+) -> GeminiMediaSource:
+    video_metadata: Final = source.video_metadata or {}
+    kept_video_metadata: Final = MappingProxyType(
+        {key: value for key, value in video_metadata.items() if key != "content_layers"}
+    )
+    settings: Final = (
+        (
+            "detail",
+            in_tool_result and is_video_url and _convert_detail_to_media_resolution_enum(source.detail) is not None,
+        ),
+        (
+            "video_metadata",
+            in_tool_result and is_video_url and bool(gemini_video_metadata_from_openai(kept_video_metadata)),
+        ),
+        ("video_metadata.content_layers", bool(video_metadata.get("content_layers"))),
+        ("document_metadata", bool(source.document_metadata)),
+        ("spreadsheet_metadata", bool(source.spreadsheet_metadata)),
+        ("audio_metadata", bool(source.audio_metadata)),
+    )
+    ignored: Final = tuple(name for name, is_set in settings if is_set)
+    if ignored and not drop_params:
+        location: Final = " inside a tool result" if in_tool_result else ""
+        honored_in_user_message: Final = (
+            in_tool_result
+            and not video_metadata.get("content_layers")
+            and set(ignored) <= _HONORED_IN_VERTEX_USER_MESSAGES
+        )
+        fixes: Final = (
+            "Move the media to a user message, use a gemini/ model"
+            if honored_in_user_message
+            else "Use a gemini/ model"
+        )
+        raise litellm.BadRequestError(
+            message=(
+                f"Vertex ignores {', '.join(ignored)} on media{location}. "
+                f"{fixes}, remove them, or set drop_params=True."
+            ),
+            model=model or "",
+            llm_provider=custom_llm_provider,
+        )
+    return replace(
+        source,
+        detail=None if in_tool_result else source.detail,
+        video_metadata=None if in_tool_result else kept_video_metadata,
+        document_metadata=None,
+        spreadsheet_metadata=None,
+        audio_metadata=None,
     )
 
 
@@ -330,6 +391,20 @@ def _message_fields(raw: object) -> Mapping[object, object] | None:
     return dumped if isinstance(dumped, dict) else None
 
 
+def _assistant_image_may_need_sync_fetch(image_item: object) -> bool:
+    fields: Final = as_str_mapping(image_item)
+    if fields is None:
+        return False
+    if _image_url_payload_may_need_sync_gcs_metadata_fetch(fields.get("image_url")):
+        return True
+    source: Final = _assistant_image_source(fields, drop_params=True)
+    return (
+        isinstance(source, GeminiMediaSource)
+        and source.url.startswith(("http://", "https://"))
+        and _vertex_inlines(RemoteMedia(source.url, {"format": source.format}, "file"))
+    )
+
+
 def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
@@ -344,13 +419,8 @@ def openai_messages_may_need_sync_media_fetch(
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
-        images_field = msg.get("images")
-        if isinstance(images_field, list):
-            for image_item in images_field:
-                if not isinstance(image_item, dict):
-                    continue
-                if _image_url_payload_may_need_sync_gcs_metadata_fetch(image_item.get("image_url")):
-                    return True
+        if any(map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())):
+            return True
 
         content = msg.get("content")
         if not isinstance(content, list):
@@ -660,7 +730,14 @@ def encode_gemini_media_source(
         custom_llm_provider=custom_llm_provider,
         max_download_bytes=source.max_download_bytes,
     )
-    return {**part, **encode_gemini_file_inspection_metadata(source.document_metadata, source.spreadsheet_metadata)}
+    return {
+        **part,
+        **encode_gemini_file_inspection_metadata(
+            document_metadata=source.document_metadata,
+            spreadsheet_metadata=source.spreadsheet_metadata,
+            audio_metadata=source.audio_metadata,
+        ),
+    }
 
 
 def snake_to_camel(snake_str: str) -> str:
@@ -672,38 +749,45 @@ def snake_to_camel(snake_str: str) -> str:
 _snake_to_camel = snake_to_camel
 
 
+def _camel_case_keys(metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    return None if metadata is None else {snake_to_camel(key): value for key, value in metadata.items()}
+
+
 def encode_gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     return gemini_file_inspection_metadata(
-        {snake_to_camel(key): value for key, value in document_metadata.items()}
-        if document_metadata is not None
-        else None,
-        {snake_to_camel(key): value for key, value in spreadsheet_metadata.items()}
-        if spreadsheet_metadata is not None
-        else None,
-        media_resolution,
+        document_metadata=_camel_case_keys(document_metadata),
+        spreadsheet_metadata=_camel_case_keys(spreadsheet_metadata),
+        audio_metadata=_camel_case_keys(audio_metadata),
     )
 
 
 def gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     document: Final = (
         GeminiFileInspectionMetadata(document_metadata=document_metadata)
         if document_metadata is not None
         else GeminiFileInspectionMetadata()
     )
-    selection: Final[GeminiFileInspectionMetadata] = (
-        {**document, "spreadsheet_metadata": spreadsheet_metadata} if spreadsheet_metadata is not None else document
+    spreadsheet: Final = (
+        GeminiFileInspectionMetadata(spreadsheet_metadata=spreadsheet_metadata)
+        if spreadsheet_metadata is not None
+        else GeminiFileInspectionMetadata()
     )
-    if media_resolution is None:
-        return selection
-    return {**selection, "media_resolution": media_resolution}
+    audio: Final = (
+        GeminiFileInspectionMetadata(audio_metadata=audio_metadata)
+        if audio_metadata is not None
+        else GeminiFileInspectionMetadata()
+    )
+    return document | spreadsheet | audio
 
 
 def camel_to_snake(camel_str: str) -> str:
@@ -1064,9 +1148,24 @@ def _gemini_history_media_part(
                 )
             raise Exception("Unknown file type. Please pass in a file_id or file_data")
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=provider, drop_params=drop_params
+    )
+    sent_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=False,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
+        )
+        if custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+        else checked_source
+    )
     try:
         part: Final = encode_gemini_media_source(
-            source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            sent_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
         )
     except litellm.ImageFetchError:
         if content.get("type") != "video_url":
@@ -1096,6 +1195,46 @@ def _gemini_history_media_part(
 def _is_blank_user_message(message: AllMessageValues) -> bool:
     fields: Final = as_str_mapping(message)
     return fields is not None and is_blank_content(fields.get("content"))
+
+
+def _speech_metadata(value: object) -> SpeechMetadataType | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None or not fields.keys() <= {"style", "speaker"}:
+        return None
+    style: Final = fields.get("style")
+    speaker: Final = fields.get("speaker")
+    if not isinstance(style, str | None) or not isinstance(speaker, str | None):
+        return None
+    if style and speaker:
+        return SpeechMetadataType(style=style, speaker=speaker)
+    if speaker:
+        return SpeechMetadataType(speaker=speaker)
+    return SpeechMetadataType(style=style) if style else SpeechMetadataType()
+
+
+_ASSISTANT_SPEECH_METADATA_REJECTED: Final = SpeechMetadataRejected(
+    "speech_metadata goes only on user messages. Move it, or set drop_params to ignore it."
+)
+
+
+def _gemini_user_text_part(
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
+) -> PartType | SpeechMetadataRejected:
+    text_part: Final = PartType(text=element["text"])
+    if element.get("speech_metadata") is None or model is None:
+        return text_part
+    metadata: Final = _speech_metadata(element.get("speech_metadata"))
+    if metadata is not None and not metadata:
+        return text_part
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider, drop_params):
+        return PartType(text=element["text"], speechMetadata=metadata)
+    if drop_params:
+        return text_part
+    return SpeechMetadataRejected(
+        f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+        if metadata is not None
+        else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
+    )
 
 
 def _gemini_blank_last_user_turn(
@@ -1156,7 +1295,9 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = PartType(text=element["text"])
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
+                            if isinstance(_part, SpeechMetadataRejected):
+                                raise_speech_metadata_rejected(_part, model, custom_llm_provider)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(
@@ -1217,6 +1358,10 @@ def gemini_convert_messages_with_history(
                     for element in _message_content:
                         if isinstance(element, dict):
                             if element["type"] == "text":
+                                if element.get("speech_metadata") is not None and not drop_params:
+                                    raise_speech_metadata_rejected(
+                                        _ASSISTANT_SPEECH_METADATA_REJECTED, model, custom_llm_provider
+                                    )
                                 _part = PartType(text=element["text"])
                                 _parts.append(_part)
                             elif (

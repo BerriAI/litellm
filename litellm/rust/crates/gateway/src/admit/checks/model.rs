@@ -55,6 +55,12 @@ const OFF_BY_DEFAULT_PARAMS: [&str; 4] = [
 ];
 /// `ModelInfo.member_auto_router`, which `/model/new` stores as `false`, its default.
 const OFF_BY_DEFAULT_MODEL_INFO: [&str; 1] = ["member_auto_router"];
+/// The `model_info.mode` values a native `/v1/messages` call serves as Python does: `chat` and
+/// `completion` change neither where Python sends a Claude call nor how it prices it. `responses`
+/// and `batch` reroute a call to another API, `embedding` holds a prompt to its window exactly in
+/// pre-call checks the native app does not port, and `image_generation` bills by the second.
+const SERVED_MODES: [&str; 2] = ["chat", "completion"];
+const MODE: &str = "mode";
 
 pub(in crate::admit) fn model(
     admit: &Admit,
@@ -313,7 +319,11 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
             model_info.iter().filter_map(|(key, value)| {
                 let off = *value == litellm_config::Value::Bool(false)
                     && OFF_BY_DEFAULT_MODEL_INFO.contains(&key.as_str());
-                (!off).then_some(key)
+                let served_mode = key == MODE
+                    && value
+                        .as_str()
+                        .is_some_and(|mode| SERVED_MODES.contains(&mode));
+                (!off && !served_mode).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))

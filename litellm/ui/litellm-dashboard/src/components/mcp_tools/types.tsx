@@ -339,6 +339,7 @@ export interface MCPServerCostInfo {
 export interface MCPInfo {
   server_name: string;
   disabled?: boolean;
+  display_name?: string;
   is_public?: boolean;
   is_public_explicit?: boolean;
   description?: string;
@@ -506,6 +507,13 @@ export interface MCPServer {
    * Stored as a list so the UI can preserve admin-entered ordering.
    */
   env_vars?: MCPEnvVar[] | null;
+}
+
+export function mcpServerDisplayName(server: MCPServer): string {
+  const title = server.mcp_info?.display_name;
+  const displayName = typeof title === "string" ? title.trim() : "";
+  if (displayName) return displayName;
+  return server.server_name || server.alias || server.server_id;
 }
 
 /** One environment variable entry on an MCP server. */

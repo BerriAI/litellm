@@ -100,6 +100,28 @@ class AgentIdentityStore:
                 return AgentIdentityFailure(message="This agent identity binding has been retired")
         return None
 
+    async def _find_identity_agent_id(
+        self,
+        provider: str,
+        tenant_id: str,
+        client_id: str,
+        where: "LiteLLM_AgentIdentityWhereUniqueInput",
+    ) -> str | None:
+        primary: Final = await self.identities.table.find_unique(where=where)
+        if primary is not None:
+            return primary.agent_id
+        if provider != "okta" or not client_id.startswith("wlp"):
+            return None
+        workload_where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
+            "provider_tenant_id_workload_principal_id": {
+                "provider": provider,
+                "tenant_id": tenant_id,
+                "workload_principal_id": client_id,
+            }
+        }
+        workload_row: Final = await self.identities.table.find_unique(where=workload_where)
+        return workload_row.agent_id if workload_row is not None else None
+
     @with_service_target(_AGENT_IDENTITIES_TARGET)
     async def _bound_agent_id(
         self, provider: str, tenant_id: str, client_id: str, *, check_retired: bool = True
@@ -120,18 +142,18 @@ class AgentIdentityStore:
             }
         }
         try:
-            row: Final = await self.identities.table.find_unique(where=where)
+            agent_id: Final = await self._find_identity_agent_id(provider, tenant_id, client_id, where)
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent identity could not be loaded")
-        if row is None:
+        if agent_id is None:
             if check_retired:
                 return await self.unbound_client(where)
             if self.cache is not None and lease is not None:
                 _ = await self.cache.async_set_leased(lease, _UNBOUND_CLIENT, _UNBOUND_CLIENT_TTL_SECONDS)
             return None
         if self.cache is not None and lease is not None:
-            _ = await self.cache.async_set_leased(lease, row.agent_id, get_management_object_ttl(self.cache))
-        return row.agent_id
+            _ = await self.cache.async_set_leased(lease, agent_id, get_management_object_ttl(self.cache))
+        return agent_id
 
     async def okta_agent(
         self, org: str, client_id: str, /, *, check_retired: bool

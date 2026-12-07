@@ -88,9 +88,9 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
 _T = TypeVar("_T")
 
 
-async def _before_privacy_deadline(read: Awaitable[_T], deadline: float) -> _T | None:
+async def _read_privacy(read: Awaitable[_T]) -> _T | None:
     try:
-        return await asyncio.wait_for(read, timeout=deadline - asyncio.get_running_loop().time())
+        return await asyncio.wait_for(read, timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
     except Exception:  # noqa: BLE001  # Unavailable privacy reads suppress only owners without a decision.
         return None
 
@@ -136,13 +136,11 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
     if not pending:
         return local
 
-    deadline: Final = asyncio.get_running_loop().time() + PROXY_DB_LOOKUP_DEADLINE_SECONDS
     shared: Final[Mapping[AuthObject, object] | None] = (
-        await _before_privacy_deadline(
+        await _read_privacy(
             user_api_key_cache.store.read_missing(
                 tuple(pending.values()), bool_ttl=get_management_object_ttl(user_api_key_cache)
-            ),
-            deadline,
+            )
         )
         if user_api_key_cache.has_redis
         else {}
@@ -153,11 +151,10 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
     missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
     if not missing:
         return known
-    loaded: Final = await _before_privacy_deadline(
+    loaded: Final = await _read_privacy(
         _load_restrictions(
             missing, user_api_key_cache, UserRepository(prisma_client, use_writer=True), fill_cache=shared is not None
-        ),
-        deadline,
+        )
     )
     return {**known, **(loaded or {})}
 

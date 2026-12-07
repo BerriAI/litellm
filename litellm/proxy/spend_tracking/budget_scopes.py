@@ -4,12 +4,13 @@ API and the calls into those rules."""
 
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.models.budget_scope import ScopeMatch, ScopePolicy
 from litellm.rust_bridge._rust import (
     budget_scope_counters,
     budget_scope_match,
@@ -19,15 +20,6 @@ from litellm.rust_bridge._rust import (
 
 if TYPE_CHECKING:
     from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
-
-
-class ScopeMatch(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    team_id: tuple[str, ...]
-    ai_tool: tuple[str, ...] | None = None
-    org_id: tuple[str, ...] | None = None
-    user_id: tuple[str, ...] | None = None
 
 
 def validated_scope_match(dimensions: Mapping[str, tuple[str, ...]]) -> ScopeMatch:
@@ -44,17 +36,6 @@ def valid_scope_duration(duration: str) -> bool:
 def scope_window(duration: str, now: datetime) -> tuple[date, date]:
     start, end = budget_scope_window(duration, now.astimezone(timezone.utc).date().isoformat())
     return date.fromisoformat(start), date.fromisoformat(end)
-
-
-class ScopePolicy(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    scope_id: str
-    budget_id: str
-    match: ScopeMatch
-    group_by: tuple[Literal["user_id"], ...]
-    max_budget: float
-    budget_duration: str
 
 
 class ScopeCounter(BaseModel):

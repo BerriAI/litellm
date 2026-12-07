@@ -6,10 +6,11 @@ import asyncio
 import gzip
 import json
 from queue import Queue
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.constants import (
     AGENT_TRACING_AGENT_LIST_LIMIT,
     DEFAULT_AGENT_TRACING_RETENTION_DAYS,
+    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     TRACE_READ_RETRY_AFTER_SECONDS,
 )
 from litellm.integrations.lens import TraceReceiver
@@ -45,6 +47,8 @@ from litellm.proxy._types import LitellmUserRoles, ProxyLifespanState, UserAPIKe
 from litellm.proxy.auth.authorization import OwnedRows, ReadScope
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
     {
@@ -385,6 +389,47 @@ def test_agent_exports_are_discarded_when_the_owner_policy_is_unavailable(
     )
 
     assert (response.status_code, response.content) == (200, b"{}")
+
+
+def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class StalledRead(DeclaredOp):
+        async def resolve(self) -> object:
+            loop: Final = asyncio.get_running_loop()
+            clock: Final = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + PROXY_DB_LOOKUP_DEADLINE_SECONDS + 1)
+            return await asyncio.Future[object]()
+
+    class StalledRedis(FakeAuthCache):
+        def get_many(
+            self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+        ) -> DeclaredOp:
+            return StalledRead(send, lambda: None)
+
+    queried: Final = Queue[str]()
+    received: Final = Queue[bytes]()
+
+    async def query(_sql: str, owners: str) -> tuple[Mapping[str, object], ...]:
+        queried.put_nowait(owners)
+        return ()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    cache, _ = shared_cache(StalledRedis())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
+
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": "application/json"})
+
+    assert (response.status_code, response.content) == (200, b"stored")
+    assert json.loads(queried.get_nowait()) == ["owner"]
+    assert received.get_nowait() == AGENT_SPANS
 
 
 def test_agent_spans_larger_than_the_forwarding_limit_are_refused_before_lens_sees_them(client: TestClient) -> None:

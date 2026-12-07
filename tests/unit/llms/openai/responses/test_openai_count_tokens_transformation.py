@@ -110,8 +110,24 @@ _SCHEMA: Final[dict[str, object]] = {"type": "object", "properties": {}}  # muta
                 "strict": False,
             },
         ),
+        (
+            {
+                "type": "custom",
+                "name": "lookup",
+                "description": "Find a record",
+                "input_schema": _SCHEMA,
+                "custom": {"eager_input_streaming": True},
+            },
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Find a record",
+                "parameters": _SCHEMA,
+                "strict": False,
+            },
+        ),
     ),
-    ids=("anthropic", "anthropic-strict", "anthropic-custom-type"),
+    ids=("anthropic", "anthropic-strict", "anthropic-custom-type", "anthropic-custom-options"),
 )
 def test_transform_anthropic_tool_shapes(tool: dict[str, object], expected: dict[str, object]) -> None:
     result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
@@ -225,6 +241,198 @@ def test_messages_to_responses_input_reads_a_tool_call_that_forwards_its_fields(
         "name": "get_weather",
         "arguments": '{"city": "Paris"}',
     }
+
+
+def test_messages_to_responses_input_maps_custom_tool_calls_and_their_outputs():
+    messages: Final = [
+        {"role": "user", "content": "Run it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_custom", "type": "custom", "custom": {"name": "code_exec", "input": "print(2+3)"}},
+                {"id": "call_fn", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_custom", "content": "5"},
+        {"role": "tool", "tool_call_id": "call_fn", "content": "sunny"},
+    ]
+
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(messages)
+
+    assert input_items[1:] == [
+        {"type": "custom_tool_call", "call_id": "call_custom", "name": "code_exec", "input": "print(2+3)"},
+        {"type": "function_call", "call_id": "call_fn", "name": "get_weather", "arguments": "{}"},
+        {"type": "custom_tool_call_output", "call_id": "call_custom", "output": "5"},
+        {"type": "function_call_output", "call_id": "call_fn", "output": "sunny"},
+    ]
+
+
+@pytest.mark.parametrize("call_id", ({"id": "call_custom"}, ["call_custom"]), ids=("dict", "list"))
+def test_messages_to_responses_input_passes_a_non_string_call_id_through_for_the_provider_to_reject(
+    call_id: object,
+) -> None:
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": call_id, "type": "custom", "custom": {"name": "code_exec", "input": "print(2+3)"}}],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": "5"},
+        ]
+    )
+
+    assert input_items[1:] == [
+        {"type": "custom_tool_call", "call_id": call_id, "name": "code_exec", "input": "print(2+3)"},
+        {"type": "function_call_output", "call_id": call_id, "output": "5"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "expected"),
+    (
+        (
+            {"id": "call_1", "type": "custom", "custom": None},
+            {"type": "custom_tool_call", "call_id": "call_1", "name": "", "input": ""},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": None},
+            {"type": "function_call", "call_id": "call_1", "name": "", "arguments": ""},
+        ),
+    ),
+    ids=("custom", "function"),
+)
+def test_messages_to_responses_input_maps_null_tool_call_payloads_to_empty_calls(
+    tool_call: dict[str, object], expected: dict[str, object]
+) -> None:
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [{"role": "user", "content": "Run it"}, {"role": "assistant", "content": None, "tool_calls": [tool_call]}]
+    )
+
+    assert input_items[1:] == [expected]
+
+
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {"id": "call_fn", "type": "function", "function": {"name": "lookup", "arguments": "{}"}, "custom": {}},
+        {"id": "call_fn", "function": {"name": "lookup", "arguments": "{}"}, "custom": {}},
+        {
+            "id": "call_fn",
+            "type": "custom",
+            "function": {"name": "lookup", "arguments": "{}"},
+            "custom": {"name": "lookup", "input": ""},
+        },
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_messages_to_responses_input_maps_a_call_carrying_a_function_payload_to_a_function_call(
+    call_with_function_payload: dict[str, object],
+):
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {"role": "assistant", "content": None, "tool_calls": [call_with_function_payload]},
+            {"role": "tool", "tool_call_id": "call_fn", "content": "found"},
+        ]
+    )
+
+    assert input_items[1:] == [
+        {"type": "function_call", "call_id": "call_fn", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_fn", "output": "found"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "expected_item"),
+    (
+        (
+            {"id": "call_fn", "type": "custom", "custom": "print(2+3)"},
+            {"type": "custom_tool_call", "call_id": "call_fn", "name": "", "input": "print(2+3)"},
+        ),
+        (
+            {"id": "call_fn", "type": "function", "function": "print(2+3)"},
+            {"type": "function_call", "call_id": "call_fn", "name": "", "arguments": "print(2+3)"},
+        ),
+        (
+            {"id": "call_fn", "type": "custom", "function": {}, "custom": {"name": "lookup", "input": "print(2+3)"}},
+            {"type": "custom_tool_call", "call_id": "call_fn", "name": "lookup", "input": "print(2+3)"},
+        ),
+    ),
+    ids=("plain-text-custom", "plain-text-function", "custom-typed-empty-function"),
+)
+def test_messages_to_responses_input_keeps_the_text_of_a_tool_call_payload(
+    tool_call: dict[str, object], expected_item: dict[str, object]
+):
+    input_items, _ = OpenAICountTokensConfig.messages_to_responses_input(
+        [
+            {"role": "user", "content": "Run it"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        ]
+    )
+
+    assert input_items[1:] == [expected_item]
+
+
+@pytest.mark.parametrize(
+    "tool",
+    (
+        {
+            "type": "custom",
+            "custom": {
+                "name": "code_exec",
+                "description": "Run python",
+                "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "start: /.+/"}},
+            },
+        },
+        {
+            "type": "custom",
+            "custom": {},
+            "name": "code_exec",
+            "description": "Run python",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+        },
+    ),
+    ids=("chat-shape", "flat-with-empty-custom"),
+)
+def test_transform_custom_tool_uses_the_flat_responses_shape(tool: dict[str, object]) -> None:
+    result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
+        model="gpt-4o", input="Run it", tools=[tool]
+    )
+
+    assert result["tools"] == [
+        {
+            "type": "custom",
+            "name": "code_exec",
+            "description": "Run python",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool", "bad_format"),
+    (
+        ({"type": "custom", "custom": {"name": "code_exec", "format": 5}}, 5),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": ["grammar"]}}, ["grammar"]),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": 5}, 5),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": ["grammar"]}, ["grammar"]),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": "text"}}, "text"),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": False}}, False),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": ""}, ""),
+    ),
+    ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list", "chat-shape-str", "chat-shape-false", "flat-empty"),
+)
+def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(
+    tool: dict[str, object], bad_format: object
+) -> None:
+    result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
+        model="gpt-4o", input="Run it", tools=[tool]
+    )
+
+    assert result["tools"] == [{"type": "custom", "name": "code_exec", "format": bad_format}]
 
 
 def test_messages_to_responses_input_preserves_images():
