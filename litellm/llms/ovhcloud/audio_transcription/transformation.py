@@ -121,23 +121,19 @@ class OVHCloudAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         """
         processed_audio: Final = process_audio_file(audio_file)
 
-        # Base form fields: model + OpenAI-compatible optional params
         form_fields: Final[dict[str, object]] = {
             "model": model,
-        }
-
-        for key in self.get_supported_openai_params(model):
-            value = optional_params.get(key)
-            if value is not None:
-                form_fields[key] = value
-
-        form_fields.update(
-            {
+            **{
+                key: optional_params[key]
+                for key in self.get_supported_openai_params(model)
+                if optional_params.get(key) is not None
+            },
+            **{
                 key: _as_form_boolean(optional_params[key])
                 for key in _OVHCLOUD_BOOLEAN_FORM_PARAMS
                 if optional_params.get(key) is not None
-            }
-        )
+            },
+        }
 
         files: Final = {
             "file": (
