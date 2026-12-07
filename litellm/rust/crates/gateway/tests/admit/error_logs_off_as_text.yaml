@@ -1,0 +1,19 @@
+# The proxy turns error logs off only for the boolean `true`, and the Rust app reads the text
+# "true" as on too, so the two would log different failures and the request goes to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    disable_error_logs: "true"
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: general_settings.disable_error_logs

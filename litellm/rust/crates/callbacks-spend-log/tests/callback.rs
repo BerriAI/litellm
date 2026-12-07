@@ -1105,6 +1105,50 @@ async fn a_failure_row_stores_the_released_reservation_in_its_request_body(golde
 }
 
 #[rstest]
+#[case::that_billed(0.25, Some(5.25), 1)]
+#[case::that_billed_nothing(0.0, Some(5.0), 0)]
+#[tokio::test]
+async fn with_error_logs_off_a_failure_is_charged_only_for_what_it_billed_and_logs_no_row(
+    golden: (Json, Json),
+    #[case] billed: f64,
+    #[case] key_spend: Option<f64>,
+    #[case] charges: usize,
+) {
+    let (config, mut row) = golden;
+    row["metadata"]["status"] = json!("failure");
+    let harness = harness(Store::default());
+    let callback = Arc::try_unwrap(harness.callback)
+        .ok()
+        .unwrap()
+        .without_error_logs();
+    let harness = Harness {
+        callback: Arc::new(callback),
+        ..harness
+    };
+
+    run(
+        &harness,
+        failure_input(
+            failure(&config, vec![row]),
+            json!({"failure_row_response_cost": billed}),
+            json!(null),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    let logged: Vec<Json> = queued(&harness)
+        .iter()
+        .map(|entry| row_json(entry)["accounting_log_disabled"].clone())
+        .collect();
+    assert_eq!(
+        (counter(&harness, KEY_COUNTER), logged),
+        (key_spend, vec![json!(true); charges])
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_failure_with_a_cost_charges_the_counters_of_each_costed_row(golden: (Json, Json)) {
     let (config, row) = golden;

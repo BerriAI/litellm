@@ -223,8 +223,7 @@ pub struct GeneralSettings {
     pub use_spend_logs_ledger: Option<Lenient<bool>>,
     #[serde(deserialize_with = "crate::value::when_present")]
     pub disable_spend_logs: Option<Lenient<bool>>,
-    #[serde(default, deserialize_with = "lax_bool_with_presence")]
-    pub disable_error_logs: Option<Option<bool>>,
+    pub disable_error_logs: Option<IsTrueFlag>,
     #[serde(default, deserialize_with = "lax_bool_with_presence")]
     pub store_prompts_in_spend_logs: Option<Option<bool>>,
     #[serde(default, with = "serde_with::rust::double_option")]
@@ -660,7 +659,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(settings.proxy_batch_write_at, Some(Some(60.5)));
-        assert_eq!(settings.disable_error_logs, Some(Some(false)));
+        assert_eq!(settings.disable_error_logs, Some(IsTrueFlag::Bool(false)));
         assert_eq!(settings.store_prompts_in_spend_logs, Some(None));
         assert_eq!(
             settings.maximum_spend_logs_retention_period,
@@ -673,12 +672,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::disable_error_logs_text("disable_error_logs: \"false\"\n", Some(Some(false)), None)]
+    #[case::disable_error_logs_text(
+        "disable_error_logs: \"false\"\n",
+        Some(IsTrueFlag::Lax(Some(false))),
+        None
+    )]
     #[case::store_prompts_text("store_prompts_in_spend_logs: \"true\"\n", None, Some(Some(true)))]
-    #[case::invalid_flag_text("disable_error_logs: \"invalid\"\n", Some(None), None)]
+    #[case::invalid_flag_text(
+        "disable_error_logs: \"invalid\"\n",
+        Some(IsTrueFlag::Lax(None)),
+        None
+    )]
     fn general_settings_flags_use_lax_bool(
         #[case] yaml: &str,
-        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] disable_error_logs: Option<IsTrueFlag>,
         #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
     ) {
         let settings: GeneralSettings = serde_yaml_ng::from_str(yaml).unwrap();
@@ -718,22 +725,22 @@ mod tests {
     #[rstest]
     #[case::stored_json_booleans(
         r#"{"general_settings":{"disable_error_logs":false,"store_prompts_in_spend_logs":true}}"#,
-        Some(Some(false)),
+        Some(IsTrueFlag::Bool(false)),
         Some(Some(true))
     )]
     #[case::stored_json_text_flags(
         r#"{"general_settings":{"disable_error_logs":"false","store_prompts_in_spend_logs":"true"}}"#,
-        Some(Some(false)),
+        Some(IsTrueFlag::Lax(Some(false))),
         Some(Some(true))
     )]
     #[case::stored_json_numeric_flags(
         r#"{"general_settings":{"disable_error_logs":0,"store_prompts_in_spend_logs":1}}"#,
-        Some(Some(false)),
+        Some(IsTrueFlag::Lax(Some(false))),
         Some(Some(true))
     )]
     fn stored_json_general_settings_flags_use_lax_bool(
         #[case] json: &str,
-        #[case] disable_error_logs: Option<Option<bool>>,
+        #[case] disable_error_logs: Option<IsTrueFlag>,
         #[case] store_prompts_in_spend_logs: Option<Option<bool>>,
     ) {
         let document: crate::Value = serde_json::from_str(json).unwrap();

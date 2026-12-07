@@ -348,6 +348,8 @@ impl Sent {
 #[case::store_prompts_off("store_prompts_off")]
 #[case::store_prompts_off_beside_its_variable("store_prompts_off_beside_its_variable")]
 #[case::store_prompts_on("store_prompts_on")]
+#[case::error_logs_off("error_logs_off")]
+#[case::error_logs_off_as_text("error_logs_off_as_text")]
 #[case::store_model_in_db_objects("store_model_in_db_objects")]
 #[case::store_model_in_db_nothing_held("store_model_in_db_nothing_held")]
 #[case::router_settings_by_group("router_settings_by_group")]

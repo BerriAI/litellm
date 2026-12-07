@@ -120,6 +120,7 @@ pub struct SpendLogCallback<S> {
     budgets: Arc<Budgets>,
     tokens: Arc<TokenRedactor>,
     form: ChargeForm,
+    error_logs: bool,
 }
 
 impl<S: LedgerStore + 'static> SpendLogCallback<S> {
@@ -130,6 +131,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             budgets: parts.budgets,
             tokens: parts.tokens,
             form: ChargeForm::Ledger,
+            error_logs: true,
         }
     }
 
@@ -139,13 +141,14 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         Self { form, ..self }
     }
 
-    /// The callback without its failed-call hook, for a host that logs no row for a failed call.
+    /// The callback for a config that turns error logs off: a failed call writes no row, and only
+    /// one that billed something is charged, as Python's `tracks_failure_spend` keeps it.
     #[must_use]
-    pub fn skipping_failed_calls(mut self) -> Self {
-        self.manifest
-            .subscriptions
-            .retain(|subscription| subscription.hook != Hook::PostCallFailure);
-        self
+    pub fn without_error_logs(self) -> Self {
+        Self {
+            error_logs: false,
+            ..self
+        }
     }
 
     pub fn writer(&self) -> &Arc<SpendLogWriter<S>> {
