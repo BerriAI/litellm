@@ -191,7 +191,7 @@ def test_morse_other_endpoints_never_send_the_openai_key(tmp_path: Path, endpoin
     audio_path.write_bytes(b"RIFF0000WAVEfmt ")
     with respx.mock(assert_all_called=False) as upstream:
         route: Final = upstream.route().respond(200, json={})
-        with pytest.raises(Exception, match="(?i)morse"):
+        with pytest.raises(Exception, match=r"(?i)morse"):
             _call_morse_endpoint(endpoint, audio_path)
 
     assert route.call_count == 0
