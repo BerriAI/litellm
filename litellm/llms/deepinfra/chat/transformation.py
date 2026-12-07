@@ -77,7 +77,6 @@ class DeepInfraConfig(OpenAIGPTConfig):
             "response_format",
             "tools",
             "tool_choice",
-            "user",
         ]
 
         if litellm.supports_reasoning(
