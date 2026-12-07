@@ -92,6 +92,9 @@ function ResolvedModelOptions({
   } as const;
   const counts = useQuery(countQuery);
   const pickModel = (model: string) => onChange({ deploymentId, deploymentName, model });
+  const cappedNotice = counts.data?.is_capped
+    ? t("logs.request.filters.cappedResolvedModels", { limit: t("format.number", { val: counts.data.log_limit }) })
+    : null;
 
   return (
     <div className="flex max-h-56 flex-col overflow-y-auto rounded-md border p-1">
@@ -105,7 +108,10 @@ function ResolvedModelOptions({
         {t("logs.request.filters.allResolvedModels")}
       </Button>
       {counts.data?.models.map(({ model, request_count }) => {
-        const countLabel = t("logs.request.filters.resolvedModelRequests", { count: request_count });
+        const countLabel = t("logs.request.filters.resolvedModelRequests", {
+          count: request_count,
+          formattedCount: t("format.number", { val: request_count }),
+        });
         return (
           <Button
             key={model}
@@ -125,7 +131,7 @@ function ResolvedModelOptions({
         {counts.isPending && t("logs.request.filters.loadingResolvedModels")}
         {counts.isError && t("logs.request.filters.failedResolvedModels")}
         {counts.data?.models.length === 0 && t("logs.request.filters.noResolvedModels")}
-        {counts.data?.is_capped && t("logs.request.filters.cappedResolvedModels", { count: counts.data.log_limit })}
+        {cappedNotice}
       </span>
     </div>
   );
