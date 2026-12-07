@@ -168,9 +168,11 @@ class VertexBase:
         self._unkeyable_credentials_refresh_lock: Final = threading.RLock()
 
     @staticmethod
-    def get_vertex_region(vertex_region: str | None, model: str) -> str:
+    def get_vertex_region(vertex_region: str | None, model: str | None) -> str:
         import litellm
 
+        if model is None:
+            return vertex_region or "us-central1"
         # Try to get supported_regions directly from model_cost
         # Check both with and without vertex_ai/ prefix
         model_key: Final = f"vertex_ai/{model}" if not model.startswith("vertex_ai/") else model
