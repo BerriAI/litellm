@@ -581,9 +581,6 @@ class RouteChecks:
                 if RouteChecks._route_matches_pattern(route=route, pattern=anthropic_route):
                     return True
 
-        if RouteChecks._is_azure_openai_route(route=route):
-            return True
-
         for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
             if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
                 return True
@@ -644,25 +641,6 @@ class RouteChecks:
         Check if an Admin UI session key is calling an info route the dashboard polls in the background
         """
         return team_id == UI_TEAM_ID and RouteChecks.is_info_route(route)
-
-    @staticmethod
-    def _is_azure_openai_route(route: str) -> bool:
-        """
-        Check if route is a route from AzureOpenAI SDK client
-
-        eg.
-        route='/openai/deployments/vertex_ai/gemini-1.5-flash/chat/completions'
-        """
-        # Ensure route is a string before attempting regex matching
-        if not isinstance(route, str):
-            return False
-        # Add support for deployment and engine model paths
-        deployment_pattern: Final = r"^/openai/deployments/[^/]+/[^/]+/chat/completions$"
-        engine_pattern: Final = r"^/engines/[^/]+/chat/completions$"
-
-        if re.match(deployment_pattern, route) or re.match(engine_pattern, route):
-            return True
-        return False
 
     @staticmethod
     def _route_matches_pattern(route: str, pattern: str) -> bool:

@@ -5238,6 +5238,15 @@ def test_query_text_naming_a_denied_route_still_passes() -> None:
     _check_route_with_registered_routes(route="/svc/public?next=/svc/admin", valid_token=valid_token)
 
 
+@pytest.mark.parametrize("prefix", ["engines", "openai/deployments"])
+@pytest.mark.parametrize("operation", ["embeddings", "completions", "chat/completions"])
+def test_llm_route_group_authorizes_deployment_names_with_slashes(prefix: str, operation: str) -> None:
+    route = f"/{prefix}/provider/region/deployment/{operation}"
+    member = UserAPIKeyAuth(user_id="member", allowed_routes=["llm_api_routes"])
+    assert RouteChecks.key_allowed_routes_grant(route, member)
+    assert RouteChecks.is_llm_api_route(route)
+
+
 def test_is_llm_api_route():
     assert RouteChecks.is_llm_api_route("/v1/chat/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/completions") is True
