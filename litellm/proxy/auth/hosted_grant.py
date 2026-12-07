@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from enum import Enum
 from typing import TYPE_CHECKING, Final
@@ -12,61 +11,12 @@ from starlette.routing import compile_path
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.llms.litellm_proxy.skills.constants import LITELLM_SKILL_ID_PREFIX
-from litellm.proxy._types import (
-    ANTHROPIC_MODEL_ROUTES,
-    GOOGLE_MODEL_ROUTES,
-    MODEL_LIST_ROUTES,
-    RAG_ROUTES,
-    LiteLLMRoutes,
-)
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.rust_bridge._rust import auth_managed_route
-from litellm.types.llms.watsonx import WatsonXAIEndpoint
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
 
-_MODEL_ROUTES: Final = frozenset(
-    (
-        *LiteLLMRoutes.openai_routes.value,
-        *ANTHROPIC_MODEL_ROUTES,
-        *GOOGLE_MODEL_ROUTES,
-        *RAG_ROUTES,
-        *LiteLLMRoutes.apply_guardrail_routes.value,
-        *LiteLLMRoutes.model_info_routes.value,
-    )
-).intersection(LiteLLMRoutes.llm_api_routes.value)
-_MODEL_PATHS: Final = tuple(
-    compile_path(path.removesuffix("*") + "{subpath:path}" if path.endswith("*") else path)[0]
-    for path in _MODEL_ROUTES
-    if "{" in path or path.endswith("*")
-)
-_PROVIDER_PREFIXES: Final = tuple(LiteLLMRoutes.mapped_pass_through_routes.value)
-_PROVIDER_PREDICTION_PATHS: Final = tuple(
-    compile_path(path)[0]
-    for path in (
-        "/nvidia_nim/{model:path}/v1/infer",
-        "/nvidia_nim/v2/models/{model}/infer",
-        "/cohere/v1/chat",
-        "/cohere/v2/chat",
-        "/cohere/v1/embed",
-        "/cohere/v2/embed",
-        "/cohere/v1/generate",
-        "/anthropic/v1/count_tokens",
-        "/gemini/countTokens",
-        "/deepgram/v1/listen",
-        "/deepgram/v1/speak",
-        "/assemblyai/v2/transcript",
-        "/eu.assemblyai/v2/transcript",
-        "/azure_speech/speechtotext/transcriptions:transcribe",
-        "/azure_speech/speech/recognition/{mode}/cognitiveservices/v1",
-        *(f"/watsonx{path.value}" for path in WatsonXAIEndpoint if "/text/" in path.value),
-    )
-)
-_VERTEX_PREDICTION: Final = re.compile(
-    r"/(?:vertex_ai|vertex-ai)/v1(?:beta1)?/projects/[^/]+/locations/[^/]+/(?:publishers/[^/]+/models|endpoints)/[^/]+:"
-    r"(?:countTokens|generateContent|streamGenerateContent|predict|predictLongRunning|rawPredict|streamRawPredict)"
-)
 _RESOURCE_OPERATIONS: Final = tuple(
     (method, compile_path(path)[0])
     for method, path in (
@@ -92,50 +42,21 @@ class HostedGrant(str, Enum):
 
     @classmethod
     def from_credential(cls, credential: UserAPIKeyAuth) -> HostedGrant | None:
+        if attribute_or_none(credential, "is_session_token") is not True:
+            return None
+        metadata: Final = as_str_mapping(attribute_or_none(credential, "metadata")) or {}
+        if not isinstance(metadata.get(DPOP_JKT_METADATA_KEY), str):
+            return None
         groups: Final = as_object_list(attribute_or_none(credential, "allowed_routes")) or ()
         if cls.RESOURCES.value in groups:
             return cls.RESOURCES
-        return cls.MODELS if cls.MODELS.value in groups else None
+        # Older server-held sessions carried the generic llm_api_routes group.
+        return cls.MODELS
 
     def allows_resource(self, method: str, route: str) -> bool:
         return self is HostedGrant.RESOURCES and any(
             verb == method and path.fullmatch(route) for verb, path in _RESOURCE_OPERATIONS
         )
-
-
-def _matches_model_route(method: str, route: str) -> bool:
-    if route in MODEL_LIST_ROUTES or route in LiteLLMRoutes.model_info_routes.value or route == "/auto_router/session":
-        return method == "GET"
-    if route not in _MODEL_ROUTES and not any(path.fullmatch(route) for path in _MODEL_PATHS):
-        return False
-    if auth_managed_route(route) == "model":
-        return method == "POST"
-    return True
-
-
-def is_hosted_model_route(method: str, route: str) -> bool:
-    prefix: Final = next((p for p in _PROVIDER_PREFIXES if route.startswith(p + "/")), None)
-    if prefix is None:
-        return _matches_model_route(method, route)
-    if any(part in (".", "..") for part in route.split("/")):
-        return False
-    if _matches_model_route(method, route):
-        return True
-    upstream: Final = route[len(prefix) :]
-    if _matches_model_route(method, upstream):
-        return True
-    if method == "GET":
-        return route == f"/watsonx{WatsonXAIEndpoint.AVAILABLE_MODELS.value}"
-    if method != "POST":
-        return False
-    if prefix == "/bedrock":
-        from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BEDROCK_ENDPOINT_ACTIONS
-
-        model, _, operation = upstream.removeprefix("/model/").rpartition("/")
-        return upstream.startswith("/model/") and bool(model) and operation in BEDROCK_ENDPOINT_ACTIONS
-    return bool(_VERTEX_PREDICTION.fullmatch(route)) or any(
-        path.fullmatch(route) for path in _PROVIDER_PREDICTION_PATHS
-    )
 
 
 def _messages_names_gateway_resource(body: Mapping[str, object]) -> bool:

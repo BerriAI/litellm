@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -1803,6 +1804,7 @@ class _Minter:
         allowed_routes: Sequence[str] | None = None,
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
+        hosted_deployment_id: str | None = None,
         agent: AgentStamp | None = None,
     ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
@@ -2030,7 +2032,7 @@ async def _moyai_code(cache, scope=None, origin="https://moyai.example"):
     )
     assert consent.status_code == 200
     body = consent.body.decode()
-    if origin == "https://moyai.example":
+    if origin.startswith("https://"):
         assert 'name="team_id" required' in body
         assert "Choose a team for Moyai" in body and ">Continue<" in body
         assert 'name="decision"' not in body
@@ -2041,7 +2043,11 @@ async def _moyai_code(cache, scope=None, origin="https://moyai.example"):
         approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+    return (
+        client_id,
+        _code_from(approved),
+        {"redirect_uri": callback, "resource": PROXY_API_RESOURCE, "lookup_hosted_redirect_origin": _connected(origin)},
+    )
 
 
 @pytest.mark.asyncio
@@ -2068,6 +2074,7 @@ async def test_connected_moyai_finishes_sign_in_when_there_is_no_team_choice(sco
         request=_token_request(),
         redirect_uri=callback,
         resource=PROXY_API_RESOURCE,
+        lookup_hosted_redirect_origin=_connected(origin),
         mint_proxy_credential=_Minter(),
     )
     assert minted.status_code == 200
@@ -2171,6 +2178,33 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     routes = (scope or "hosted_model_routes",)
     assert minter.allowed_routes == [routes, routes]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [None, "https://apps.example/other"])
+async def test_resource_issuance_and_rotation_require_the_same_connected_deployment(replacement):
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache, "moyai.resources", "https://apps.example/moyai")
+    params = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    async def unavailable():
+        raise HTTPException(503, "Gateway connection settings are unavailable")
+
+    transient = await _redeem(
+        code, client_id, request=_token_request(), **{**params, "lookup_hosted_redirect_origin": unavailable}
+    )
+    assert (transient.status_code, json.loads(transient.body)["error"]) == (503, "temporarily_unavailable")
+    disconnected = {**params, "lookup_hosted_redirect_origin": _connected(replacement)}
+    refused = await _redeem(code, client_id, request=_token_request(), **disconnected)
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    issued = await _redeem(code, client_id, request=_token_request(), **params)
+    assert issued.status_code == 200
+    refresh = json.loads(issued.body)["refresh_token"]
+    refused = await _redeem(
+        None, client_id, request=_token_request(), grant_type="refresh_token", refresh_token=refresh, **disconnected
+    )
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    assert minter.calls == [("u1", "team-b")]
 
 
 @pytest.mark.asyncio

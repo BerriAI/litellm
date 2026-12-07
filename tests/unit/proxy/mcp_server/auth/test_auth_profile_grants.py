@@ -180,6 +180,17 @@ async def test_grants_follow_the_most_specific_carrier_first(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_permission_rows")
+@pytest.mark.parametrize("team_id,expected", [("payments", (TEAM,)), (None, ())])
+async def test_hosted_auth_profiles_come_only_from_the_selected_team(
+    team_id: str | None, expected: tuple[Mapping[str, str], ...]
+) -> None:
+    caller = _caller(key=KEY, team_id=team_id)
+    caller.bind_delegated_user()
+    assert await caller_auth_profile_grants(caller) == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller", "expected"),
     [

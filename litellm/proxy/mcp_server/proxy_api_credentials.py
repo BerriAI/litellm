@@ -11,6 +11,7 @@ from typing import Final
 from fastapi import HTTPException, Request
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
 from litellm.proxy.auth.auth_utils import get_request_route
@@ -27,6 +28,11 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     MintedProxyCredential,
     ProxyCredentialMintFailure,
     ReloadUserFailure,
+)
+from litellm.proxy.mcp_server.hosted_deployment import (
+    HOSTED_DEPLOYMENT_ID,
+    connected_moyai_url,
+    is_connected_deployment,
 )
 from litellm.types.proxy.agent_identity import AgentStamp
 
@@ -61,6 +67,7 @@ async def mint_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    hosted_deployment_id: str | None = None,
     agent: AgentStamp | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
@@ -99,6 +106,7 @@ async def mint_proxy_credential(
         allowed_routes=allowed_routes,
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
+        hosted_deployment_id=hosted_deployment_id,
         agent=agent,
     )
     return MintedProxyCredential(
@@ -128,8 +136,9 @@ async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserT
 async def authorize_hosted_request(
     caller: UserAPIKeyAuth, request: Request, body: Mapping[str, object]
 ) -> UserAPIKeyAuth:
-    # Previously issued DPoP sessions carry only the legacy inference route group.
-    grant: Final = HostedGrant.from_credential(caller) or HostedGrant.MODELS
+    grant: Final = HostedGrant.from_credential(caller)
+    if grant is None:
+        return caller
     if RouteChecks.require_hosted_operation(grant, get_request_route(request), caller, request) == "model":
         require_hosted_model_request(
             body,
@@ -138,6 +147,9 @@ async def authorize_hosted_request(
             or request.query_params.get("model"),
         )
         return caller
+    metadata: Final = as_str_mapping(attribute_or_none(caller, "metadata")) or {}
+    if not is_connected_deployment(metadata.get(HOSTED_DEPLOYMENT_ID), await connected_moyai_url()):
+        raise HTTPException(403, "This Moyai deployment is no longer connected")
     return await _current_resource_caller(caller)
 
 
@@ -181,7 +193,7 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
     )
     if user.object_permission_id and own is None:
         raise HTTPException(403, "User permissions are unavailable")
-    return caller.model_copy(
+    current: Final = caller.model_copy(
         update=MappingProxyType(
             {
                 "user_role": effective_user_role(user.user_role),
@@ -190,10 +202,11 @@ async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
                 "team_object_permission": team.object_permission if team else None,
                 "team_object_permission_id": team.object_permission_id if team else None,
                 "org_id": team.organization_id if team else user.organization_id,
-                "requires_fresh_policy": True,
             }
         )
     )
+    current.bind_delegated_user()
+    return current
 
 
 async def _team_details(teams: Sequence[str]) -> tuple[CliSsoTeamDetail, ...] | None:

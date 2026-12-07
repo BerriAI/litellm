@@ -11,7 +11,11 @@ from fastapi import HTTPException
 
 from litellm._logging import verbose_logger
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    UserAPIKeyAuth,
+    user_api_key_has_admin_view,
+)
 
 EffectiveAuthContexts: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[Sequence[UserAPIKeyAuth]]]
 TeamObjectPermission: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_ObjectPermissionTable | None]]
@@ -39,7 +43,11 @@ def is_ui_session_credential(user_api_key_auth: UserAPIKeyAuth) -> bool:
     """Whether the caller is the dashboard's SSO-minted session token acting as its user,
     the only credential shape allowed to widen a request to the owning user's identity."""
 
-    return user_api_key_auth.team_id == UI_SESSION_TOKEN_TEAM_ID and bool(user_api_key_auth.user_id)
+    return (
+        user_api_key_auth.team_id == UI_SESSION_TOKEN_TEAM_ID
+        and bool(user_api_key_auth.user_id)
+        and user_api_key_auth.is_delegated_user is not True
+    )
 
 
 async def resolve_ui_session_team_ids(
@@ -115,17 +123,18 @@ async def acting_user_auth(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
     """The principal acting-as-user MCP routes resolve permissions with. A non-admin dashboard
     session acts as the admitted subject, the same identity a gateway session resolves with, so
     server reachability, per-source tool ceilings, rate limits, and billing bind identically on
-    both surfaces. An admin session keeps its operator view and any caller-passed credential is
-    returned unchanged, never widened.
+    both surfaces. A dashboard admin keeps the operator view. A hosted delegation acts with its
+    signed grants even when its user can inspect the full tool catalog in the dashboard.
 
     A toolset narrowing is never applied to the admitted subject by rewriting its ``object_permission``:
     it resolves per grant source and a team source deliberately carries none of the caller's own grants,
     so the rewrite would evaporate on every team-granted server. The route pins ``mcp_toolset_id``
     instead, which every source's grant is intersected with."""
 
+    if user_api_key_auth.is_delegated_user is True and user_api_key_has_admin_view(user_api_key_auth):
+        return user_api_key_auth.model_copy(update={"user_role": None})
     if not is_ui_session_credential(user_api_key_auth):
         return user_api_key_auth
-    from litellm.proxy.management_endpoints.common_utils import user_api_key_has_admin_view
 
     if user_api_key_has_admin_view(user_api_key_auth):
         return user_api_key_auth
@@ -177,7 +186,9 @@ def is_keyless_mcp_subject(user_api_key_auth: UserAPIKeyAuth) -> bool:
     """A principal with no virtual key to declare MCP access on: the dashboard's own session token or a
     gateway-admitted user. Its grants are resolved per source, never through a key row."""
 
-    return is_ui_session_credential(user_api_key_auth) or user_api_key_auth.mcp_admitted_user_subject is True
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import is_mcp_admitted_user_subject
+
+    return is_ui_session_credential(user_api_key_auth) or is_mcp_admitted_user_subject(user_api_key_auth)
 
 
 async def toolset_grant_contexts(

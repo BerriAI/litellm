@@ -15,6 +15,11 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
 from litellm.proxy.mcp_server.gateway_dcr_flow import ConsentTeam, MintedProxyCredential
+from litellm.proxy.mcp_server.hosted_deployment import (
+    HOSTED_DEPLOYMENT_ID,
+    MOYAI_CALLBACK_PATH,
+    deployment_id_for_callback,
+)
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     authorize_hosted_request,
     lookup_consent_teams,
@@ -367,18 +372,31 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
     get_team, get_own = AsyncMock(return_value=team), AsyncMock(return_value=own)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", get_team)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_object_permission", get_own)
+    deployment = "https://apps.example/moyai"
+    current_deployment = AsyncMock(return_value=deployment)
+    monkeypatch.setattr("litellm.proxy.mcp_server.proxy_api_credentials.connected_moyai_url", current_deployment)
     token = UserAPIKeyAuth(
         user_id="u1",
         team_id="team-a",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_routes=["moyai.resources"],
+        is_session_token=True,
+        metadata={
+            HOSTED_DEPLOYMENT_ID: deployment_id_for_callback(deployment + MOYAI_CALLBACK_PATH),
+            "dpop_jkt": "thumbprint",
+        },
     )
     fresh = await authorize_hosted_request(token, _request("GET", "/agents"), {})
     assert fresh.user_role == LitellmUserRoles.INTERNAL_USER
     assert fresh.object_permission == own and fresh.team_object_permission == team.object_permission
-    assert fresh.requires_fresh_policy and fresh.team_id == "team-a"
+    assert fresh.is_delegated_user and fresh.requires_fresh_policy and fresh.team_id == "team-a"
     assert get_team.await_args.kwargs["check_db_only"] and get_own.await_args.kwargs["check_db_only"]
     assert get_team.await_args.kwargs["team_id"] == "team-a"
+    current_deployment.return_value = "https://apps.example/replacement"
+    with pytest.raises(HTTPException, match="no longer connected") as disconnected:
+        await authorize_hosted_request(token, _request("GET", "/agents"), {})
+    assert disconnected.value.status_code == 403
+    current_deployment.return_value = deployment
     load_user.return_value = _user(teams=["team-b"])
     with pytest.raises(HTTPException) as denied:
         await authorize_hosted_request(token, _request("GET", "/agents"), {})
@@ -388,7 +406,9 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
 async def test_hosted_model_requests_allow_local_function_tools_and_require_separate_gateway_calls(routes):
-    caller = UserAPIKeyAuth(user_id="member", allowed_routes=routes)
+    caller = UserAPIKeyAuth(
+        user_id="member", allowed_routes=routes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
+    )
     local_function = {"type": "function", "name": "read_workspace"}
     assert (
         await authorize_hosted_request(caller, _request("POST", "/v1/responses"), {"tools": [local_function]}) is caller
@@ -407,7 +427,9 @@ async def test_hosted_model_requests_allow_local_function_tools_and_require_sepa
 @pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
 @pytest.mark.parametrize("path", ["/v1/messages", "/claude_code_gateway/v1/messages", "/anthropic/v1/messages"])
 async def test_hosted_messages_accepts_model_tools_without_delegating_gateway_resources(routes, path):
-    caller = UserAPIKeyAuth(user_id="member", allowed_routes=routes)
+    caller = UserAPIKeyAuth(
+        user_id="member", allowed_routes=routes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
+    )
     native_tools = {
         "tools": [{"name": "weather", "input_schema": {"type": "object", "properties": {}}}],
         "container": {"skills": [{"type": "anthropic", "skill_id": "pdf"}]},

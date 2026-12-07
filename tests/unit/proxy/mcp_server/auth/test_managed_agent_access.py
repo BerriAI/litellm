@@ -446,7 +446,10 @@ async def test_delegation_never_borrows_another_teams_server_or_tools(
         for name in ("selected", "other")
     }
 
+    team_reads: list[str] = []
+
     async def get_team(team_id: str, **kwargs: object) -> LiteLLM_TeamTable:
+        team_reads.append(team_id)
         return teams[team_id]
 
     monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=user))
@@ -458,6 +461,7 @@ async def test_delegation_never_borrows_another_teams_server_or_tools(
     assert await MCPRequestHandler.get_allowed_mcp_servers(auth) == expected
     assert await MCPRequestHandler.get_allowed_tools_for_server("slack", auth) == (["read"] if expected else [])
     assert await MCPRequestHandler.get_allowed_tools_for_server("linear", auth) == []
+    assert set(team_reads) == ({selected_team} if selected_team else set())
     ordinary: Final = await MCPRequestHandler.reload_admitted_user("human", requires_fresh_policy=True)
     assert set(await MCPRequestHandler.resolve_admitted_subject_servers(ordinary)) == {"slack", "linear"}
 

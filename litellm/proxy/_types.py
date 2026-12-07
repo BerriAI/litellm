@@ -237,6 +237,16 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
+OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES: Final = (
+    "/openai",
+    "/openai_passthrough",
+    "/azure",
+    "/azure_ai",
+    "/vllm",
+    "/mistral",
+    "/openrouter",
+    "/gigachat",
+)
 
 ANTHROPIC_MODEL_ROUTES: Final = (
     "/v1/messages",
@@ -445,6 +455,7 @@ class LiteLLMRoutes(enum.Enum):
     ]
 
     mapped_pass_through_routes = [
+        *OPENAI_COMPATIBLE_PASS_THROUGH_PREFIXES,
         "/backend-api/codex",
         "/bedrock",
         "/comprehendmedical",
@@ -458,21 +469,13 @@ class LiteLLMRoutes(enum.Enum):
         "/gemini",
         "/anthropic",
         "/langfuse",
-        "/azure",
-        "/azure_ai",
-        "/openai",
-        "/openai_passthrough",
         "/assemblyai",
         "/eu.assemblyai",
         "/tinyfish",
-        "/vllm",
-        "/mistral",
         "/laya",
         "/bespoke",
-        "/openrouter",
         "/milvus",
         "/opensearch",
-        "/gigachat",
         "/watsonx",
         "/nvidia_nim",
         "/deepgram",

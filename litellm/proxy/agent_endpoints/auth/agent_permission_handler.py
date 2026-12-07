@@ -80,6 +80,10 @@ def _is_proxy_admin(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
     )
 
 
+def _agent_enabled(agent: AgentResponse) -> bool:
+    return agent.enabled and (not agent.identity_managed or (agent.identity is not None and agent.identity.active))
+
+
 def _to_stable_ids(agent_ids: frozenset[str]) -> frozenset[str]:
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
@@ -136,23 +140,35 @@ class AgentRequestHandler:
         lookup_key_access: AgentAccessLookup | None = None,
         lookup_team_access: AgentAccessLookup | None = None,
     ) -> AgentAccess:
-        """Agents the key may reach: key and team grants, intersected with the agent's access group ceiling
-        and, for an agent key acting on behalf of an invoking user, with that user's team grants."""
-        if managed_agent_policy(user_api_key_auth) is not None:
-            return await _managed_actor_agent_access(user_api_key_auth)
-        key_team_access: Final = await AgentRequestHandler.resolve_key_team_agent_access(
-            user_api_key_auth,
-            strict=strict,
-            lookup_key_access=lookup_key_access,
-            lookup_team_access=lookup_team_access,
+        """The caller's grants, bounded by any invoking human or agent access group ceiling."""
+        delegated: Final = (
+            RestrictedAgentAccess(
+                await verified_human_agent_grants(user_api_key_auth.user_id, user_api_key_auth.team_id)
+            )
+            if user_api_key_auth is not None and user_api_key_auth.is_delegated_user is True
+            else None
         )
-        deny_undefined: Final = strict or (not _is_proxy_admin(user_api_key_auth) and default_deny())
-        if deny_undefined and isinstance(key_team_access, UnrestrictedAgentAccess):
+        if user_api_key_auth is not None and managed_agent_policy(user_api_key_auth) is not None:
+            managed: Final = await _managed_actor_agent_access(user_api_key_auth)
+            return _intersect_agent_access(managed, delegated) if delegated is not None else managed
+        subject_access: Final = (
+            delegated
+            if delegated is not None
+            else await AgentRequestHandler.resolve_key_team_agent_access(
+                user_api_key_auth,
+                strict=strict,
+                lookup_key_access=lookup_key_access,
+                lookup_team_access=lookup_team_access,
+            )
+        )
+        fresh: Final = strict or delegated is not None
+        deny_undefined: Final = fresh or (not _is_proxy_admin(user_api_key_auth) and default_deny())
+        if deny_undefined and isinstance(subject_access, UnrestrictedAgentAccess):
             return RestrictedAgentAccess(frozenset())
-        caller_access: Final = await AgentRequestHandler.agent_caller_access(user_api_key_auth, strict=strict)
-        own_access: Final = _intersect_agent_access(key_team_access, caller_access)
+        caller_access: Final = await AgentRequestHandler.agent_caller_access(user_api_key_auth, strict=fresh)
+        own_access: Final = _intersect_agent_access(subject_access, caller_access)
         agent_ceiling: Final = await AgentRequestHandler._agent_access_group_ceiling(
-            user_api_key_auth, resolve_ceiling, strict=strict
+            user_api_key_auth, resolve_ceiling, strict=fresh
         )
         if agent_ceiling is None:
             return own_access
@@ -232,6 +248,8 @@ class AgentRequestHandler:
         from litellm.types.proxy.agent_identity import AgentIdentityFailure
 
         registered: Final = global_agent_registry.get_agent_by_id(agent_id)
+        if user_api_key_auth is not None and user_api_key_auth.is_delegated_user is True:
+            return registered is not None and bool(await _delegated_agents(user_api_key_auth, (registered,)))
         registry_managed: Final = isinstance(registered, AgentResponse) and registered.identity_managed
         if registry_managed or prisma_client is not None:
             target: Final = await AgentIdentityStore.from_client(prisma_client).agent(agent_id)
@@ -240,12 +258,7 @@ class AgentRequestHandler:
             elif target is None and registry_managed:
                 return False
             elif isinstance(target, AgentResponse) and target.identity_managed:
-                if (
-                    not target.enabled
-                    or target.identity is None
-                    or not target.identity.active
-                    or user_api_key_auth is None
-                ):
+                if not _agent_enabled(target) or user_api_key_auth is None:
                     return False
                 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
@@ -446,6 +459,8 @@ class AgentRequestHandler:
         *,
         strict: bool = False,
     ) -> UserAPIKeyAuth:
+        if auth.is_delegated_user is True:
+            return auth
         try:
             from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
             from litellm.proxy.auth.auth_checks import (
@@ -842,17 +857,54 @@ async def _granted_agent_ids(
     return frozenset[str]().union(*(_granted_ids(access) for access in accesses))
 
 
+async def _delegated_agents(caller: UserAPIKeyAuth, agents: Sequence[AgentResponse]) -> tuple[AgentResponse, ...]:
+    """Resolve the human's grants once and check the granted targets' current state in one writer read."""
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.proxy_server import prisma_client
+
+    granted_ids: Final = _granted_ids(await AgentRequestHandler.resolve_agent_access(caller))
+    candidates: Final = tuple(
+        agent for agent in agents if global_agent_registry.stable_agent_id(agent.agent_id) in granted_ids
+    )
+    if not candidates:
+        return ()
+    try:
+        rows: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_many(
+            where={"agent_id": {"in": [agent.agent_id for agent in candidates]}}, include={"identity": True}
+        )
+        current: Final = {row.agent_id: AgentResponse.model_validate(row.model_dump()) for row in rows}
+    except Exception as exc:
+        raise HTTPException(503, "Agent invocation policy is unavailable") from exc
+
+    config_ids: Final = frozenset(global_agent_registry.config_agent_legacy_ids.values())
+
+    def live_or_config(agent: AgentResponse) -> AgentResponse | None:
+        if agent.agent_id in current:
+            return current[agent.agent_id]
+        if (
+            agent.agent_id in config_ids
+            and not agent.identity_managed
+            and agent.agent_name not in global_agent_registry.db_agent_names
+        ):
+            return agent
+        return None
+
+    return tuple(live for agent in candidates if (live := live_or_config(agent)) is not None and _agent_enabled(live))
+
+
 async def accessible_agents(
     user_api_key_auth: UserAPIKeyAuth,
     all_agents: tuple[AgentResponse, ...] | None = None,
     resolve_access: ResolveAgentAccess | None = None,
     effective_contexts: EffectiveAuthContexts = build_effective_auth_contexts,
 ) -> tuple[AgentResponse, ...]:
-    """Every registry agent for proxy admins, else only the agents the caller was granted."""
+    """Agents granted to the caller, with a full directory for nondelegated proxy admins."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
     agents: Final = global_agent_registry.get_agent_list() if all_agents is None else all_agents
-    if user_api_key_auth.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value):
+    if user_api_key_auth.is_delegated_user is True:
+        return await _delegated_agents(user_api_key_auth, agents)
+    if _is_proxy_admin(user_api_key_auth):
         return agents
     allowed_agent_ids: Final = await _granted_agent_ids(
         user_api_key_auth,
@@ -912,7 +964,9 @@ async def _verified_human_agent_sources(
 
     if user_id is None:
         return ()
-    human: Final = await MCPRequestHandler.reload_admitted_user(user_id, requires_fresh_policy=True)
+    human: Final = await MCPRequestHandler.reload_admitted_user(
+        user_id, requires_fresh_policy=True, include_team_rpm_limits=False
+    )
     sources: Final = await MCPRequestHandler.admitted_subject_sources(human, allowed_team_ids=allowed_team_ids)
     access: Final = await asyncio.gather(*(_strict_agent_access(source) for source in sources))
     return tuple((source.team_id, _granted_ids(grant)) for source, grant in zip(sources, access, strict=True))

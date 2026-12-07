@@ -1760,6 +1760,13 @@ class TestListToolsRestAPI:
         )
         assert captured["apply_tool_filters"] is True
 
+        delegated_admin = UserAPIKeyAuth(user_id="reader", user_role=LitellmUserRoles.PROXY_ADMIN)
+        delegated_admin.bind_delegated_user()
+        await rest_endpoints.list_tool_rest_api(
+            request, server_id="server-1", include_disabled_tools=True, user_api_key_dict=delegated_admin
+        )
+        assert captured["apply_tool_filters"] is True
+
     @pytest.mark.parametrize("upstream_status", [401, 403])
     async def test_upstream_auth_failure_surfaces_status_and_challenge(self, monkeypatch, upstream_status):
         """A single-server pass-through request whose upstream rejects the token

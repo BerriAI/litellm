@@ -428,13 +428,10 @@ def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | 
 
 
 def is_mcp_admitted_user_subject(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
-    """True when this auth is a keyless subject admitted by the gateway session / bridge user
-    path, as opposed to a JWT or other keyless auth that merely lacks a ``team_id``.
-
-    Reads the server-only ``mcp_admitted_user_subject`` field, set only by ``reload_admitted_user``. It
-    is deliberately NOT a ``metadata`` key, which is caller-controlled at key creation and so forgeable
-    on a personal key to gain the team grant union or dodge the egress scrub; this field cannot be."""
-    return user_api_key_auth is not None and user_api_key_auth.mcp_admitted_user_subject is True
+    """A verified user whose MCP grants resolve per source, including a team-scoped hosted delegation."""
+    return user_api_key_auth is not None and (
+        user_api_key_auth.mcp_admitted_user_subject is True or user_api_key_auth.is_delegated_user is True
+    )
 
 
 _is_mcp_admitted_user_subject: Final = is_mcp_admitted_user_subject
@@ -443,6 +440,7 @@ _is_mcp_admitted_user_subject: Final = is_mcp_admitted_user_subject
 def has_team_unbound_mcp_admin_view(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
     return (
         user_api_key_auth is not None
+        and user_api_key_auth.is_delegated_user is not True
         and user_api_key_has_admin_view(user_api_key_auth)
         and (not user_api_key_auth.team_id or user_api_key_auth.team_id == UI_TEAM_ID)
     )
@@ -1438,7 +1436,9 @@ class MCPRequestHandler:
                 assert_never(identity.subject_type)
 
     @staticmethod
-    async def reload_admitted_user(user_id: str, *, requires_fresh_policy: bool = False) -> UserAPIKeyAuth:
+    async def reload_admitted_user(
+        user_id: str, *, requires_fresh_policy: bool = False, include_team_rpm_limits: bool = True
+    ) -> UserAPIKeyAuth:
         """Reload the live user an interactively-minted envelope references and admit them as themselves.
 
         The user's own object permission and ``org_id`` ride on the returned ``UserAPIKeyAuth``, and the
@@ -1506,7 +1506,8 @@ class MCPRequestHandler:
         # several teams under its own identity, so without this a cross-team user outruns every team's
         # limit. Resolved from the same roster-checked sources as the grant union, so a team throttles
         # only what it granted.
-        admitted.mcp_source_team_rpm_limits = await MCPRequestHandler._admitted_subject_team_rpm_limits(admitted)
+        if include_team_rpm_limits:
+            admitted.mcp_source_team_rpm_limits = await MCPRequestHandler._admitted_subject_team_rpm_limits(admitted)
         return admitted
 
     @staticmethod
@@ -1560,8 +1561,9 @@ class MCPRequestHandler:
     async def refresh_catalog_authority(auth: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
         from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 
-        if auth is None:
-            return None
+        if auth is None or auth.is_delegated_user is True:
+            # Hosted resource admission already read the live user and selected team for this request.
+            return auth
         refreshed: Final = auth.model_copy(update={"requires_fresh_policy": True})
         if (auth.mcp_admitted_user_subject or auth.is_session_token) and auth.user_id:
             # A session credential (``lite login`` or a redeemed ID-JAG) has no key row, its authority is
@@ -2330,7 +2332,7 @@ class MCPRequestHandler:
         auth: UserAPIKeyAuth, *, allowed_team_ids: frozenset[str] | None = None
     ) -> list[UserAPIKeyAuth]:
         """The independent sources a keyless admitted subject reaches MCP servers through: their own
-        direct grants, plus every team they are a live roster member of.
+        direct grants, plus their selected team for a hosted delegation or their live teams for aggregate MCP.
 
         Each team source carries that TEAM's org (falling back to the user's), so the canonical resolver
         applies the team's OWN owning-org ceiling — a cross-org user's teams are each bounded by their
@@ -2343,8 +2345,13 @@ class MCPRequestHandler:
             MCPRequestHandler._scoped_source_auth(auth, team_id=None, org_id=auth.org_id, carry_user_grants=True)
         ]
         if not auth.user_id or prisma_client is None:
-            return sources
-        for team_id in await MCPRequestHandler._resolve_user_team_ids(auth.user_id, auth):
+            return [] if auth.is_delegated_user is True else sources
+        team_ids: Final = (
+            await MCPRequestHandler._team_ids_for_mcp_grant(auth)
+            if auth.is_delegated_user is True
+            else await MCPRequestHandler._resolve_user_team_ids(auth.user_id, auth)
+        )
+        for team_id in team_ids:
             if allowed_team_ids is not None and team_id not in allowed_team_ids:
                 continue
             team_obj = await MCPRequestHandler._roster_team_object(team_id, auth)
@@ -2502,7 +2509,9 @@ class MCPRequestHandler:
         owning ``org_id`` so the team's budget accumulates and the right org is charged."""
         from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
 
-        if not is_mcp_admitted_user_subject(auth) and not personal_key_inherits_team_grants(auth):
+        if auth.is_delegated_user is True or (
+            not is_mcp_admitted_user_subject(auth) and not personal_key_inherits_team_grants(auth)
+        ):
             return auth
         try:
             from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
@@ -2717,7 +2726,7 @@ class MCPRequestHandler:
     def is_personal_key_inheriting_team_grants(auth: UserAPIKeyAuth) -> bool:
         from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
 
-        return personal_key_inherits_team_grants(auth)
+        return auth.is_delegated_user is not True and personal_key_inherits_team_grants(auth)
 
     @staticmethod
     async def personal_key_team_sources(auth: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, ...]:

@@ -148,6 +148,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     api_key: str | None = None
     agent_binding_revision: str | None = Field(default=None, exclude_if=partial(operator.is_, None))
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
+    _is_delegated_user: bool = PrivateAttr(default=False)
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
     _dashboard_session_model: str | None = PrivateAttr(default=None)
@@ -170,6 +171,15 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         permission: Final = self._catalog_key_permission
         self._catalog_key_permission = None
         return self.model_copy(update={"object_permission": permission})
+
+    @property
+    def is_delegated_user(self) -> bool:
+        return self._is_delegated_user
+
+    def bind_delegated_user(self) -> None:
+        self._is_delegated_user = True
+        self.requires_fresh_policy = True
+        self.mcp_explicit_grants_only = True
 
     @property
     def dashboard_session_origin(self) -> "UserAPIKeyAuth | None":

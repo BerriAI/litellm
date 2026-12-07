@@ -142,6 +142,7 @@ from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
 )
+from litellm.proxy.mcp_server.hosted_deployment import HOSTED_DEPLOYMENT_ID
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 from litellm.proxy.spend_tracking.carried_budget_state import carry_organization_budget_state
@@ -4346,6 +4347,7 @@ class ExperimentalUIJWTToken:
         expires_in_seconds: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        hosted_deployment_id: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4412,7 +4414,11 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
-            metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
+            metadata={
+                k: v
+                for k, v in ((DPOP_JKT_METADATA_KEY, dpop_jkt), (HOSTED_DEPLOYMENT_ID, hosted_deployment_id))
+                if v is not None
+            },
             agent_id=agent.agent_id if agent is not None else None,
             agent_binding_revision=agent.binding_revision if agent is not None else None,
         )

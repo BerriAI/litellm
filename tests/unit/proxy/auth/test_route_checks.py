@@ -1,13 +1,14 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
-from fastapi import HTTPException, Request
-from starlette.routing import compile_path
+from fastapi import FastAPI, HTTPException, Request
+from starlette.routing import Match, compile_path
+from starlette.types import Scope
 
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
@@ -19,6 +20,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
@@ -217,7 +219,9 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(
+    role,
+):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -244,7 +248,9 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(
+    role: str,
+) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -5117,6 +5123,7 @@ def test_is_llm_api_route():
     assert RouteChecks.is_llm_api_route("/v1/chat/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/embeddings") is True
+    assert RouteChecks.runs_inference_checks("/engines/provider/deployment/embeddings") is True
     assert RouteChecks.is_llm_api_route("/v1/images/generations") is True
     assert RouteChecks.is_llm_api_route("/v1/threads/thread_12345") is True
     assert RouteChecks.is_llm_api_route("/bedrock/model/invoke") is True
@@ -5430,6 +5437,11 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         ("POST", "/claude_code_gateway/v1/messages/count_tokens", "model"),
         ("POST", "/v1/embeddings", "model"),
         ("POST", "/engines/deployment/embeddings", "model"),
+        ("POST", "/engines/provider/deployment/embeddings", "model"),
+        ("POST", "/openai/deployments/group/provider/deployment/chat/completions", "model"),
+        ("POST", "/openai/deployments/deployment/images/generations", "model"),
+        ("POST", "/openai/deployments/provider/deployment/images/edits", "model"),
+        ("GET", "/openai/deployments/provider/deployment/images/edits", "denied"),
         ("POST", "/v1/audio/transcriptions", "model"),
         ("POST", "/v1/images/generations", "model"),
         ("POST", "/v2/rerank", "model"),
@@ -5442,6 +5454,24 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         ("POST", "/bedrock/model/selected/converse", "model"),
         ("POST", "/vertex-ai/v1/projects/test/locations/us/publishers/google/models/test:predict", "model"),
         ("POST", "/cohere/v2/embed", "model"),
+        ("POST", "/cohere/v2/rerank", "model"),
+        ("POST", "/mistral/v1/chat/completions", "model"),
+        ("POST", "/vllm/v1/completions", "model"),
+        ("POST", "/openrouter/v1/chat/completions", "model"),
+        ("POST", "/gigachat/chat/completions", "model"),
+        ("GET", "/openai_passthrough/v1/responses/previous/input_items", "model"),
+        ("POST", "/azure/openai/deployments/deployment/images/generations", "model"),
+        ("POST", "/azure_ai/openai/v1/chat/completions", "model"),
+        ("POST", "/gemini/v1beta/models/example:generateContent", "model"),
+        ("POST", "/laya/v1/systemone", "model"),
+        ("POST", "/bespoke/v1/systemone", "model"),
+        ("POST", "/backend-api/codex/responses", "model"),
+        ("GET", "/backend-api/codex/models", "model"),
+        ("GET", "/opensearch/v1/models", "denied"),
+        ("POST", "/milvus/v1/chat/completions", "denied"),
+        ("GET", "/opensearch/v1/files", "denied"),
+        ("POST", "/bedrock/v1/chat/completions", "denied"),
+        ("POST", "/deepgram/v1/embeddings", "denied"),
         ("GET", "/openai/v1/organization/projects", "denied"),
         ("GET", "/v1/embeddings", "denied"),
         ("GET", "/v1beta/agents", "denied"),
@@ -5477,7 +5507,9 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
 )
 def test_hosted_login_only_permits_the_consented_operations(role, resource_consent, method, path, operation):
     scopes = ["moyai.resources"] if resource_consent else ["hosted_model_routes"]
-    token = UserAPIKeyAuth(user_role=role, allowed_routes=scopes)
+    token = UserAPIKeyAuth(
+        user_role=role, allowed_routes=scopes, is_session_token=True, metadata={"dpop_jkt": "thumbprint"}
+    )
     request = Request({"type": "http", "method": method, "path": path, "headers": []})
     if operation == "model" or (operation == "resource" and resource_consent):
         assert RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
@@ -5491,9 +5523,128 @@ def test_hosted_login_only_permits_the_consented_operations(role, resource_conse
 def test_hosted_watsonx_inference_requires_the_team_or_key_passthrough_grant(scope: str) -> None:
     path: Final = "/watsonx/ml/v1/text/generation"
     request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
-    caller: Final = UserAPIKeyAuth(allowed_routes=[scope])
+    caller: Final = UserAPIKeyAuth(allowed_routes=[scope], is_session_token=True, metadata={"dpop_jkt": "thumbprint"})
     with pytest.raises(HTTPException) as denied:
         RouteChecks.is_virtual_key_allowed_to_call_route(path, caller, request)
     assert denied.value.status_code == 403
     allowed: Final = caller.model_copy(update={"team_metadata": {"allowed_passthrough_routes": ["/watsonx"]}})
     assert RouteChecks.is_virtual_key_allowed_to_call_route(path, allowed, request)
+
+
+@pytest.fixture
+def configured_model_app() -> Iterator[FastAPI]:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    app: Final = FastAPI()
+    endpoint_id: Final = "hosted-route-policy-test"
+    exact: Final = InitPassThroughEndpointHelpers.add_exact_path_route
+    subpath: Final = InitPassThroughEndpointHelpers.add_subpath_route
+    try:
+        for register, path, method, target, auth in (
+            (exact, "/policy-test/model", "GET", "https://upstream.example/status", True),
+            (exact, "/policy-test/model", "POST", "https://upstream.example/v1/embeddings", True),
+            (subpath, "/policy-test/cohere", "POST", "https://api.cohere.com/v2", True),
+            (exact, "/policy-test/custom-embed", "POST", "https://upstream.example/v2/embed", True),
+            (exact, "/policy-test/transcribe", "POST", "https://api.eu.assemblyai.com/v2/transcript", True),
+            (subpath, "/policy-test/relay", "POST", "https://upstream.example/v1", True),
+            (exact, "/policy-test/adapter", "POST", "custom_adapter.handler", True),
+            (exact, "/policy-test/public", "POST", "https://upstream.example/v1/embeddings", False),
+        ):
+            register(
+                app=app,
+                path=path,
+                target=target,
+                methods=[method],
+                auth=auth,
+                endpoint_id=endpoint_id,
+                custom_headers=None,
+                forward_headers=None,
+                merge_query_params=None,
+                dependencies=None,
+                cost_per_request=None,
+            )
+        yield app
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
+
+
+def _matched_request(app: FastAPI, method: str, path: str) -> Request:
+    scope: Final[Scope] = {"type": "http", "method": method, "path": path, "headers": []}
+    for route in app.router.routes:
+        match, child = route.matches(scope)
+        if match is Match.FULL:
+            return Request({**scope, **child})
+    pytest.fail(f"No route registered for {method} {path}")
+
+
+@pytest.mark.parametrize(
+    "method,path,operation",
+    [
+        ("POST", "/policy-test/model", "model"),
+        ("POST", "/policy-test/cohere/embed", "model"),
+        ("POST", "/policy-test/cohere/datasets", "denied"),
+        ("POST", "/policy-test/custom-embed", "denied"),
+        ("POST", "/policy-test/transcribe", "model"),
+        ("GET", "/policy-test/model", "denied"),
+        ("POST", "/policy-test/relay/chat/completions", "model"),
+        ("POST", "/policy-test/relay/status", "denied"),
+        ("POST", "/policy-test/adapter", "denied"),
+        ("POST", "/policy-test/public", "denied"),
+    ],
+)
+def test_hosted_configured_passthrough_uses_the_registered_target(
+    configured_model_app: FastAPI, method: str, path: str, operation: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(team_metadata={"allowed_passthrough_routes": ["/policy-test"]})
+    request: Final = _matched_request(configured_model_app, method, path)
+    if operation == "model":
+        assert RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request) == operation
+    else:
+        with pytest.raises(HTTPException, match="outside the scope") as denied:
+            RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "key_rules,team_rules,denial",
+    [
+        ({}, {}, "not allowed"),
+        ({"allowed_passthrough_routes": ["/policy-test/model"]}, {}, None),
+        ({"denied_passthrough_routes": ["/policy-test"]}, {"allowed_passthrough_routes": ["/policy-test"]}, "denied"),
+        ({"allowed_passthrough_routes": ["/policy-test"]}, {"denied_passthrough_routes": ["/policy-test"]}, "denied"),
+    ],
+)
+def test_hosted_configured_inference_requires_passthrough_access(
+    configured_model_app: FastAPI, key_rules: dict[str, object], team_rules: dict[str, object], denial: str | None
+) -> None:
+    path: Final = "/policy-test/model"
+    request: Final = _matched_request(configured_model_app, "POST", path)
+    caller: Final = UserAPIKeyAuth(metadata=key_rules, team_metadata=team_rules)
+    if denial is None:
+        assert RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request) == "model"
+    else:
+        with pytest.raises(HTTPException, match=denial) as denied:
+            RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+        assert denied.value.status_code == 403
+
+
+def test_hosted_non_model_service_stays_outside_scope_with_a_passthrough_grant() -> None:
+    path: Final = "/langfuse/v1/chat/completions"
+    caller: Final = UserAPIKeyAuth(metadata={"allowed_passthrough_routes": ["/langfuse"]})
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+    with pytest.raises(HTTPException, match="outside the scope") as denied:
+        RouteChecks.require_hosted_operation(HostedGrant.MODELS, path, caller, request)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("session", [False, True])
+def test_an_ordinary_key_or_unbound_session_cannot_use_a_hosted_grant(session: bool):
+    caller = UserAPIKeyAuth(
+        allowed_routes=["moyai.resources"],
+        is_session_token=session,
+        metadata={} if session else {"dpop_jkt": "metadata-on-a-key"},
+    )
+    request = Request({"type": "http", "method": "GET", "path": "/agents", "headers": []})
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route("/agents", caller, request)
+    assert refused.value.status_code == 403

@@ -68,6 +68,11 @@ from litellm.proxy.common_utils.html_forms.native_client_consent import (
     render_native_client_consent_page,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
+from litellm.proxy.mcp_server.hosted_deployment import (
+    MOYAI_CALLBACK_PATH,
+    deployment_id_for_callback,
+    is_connected_deployment,
+)
 from litellm.proxy.mcp_server.oauth_utils import (
     TOKEN_NO_CACHE_HEADERS,
     UPSTREAM_SCOPE_PREFIX,
@@ -219,6 +224,7 @@ class MintProxyCredential(Protocol):
         allowed_routes: Sequence[str] | None = None,
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
+        hosted_deployment_id: str | None = None,
         agent: AgentStamp | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
@@ -325,6 +331,7 @@ async def _refuse_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    hosted_deployment_id: str | None = None,
     agent: AgentStamp | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
@@ -819,11 +826,10 @@ async def _native_client_authorization(
     loopback: Final = is_loopback_redirect_host(parsed)
     requested: Final = frozenset((scope or "").split())
     resources: Final = HostedGrant.RESOURCES.value in requested
-    callback_path: Final = "/auth/litellm/callback"
-    if loopback and not resources and not parsed.path.endswith(callback_path):
+    if loopback and not resources and not parsed.path.endswith(MOYAI_CALLBACK_PATH):
         return _NativeClientAuthorization()
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
-    callback_matches: Final = bool(connected) and redirect_uri == connected + callback_path
+    callback_matches: Final = bool(connected) and redirect_uri == connected + MOYAI_CALLBACK_PATH
     if loopback and not resources and not callback_matches:
         return _NativeClientAuthorization()
     if requested - {HostedGrant.RESOURCES.value}:
@@ -1757,6 +1763,7 @@ async def aggregate_token(
     client_secret: str | None = None,
     redeem_assertion: RedeemAssertion = _refuse_assertion,
     scope: str | None = None,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The aggregate token verb: authorization_code and refresh_token grants for the
     identity-only session pair, or for the proxy-API credential when the grant was issued
@@ -1773,6 +1780,7 @@ async def aggregate_token(
         reload_user=reload_user,
         mint_proxy_credential=mint_proxy_credential,
         guard=_SingleUseGuard(cache),
+        lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
     )
     if grant_type == "authorization_code":
         return await _authorization_code_grant(
@@ -1853,6 +1861,7 @@ class _ProxyCredentialIssuer:
                 allowed_routes=((principal.hosted_grant or HostedGrant.MODELS).value,),
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
+                hosted_deployment_id=principal.hosted_deployment_id,
             )
             if principal.dpop_jkt is not None
             else self._mint_proxy_credential(principal.user_id, principal.team_id)
@@ -1888,7 +1897,9 @@ class _GrantIssuer:
         reload_user: ReloadUser,
         mint_proxy_credential: MintProxyCredential,
         guard: _SingleUseGuard,
+        lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
     ) -> None:
+        self._lookup_hosted_redirect_origin: Final = lookup_hosted_redirect_origin
         self._request: Final = request
         self._resource: Final = resource
         self._signing: Final = signing
@@ -1946,6 +1957,15 @@ class _GrantIssuer:
         target_refusal: Final = self._proxy_api_target_refusal()
         if target_refusal is not None:
             return target_refusal
+        if principal.hosted_grant is HostedGrant.RESOURCES:
+            try:
+                connected: Final = await self._lookup_hosted_redirect_origin()
+            except HTTPException as exc:
+                if exc.status_code != 503:
+                    raise
+                return _oauth_error(503, "temporarily_unavailable", "Gateway connection settings are unavailable")
+            if not is_connected_deployment(principal.hosted_deployment_id, connected):
+                return _oauth_error(400, "invalid_grant", "This Moyai deployment is no longer connected")
         return await self._proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
 
     async def exchange(
@@ -2058,6 +2078,9 @@ async def _authorization_code_grant(
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
             hosted_grant=parsed.hosted_grant,
+            hosted_deployment_id=deployment_id_for_callback(parsed.redirect_uri)
+            if parsed.hosted_grant is HostedGrant.RESOURCES
+            else None,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,

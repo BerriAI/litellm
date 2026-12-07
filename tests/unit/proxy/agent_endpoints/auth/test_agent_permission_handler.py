@@ -4,6 +4,7 @@ Unit tests for AgentRequestHandler - Agent permission management for keys and te
 
 import hashlib
 import json
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -23,6 +24,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from litellm.types.proxy.agent_identity import AgentIdentityBinding
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
 
@@ -62,6 +64,150 @@ def _lookup(result: AgentAccess | Exception) -> AgentAccessLookup:
 
 async def _single_context(user_api_key_auth: UserAPIKeyAuth) -> list[UserAPIKeyAuth]:
     return [user_api_key_auth]
+
+
+def _agent_binding(agent_id: str, *, active: bool = True) -> AgentIdentityBinding:
+    return AgentIdentityBinding(
+        agent_id=agent_id,
+        tenant_id="tenant",
+        client_id="client",
+        provider="microsoft_entra",
+        issuer="issuer",
+        revision="current",
+        active=active,
+    )
+
+
+@pytest.fixture
+def delegate_stores(monkeypatch: pytest.MonkeyPatch) -> tuple[RustAuthStores, AsyncMock]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    find_agents: Final = AsyncMock(return_value=())
+    database: Final = SimpleNamespace(
+        writer_db=SimpleNamespace(litellm_agentstable=SimpleNamespace(find_many=find_agents))
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    return install_rust_auth_stores(monkeypatch), find_agents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", (False, True), ids=("config-agents", "managed-targets"))
+@pytest.mark.parametrize(
+    ("team_id", "direct_grant", "expected"),
+    [
+        ("selected", True, ("own", "selected")),
+        ("selected", False, ("selected",)),
+        (None, True, ("own",)),
+        (None, False, ()),
+    ],
+)
+async def test_delegated_admin_lists_and_invokes_only_live_user_and_selected_team_grants(
+    monkeypatch: pytest.MonkeyPatch,
+    delegate_stores: tuple[RustAuthStores, AsyncMock],
+    managed: bool,
+    team_id: str | None,
+    direct_grant: bool,
+    expected: tuple[str, ...],
+) -> None:
+    from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, Member
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.agent_endpoints.endpoints import agent_directory
+
+    registry: Final = _registry_with("own", "selected", "other")
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
+    own_id: Final = _agent_id(registry, "own")
+    (legacy_id,) = registry.ids_for_agent(own_id) - {own_id}
+    stores, find_agents = delegate_stores
+    if managed:
+        find_agents.return_value = tuple(
+            agent.model_copy(update={"identity_managed": True, "identity": _agent_binding(agent.agent_id)})
+            for agent in registry.get_agent_list()
+        )
+    stores.user.writer = {
+        "human": LiteLLM_UserTable(user_id="human", teams=["selected", "other"], object_permission_id="own").model_dump(
+            mode="json"
+        )
+    }
+    stores.team.writer = {
+        name: LiteLLM_TeamTable(
+            team_id=name, members_with_roles=[Member(user_id="human", role="user")], object_permission_id=name
+        )
+        for name in ("selected", "other")
+    }
+    stores.object_permission.writer.update(
+        {
+            name: LiteLLM_ObjectPermissionTable(object_permission_id=name, agents=[_agent_id(registry, name)])
+            for name in ("selected", "other")
+        }
+    )
+    stores.object_permission.writer["own"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="own", agents=[legacy_id] if direct_grant else []
+    )
+    caller: Final = UserAPIKeyAuth(
+        user_id="human",
+        team_id=team_id,
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="stale", agents=[_agent_id(registry, "other")]
+        ),
+    )
+    assert tuple(entry.agent_name for entry in await agent_directory(caller)) == ("own", "selected", "other")
+    caller.bind_delegated_user()
+    assert tuple(entry.agent_name for entry in await agent_directory(caller)) == expected
+    for agent in registry.get_agent_list():
+        assert await AgentRequestHandler.is_agent_allowed(agent.agent_id, caller) is (agent.agent_name in expected)
+    assert await AgentRequestHandler.is_agent_allowed(legacy_id, caller) is direct_grant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["active", "disabled", "inactive-binding", "missing-binding", "deleted", "outage"])
+async def test_delegated_user_checks_managed_target_state_without_a_virtual_key(
+    monkeypatch: pytest.MonkeyPatch, delegate_stores: tuple[RustAuthStores, AsyncMock], state: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.agent_endpoints.endpoints import agent_directory
+    from litellm.types.agents import AgentResponse
+
+    registered: Final = AgentResponse(agent_id="managed", agent_name="Managed", agent_card_params={})
+    registry: Final = AgentRegistry()
+    registry.register_agent(registered)
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
+    binding: Final = _agent_binding(registered.agent_id, active=state != "inactive-binding")
+    live: Final = registered.model_copy(
+        update={
+            "identity_managed": True,
+            "enabled": state != "disabled",
+            "identity": None if state == "missing-binding" else binding,
+        }
+    )
+    stores, find_agents = delegate_stores
+    stores.user.writer = {
+        "human": LiteLLM_UserTable(user_id="human", object_permission_id="grant").model_dump(mode="json")
+    }
+    stores.object_permission.writer["grant"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="grant", agents=[registered.agent_id]
+    )
+    find_agents.return_value = () if state == "deleted" else (live,)
+    caller: Final = UserAPIKeyAuth(api_key="session-id", user_id="human")
+    caller.bind_delegated_user()
+    if state == "outage":
+        find_agents.side_effect = ConnectionError("writer unavailable")
+        with pytest.raises(HTTPException) as directory_error:
+            await agent_directory(caller)
+        with pytest.raises(HTTPException) as invocation_error:
+            await AgentRequestHandler.is_agent_allowed(registered.agent_id, caller)
+        assert directory_error.value.status_code == invocation_error.value.status_code == 503
+        return
+    assert tuple(entry.agent_id for entry in await agent_directory(caller)) == (
+        ("managed",) if state == "active" else ()
+    )
+    assert await AgentRequestHandler.is_agent_allowed(registered.agent_id, caller) is (state == "active")
+    assert not stores.key.lookups
 
 
 @pytest.mark.asyncio
@@ -1870,6 +2016,14 @@ async def test_agent_billing_auth_returns_non_personal_key_unchanged(
 ) -> None:
     team_key: Final = personal_key_owner_teams.model_copy(update={"team_id": "team-a"})
     assert await AgentRequestHandler.personal_key_agent_billing_auth(team_key, "agent-a") is team_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a",)], indirect=True)
+async def test_teamless_delegate_keeps_its_billing_context(personal_key_owner_teams: UserAPIKeyAuth) -> None:
+    caller: Final = personal_key_owner_teams
+    caller.bind_delegated_user()
+    assert await AgentRequestHandler.personal_key_agent_billing_auth(caller, "agent-a", strict=True) is caller
 
 
 @pytest.mark.asyncio

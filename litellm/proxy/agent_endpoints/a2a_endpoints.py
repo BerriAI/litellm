@@ -130,6 +130,13 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+def authorized_rpc_method(original_method: str | None, caller: UserAPIKeyAuth) -> str | None:
+    method: Final = _PASCAL_TO_WIRE.get(original_method, original_method) if original_method else original_method
+    if caller.is_delegated_user is True and method != "message/send":
+        raise HTTPException(403, "Delegated agent access only permits message/send")
+    return method
+
+
 def _httpx_url(url: object) -> str | httpx.URL:
     if isinstance(url, (str, httpx.URL)):
         return url
@@ -878,11 +885,8 @@ async def invoke_agent_a2a(
 
         request_id: Final[Any | None] = body.get("id")
         original_method: Final[str | None] = body.get("method")
-        method: str | None = original_method
+        method: Final = authorized_rpc_method(original_method, user_api_key_dict)
         params = require_get(body).get("params", {})
-
-        if method:
-            method = _PASCAL_TO_WIRE.get(method, method)
 
         if is_str_keyed_dict(params):
             # extract any litellm params from the params - eg. 'guardrails'

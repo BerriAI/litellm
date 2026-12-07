@@ -57,6 +57,8 @@ def granted_skills(
     """
     key_skills: Final = _skills_of(user_api_key_dict.object_permission) | inherited.key
     team_skills: Final = _skills_of(user_api_key_dict.team_object_permission) | inherited.team
+    if user_api_key_dict.is_delegated_user:
+        return key_skills | team_skills
     match (bool(key_skills), bool(team_skills)):
         case (True, True):
             return key_skills & team_skills

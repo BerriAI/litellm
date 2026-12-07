@@ -129,6 +129,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     team_id: str | None = None
     dpop_jkt: str | None = None
     hosted_grant: HostedGrant | None = None
+    hosted_deployment_id: str | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -325,10 +326,13 @@ class _SessionClaims(LiteLLMBaseModel):
     team_id: str | None = None
     dpop_jkt: str | None = None
     hosted_grant: HostedGrant | None = Field(default=None, strict=False)  # JWT decoders return the enum value as text.
+    hosted_deployment_id: str | None = Field(default=None, min_length=64, max_length=64)
     family: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _hosted_grant_requires_bound_proxy_session(self) -> _SessionClaims:
+        if self.hosted_deployment_id is not None and self.hosted_grant is not HostedGrant.RESOURCES:
+            raise ValueError("A deployment binding requires a delegated resource grant")
         if self.hosted_grant is not None and (self.audience != "proxy_api" or not self.dpop_jkt):
             raise ValueError("A hosted grant requires a key-bound proxy API session")
         return self
@@ -450,6 +454,7 @@ def _mint(
         team_id=principal.team_id,
         dpop_jkt=principal.dpop_jkt,
         hosted_grant=principal.hosted_grant,
+        hosted_deployment_id=principal.hosted_deployment_id,
         family=family,
     )
     token: Final = prefix + _sign_claims(claims, keys)
@@ -517,6 +522,7 @@ def _open(
             team_id=claims.team_id,
             dpop_jkt=claims.dpop_jkt,
             hosted_grant=claims.hosted_grant,
+            hosted_deployment_id=claims.hosted_deployment_id,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,

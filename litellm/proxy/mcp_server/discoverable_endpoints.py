@@ -95,6 +95,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     revoke_refresh_token,
     supported_grant_types,
 )
+from litellm.proxy.mcp_server.hosted_deployment import connected_moyai_url
 from litellm.proxy.mcp_server.id_jag_grant import (
     basic_client_id,
     jwt_bearer_available,
@@ -498,16 +499,6 @@ async def _session_cookie_user_id(request: Request) -> str | None:
     )
 
     return await get_authenticated_browser_user_id(request)
-
-
-async def _connected_moyai_url() -> str | None:
-    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to."""
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
-        get_ui_settings_cached,
-    )
-
-    moyai_url: Final = (await get_ui_settings_cached()).get("moyai_url")
-    return moyai_url if isinstance(moyai_url, str) and moyai_url else None
 
 
 def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
@@ -2483,7 +2474,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
-                lookup_hosted_redirect_origin=_connected_moyai_url,
+                lookup_hosted_redirect_origin=connected_moyai_url,
                 scope=scope,
             )
         return aggregate_authorize(
@@ -2597,6 +2588,7 @@ async def token_endpoint(
             assertion=assertion,
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
+            lookup_hosted_redirect_origin=connected_moyai_url,
             scope=scope,
         )
 
