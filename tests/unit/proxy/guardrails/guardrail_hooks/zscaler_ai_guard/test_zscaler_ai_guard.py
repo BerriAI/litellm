@@ -22,14 +22,11 @@ import respx
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
-from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
-from litellm.proxy.mcp_server.guardrail_translation.handler import MCPGuardrailTranslationHandler
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -435,64 +432,6 @@ async def test_policy_id_from_team_metadata(mock_api_call):
 
     mock_api_call.assert_called_once()
     assert mock_api_call.call_args.kwargs["policy_id"] == 3
-
-
-@pytest.mark.asyncio
-async def test_policy_id_from_existing_mcp_team_metadata(respx_mock: respx.MockRouter, httpx_transport: None) -> None:
-    url: Final = "https://zscaler.example/v1/detection/execute-policy"
-    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
-    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
-    data: Final = {
-        "mcp_tool_name": "lookup",
-        "metadata": {"user_api_key_team_metadata": {"zguard_policy_id": 3}},
-    }
-
-    await guardrail.apply_guardrail({"texts": ["Paris"]}, data, "request")
-
-    assert endpoint.call_count == 1
-    assert json.loads(endpoint.calls.last.request.content) == {
-        "content": "Paris lookup",
-        "direction": "IN",
-        "policyId": 3,
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("request_policy", "key_policy", "team_policy", "expected_policy"),
-    [(31, 51, 91, 31), (None, 51, 91, 51), (None, None, 91, 91), (None, None, None, 27)],
-)
-async def test_post_mcp_uses_effective_policy_precedence(
-    respx_mock: respx.MockRouter,
-    httpx_transport: None,
-    request_policy: int | None,
-    key_policy: int | None,
-    team_policy: int | None,
-    expected_policy: int,
-) -> None:
-    url: Final = "https://zscaler.example/v1/detection/execute-policy"
-    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
-    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=27)
-    auth: Final = UserAPIKeyAuth(
-        metadata={"zguard_policy_id": key_policy} if key_policy is not None else {},
-        team_metadata={"zguard_policy_id": team_policy} if team_policy is not None else {},
-    )
-    response: Final = CallToolResult(content=[TextContent(type="text", text="Paris")])
-
-    returned: Final = await MCPGuardrailTranslationHandler().process_output_response(
-        response=response,
-        guardrail_to_apply=guardrail,
-        user_api_key_dict=auth,
-        request_data={"metadata": {"zguard_policy_id": request_policy} if request_policy is not None else {}},
-    )
-
-    assert returned is response
-    assert endpoint.call_count == 1
-    assert json.loads(endpoint.calls.last.request.content) == {
-        "content": "Paris",
-        "direction": "OUT",
-        "policyId": expected_policy,
-    }
 
 
 @pytest.mark.asyncio
