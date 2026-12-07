@@ -14,7 +14,7 @@ interface Props {
   onChange: React.Dispatch<React.SetStateAction<string[]>>;
 }
 
-type ToolState = "checking" | "toolsUnavailable" | "noTools" | "accessDenied";
+type ToolState = "checking" | "toolsUnavailable" | "noTools" | "accessDenied" | "unreachable";
 
 const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onChange }) => {
   const { t } = useTranslation();
@@ -52,8 +52,10 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
     try {
       const result = await listMCPTools(accessToken, id);
       if (result?.error || !result?.tools?.length) {
+        const reason = result?.details?.detail?.error ?? result?.error;
         let failure: ToolState = "noTools";
-        if (result?.error) failure = result.status === 403 ? "accessDenied" : "toolsUnavailable";
+        if (reason === "unreachable") failure = "unreachable";
+        else if (result?.error) failure = result.status === 403 ? "accessDenied" : "toolsUnavailable";
         setToolStates((current) => ({ ...current, [id]: failure }));
         return;
       }
@@ -98,7 +100,8 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
           const description = server.description || server.mcp_info?.description;
           const selected = selectedServers.includes(server.server_name ?? server.alias ?? id);
           const state = toolStates[id];
-          const error = state && state !== "checking" ? t(`chat.mcpConnectPicker.${state}`) : undefined;
+          const error =
+            state && state !== "checking" ? t(`chat.mcpConnectPicker.${state}`, { serverName: title }) : undefined;
 
           return (
             <label

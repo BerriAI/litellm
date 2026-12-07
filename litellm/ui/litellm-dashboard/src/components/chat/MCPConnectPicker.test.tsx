@@ -89,6 +89,7 @@ describe("selecting chat tools", () => {
     vi.mocked(fetchMCPServers).mockResolvedValue([lens]);
     vi.mocked(listMCPTools)
       .mockResolvedValueOnce({ error: "server_error" })
+      .mockResolvedValueOnce({ error: "http_502", status: 502, details: { detail: { error: "unreachable" } } })
       .mockResolvedValueOnce({ error: "access_denied", status: 403 })
       .mockResolvedValueOnce({ tools: [] })
       .mockResolvedValueOnce({ tools: [{ name: "list_traces" }] });
@@ -97,6 +98,7 @@ describe("selecting chat tools", () => {
 
     for (const message of [
       "Couldn’t load these tools. Try again.",
+      "The gateway couldn’t reach LiteLLM Lens to load its tools. Try again.",
       "You don’t have access to these tools. Check with your gateway admin.",
       "No tools are available to you from this integration.",
     ]) {

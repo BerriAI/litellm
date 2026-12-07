@@ -10029,6 +10029,7 @@
       "accessDenied": "You don’t have access to these tools. Check with your gateway admin.",
       "retry": "Retry",
       "toolsUnavailable": "Couldn’t load these tools. Try again.",
+      "unreachable": "The gateway couldn’t reach {{serverName}} to load its tools. Try again.",
       "noTools": "No tools are available to you from this integration.",
       "loadFailed": "Couldn’t load integrations.",
       "noServers": "No integrations available to you."
