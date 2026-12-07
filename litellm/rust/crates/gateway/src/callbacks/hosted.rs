@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
-    hosted_coroutine,
+    CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, Hosted,
+    RequestState, hosted_coroutine,
 };
-use litellm_coroutine::CoroutineState;
+use litellm_coroutine::{CoroutineState, ResumeError};
 use serde_json::Value;
 
 /// What answers a callback's host calls, by the call's name and its request.
@@ -24,18 +24,27 @@ pub(crate) async fn turn(
     state: Option<RequestState>,
     handler: &dyn HostCallHandler,
 ) -> HookOutput {
-    let mut body = hosted_coroutine(move |host| async move {
+    let body = hosted_coroutine(move |host| async move {
         callback.handle_hosted(&input, state.as_ref(), host).await
     });
+    answered(body, handler)
+        .await
+        .unwrap_or_else(|error| Err(CallbackError::Failed(error.to_string())))
+}
+
+/// `body` run to its end, each host call it yields answered by `handler`.
+pub(crate) async fn answered<C>(
+    mut body: Hosted<C>,
+    handler: &dyn HostCallHandler,
+) -> Result<C, ResumeError> {
     loop {
-        match body.resume().await {
-            Ok(CoroutineState::Yielded(HostRequest {
+        match body.resume().await? {
+            CoroutineState::Yielded(HostRequest {
                 call,
                 request,
                 reply,
-            })) => reply.send(handler.handle(call, request).await),
-            Ok(CoroutineState::Complete(output)) => return output,
-            Err(error) => return Err(CallbackError::Failed(error.to_string())),
+            }) => reply.send(handler.handle(call, request).await),
+            CoroutineState::Complete(output) => return Ok(output),
         }
     }
 }

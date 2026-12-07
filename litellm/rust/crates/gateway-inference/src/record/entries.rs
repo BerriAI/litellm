@@ -385,8 +385,7 @@ impl CallState {
         self.ended = Some(Ended::Failed);
     }
 
-    /// What a stream that broke part way had counted by then. Nothing is charged for it yet, as
-    /// a failed call writes no spend.
+    /// What a stream that broke part way had counted by then, which its failure row is charged.
     pub fn broke(&self) -> Option<&Charge> {
         self.broke.as_ref()
     }

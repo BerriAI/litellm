@@ -321,7 +321,10 @@ fn timing(entries: &CallState) -> AttemptTiming {
 /// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
 /// a call the route left unpriced.
 fn cost(entries: &CallState) -> Option<Cost> {
-    let amount = match entries.served_call()?.charge.cost.as_ref()? {
+    let Some(served) = entries.served_call() else {
+        return broken_stream_cost(entries);
+    };
+    let amount = match served.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
         Settled::CacheHit => Scalar::Float(0.0),
@@ -329,6 +332,20 @@ fn cost(entries: &CallState) -> Option<Cost> {
     };
     Some(Cost {
         response_cost: Some(amount),
+        ..Cost::default()
+    })
+}
+
+/// What a stream that broke part way billed by then, which Python's `failure_row_response_cost`
+/// charges the failure row.
+fn broken_stream_cost(entries: &CallState) -> Option<Cost> {
+    let amount = match entries.broke()?.cost.as_ref()? {
+        Settled::Reported { amount } => amount.as_f64()?,
+        Settled::Priced(priced) => priced.receipt.total,
+        Settled::CacheHit | Settled::Metered(_) | Settled::Deferred => return None,
+    };
+    Some(Cost {
+        failure_row_response_cost: Some(amount.max(0.0)),
         ..Cost::default()
     })
 }
@@ -588,6 +605,32 @@ mod tests {
         assert_eq!(
             read.as_ref()
                 .and_then(|cost| cost["response_cost"].as_f64()),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::priced_by_the_route(Some(Settled::Priced(Box::new(priced(0.25)))), Some(0.25))]
+    #[case::reported_by_the_provider(
+        Some(Settled::Reported { amount: serde_json::Number::from_f64(1.5).unwrap() }),
+        Some(1.5)
+    )]
+    #[case::no_cost_settled(None, None)]
+    fn a_failure_row_is_charged_what_its_broken_stream_billed(
+        #[case] settled: Option<Settled>,
+        #[case] expected: Option<f64>,
+    ) {
+        let read = on_a_call(|entries| {
+            let counted = Charge {
+                usage: None,
+                cost: settled,
+            };
+            entries.fail(CallFailure::ClientDisconnected, Some(counted));
+            read(entries, Hook::PostCallFailure, Field::Cost)
+        });
+        assert_eq!(
+            read.as_ref()
+                .and_then(|cost| cost["failure_row_response_cost"].as_f64()),
             expected
         );
     }

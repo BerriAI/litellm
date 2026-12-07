@@ -14,11 +14,11 @@
 use std::sync::Arc;
 
 use futures_util::future::{BoxFuture, join_all};
-use litellm_callbacks::{HostCall, HostFault, HostReply};
-use litellm_callbacks_budgets::RowSpend;
+use litellm_callbacks::{HostCall, HostFault, HostReply, hosted_coroutine};
+use litellm_callbacks_budgets::{Budgets, CounterStep, RowSpend};
 use litellm_callbacks_spend_log::host::{
-    AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
-    FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
+    AccountingContext, AfterCharge, AfterWrite, BatchAccounting, ChargeFailureCounters,
+    EnrichKeyIdentity, FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
 use litellm_python_compat::Value as CachedValue;
 use litellm_redis_store::{
@@ -34,7 +34,7 @@ use litellm_repositories::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::HostCallHandler;
+use crate::callbacks::hosted::{self, HostCallHandler};
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -66,6 +66,11 @@ struct Sources {
 enum StoredCounter {
     Entity { counter_key: String },
     Window {},
+}
+
+#[derive(Deserialize)]
+struct FailureSteps {
+    steps: Vec<CounterStep>,
 }
 
 #[derive(Deserialize)]
@@ -185,11 +190,47 @@ impl RowSpend for Rows {
 pub struct RustSpendLogHost {
     rows: Option<Arc<Rows>>,
     cache: Option<Arc<AuthCache>>,
+    /// The spend counters a failure row's charge raises.
+    budgets: Option<Arc<Budgets>>,
 }
 
 impl RustSpendLogHost {
     pub fn new(rows: Option<Arc<Rows>>, cache: Option<Arc<AuthCache>>) -> Self {
-        Self { rows, cache }
+        Self {
+            rows,
+            cache,
+            budgets: None,
+        }
+    }
+
+    /// This host, raising `budgets`' spend counters for each charged failure row.
+    pub fn charging_failures(self, budgets: Arc<Budgets>) -> Self {
+        Self {
+            budgets: Some(budgets),
+            ..self
+        }
+    }
+
+    /// `charge_failure_counters`: each failure row's counter step on `budgets`, the step's own
+    /// host calls answered here. A step that fails is logged and the others still run, as the
+    /// proxy's task logs a failed step.
+    async fn charge_failure_counters(&self, budgets: &Arc<Budgets>, steps: Vec<CounterStep>) {
+        for step in steps {
+            let budgets = budgets.clone();
+            let body = hosted_coroutine(move |host| async move {
+                budgets
+                    .charge_counters(&host, None, &step, None)
+                    .await
+                    .error
+            });
+            let failed = match hosted::answered(body, self).await {
+                Ok(error) => error.map(|error| error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = failed {
+                tracing::error!(%error, "Failed to raise spend counters for a failure spend row");
+            }
+        }
     }
 
     /// `_get_source_cache_base_spend`: the spend on the first of `sources` the auth cache holds,
@@ -262,6 +303,16 @@ impl RustSpendLogHost {
                     "{}",
                     alert.error_message
                 );
+                Ok(Value::Null)
+            }
+            ChargeFailureCounters::NAME => {
+                let Some(budgets) = &self.budgets else {
+                    return Err(HostFault::Malformed(
+                        "the gateway charges no failure counters without spend counters".to_owned(),
+                    ));
+                };
+                let body: FailureSteps = parse_request(request)?;
+                self.charge_failure_counters(budgets, body.steps).await;
                 Ok(Value::Null)
             }
             AfterWrite::NAME
@@ -487,6 +538,30 @@ mod tests {
         assert_eq!(
             (rows[0]["request_tags"].clone(), spend("paid"), spend("eu")),
             (json!(r#"["paid", "eu"]"#), Some(spent), Some(0.25))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_charged_failure_row_raises_its_keys_spend_counter() {
+        let counters = Arc::new(SpendCounters::new(None));
+        let host = RustSpendLogHost::new(None, None)
+            .charging_failures(Arc::new(Budgets::new(counters.clone())));
+
+        host.handle(
+            ChargeFailureCounters::NAME,
+            json!({"steps": [{"token": KEY, "response_cost": 0.25}]}),
+        )
+        .await
+        .unwrap();
+
+        let counter = SpendCounter::Key {
+            token: KEY.to_owned(),
+            window: None,
+        };
+        assert_eq!(
+            counters.get_local(&counter).unwrap().map(Number::as_f64),
+            Some(0.25)
         );
     }
 

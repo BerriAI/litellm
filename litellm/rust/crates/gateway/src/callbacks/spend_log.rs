@@ -245,7 +245,10 @@ impl SpendLog {
         Self {
             logs,
             callback: Arc::new(callback),
-            host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
+            host: Arc::new(
+                RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))
+                    .charging_failures(budgets.clone()),
+            ),
             budgets,
             rows,
             request_errors,
