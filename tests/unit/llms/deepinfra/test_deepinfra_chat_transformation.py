@@ -276,10 +276,24 @@ def test_deepinfra_forwards_documented_seed() -> None:
     assert optional_params.get("seed") == 7, f"seed was not forwarded to DeepInfra: {optional_params}"
 
 
-NON_INTEGER_SEEDS: Final = ("abc", 7.5, [7], True, 2**64)
+@pytest.mark.parametrize("seed", [0, -(2**63), 2**64 - 1])
+def test_deepinfra_forwards_a_seed_at_the_edge_of_its_range(seed: int) -> None:
+    from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
+
+    optional_params: Final = DeepInfraConfig().map_openai_params(
+        non_default_params={"seed": seed},
+        optional_params={},
+        model="meta-llama/Llama-3.3-70B-Instruct",
+        drop_params=False,
+    )
+
+    assert optional_params == {"seed": seed}
 
 
-@pytest.mark.parametrize("seed", NON_INTEGER_SEEDS)
+UNSUPPORTED_SEEDS: Final = ("abc", 7.5, [7], True, 2**64, -(2**63) - 1)
+
+
+@pytest.mark.parametrize("seed", UNSUPPORTED_SEEDS)
 def test_deepinfra_rejects_a_seed_that_is_not_an_integer(seed: object) -> None:
     from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
     from litellm.utils import UnsupportedParamsError
@@ -293,7 +307,7 @@ def test_deepinfra_rejects_a_seed_that_is_not_an_integer(seed: object) -> None:
         )
 
 
-@pytest.mark.parametrize("seed", NON_INTEGER_SEEDS)
+@pytest.mark.parametrize("seed", UNSUPPORTED_SEEDS)
 def test_deepinfra_drops_a_seed_that_is_not_an_integer_with_drop_params(seed: object) -> None:
     from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
 
