@@ -37,7 +37,7 @@ impl std::fmt::Display for UnencodableHeader {
 impl std::error::Error for UnencodableHeader {}
 
 impl UnencodableHeader {
-    pub(crate) fn received(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+    pub(crate) fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Self> {
         headers
             .values()
             .find(|value| !value.as_bytes().is_ascii())

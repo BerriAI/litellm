@@ -46,6 +46,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_slot_texts,
     role_out_of_guardrail_scope,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -173,7 +174,7 @@ def _mcp_tool_input(mcp_arguments: object) -> str | None:
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsGuardrailConfigModel
 
 
 def _parse_bool_setting(name: str, value: object) -> bool:
@@ -1710,12 +1711,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     @staticmethod
     def _message_texts(message: AllMessageValues) -> tuple[str, ...]:
         """Text entries the framework flattens out of one structured message."""
-        content: Final = message.get("content")
-        if isinstance(content, str):
-            return (content,)
-        if not isinstance(content, list):
-            return ()
-        return tuple(text for item in content if isinstance(item, dict) and isinstance(text := item.get("text"), str))
+        return message_slot_texts(message)
 
     @classmethod
     def _text_source_message_indices(
@@ -2098,7 +2094,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return inputs
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[PanwPrismaAirsGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
             PanwPrismaAirsGuardrailConfigModel,
         )

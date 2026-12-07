@@ -140,15 +140,23 @@ def models() -> None:
     default="table",
     help="Output format (table or json)",
 )
+@click.option(
+    "--sort/--no-sort", default=True, help="Sort alphabetically by ID (case-insensitive). Enabled by default."
+)
 @click.pass_context
-def list_models(ctx: click.Context, output_format: Literal["table", "json"]) -> None:
-    """List all available models"""
+def list_models(ctx: click.Context, output_format: Literal["table", "json"], sort: bool) -> None:
+    """List all available models alphabetically, or use --no-sort for proxy order."""
     client: Final = create_client(ctx)
-    models_list: Final = client.models.list()
-    assert as_object_list(models_list) is not None
+    models_list: Final = as_object_list(client.models.list())
+    assert models_list is not None
+    ordered_models: Final = (
+        sorted(models_list, key=lambda model: _str_field(require_get(model), "id", "").casefold())
+        if sort
+        else models_list
+    )
 
     if output_format == "json":
-        rich.print_json(data=models_list)
+        rich.print_json(data=ordered_models)
     else:  # table format
         table: Final = rich.table.Table(title="Available Models")
 
@@ -159,7 +167,7 @@ def list_models(ctx: click.Context, output_format: Literal["table", "json"]) -> 
         table.add_column("Owned By", style="yellow")
 
         # Add rows
-        for model in iter_items(models_list):
+        for model in ordered_models:
             entry = require_get(model)
             created = entry.get("created")
             # Convert string timestamp to integer if needed

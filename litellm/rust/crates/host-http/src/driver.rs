@@ -3,16 +3,16 @@ use std::{convert::Infallible, sync::Arc};
 
 use axum::{body::Body, response::Response};
 use bytes::Bytes;
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 
 use litellm_host::{
     call::{CallOutput, HostedCompletion, HostedMachine},
     interceptors::Interceptors,
     lifecycle::{observe_call, observe_unary},
     machine::MachineFault,
-    protocol::Protocol,
+    protocol::{ChunkStream, Protocol},
 };
-use litellm_host_native::{Boundary, Driver, services::HostCallHandler};
+use litellm_host_rust::{Boundary, Driver, services::HostCallHandler};
 
 use crate::{Error, ResponseEncoder, StreamEncoder};
 
@@ -93,7 +93,7 @@ where
     S: HostCallHandler<P> + 'static,
 {
     let encoder = Arc::new(encoder);
-    let driver = Driver::new(machine, services, interceptors);
+    let driver = Driver::new_taking_streams(machine, services, interceptors);
     let encoded = observe_call(observers, async {
         encode(&encoder, advance(driver).await?)
     })
@@ -126,7 +126,7 @@ where
 {
     observe_call(
         observers,
-        advance(Driver::new(machine, services, interceptors)),
+        advance(Driver::new_taking_streams(machine, services, interceptors)),
     )
     .await
 }
@@ -188,6 +188,10 @@ where
 {
     match driver.advance().await.map_err(Error::Call)? {
         Boundary::Complete(HostedCompletion::Complete(value)) => Ok(CallOutput::Complete(value)),
+        Boundary::Stream(head, chunks) => Ok(CallOutput::Stream {
+            head,
+            chunks: UntilFailed::<P>(Some(chunks)).boxed(),
+        }),
         Boundary::Open(head) => {
             let chunks = stream::try_unfold(driver, |mut driver| async move {
                 match driver.advance().await.map_err(Error::Call)? {
@@ -200,5 +204,26 @@ where
             Ok(CallOutput::Stream { head, chunks })
         }
         _ => Err(Error::Protocol),
+    }
+}
+
+/// A stream the driver took, ending at its first failure as the call it was read in did.
+struct UntilFailed<P: Protocol>(Option<ChunkStream<P>>);
+
+impl<P: Protocol> Stream for UntilFailed<P> {
+    type Item = Result<P::Chunk, Error<P::Error>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(chunks) = self.0.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let polled = std::task::ready!(chunks.poll_next_unpin(cx));
+        if !matches!(polled, Some(Ok(_))) {
+            self.0 = None;
+        }
+        std::task::Poll::Ready(polled.map(|chunk| chunk.map_err(Error::Call)))
     }
 }

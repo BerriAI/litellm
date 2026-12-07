@@ -31,6 +31,7 @@ from litellm.llms.base_llm.auth.types import MintedToken, TokenExchangeSpec
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from litellm.llms.custom_httpx.http_handler import (
     _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
+    _STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
     _prepare_request_data_and_content,
     AsyncHTTPHandler,
     HTTPHandler,
@@ -83,7 +84,7 @@ async def test_async_post_streaming_status_error_should_not_wait_forever_for_bod
                     "https://vertex.example/streamRawPredict",
                     stream=True,
                 ),
-                timeout=0.2,
+                timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS / 2,
             )
 
         assert exc_info.value.status_code == 400
@@ -845,21 +846,21 @@ class TestDefaultCachedClientTimeoutHonorsRequestTimeout:
     def test_default_when_request_timeout_unset(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
             _DEFAULT_TIMEOUT,
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", litellm.constants.DEFAULT_REQUEST_TIMEOUT_SECONDS)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
-        assert _default_cached_client_timeout() is _DEFAULT_TIMEOUT
+        assert default_cached_client_timeout() is _DEFAULT_TIMEOUT
 
     def test_uses_explicit_request_timeout(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.llms.custom_httpx.http_handler import (
-            _default_cached_client_timeout,
+            default_cached_client_timeout,
         )
 
         monkeypatch.setattr(litellm, "request_timeout", 300)
         monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
-        resolved = _default_cached_client_timeout()
+        resolved: Final = default_cached_client_timeout()
         assert resolved.read == 300.0
         assert resolved.connect == 5.0
 
