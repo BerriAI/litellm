@@ -287,7 +287,51 @@ def test_route_request_does_not_refuse_a_team_whose_wildcard_route_is_not_a_paus
 
     router = litellm.Router(model_list=[_wildcard_row(*row) for row in rows])
 
-    assert _raise_if_model_fully_blocked(llm_router=router, model_name="or/google/gemini", team_id="team-a") is None
+    refused = _raise_if_model_fully_blocked(
+        llm_router=router, data={"model": "or/google/gemini"}, route_type="acreate_eval", team_id="team-a"
+    )
+
+    assert refused is None
+
+
+def _endpoint_bound_rows(shared_endpoint: str):
+    shared = _wildcard_row("or/google/*", "shared", None, 1, True)
+    shared["model_info"].update({"enforce_supported_endpoints": True, "supported_endpoints": [shared_endpoint]})
+    return [shared, _wildcard_row("or/*", "team", "team-a", 5, False)]
+
+
+async def _route_team_chat(monkeypatch, model_list):
+    from litellm.proxy.route_llm_request import route_request
+
+    monkeypatch.setattr("litellm.proxy.route_llm_request.add_shared_session_to_data", AsyncMock(return_value=None))
+    return await route_request(
+        data={
+            "model": "or/google/gemini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "mock_response": "served",
+            "metadata": {"user_api_key_team_id": "team-a"},
+        },
+        llm_router=litellm.Router(model_list=model_list),
+        user_model=None,
+        route_type="acompletion",
+    )
+
+
+@pytest.mark.asyncio
+async def test_route_request_serves_a_team_chat_call_when_the_paused_lower_ordered_wildcard_refuses_chat(monkeypatch):
+    response = await (await _route_team_chat(monkeypatch, _endpoint_bound_rows("/v1/embeddings")))
+
+    assert (response.choices[0].message.content, response._hidden_params["model_id"]) == ("served", "team")
+
+
+@pytest.mark.asyncio
+async def test_route_request_returns_403_for_a_team_chat_call_on_a_paused_lower_ordered_wildcard_serving_chat(
+    monkeypatch,
+):
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await _route_team_chat(monkeypatch, _endpoint_bound_rows("/v1/chat/completions"))
+
+    assert (exc_info.value.status_code, "Model is blocked" in exc_info.value.message) == (403, True)
 
 
 @pytest.mark.asyncio

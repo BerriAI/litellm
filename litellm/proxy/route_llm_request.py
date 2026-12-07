@@ -169,27 +169,44 @@ def _model_info_field(deployment: Mapping[str, object], field: str) -> object:
 
 
 def _proxy_wide_wildcard_winner(
-    llm_router: LitellmRouter, model_name: str, team_id: str | None, listed: "Sequence[DeploymentTypedDict]"
+    llm_router: LitellmRouter,
+    data: Mapping[str, object],
+    route_type: str,
+    team_id: str | None,
+    listed: "Sequence[DeploymentTypedDict]",
 ) -> "Sequence[DeploymentTypedDict]":
-    """The listed proxy-wide wildcard route a lower ``wildcard_order`` serves the team by in place of its own listed
-    wildcard route, so its pause is read as it is where it is the only route. Empty in every other case."""
+    """The listed proxy-wide wildcard route a lower ``wildcard_order`` serves the team's request by in place of its
+    own listed wildcard route, so its pause is read as it is where it is the only route. Empty in every other case."""
+    model_name: Final = str(data.get("model"))
     if team_id is None or all(_model_info_field(deployment, "team_id") is None for deployment in listed):
         return ()
-    serving: Final = llm_router.registry().deployments(model_name, source="wildcard", team_id=team_id)
+    registry: Final = llm_router.registry()
+    serving: Final = registry.deployments(model_name, source="wildcard", team_id=team_id)
     if any(_model_info_field(deployment, "team_id") is not None for deployment in serving):
         return ()
     serving_ids: Final = {_model_info_field(deployment, "id") for deployment in serving}
     winner: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "id") in serving_ids)
-    return winner if len(winner) == len(serving_ids) else ()
+    if len(winner) != len(serving_ids):
+        return ()
+    metadata: Final = as_str_mapping(data.get("metadata")) or {}
+    request: Final = {**data, "metadata": {**metadata, "user_api_key_team_id": team_id}}
+    routable: Final = registry.deployments(model_name, source="routable", request=request, call_type=route_type)
+    serves_the_request: Final = bool(routable) and all(
+        _model_info_field(deployment, "id") in serving_ids for deployment in routable
+    )
+    return winner if serves_the_request else ()
 
 
-def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object, team_id: str | None) -> None:
+def _raise_if_model_fully_blocked(
+    llm_router: LitellmRouter, data: Mapping[str, object], route_type: str, team_id: str | None
+) -> None:
+    model_name: Final = data.get("model")
     if not isinstance(model_name, str) or not model_name:
         return
     if not isinstance(llm_router, litellm.Router):
         return
     listed: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
-    deployments: Final = _proxy_wide_wildcard_winner(llm_router, model_name, team_id, listed) or listed
+    deployments: Final = _proxy_wide_wildcard_winner(llm_router, data, route_type, team_id, listed) or listed
     if llm_router.health().all_blocked(deployments):
         raise litellm.PermissionDeniedError(
             message="Model is blocked",
@@ -1112,7 +1129,7 @@ async def _route_request_single_attempt(
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:
-        _raise_if_model_fully_blocked(llm_router=llm_router, model_name=data.get("model"), team_id=team_id)
+        _raise_if_model_fully_blocked(llm_router=llm_router, data=data, route_type=route_type, team_id=team_id)
         # Evals API: always route to litellm directly (not through router)
         # But extract model credentials if a model is provided
         if route_type in [

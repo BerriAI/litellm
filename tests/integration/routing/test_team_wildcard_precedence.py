@@ -17,6 +17,7 @@ def _wildcard(
     team_id: str | None,
     order: int | None = None,
     reserved_for: str | None = None,
+    only_endpoint: str | None = None,
 ) -> str:
     identity: Final = f"wildcard-{uuid.uuid4().hex}"
     scenario.gateway.post(
@@ -32,6 +33,11 @@ def _wildcard(
                 "id": identity,
                 **({"team_id": team_id} if team_id is not None else {}),
                 **({"wildcard_order": order} if order is not None else {}),
+                **(
+                    {"enforce_supported_endpoints": True, "supported_endpoints": [only_endpoint]}
+                    if only_endpoint is not None
+                    else {}
+                ),
                 **(
                     {
                         "access_windows": [
@@ -134,3 +140,38 @@ def test_a_proxy_wide_wildcard_order_serves_a_teams_keys_only_when_its_access_wi
         served: Final = _served_by(gateway, scenario.key(team_id=byok_team), f"{provider}/google/gpt-4o-mini")
 
         assert served == (shared_wildcard if reserved_for_the_team else team_wildcard)
+
+
+@pytest.mark.parametrize(
+    ("shared_order", "shared_endpoint", "paused_route_serves_the_team"),
+    [
+        pytest.param(1, "/v1/chat/completions", True, id="lower-order-serving-chat"),
+        pytest.param(1, "/v1/embeddings", False, id="lower-order-refusing-chat"),
+        pytest.param(None, "/v1/chat/completions", False, id="no-orders"),
+    ],
+)
+def test_a_paused_proxy_wide_wildcard_refuses_a_teams_chat_call_only_when_its_order_and_endpoint_serve_the_call(
+    gateway: Gateway, shared_order: int | None, shared_endpoint: str, paused_route_serves_the_team: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        byok_team: Final = scenario.team(models=[])
+        provider: Final = f"byok-{uuid.uuid4().hex}"
+        team_wildcard: Final = _wildcard(scenario, f"{provider}/*", team_id=byok_team)
+        shared_wildcard: Final = _wildcard(
+            scenario, f"{provider}/google/*", team_id=None, order=shared_order, only_endpoint=shared_endpoint
+        )
+        gateway.post("/model/block", {"model_id": shared_wildcard})
+
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": f"{provider}/google/gpt-4o-mini",
+                "messages": [{"role": "user", "content": "paused wildcard precedence"}],
+                "fallbacks": [f"{provider}/openai/gpt-4o-mini"],
+            },
+            key=scenario.key(team_id=byok_team),
+        )
+
+        served: Final = (response.status_code, response.headers.get("x-litellm-model-id"))
+        assert served == ((403, None) if paused_route_serves_the_team else (200, team_wildcard)), response.text
