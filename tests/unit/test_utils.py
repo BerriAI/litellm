@@ -9388,6 +9388,8 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9409,7 +9411,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(
