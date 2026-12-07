@@ -6,8 +6,10 @@ import copy
 import importlib
 import io
 import json
+import math
 import sys
 import threading
+import struct
 import time
 import wave
 from collections.abc import Callable, Collection, Mapping, Set
@@ -4478,3 +4480,67 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+def _mp4_clip(timescale: int, duration: int, *, long_fields: bool = False) -> str:
+    def box(box_type: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", 8 + len(payload)) + box_type + payload
+
+    times: Final = (
+        struct.pack(">B3xQQIQ", 1, 0, 0, timescale, duration)
+        if long_fields
+        else struct.pack(">B3xIIII", 0, 0, 0, timescale, duration)
+    )
+    movie: Final = (
+        box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+        + box(b"mdat", bytes(4096))
+        + box(b"moov", box(b"mvhd", times + bytes(80)))
+    )
+    return "data:video/mp4;base64," + base64.b64encode(movie).decode()
+
+
+@pytest.mark.parametrize("long_fields", [False, True], ids=["mvhd-v0", "mvhd-v1"])
+def test_token_counter_counts_video_url_by_its_length(long_fields: bool) -> None:
+    from litellm.litellm_core_utils.video_utils import VIDEO_TOKENS_PER_SECOND
+
+    prompt: Final = {"type": "text", "text": "Describe this video."}
+
+    def video_tokens(seconds: float) -> int:
+        clip: Final = {
+            "type": "video_url",
+            "video_url": {"url": _mp4_clip(1000, int(seconds * 1000), long_fields=long_fields)},
+        }
+        with_video: Final = token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": [prompt, clip]}])
+        return with_video - token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": [prompt]}])
+
+    assert video_tokens(4.5) == math.ceil(4.5 * VIDEO_TOKENS_PER_SECOND)
+    assert video_tokens(90) == 90 * VIDEO_TOKENS_PER_SECOND
+
+
+@pytest.mark.parametrize(
+    "video_url",
+    [{"url": "https://example.com/clip.mp4"}, "https://example.com/clip.mp4", {"url": "data:video/mp4;base64,%%%"}],
+    ids=["remote-url", "string-form", "malformed-base64"],
+)
+def test_token_counter_counts_an_unreadable_video_url_at_the_default_estimate(video_url: object) -> None:
+    from litellm.litellm_core_utils.video_utils import DEFAULT_VIDEO_TOKEN_ESTIMATE
+
+    prompt: Final = {"type": "text", "text": "Describe this video."}
+    clip: Final = {"type": "video_url", "video_url": video_url}
+
+    with_video: Final = token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": [prompt, clip]}])
+    text_only: Final = token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": [prompt]}])
+
+    assert with_video - text_only == DEFAULT_VIDEO_TOKEN_ESTIMATE
+
+
+def test_token_counter_counts_a_video_url_inside_a_tool_result_like_a_top_level_one() -> None:
+    clip: Final = {"type": "video_url", "video_url": {"url": _mp4_clip(600, 6000)}}
+    prompt: Final = {"type": "text", "text": "Describe this video."}
+
+    nested: Final = token_counter_new(
+        model="gpt-4o", messages=[{"role": "user", "content": [prompt, _in_tool_result(clip)]}]
+    )
+    top_level: Final = token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": [prompt, clip]}])
+
+    assert nested == top_level

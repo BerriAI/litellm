@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     salvage_concatenated_tool_arguments,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
-from litellm.litellm_core_utils.token_counter import without_input_audio
+from litellm.litellm_core_utils.token_counter import without_audio_or_video
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -60,7 +60,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think, reject_input_audio
+from ..common_utils import OllamaError, ollama_think, reject_audio_and_video
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -361,7 +361,7 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
-        reject_input_audio("ollama_chat", messages, litellm_params)
+        reject_audio_and_video("ollama_chat", messages, litellm_params)
 
         split_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, concatenated_argument_object_count, str, "_"
@@ -521,7 +521,7 @@ class OllamaChatConfig(BaseConfig):
         prompt_tokens: Final = (
             prompt_eval_count
             if prompt_eval_count is not None
-            else litellm.token_counter(messages=without_input_audio(messages))
+            else litellm.token_counter(messages=without_audio_or_video(messages))
         )
         completion_tokens: Final = response_fields.get(
             "eval_count",

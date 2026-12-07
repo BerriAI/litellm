@@ -455,10 +455,10 @@ class LangGraphConfig(BaseConfig):
 
             # LangGraph doesn't provide token usage, so we estimate it
             try:
-                from litellm.litellm_core_utils.token_counter import without_input_audio
+                from litellm.litellm_core_utils.token_counter import without_audio_or_video
                 from litellm.utils import token_counter
 
-                prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=without_input_audio(messages))
+                prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=without_audio_or_video(messages))
                 completion_tokens = token_counter(model="gpt-3.5-turbo", text=content, count_response_tokens=True)
                 total_tokens: Final = prompt_tokens + completion_tokens
 

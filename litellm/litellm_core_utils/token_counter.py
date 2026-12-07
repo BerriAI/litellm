@@ -648,8 +648,14 @@ def _block_str_field(block: Mapping[str, object], container: str, field: str) ->
     return value if isinstance(value, str) else None
 
 
+def _video_url(block: Mapping[str, object]) -> str | None:
+    video_url: Final = block.get("video_url")
+    return video_url if isinstance(video_url, str) else _block_str_field(block, "video_url", "url")
+
+
 def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[str], fallback_model: str | None) -> int:
     from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
+    from litellm.litellm_core_utils.video_utils import estimate_video_tokens
 
     match block.get("type"):
         case "input_audio":
@@ -658,6 +664,8 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
         case "file":
             return _media_file_tokens(_block_str_field(block, "file", "file_data") or "", models)
+        case "video_url":
+            return estimate_video_tokens(_video_url(block))
         case _:
             detail: Final = _block_str_field(block, "image_url", "detail")
             return estimate_image_tokens(
@@ -1992,16 +2000,20 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
     return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
 
 
+def without_audio_or_video(messages: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """``messages`` as a provider that sends only their text and images receives them, for its prompt token estimate."""
+    return tuple(_message_without(message, frozenset({"input_audio", "video_url"})) for message in messages)
+
+
 def without_input_audio(messages: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    """``messages`` as a provider that sends only their text receives them, for its prompt token estimate."""
-    return tuple(map(_message_without_input_audio, messages))
+    return tuple(_message_without(message, frozenset({"input_audio"})) for message in messages)
 
 
-def _message_without_input_audio(message: Mapping[str, object]) -> Mapping[str, object]:
+def _message_without(message: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
     parts: Final = as_object_list(message.get("content"))
     if parts is None:
         return message
-    return {**message, "content": [part for part in parts if (as_str_mapping(part) or {}).get("type") != "input_audio"]}
+    return {**message, "content": [part for part in parts if (as_str_mapping(part) or {}).get("type") not in dropped]}
 
 
 def input_audio_durations(messages: object) -> tuple[float, ...]:
@@ -2038,7 +2050,7 @@ def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) ->
     )
 
 
-_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
+_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "image", "input_audio", "video_url", "file", "document"})
 
 
 def message_has_media(message: object) -> bool:
@@ -2404,7 +2416,7 @@ def _count_content_list(
                 num_tokens += _count_tool_reference_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
-            elif c["type"] == "input_audio":
+            elif c["type"] in ("input_audio", "video_url"):
                 num_tokens += estimate_media_block_tokens(c, media_models, None)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__

@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
-from litellm.litellm_core_utils.token_counter import without_input_audio
+from litellm.litellm_core_utils.token_counter import without_audio_or_video
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
@@ -235,7 +235,7 @@ class PredibaseConfig(BaseConfig):
 
         prompt_tokens = 0
         try:
-            prompt_tokens = litellm.token_counter(messages=without_input_audio(messages))
+            prompt_tokens = litellm.token_counter(messages=without_audio_or_video(messages))
         except Exception:
             # Keep usage calculation non-blocking if token counting fails.
             pass

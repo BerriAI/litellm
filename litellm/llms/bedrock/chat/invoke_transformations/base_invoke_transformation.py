@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
-from litellm.litellm_core_utils.token_counter import without_input_audio
+from litellm.litellm_core_utils.token_counter import without_audio_or_video
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
@@ -472,7 +472,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         bedrock_output_tokens: Final = _response_header(raw_response.headers, "x-amzn-bedrock-output-token-count")
 
         prompt_tokens: Final = int(
-            bedrock_input_tokens or litellm.token_counter(messages=without_input_audio(messages))
+            bedrock_input_tokens or litellm.token_counter(messages=without_audio_or_video(messages))
         )
 
         completion_tokens: Final = int(
