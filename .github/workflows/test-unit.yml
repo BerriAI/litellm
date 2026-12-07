@@ -1381,6 +1381,7 @@ jobs:
           python ./tests/documentation_tests/test_router_settings.py
           python ./tests/documentation_tests/test_api_docs.py
           python ./tests/documentation_tests/test_circular_imports.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/documentation_tests/test_readme_providers.py::test_provider_docs_links_point_to_existing_pages tests/documentation_tests/test_readme_providers.py::test_providers_alphabetically_ordered
           EOF
   ui-unit:
     name: ui-unit (${{ matrix.part }})

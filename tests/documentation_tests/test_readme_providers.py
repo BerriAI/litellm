@@ -4,12 +4,14 @@ Test to ensure all providers in LlmProviders enum are documented in README.md
 
 import os
 import re
+from typing import Final
 from litellm.types.utils import LlmProviders
 
 # Define paths
 readme_path = "./README.md"
-provider_docs_dir = "./docs/my-website/docs/providers"
-PROVIDER_DOCS_LINK_PATTERN = re.compile(r"\]\(https://docs\.litellm\.ai/docs/providers/([^)#?\s]+?)/?[#?)]")
+provider_docs_dir: Final = "./docs/my-website/docs/providers"
+PROVIDER_DOCS_LINK_PATTERN: Final = re.compile(r"\]\(https://docs\.litellm\.ai/docs/providers/([^)#?\s]+?)/?[#?)]")
+PROVIDER_ROW_NAME_PATTERN: Final = re.compile(r"\s*\|\s*(?:\[([^\]]+)\]\(|([^|\[]+?)\s*\|)")
 
 # Providers that shouldn't be required in README
 # (specialized tools, observability, database providers that aren't LLM providers)
@@ -96,18 +98,11 @@ def get_readme_provider_names():
             # Extract provider names from table rows that start with |
             # Split by lines and process each line
             for line in table_content.split("\n"):
-                # Only process lines that are table rows (start with |)
-                if line.strip().startswith("|") and "[" in line:
-                    # Extract provider name from: | [Provider Name (...)](...) |
-                    match = re.search(r"\|\s*\[([^\]]+)\]\(", line)
-                    if match:
-                        provider_name = match.group(1)
-                        # Skip header row and separator row
-                        if (
-                            provider_name != "Provider"
-                            and not provider_name.startswith("-")
-                        ):
-                            provider_names.append(provider_name)
+                match = PROVIDER_ROW_NAME_PATTERN.match(line)
+                if match:
+                    provider_name = match.group(1) or match.group(2)
+                    if provider_name != "Provider" and not provider_name.startswith("-"):
+                        provider_names.append(provider_name)
         else:
             raise Exception("Could not find 'Supported Providers' section in README.md")
 
@@ -180,26 +175,26 @@ def test_providers_alphabetically_ordered():
         print(f"✓ All {len(provider_names)} providers are in alphabetical order")
 
 
-def get_readme_provider_docs_pages():
+def get_readme_provider_docs_pages() -> list[str]:
     with open(readme_path, "r", encoding="utf-8") as f:
         return sorted(set(PROVIDER_DOCS_LINK_PATTERN.findall(f.read())))
 
 
-def provider_docs_page_exists(page):
-    base = os.path.join(provider_docs_dir, page)
+def provider_docs_page_exists(page: str) -> bool:
+    base: Final = os.path.join(provider_docs_dir, page)
     return os.path.isdir(base) or any(os.path.isfile(base + suffix) for suffix in (".md", ".mdx"))
 
 
-def test_provider_docs_links_point_to_existing_pages():
+def test_provider_docs_links_point_to_existing_pages() -> None:
     if not os.path.isdir(provider_docs_dir):
         raise Exception(
             f"No documentation found at {provider_docs_dir}; check out BerriAI/litellm-docs into docs/my-website"
         )
 
-    pages = get_readme_provider_docs_pages()
+    pages: Final = get_readme_provider_docs_pages()
     assert pages, "No docs.litellm.ai provider links found in README.md"
 
-    missing = [page for page in pages if not provider_docs_page_exists(page)]
+    missing: Final = [page for page in pages if not provider_docs_page_exists(page)]
     assert not missing, (
         f"README.md links to provider docs pages that do not exist under {provider_docs_dir}: {missing}\n"
         "Each of these returns 404 on docs.litellm.ai. Point the link at an existing page or remove the link."
