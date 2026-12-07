@@ -807,10 +807,12 @@ async def _no_hosted_redirect_origin() -> str | None:
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
-    """The connected hosted app's URL when one of ``redirect_uris`` returns to its origin."""
+    """The connected hosted app's URL when every one of ``redirect_uris`` returns to its origin. A
+    sign-in does not record which callback it used, so a client that also lists any other address is
+    not that app's."""
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
     origin: Final = _origin_only(connected)
-    return connected if origin and any(_origin_only(uri) == origin for uri in redirect_uris) else None
+    return connected if origin and {_origin_only(uri) for uri in redirect_uris} == {origin} else None
 
 
 async def native_client_authorize(
