@@ -2849,6 +2849,43 @@ def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
     assert cost == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_rate"),
+    [
+        ("azure_ai/cohere-rerank-v5-fast", 2e-08),
+        ("azure_ai/cohere-rerank-v5-pro", 5e-08),
+    ],
+)
+def test_rerank_cost_bills_reported_input_tokens_for_token_priced_rerank(
+    model: str, expected_rate: float, _local_model_cost_map: None
+) -> None:
+    """Cohere Rerank v5 on Azure AI Foundry bills per input token and reports
+    ``meta.billed_units.input_tokens`` instead of search units."""
+    response: Final = RerankResponse(
+        id="token-priced-rerank", results=[], meta={"billed_units": {"input_tokens": 115}}
+    )
+
+    cost: Final = completion_cost(completion_response=response, model=model, call_type="rerank")
+
+    assert litellm.model_cost[model]["input_cost_per_token"] == expected_rate
+    assert cost == pytest.approx(115 * expected_rate)
+
+
+def test_rerank_cost_prefers_per_query_pricing_over_tokens_when_search_units_present(
+    _local_model_cost_map: None,
+) -> None:
+    """A rerank deployment priced per query keeps billing search units, even when
+    the response also carries ``input_tokens``."""
+    model: Final = "azure_ai/cohere-rerank-v4.0-fast"
+    response: Final = RerankResponse(
+        id="per-query-rerank", results=[], meta={"billed_units": {"search_units": 3, "input_tokens": 42}}
+    )
+
+    cost: Final = completion_cost(completion_response=response, model=model, call_type="rerank")
+
+    assert cost == pytest.approx(3 * litellm.model_cost[model]["input_cost_per_query"])
+
+
 def _provider_usage_rerank(usage: Mapping[str, object] | None) -> RerankResponse:
     return RerankResponse(
         id="rerank-cost-test", results=[], meta={"billed_units": {"search_units": _SEARCH_UNITS}}, usage=usage
