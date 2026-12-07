@@ -3797,16 +3797,22 @@ async def test_centralized_common_checks_admin_name_ignores_its_row_window_budge
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("allowed_scope", "teams"), [("personal", ["owner-team"]), (None, [])])
-async def test_centralized_common_checks_admin_name_keeps_its_row_teams_only_on_a_scoped_key(
-    allowed_scope: str | None, teams: list[str]
+@pytest.mark.parametrize(
+    ("allowed_scope", "checked"),
+    [
+        ("personal", ("internal_user", ["owner-team"], [{"budget_duration": "1h", "max_budget": 100.0}])),
+        (None, ("proxy_admin", [], None)),
+    ],
+)
+async def test_centralized_common_checks_admin_name_is_checked_as_its_own_row_only_on_a_scoped_key(
+    allowed_scope: str | None, checked: tuple[str, list[str], list[dict[str, object]] | None]
 ) -> None:
     db_user: Final = LiteLLM_UserTable.model_validate(
         {
             "user_id": "admin",
             "user_role": "proxy_admin",
             "teams": ["owner-team"],
-            "budget_limits": [{"budget_duration": "1h", "max_budget": 0.0}],
+            "budget_limits": [{"budget_duration": "1h", "max_budget": 100.0}],
         }
     )
     token: Final = UserAPIKeyAuth(
@@ -3815,7 +3821,13 @@ async def test_centralized_common_checks_admin_name_keeps_its_row_teams_only_on_
     with patch("litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock) as checks:
         await _run_checks_for_cached_user(db_user, token)
     checked_user: Final = checks.await_args.kwargs["user_object"]
-    assert (checked_user.teams, checked_user.budget_limits) == (teams, None)
+    limits: Final = (
+        None
+        if checked_user.budget_limits is None
+        else [limit.model_dump(include={"budget_duration", "max_budget"}) for limit in checked_user.budget_limits]
+    )
+    assert (checked_user.user_role, checked_user.teams, limits) == checked
+    assert (db_user.user_role, token.user_role) == ("proxy_admin", LitellmUserRoles.PROXY_ADMIN)
 
 
 @pytest.mark.asyncio

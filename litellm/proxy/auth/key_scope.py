@@ -6,6 +6,7 @@ from typing import Final
 from fastapi import status
 from starlette.datastructures import QueryParams
 
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.utils import hash_token_if_needed
@@ -25,6 +26,9 @@ _MODEL_DISCOVERY_ROUTES: Final = frozenset(
 _MODEL_RETRIEVE_ROUTE: Final = re.compile(r"/(?:v1/)?models/[^/]+")
 _OWN_KEY_ROUTE: Final = "/key/info"
 _OWN_ACTIVITY_ROUTE: Final = "/user/daily/activity"
+_ADMIN_ROLES: Final = frozenset(
+    {LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.ORG_ADMIN}
+)
 
 
 def is_personal_model_route(route: str, method: str | None) -> bool:
@@ -40,7 +44,7 @@ def personal_scope_denial(route: str, method: str | None, query: Mapping[str, st
         return None
     if method == "GET" and route == _OWN_KEY_ROUTE:
         requested_key: Final = query.get("key")
-        if requested_key is None or hash_token_if_needed(token=requested_key) == key.token:
+        if requested_key in (None, "") or hash_token_if_needed(token=requested_key) == key.token:
             return None
         return "a personal key can only read its own key info"
     if method == "GET" and route == _OWN_ACTIVITY_ROUTE:
@@ -49,6 +53,22 @@ def personal_scope_denial(route: str, method: str | None, query: Mapping[str, st
             return None
         return "a personal key can only read its owner's daily activity"
     return f"a personal key cannot call {method or 'this method on'} {route}"
+
+
+def _is_capped_to_internal_user(key: UserAPIKeyAuth, role: str | None) -> bool:
+    return key.token is not None and not key.is_session_token and key.allowed_scope is not None and role in _ADMIN_ROLES
+
+
+def with_scope_permissions(key: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    if not _is_capped_to_internal_user(key, key.user_role):
+        return key
+    return key.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER})
+
+
+def owner_with_scope_permissions(key: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> LiteLLM_UserTable | None:
+    if owner is None or not _is_capped_to_internal_user(key, owner.user_role):
+        return owner
+    return owner.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER.value})
 
 
 def enforce_key_scope(
