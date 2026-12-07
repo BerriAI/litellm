@@ -1334,6 +1334,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_mid_conversation_system": {"type": "boolean"},
             "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
+            "supports_temperature_with_top_p": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},

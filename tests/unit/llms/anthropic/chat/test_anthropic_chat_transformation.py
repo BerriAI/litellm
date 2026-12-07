@@ -7203,18 +7203,83 @@ def test_temperature_1_forwarded_on_models_that_removed_sampling_params():
 
 
 @pytest.mark.parametrize("model", ["claude-opus-4-6", "claude-sonnet-4-6"])
-def test_sampling_params_forwarded_on_models_that_accept_them(model):
+@pytest.mark.parametrize("sampling", [{"temperature": 0.5}, {"top_p": 0.9}])
+def test_sampling_params_forwarded_on_models_that_accept_them(model, sampling):
     config = AnthropicConfig()
 
     result = config.map_openai_params(
-        non_default_params={"temperature": 0.5, "top_p": 0.9},
+        non_default_params=dict(sampling),
         optional_params={},
         model=model,
+        drop_params=False,
+    )
+
+    assert {name: result.get(name) for name in sampling} == sampling
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [
+        ({"temperature": 0.1, "top_p": 1}, {"temperature": 0.1}),
+        ({"temperature": 0.5, "top_p": 0.9}, {"temperature": 0.5}),
+        ({"top_p": 0.9, "temperature": 1}, {"top_p": 0.9}),
+        ({"temperature": 1, "top_p": 1}, {"temperature": 1}),
+    ],
+)
+def test_drop_params_sends_one_of_temperature_and_top_p_when_the_model_rejects_the_pair(
+    monkeypatch, requested, sent
+):
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
+
+    result = AnthropicConfig().map_openai_params(
+        non_default_params=dict(requested),
+        optional_params={},
+        model="claude-pair-9",
         drop_params=True,
     )
 
-    assert result["temperature"] == 0.5
-    assert result["top_p"] == 0.9
+    assert {name: result[name] for name in ("temperature", "top_p") if name in result} == sent
+
+
+def test_temperature_and_top_p_together_raise_without_drop_params_when_the_model_rejects_the_pair(monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=r"temperature and top_p.*drop_params"):
+        AnthropicConfig().map_openai_params(
+            non_default_params={"temperature": 0.1, "top_p": 1},
+            optional_params={},
+            model="claude-pair-9",
+            drop_params=False,
+        )
+
+
+@pytest.mark.parametrize("sampling", [{"temperature": 0.1}, {"top_p": 0.9}])
+def test_one_sampling_param_alone_is_forwarded_when_the_model_rejects_the_pair(monkeypatch, sampling):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
+
+    result = AnthropicConfig().map_openai_params(
+        non_default_params=dict(sampling),
+        optional_params={},
+        model="claude-pair-9",
+        drop_params=False,
+    )
+
+    assert {name: result.get(name) for name in sampling} == sampling
+
+
+def test_temperature_and_top_p_both_forwarded_when_the_model_map_allows_the_pair(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-ok-9", {"supports_temperature_with_top_p": True})
+
+    result = AnthropicConfig().map_openai_params(
+        non_default_params={"temperature": 0.5, "top_p": 0.9},
+        optional_params={},
+        model="claude-pair-ok-9",
+        drop_params=True,
+    )
+
+    assert (result["temperature"], result["top_p"]) == (0.5, 0.9)
 
 
 def test_sampling_param_gating_driven_by_model_map_flag(monkeypatch):
@@ -12778,19 +12843,19 @@ def test_get_supported_params_reports_sampling_params_only_when_the_request_keep
 ):
     """What get_supported_openai_params says about temperature/top_p must match what
     map_openai_params keeps for a value the model accepts. A model that removed sampling
-    params still accepts temperature=1 and no top_p, so that is the pair checked."""
+    params still accepts temperature=1 and no top_p, so those are the values checked, each
+    sent alone since some models reject the two together."""
     config = AnthropicConfig()
 
     supported = config.get_supported_openai_params(model=model)
-    sent = config.map_openai_params(
-        non_default_params={"temperature": 1, "top_p": 0.5},
-        optional_params={},
-        model=model,
-        drop_params=True,
-    )
-
-    assert ("temperature" in supported) == ("temperature" in sent), (model, supported, sent)
-    assert ("top_p" in supported) == ("top_p" in sent), (model, supported, sent)
+    for name, value in (("temperature", 1), ("top_p", 0.5)):
+        sent = config.map_openai_params(
+            non_default_params={name: value},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+        assert (name in supported) == (name in sent), (model, supported, sent)
 
 
 _FIXED_SAMPLING_ROUTES: Final = (
