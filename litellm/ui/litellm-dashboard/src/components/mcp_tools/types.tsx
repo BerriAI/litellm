@@ -510,7 +510,9 @@ export interface MCPServer {
 
 export function mcpServerDisplayName(server: MCPServer): string {
   const title = server.mcp_info?.display_name;
-  return (typeof title === "string" && title.trim()) || server.server_name || server.alias || server.server_id;
+  const displayName = typeof title === "string" ? title.trim() : "";
+  if (displayName) return displayName;
+  return server.server_name || server.alias || server.server_id;
 }
 
 /** One environment variable entry on an MCP server. */
