@@ -27,6 +27,9 @@ const state = vi.hoisted(() => ({
   organizations: [] as { organization_id: string; organization_alias: string }[],
   accessGroups: [] as { access_group_id: string; access_group_name: string }[],
   projects: [] as { project_id: string; project_alias: string; team_id?: string | null; models?: string[] }[],
+  lensServiceError: false,
+  includeAdvancedJsonFields: false,
+  requiredAdvancedFields: [] as string[],
 }));
 
 vi.mock("@/lib/toast", () => ({
@@ -118,11 +121,23 @@ const OPENAPI_SCHEMA = {
           key: { type: "string", title: "Key" },
           soft_budget: { type: "number", title: "Soft Budget" },
           blocked: { type: "boolean", title: "Blocked" },
+          model_max_budget: {
+            anyOf: [
+              { type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } },
+              { type: "null" },
+            ],
+            title: "Model Max Budget",
+          },
           max_budget: { type: "number", title: "Max Budget" },
         },
       },
     },
   },
+};
+
+const ADVANCED_JSON_FIELDS = {
+  enforced_params: { type: "object", title: "Enforced Params" },
+  schema_json: { type: "string", format: "json", title: "Schema JSON" },
 };
 
 const SECTIONS = {
@@ -216,8 +231,16 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
 
+const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
+
 const openSection = async (name: RegExp) => {
-  await userEvent.click(await screen.findByRole("button", { name }));
+  const trigger = await screen.findByRole("button", { name });
+  await userEvent.click(trigger);
+  if (!name.test("Optional Settings") || trigger.getAttribute("aria-expanded") !== "true") return;
+  for (const nested of BUDGET_AND_RATE_LIMIT_SECTIONS) {
+    const nestedTrigger = await screen.findByRole("button", { name: nested });
+    if (nestedTrigger.getAttribute("aria-expanded") !== "true") await userEvent.click(nestedTrigger);
+  }
 };
 
 const nameTheKey = async (alias = "contract-key") => {
@@ -246,6 +269,9 @@ describe("CreateKey", () => {
     state.organizations = [];
     state.projects = [];
     state.accessGroups = [];
+    state.lensServiceError = false;
+    state.includeAdvancedJsonFields = false;
+    state.requiredAdvancedFields = [];
     vi.mocked(keyCreateCall).mockClear().mockResolvedValue({ key: "sk-created", soft_budget: null });
     vi.mocked(keyCreateServiceAccountCall)
       .mockClear()
@@ -258,9 +284,23 @@ describe("CreateKey", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/lens/service")) {
+          if (state.lensServiceError) return Response.json({ error: "Unavailable" }, { status: 503 });
+          return Response.json({ configured: true });
+        }
         if (url.includes("openapi.json")) {
-          return { ok: true, status: 200, json: async () => OPENAPI_SCHEMA } as unknown as Response;
+          if (!state.includeAdvancedJsonFields && state.requiredAdvancedFields.length === 0) {
+            return { ok: true, status: 200, json: async () => OPENAPI_SCHEMA } as unknown as Response;
+          }
+          const GenerateKeyRequest = {
+            properties: {
+              ...OPENAPI_SCHEMA.components.schemas.GenerateKeyRequest.properties,
+              ...(state.includeAdvancedJsonFields ? ADVANCED_JSON_FIELDS : {}),
+            },
+            required: state.requiredAdvancedFields,
+          };
+          return Response.json({ components: { schemas: { GenerateKeyRequest } } });
         }
         return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
       }),
@@ -269,6 +309,71 @@ describe("CreateKey", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  describe("Lens tracing", () => {
+    it("keeps creation available without an override when Lens status cannot be loaded", async () => {
+      state.lensServiceError = true;
+      await openModal();
+      expect(await screen.findByText("Unknown")).toBeInTheDocument();
+      expect(screen.getByText("Lens connection status is unavailable")).toBeInTheDocument();
+      expect(screen.queryByText("Off", { exact: true })).not.toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "Lens" })).toHaveAttribute("aria-disabled", "true");
+      await nameTheKey();
+      expect(screen.getByRole("button", { name: /^create key$/i })).toBeEnabled();
+      await submit();
+      const payload = await createdPayload();
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+    });
+
+    it("starts on for a configured gateway without sending a key override", async () => {
+      await openModal();
+      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+      expect(toggle).toBeChecked();
+      expect(screen.getByText("Tracing")).toBeInTheDocument();
+      await nameTheKey();
+      await submit();
+      const payload = await createdPayload();
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+    });
+
+    it("stores an explicit opt-out in a new key's metadata", async () => {
+      await openModal();
+      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+      await userEvent.click(toggle);
+      await nameTheKey();
+      await submit();
+      const payload = await createdPayload();
+      expect(JSON.parse(String(payload.metadata))).toHaveProperty("lens_enabled", false);
+    });
+
+    it("follows a disabled team without creating an accidental true override", async () => {
+      const team: Team = {
+        team_id: "lens-disabled-team",
+        team_alias: "Disabled team",
+        metadata: { lens_enabled: false },
+        models: [],
+        max_budget: null,
+        budget_duration: null,
+        tpm_limit: null,
+        rpm_limit: null,
+        organization_id: "",
+        created_at: "",
+        keys: [],
+        members_with_roles: [],
+        spend: 0,
+      };
+      await openModal({ team, teams: [team] });
+      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+      expect(toggle).not.toBeChecked();
+      await nameTheKey();
+      await submit();
+      const payload = await createdPayload();
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+    });
   });
 
   describe("submit payload contract", () => {
@@ -287,6 +392,42 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await createdPayload()).toStrictEqual(OPTIONAL_OPEN_PAYLOAD);
+    });
+
+    it("opens the budget and rate limit sections by default, keeps advanced budget minimized, and minimizes each on its own", async () => {
+      await openModal();
+      await userEvent.click(await screen.findByRole("button", { name: /Optional Settings/i }));
+
+      const budgetTrigger = await screen.findByRole("button", { name: "Budget Settings" });
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).toBeVisible();
+      expect(screen.getByLabelText(/Reset Budget/)).toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Advanced Budget Settings" }));
+      expect(screen.getByText("Budget Fallbacks")).toBeVisible();
+
+      await userEvent.click(budgetTrigger);
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
+    });
+
+    it("still sends a budget and a rate limit typed into sections the user minimized again", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      fireEvent.change(screen.getByLabelText(/Max Budget \(USD\)/), { target: { value: "150.75" } });
+      fireEvent.change(screen.getByLabelText(/Tokens per minute Limit/), { target: { value: "1000" } });
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ max_budget: "150.75", tpm_limit: "1000" });
     });
 
     it("sends the full mounted field set when every section is open", async () => {
@@ -507,6 +648,34 @@ describe("CreateKey", () => {
       expect((await createdPayload()).access_group_ids).toStrictEqual(["ag-1"]);
     });
 
+    it("uses the per-model editor as the only budget input and submits both rows", async () => {
+      state.authorized.premiumUser = true;
+      vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "model-a" }, { id: "model-b" }] });
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      expect(await screen.findByLabelText("Soft Budget")).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: /^Model Max Budget/i })).not.toBeInTheDocument();
+
+      for (const [index, [model, limit]] of [
+        ["model-a", "0.2"],
+        ["model-b", "0.8"],
+      ].entries()) {
+        await userEvent.click(screen.getByRole("button", { name: /Add Model Budget/i }));
+        await userEvent.click(screen.getAllByPlaceholderText("Select model")[index]);
+        await userEvent.click(await screen.findByRole("option", { name: model }));
+        fireEvent.change(screen.getAllByPlaceholderText("Max Budget")[index], { target: { value: limit } });
+        await userEvent.click(screen.getByText("Monthly", { selector: "[data-slot=select-value]" }));
+        await userEvent.click(await screen.findByRole("option", { name: /Calendar month/i }));
+      }
+      await submit();
+      expect((await createdPayload()).model_max_budget).toStrictEqual({
+        "model-a": { budget_limit: 0.2, time_period: "1mo" },
+        "model-b": { budget_limit: 0.8, time_period: "1mo" },
+      });
+    });
+
     it("moves the schema-driven Advanced Settings fields onto the payload under their own keys", async () => {
       await openModal();
       await nameTheKey();
@@ -532,6 +701,44 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload).not.toHaveProperty("key");
       expect(payload).toHaveProperty("soft_budget");
+    });
+
+    it.each(["Enforced Params", "Schema JSON"])("blocks submission while %s contains malformed JSON", async (label) => {
+      state.includeAdvancedJsonFields = true;
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      const field = await screen.findByRole("textbox", { name: label });
+
+      fireEvent.change(field, { target: { value: "{" } });
+      await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
+      await submit();
+      expect(keyCreateCall).not.toHaveBeenCalled();
+      expect(toast.fromError).not.toHaveBeenCalled();
+
+      fireEvent.change(field, { target: { value: "{}" } });
+      await waitFor(() => expect(field).not.toHaveAttribute("aria-invalid"));
+      await submit();
+      await createdPayload();
+    });
+
+    it("blocks submission until a required advanced field is filled", async () => {
+      state.requiredAdvancedFields = ["soft_budget"];
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      const field = await screen.findByRole("spinbutton", { name: "Soft Budget" });
+
+      await submit();
+      await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
+      expect(keyCreateCall).not.toHaveBeenCalled();
+
+      fireEvent.change(field, { target: { value: "12" } });
+      await waitFor(() => expect(field).not.toHaveAttribute("aria-invalid"));
+      await submit();
+      expect((await createdPayload()).soft_budget).toBe(12);
     });
 
     it("drops the policy and prompt keys entirely for a role that cannot see those fields", async () => {
@@ -651,6 +858,20 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await screen.findAllByText("Duplicate threshold")).toHaveLength(2);
+      expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
+    });
+
+    it("reopens the minimized budget sections to show a duplicate budget alert threshold", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await addBudgetAlertRow("80", "a@example.com");
+      await addBudgetAlertRow("80", "b@example.com");
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await submit();
+
+      const errors = await screen.findAllByText("Duplicate threshold");
+      await waitFor(() => expect(errors[0]).toBeVisible());
       expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
     });
 

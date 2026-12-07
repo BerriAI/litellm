@@ -2,12 +2,13 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -18,6 +19,9 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -42,6 +46,7 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 from litellm.utils import (
+    is_gemini_tts_model,
     remove_additional_properties,
     remove_strict_from_schema,
     supports_response_schema,
@@ -52,11 +57,77 @@ if TYPE_CHECKING:
     from litellm.llms.anthropic.count_tokens.transformation import AnthropicCountFields
 
 GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
-    {"fps": "fps", "start_offset": "startOffset", "end_offset": "endOffset"}
+    {"fps": "fps", "start_offset": "startOffset", "end_offset": "endOffset", "content_layers": "contentLayers"}
 )
 
 
 GEMINI_FILES_API_URI_PREFIX: Final = "https://generativelanguage.googleapis.com/v1beta/files/"
+GEMINI_FILES_API_V1_URI_PREFIX: Final = "https://generativelanguage.googleapis.com/v1/files/"
+GEMINI_FILES_API_URI_PREFIXES: Final = (
+    GEMINI_FILES_API_URI_PREFIX,
+    GEMINI_FILES_API_V1_URI_PREFIX,
+)
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+    name: Final = model.rsplit("/", 1)[-1]
+    qualified_name: Final = f"gemini/{name}"
+    catalog: Final = cast(  # cast-ok: the published catalog contains model rows
+        Mapping[str, Mapping[str, object]], model_cost_table.published()
+    )
+    candidates: Final = (
+        (model, qualified_name, f"vertex_ai/{name}", name)
+        if custom_llm_provider is None
+        else (f"{custom_llm_provider}/{name}", name)
+    )
+    for candidate in candidates:
+        row = catalog.get(candidate)
+        if row is None:
+            continue
+        flag = row.get(key)
+        if isinstance(flag, bool):
+            return flag
+    defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
+    default_flag: Final = defaults.get(key) if defaults is not None else None
+    return default_flag if isinstance(default_flag, bool) else None
+
+
+def gemini_media_capability(
+    model: str,
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
+    *,
+    custom_llm_provider: str | None = None,
+) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
+
+    from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    # Older cost maps lack these flags, including for models no longer listed in the catalog.
+    return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
+    return is_gemini_tts_model(model) and not drop_params if flag is None else flag
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechMetadataRejected:
+    message: str
+
+
+def raise_speech_metadata_rejected(
+    rejection: SpeechMetadataRejected, model: str | None, custom_llm_provider: str | None
+) -> NoReturn:
+    raise UnsupportedParamsError(message=rejection.message, model=model, llm_provider=custom_llm_provider)
+
+
+def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
+    return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
+
+
 _YOUTUBE_VIDEO_URL: Final = re.compile(
     r"(?i:https?://(?:(?:www|m)\.)?youtube\.com(?::443)?/)(?:watch\?(?:[^#]*&)?v=|shorts/|embed/)[\w-]"
     r"|(?i:https?://youtu\.be(?::443)?/)[\w-]"
@@ -64,7 +135,7 @@ _YOUTUBE_VIDEO_URL: Final = re.compile(
 
 
 def gemini_fetches_url_itself(url: str) -> bool:
-    return url.startswith(GEMINI_FILES_API_URI_PREFIX) or _YOUTUBE_VIDEO_URL.match(url) is not None
+    return url.startswith(GEMINI_FILES_API_URI_PREFIXES) or _YOUTUBE_VIDEO_URL.match(url) is not None
 
 
 def youtube_video_mime_type(url: str) -> str | None:
@@ -78,29 +149,19 @@ def normalize_youtube_url(url: str) -> str:
     return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
 
 
-# https://cloud.google.com/vertex-ai/generative-ai/docs/image/configure-aspect-ratio
-_IMAGEN_ASPECT_RATIOS: Final = MappingProxyType(
-    {"1:1": 1.0, "3:4": 3 / 4, "4:3": 4 / 3, "9:16": 9 / 16, "16:9": 16 / 9}
-)
-
-
-def map_vertex_image_size(size: object, model: str, *, imagen: bool = False) -> Mapping[str, str] | None:
+def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
     if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
         return None
 
     width, height = map(int, size.lower().split("x"))
     requested_ratio: Final = width / height
-    aspect_ratio: Final = (
-        min(_IMAGEN_ASPECT_RATIOS, key=lambda ratio: abs(math.log(_IMAGEN_ASPECT_RATIOS[ratio] / requested_ratio)))
-        if imagen
-        else image_config["aspectRatio"]
-    )
+    aspect_ratio: Final = image_config["aspectRatio"]
     if (
         not math.isclose(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio], requested_ratio)
         and GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height)) != aspect_ratio
     ):
         verbose_logger.warning("Vertex AI size %s is approximated with aspectRatio %s", size, aspect_ratio)
-    return MappingProxyType({"aspectRatio": aspect_ratio} if imagen else image_config)
+    return MappingProxyType(image_config)
 
 
 def gemini_video_metadata_from_openai(video_metadata: Mapping[str, object]) -> dict[str, object]:
@@ -213,7 +274,7 @@ def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
             hidden_params.pop(field, None)
 
 
-def redact_vertex_ai_metadata_from_litellm_params(model_call_details: dict) -> None:
+def redact_vertex_ai_metadata_from_litellm_params(model_call_details: Mapping[str, object]) -> None:
     """
     success_handler() merges response._hidden_params into
     litellm_params.metadata['hidden_params'] before redaction runs, so the Vertex
@@ -253,7 +314,7 @@ def vertex_request_labels_from_litellm_params(
 
 
 def pop_vertex_caller_labels(
-    optional_params: dict | None,
+    optional_params: dict[str, object] | None,
     litellm_params: Mapping[str, object] | None,
 ) -> dict[str, str] | None:
     """
@@ -267,8 +328,8 @@ def pop_vertex_caller_labels(
 
 
 def pop_vertex_request_labels(
-    optional_params: dict | None,
-    litellm_params: dict | None,
+    optional_params: dict[str, object] | None,
+    litellm_params: Mapping[str, object] | None,
 ) -> dict[str, str] | None:
     """
     The caller's labels from ``pop_vertex_caller_labels``, plus the proxy identity
@@ -732,7 +793,7 @@ def check_text_in_content(parts: list[PartType]) -> bool:
 _check_text_in_content = check_text_in_content
 
 
-def _fix_enum_empty_strings(schema, depth=0):
+def _fix_enum_empty_strings(schema, depth: int = 0):
     """Fix empty strings in enum values by replacing them with None. Gemini doesn't accept empty strings in enums."""
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema.")
@@ -868,7 +929,7 @@ def with_enums_that_fit(
     )
 
 
-def _fix_enum_types(schema, depth=0, send_integer_enums: bool = False):
+def _fix_enum_types(schema: object, depth: int = 0, send_integer_enums: bool = False):
     """Make `enum` fields acceptable to Gemini / Vertex.
 
     Gemini / Vertex APIs only accept string enum values. With `send_integer_enums`,
@@ -1299,7 +1360,7 @@ def _filter_anyof_fields(schema_dict: dict[str, object]) -> dict[str, object]:
     return schema_dict
 
 
-def process_items(schema, depth=0):
+def process_items(schema: object, depth: int = 0):
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
@@ -1356,7 +1417,9 @@ def set_schema_property_ordering(schema: dict[str, object], depth: int = 0) -> d
     return schema
 
 
-def filter_schema_fields(schema_dict: dict[str, object], valid_fields: set[str], processed=None) -> dict[str, object]:
+def filter_schema_fields(
+    schema_dict: dict[str, object], valid_fields: set[str], processed: set[int] | None = None
+) -> dict[str, object]:
     """
     Recursively filter a schema dictionary to keep only valid fields.
     """
@@ -1372,7 +1435,7 @@ def filter_schema_fields(schema_dict: dict[str, object], valid_fields: set[str],
     if not isinstance(schema_dict, dict):
         return schema_dict
 
-    result: Final = {}
+    result: Final[dict[str, object]] = {}
     schema_dict = _filter_anyof_fields(schema_dict)
     for key, value in schema_dict.items():
         if key not in valid_fields:
@@ -1395,7 +1458,7 @@ def filter_schema_fields(schema_dict: dict[str, object], valid_fields: set[str],
     return result
 
 
-def convert_anyof_null_to_nullable(schema, depth=0):
+def convert_anyof_null_to_nullable(schema, depth: int = 0):
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
@@ -1495,7 +1558,7 @@ def convert_vertex_datetime_to_openai_datetime(vertex_datetime: str) -> int:
 _convert_vertex_datetime_to_openai_datetime = convert_vertex_datetime_to_openai_datetime
 
 
-def _convert_schema_types(schema, depth=0):
+def _convert_schema_types(schema: object, depth: int = 0):
     """
     Convert type arrays and lowercase types for Vertex AI compatibility.
 
@@ -1702,14 +1765,14 @@ class VertexAIModelInfo(BaseLLMModelInfo):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         raise NotImplementedError("Vertex AI models are not supported yet")
 
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
@@ -1969,7 +2032,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 VertexGeminiCountContextError,
                 count_context_error_response,
                 gemini_count_contents,
-                malformed_tool_result_text_count_error,
+                malformed_messages_error,
                 provider_error_response,
                 unconvertible_messages_error,
                 vertex_gemini_count_context,
@@ -1992,7 +2055,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 return count_context_error_response(count_context, request_model, model_to_use)
             blocks_error: Final = unconvertible_messages_error(
                 request_view.messages, messages_format
-            ) or malformed_tool_result_text_count_error(messages, messages_format, resolved_deployment)
+            ) or malformed_messages_error(messages, messages_format, resolved_deployment)
             if blocks_error is not None:
                 return count_context_error_response(blocks_error, request_model, model_to_use)
 

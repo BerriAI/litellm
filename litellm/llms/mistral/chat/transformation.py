@@ -9,6 +9,7 @@ Docs - https://docs.mistral.ai/api/
 import reprlib
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from itertools import accumulate, count
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast, get_type_hints, overload
 from urllib.parse import urlparse
 
@@ -18,10 +19,10 @@ from typing_extensions import TypeIs, assert_never  # noqa: TID251  # these are 
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     strip_litellm_internal_message_fields,
@@ -101,6 +102,14 @@ _SENT_AS_IS: Final = frozenset(
     ("temperature", "top_p", "stop", "response_format", "parallel_tool_calls", "prompt_cache_key")
 )
 _SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(("presence_penalty", "frequency_penalty", "n"))
+_ACCEPTED_MESSAGE_FIELDS: Final = MappingProxyType(
+    {
+        "system": frozenset(("role", "content")),
+        "user": frozenset(("role", "content")),
+        "assistant": frozenset(("role", "content", "tool_calls", "prefix")),
+        "tool": frozenset(("role", "content", "tool_call_id", "name")),
+    }
+)
 _NON_LEVEL_EFFORT_REASON: Final = "the Mistral API takes it only as a level such as 'high'."
 _UNUSABLE_TOOL_CHOICE_REASON: Final = (
     "the Mistral API takes tool_choice only as 'auto', 'none', 'any', 'required', "
@@ -169,12 +178,12 @@ class MistralConfig(OpenAIGPTConfig):
         temperature: int | None = None,
         top_p: int | None = None,
         max_tokens: int | None = None,
-        tools: list | None = None,
+        tools: Sequence[object] | None = None,
         tool_choice: Literal["auto", "any", "none"] | ChatCompletionToolChoiceObjectParam | None = None,
         random_seed: int | None = None,
         safe_prompt: bool | None = None,
-        response_format: dict | None = None,
-        stop: str | list | None = None,
+        response_format: Mapping[str, object] | None = None,
+        stop: str | Sequence[object] | None = None,
     ) -> None:
         locals_: Final[Mapping[str, object]] = dict(locals())
         for key, value in locals_.items():
@@ -258,10 +267,10 @@ class MistralConfig(OpenAIGPTConfig):
     def map_openai_params(
         self,
         non_default_params: dict,
-        optional_params: dict,
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
         supported_params: Final = frozenset(self.get_supported_openai_params(model))
         reasoning_level: Final = (
@@ -461,6 +470,22 @@ class MistralConfig(OpenAIGPTConfig):
         api_key: str | None,
     ) -> tuple[str, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: mirrors override contract
 
     def transform_messages(
         self,
@@ -882,7 +907,7 @@ class MistralConfig(OpenAIGPTConfig):
         return all_expected_values_are_empty
 
     @staticmethod
-    def _handle_empty_content_response(response_data: dict) -> dict:
+    def _handle_empty_content_response(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral-specific behavior where empty string content should be converted to None.
 
@@ -911,7 +936,7 @@ class MistralConfig(OpenAIGPTConfig):
         return "\n".join([block.get("text", "") for block in thinking_blocks["thinking"]])
 
     @staticmethod
-    def _handle_content_list_to_str_conversion(response_data: dict) -> dict:
+    def _handle_content_list_to_str_conversion(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral's content list format and extract thinking content.
 
@@ -934,7 +959,7 @@ class MistralConfig(OpenAIGPTConfig):
                         for block in content:
                             if block.get("type") == "thinking":
                                 thinking_blocks = block.get("thinking", [])
-                                thinking_texts = []
+                                thinking_texts: list[str] = []
                                 for thinking_block in thinking_blocks:
                                     if thinking_block.get("type") == "text":
                                         thinking_texts.append(thinking_block.get("text", ""))
@@ -953,35 +978,49 @@ class MistralConfig(OpenAIGPTConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform the overall request to be sent to the API.
 
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
+        routing: Final = _MISTRAL_REQUEST_ROUTING.validate_python(litellm_params)
         cache_key_params: Final = _MISTRAL_CACHE_KEY_PARAMS.validate_python(optional_params)
         withheld_params: Final = (
             ("client_metadata", "prompt_cache_key")
             if "prompt_cache_key" in cache_key_params
-            and self._prompt_cache_key_withheld(
-                model, cache_key_params["prompt_cache_key"], _MISTRAL_REQUEST_ROUTING.validate_python(litellm_params)
-            )
+            and self._prompt_cache_key_withheld(model, cache_key_params["prompt_cache_key"], routing)
             else ("client_metadata",)
         )
         upstream_params: Final = {key: value for key, value in optional_params.items() if key not in withheld_params}
 
         # Call parent transform_request which handles _transform_messages
-        return super().transform_request(
-            model=model,
-            messages=messages,
-            optional_params=upstream_params,
-            litellm_params=litellm_params,
-            headers=headers,
+        request: Final = cast(  # cast-ok: the parent builds a JSON request body keyed by str
+            dict[str, object],
+            super().transform_request(
+                model=model,
+                messages=messages,
+                optional_params=upstream_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            ),
         )
+        sent_messages: Final = as_object_list(request.get("messages"))
+        if sent_messages is None or (litellm.drop_params is not True and routing.get("drop_params") is not True):
+            return request
+        return {**request, "messages": list(map(MistralConfig._with_accepted_fields, sent_messages))}
+
+    @staticmethod
+    def _with_accepted_fields(message: object) -> object:
+        fields: Final = as_str_mapping(message)
+        accepted: Final = _ACCEPTED_MESSAGE_FIELDS.get(str(fields.get("role"))) if fields is not None else None
+        if fields is None or accepted is None:
+            return message
+        return {name: value for name, value in fields.items() if name in accepted}
 
     def transform_response(
         self,
@@ -989,10 +1028,10 @@ class MistralConfig(OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -1067,12 +1106,12 @@ class MistralChatResponseIterator(OpenAIChatCompletionStreamingHandler):
     @staticmethod
     def _normalize_content_blocks(
         content_blocks: list[dict],
-    ) -> tuple[str | None, list[dict], str | None]:
+    ) -> tuple[str | None, list[dict[str, str]], str | None]:
         """
         Convert Mistral magistral content blocks into OpenAI-compatible content + thinking_blocks.
         """
         text_segments: Final[list[str]] = []
-        thinking_blocks: Final[list[dict]] = []
+        thinking_blocks: Final[list[dict[str, str]]] = []
         reasoning_segments: Final[list[str]] = []
 
         for block in content_blocks:

@@ -325,7 +325,6 @@ impl AnthropicBeta {
             | Self::ExtendedCacheTtl20250411
             | Self::FallbackCredit20260601
             | Self::FallbackCredit20260701
-            | Self::InlineTools20260915
             | Self::ManagedAgents20260401
             | Self::McpTunnels20260622
             | Self::MidConversationSystemClearAt20260821
@@ -335,7 +334,6 @@ impl AnthropicBeta {
             | Self::PromptCaching20240731
             | Self::PromptCachingScope20260105
             | Self::RedactThinking20260212
-            | Self::ServerSideFallback20260601
             | Self::SpendLimitReads20260926
             | Self::StructuredOutputs20251215
             | Self::TaskBudgets20260313
@@ -390,7 +388,8 @@ impl AnthropicBeta {
             ],
             Self::Compact20260112
             | Self::ContextManagement20250627
-            | Self::DangerousToolUse20260903 => &[BetaProvider::BedrockConverse],
+            | Self::DangerousToolUse20260903
+            | Self::ServerSideFallback20260601 => &[BetaProvider::BedrockConverse],
             Self::ComputerUse20250124
             | Self::ComputerUse20251124
             | Self::Context1m20250807
@@ -403,6 +402,7 @@ impl AnthropicBeta {
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
+            | Self::InlineTools20260915
             | Self::MidConversationOutputConfig20260701
             | Self::MidConversationToolChanges20260701 => &[
                 BetaProvider::BedrockConverse,

@@ -130,6 +130,7 @@ class CodexStockModel(LiteLLMBaseModel):
     additional_speed_tiers: tuple[str, ...] = ()
     default_service_tier: str | None = None
     supports_search_tool: bool = False
+    use_responses_lite: bool | None = None
     supported_reasoning_levels: tuple[CodexReasoningLevel, ...] = ()
     context_window: int | None = None
     max_context_window: int | None = None
@@ -407,7 +408,7 @@ def _tier_fields(stock_model: CodexStockModel, tiers: tuple[CodexServiceTier, ..
     """The tier fields of an entry offering `tiers`. Codex turns `/fast` on off a speed tier as much as off a
     service tier, so a speed tier stays only while a service tier billed the same way is still offered, and the
     default tier only while it is still offered."""
-    from litellm.litellm_core_utils.llm_cost_calc.utils import get_service_tier_cost_key
+    from litellm.cost.shared.utils import get_service_tier_cost_key
 
     offered: Final = frozenset(tier.id for tier in tiers)
     offered_prices: Final = frozenset(get_service_tier_cost_key(TOKEN_PRICE_KEY, tier) for tier in offered)
@@ -528,6 +529,7 @@ def _entry(
         "supported_in_api": True,
         "upgrade": upgrade,
         **({} if search_tool is None else {"supports_search_tool": search_tool}),
+        **({"use_responses_lite": False} if stock_model.use_responses_lite else {}),
         **(_deployment_defaults(row, stock_model) if deployment_decides else {}),
         **_configured_window(row, stock_model),
     }
