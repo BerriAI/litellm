@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -7,6 +7,7 @@ import pytest
 
 import litellm
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
@@ -16,6 +17,7 @@ from tests.unit.llms.anthropic_google_cloud.gateway import (
     MESSAGES_URL,
     MINTED_TOKEN,
     PROJECT,
+    TEXT_STREAM,
     WORKSPACE,
     Gateway,
     GoogleTokens,
@@ -286,3 +288,51 @@ def test_speed_reaches_google_only_where_the_route_row_offers_fast_mode(local_mo
     assert {model: _speed_reaches_google(model) for model in first_party_fast} == {
         model: route_rows[model].get("supports_speed") is True for model in first_party_fast
     }
+
+
+class _UpstreamEventStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from (event + b"\n\n" for event in TEXT_STREAM.split(b"\n\n") if event)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self:
+            yield event
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_async", [False, True], ids=["completion", "acompletion"])
+async def test_closing_a_stream_early_closes_the_upstream_response(run_async: bool) -> None:
+    upstream: Final = _UpstreamEventStream()
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=upstream, headers={"content-type": "text/event-stream"})
+    )
+    deployment: Final = {
+        "model": MODEL,
+        "messages": HELLO,
+        "stream": True,
+        "api_key": GOOGLE_TOKEN,
+        "vertex_project": PROJECT,
+        "workspace_id": WORKSPACE,
+    }
+
+    if run_async:
+        async_client: Final = AsyncHTTPHandler()
+        async_client.client = httpx.AsyncClient(transport=transport)
+        async_stream: Final = await litellm.acompletion(**deployment, client=async_client)
+        await async_stream.__anext__()
+        await async_stream.aclose()
+    else:
+        sync_stream: Final = litellm.completion(**deployment, client=HTTPHandler(client=httpx.Client(transport=transport)))
+        next(sync_stream)
+        sync_stream.close()
+
+    assert upstream.closed
