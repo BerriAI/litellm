@@ -473,10 +473,10 @@ def _prepare_mcp_server_data(
         # ``alias=None`` is a valid request to clear the stored alias.
         if data_dict.get("alias") is None and "alias" not in fields_set:
             data_dict.pop("alias", None)
-        # Prisma ``allowed_tools`` is a required String[]; ``null`` is invalid.
-        # The UI sends null to clear a whitelist — treat that as ``[]``.
-        if "allowed_tools" in data_dict and data_dict["allowed_tools"] is None:
-            data_dict["allowed_tools"] = []
+        # Prisma ``allowed_tools``, ``accepted_audiences``, and ``required_scopes``
+        # are required String[]; ``null`` is invalid.
+        # The UI sends null to clear a list — treat that as ``[]``.
+        # Normalized in the returned dict below so ``data_dict`` keeps its type.
         # Json map fields use ``@default("{}")``; explicit null means clear overrides.
         for json_map_field in (
             "tool_name_to_display_name",
@@ -543,6 +543,23 @@ def _prepare_mcp_server_data(
     # partial update, only write it when the caller explicitly provided it.
     if not exclude_unset:
         data_dict["is_byok"] = getattr(data, "is_byok", False)
+
+    if exclude_unset:
+        string_list_fields: Final = frozenset(("allowed_tools", "accepted_audiences", "required_scopes"))
+        list_overrides: Final[Mapping[str, Sequence[str]]] = {
+            k: list[str]() for k in string_list_fields if k in data_dict and data_dict[k] is None
+        }
+        raw_scopes_field: Final[object] = data_dict.get("scopes_jwt_field")
+        scopes_override: Final[Mapping[str, str]] = (
+            {"scopes_jwt_field": "scp"}
+            if "scopes_jwt_field" in data_dict
+            and (raw_scopes_field is None or (isinstance(raw_scopes_field, str) and not raw_scopes_field.strip()))
+            else {}
+        )
+        events_override: Final[Mapping[str, str]] = (
+            {"events": safe_dumps(_DECODED_JSON.validate_python(data_dict["events"]))} if "events" in data_dict else {}
+        )
+        return {**data_dict, **list_overrides, **scopes_override, **events_override}
 
     if "events" in data_dict:
         return {**data_dict, "events": safe_dumps(_DECODED_JSON.validate_python(data_dict["events"]))}
