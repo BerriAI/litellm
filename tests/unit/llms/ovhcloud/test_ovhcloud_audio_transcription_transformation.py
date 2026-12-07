@@ -1,7 +1,9 @@
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.ovhcloud.audio_transcription.transformation import OVHCloudAudioTranscriptionConfig
 from litellm.llms.ovhcloud.utils import OVHCloudException
 from litellm.types.utils import TranscriptionResponse
@@ -108,3 +110,38 @@ def test_transform_audio_transcription_response_keeps_a_non_json_body_out_of_the
         OVHCloudAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
 
     assert "spoken secret" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(("diarize", "expected_field"), [(True, "true"), (False, "false")])
+@respx.mock
+def test_transcription_sends_diarize_as_a_form_field(diarize: bool, expected_field: str):
+    route = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
+        return_value=httpx.Response(200, json={"text": "hello"})
+    )
+
+    litellm.transcription(
+        model="ovhcloud/whisper-large-v3",
+        file=("audio.wav", b"RIFF0000WAVE", "audio/wav"),
+        diarize=diarize,
+        api_base="https://ovhcloud.test/v1",
+        api_key="<API_KEY>",
+    )
+
+    body = route.calls.last.request.content.decode("latin-1")
+    assert f'name="diarize"\r\n\r\n{expected_field}\r\n' in body
+
+
+@respx.mock
+def test_transcription_omits_diarize_when_the_caller_does_not_set_it():
+    route = respx.post("https://ovhcloud.test/v1/audio/transcriptions").mock(
+        return_value=httpx.Response(200, json={"text": "hello"})
+    )
+
+    litellm.transcription(
+        model="ovhcloud/whisper-large-v3",
+        file=("audio.wav", b"RIFF0000WAVE", "audio/wav"),
+        api_base="https://ovhcloud.test/v1",
+        api_key="<API_KEY>",
+    )
+
+    assert b'name="diarize"' not in route.calls.last.request.content
