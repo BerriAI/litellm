@@ -32,6 +32,7 @@ from litellm.cost.routes import (
     SpeechRoute,
     TranscriptionRoute,
     UnroutedCall,
+    VideoRoute,
     cost_route,
 )
 from litellm.cost.search.calculator import search_cost
@@ -41,7 +42,6 @@ from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
-    VIDEO_CALL_TYPES,
     SupportsGetWithDefault,
 )
 from litellm.cost.shared.model_resolution import (
@@ -545,7 +545,7 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | ImageRoute() | UnroutedCall():
+            case RerankRoute() | SpeechRoute() | TranscriptionRoute() | ImageRoute() | VideoRoute() | UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -692,7 +692,7 @@ def completion_cost(
                         service_tier=served_image_service_tier(completion_response, cost_per_token_usage_object),
                         logging_obj=litellm_logging_obj,
                     )
-                elif call_type in VIDEO_CALL_TYPES:
+                elif isinstance(route, VideoRoute):
                     return _VIDEO_COST_CALCULATOR.calculate(
                         VideoGenerationCostRequest(
                             model=model,
