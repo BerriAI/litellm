@@ -5099,3 +5099,66 @@ def test_background_chat_settings_failed_save_does_not_enable_runtime(background
     assert client.get("/get/background_chat_settings").json()["enabled"] is False
     assert proxy_server.polling_via_cache_enabled is False
     audit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "route,settings_key,config_file_value,request_body",
+    [
+        (
+            "/update/internal_user_settings",
+            "default_internal_user_params",
+            {"user_role": "internal_user", "max_budget": 10, "tpm_limit": 1000},
+            {"user_role": "internal_user", "max_budget": 20},
+        ),
+        ("/update/default_team_settings", "default_team_params", {"max_budget": 10}, {"max_budget": 20}),
+        ("/update/mcp_semantic_filter_settings", "mcp_semantic_tool_filter", {"enabled": False}, {"enabled": True}),
+        ("/update/mcp_tool_search_settings", "mcp_tool_search", {"top_k": 3}, {"top_k": 7}),
+        (
+            "/update/websearch_interception_settings",
+            "websearch_interception_params",
+            {"enabled": False},
+            {"enabled": True},
+        ),
+    ],
+)
+def test_settings_save_refused_as_config_file_owned_leaves_the_serving_process_value_alone(
+    route: str,
+    settings_key: str,
+    config_file_value: dict[str, object],
+    request_body: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config_file: Final = {"litellm_settings": {settings_key: config_file_value}}
+    config_owned: Final = ProxyConfig()
+    config_owned._load_yaml_settings_stores(config_file)
+    config_owned.update_config_state(config_file)
+    monkeypatch.setattr(
+        config_owned,
+        "get_config",
+        AsyncMock(return_value={"litellm_settings": {settings_key: dict(config_file_value)}}),
+    )
+    prisma: Final = MagicMock()
+    monkeypatch.setattr(proxy_server, "proxy_config", config_owned)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm, settings_key, config_file_value, raising=False)
+
+    async def admin() -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    app.dependency_overrides[user_api_key_auth] = admin
+    try:
+        response: Final = client.patch(route, json=request_body)
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["keys"] == [settings_key]
+    assert getattr(litellm, settings_key) == config_file_value
+    assert prisma.mock_calls == []
