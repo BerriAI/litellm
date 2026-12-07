@@ -801,6 +801,45 @@ def _last_index_accepting_cache_control(parts: Sequence[object]) -> int | None:
     return next((index for index in reversed(range(len(parts))) if _accepts_cache_control(parts[index])), None)
 
 
+def _block_has_one_hour_cache_control(block: object) -> bool:
+    if _attribute_or_key(_attribute_or_key(block, "cache_control"), "ttl") == "1h":
+        return True
+    if _attribute_or_key(block, "type") != "tool_result":
+        return False
+    return any(map(_block_has_one_hour_cache_control, _as_object_list(_attribute_or_key(block, "content")) or ()))
+
+
+def _message_has_one_hour_cache_control(message: AllMessageValues, answered_tool_ids: Container[str]) -> bool:
+    if _message_mark_reaches_provider(message) and _block_has_one_hour_cache_control(message):
+        return True
+    if any(map(_block_has_one_hour_cache_control, _as_object_list(message.get("content")) or ())):
+        return True
+    return any(
+        _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
+        for call in _as_object_list(message.get("tool_calls")) or ()
+    )
+
+
+def _last_one_hour_cache_control_index(messages: Sequence[AllMessageValues], answered_tool_ids: Container[str]) -> int:
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids)
+        ),
+        -1,
+    )
+
+
+def _control_with_minimum_ttl(
+    control: ChatCompletionCachedContent | None, later_one_hour: bool
+) -> ChatCompletionCachedContent:
+    defaulted: Final = control or ChatCompletionCachedContent(type="ephemeral")
+    if later_one_hour and defaulted.get("ttl") != "1h":
+        return {**defaulted, "ttl": "1h"}
+    return defaulted
+
+
 class AnthropicCacheControlHook(CustomPromptManagement):
     @staticmethod
     def _request_value(request_kwargs: object, key: str) -> object:
@@ -908,6 +947,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         reserved_blocks: Final = AnthropicCacheControlHook._blocks_reserved_outside_messages(
             remaining_points, external_breakpoints, openai_dialect
         )
+        extra_body: Final = _validated_object_mapping(request_params.get("extra_body")) or {}
+        trailing_one_hour: Final = (
+            _attribute_or_key(extra_body.get("cache_control", request_params.get("cache_control")), "ttl") == "1h"
+        )
         answered_tool_ids: Final = _client_tool_call_ids_when_a_server_tool_call_is_marked(
             processed_messages, model, custom_llm_provider
         )
@@ -920,6 +963,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             max_blocks=MAX_CACHE_CONTROL_BLOCKS - reserved_blocks,
             openai_dialect=openai_dialect,
             answered_tool_ids=answered_tool_ids,
+            trailing_one_hour=trailing_one_hour,
         )
         if (
             openai_dialect
@@ -944,6 +988,11 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 )
                 + external_breakpoints,
                 openai_dialect,
+                trailing_one_hour
+                or (
+                    bool(remaining_points)
+                    and _last_one_hour_cache_control_index(processed_messages, answered_tool_ids) >= 0
+                ),
             ),
             *carried_message_points,
         )
@@ -1079,13 +1128,25 @@ class AnthropicCacheControlHook(CustomPromptManagement):
 
     @staticmethod
     def _points_with_a_slot_left(
-        remaining_points: Sequence[CacheControlInjectionPoint], breakpoints_on_wire: int, openai_dialect: bool
+        remaining_points: Sequence[CacheControlInjectionPoint],
+        breakpoints_on_wire: int,
+        openai_dialect: bool,
+        later_one_hour: bool,
     ) -> tuple[CacheControlInjectionPoint, ...]:
         """A ``tool_config`` point becomes a cachePoint the Bedrock converse transform never
         counts against the cap, so it is forwarded only while the wire still has a slot."""
-        if openai_dialect or breakpoints_on_wire < MAX_CACHE_CONTROL_BLOCKS:
+        if openai_dialect:
             return tuple(remaining_points)
-        return tuple(point for point in remaining_points if point.get("location") != "tool_config")
+        if breakpoints_on_wire >= MAX_CACHE_CONTROL_BLOCKS:
+            return tuple(point for point in remaining_points if point["location"] != "tool_config")
+        if not later_one_hour:
+            return tuple(remaining_points)
+        return tuple(
+            {**point, "control": _control_with_minimum_ttl(point.get("control"), True)}
+            if point["location"] == "tool_config"
+            else point
+            for point in remaining_points
+        )
 
     @staticmethod
     def _apply_message_injections(
@@ -1094,6 +1155,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         max_blocks: int,
         openai_dialect: bool = False,
         answered_tool_ids: frozenset[str] | None = None,
+        trailing_one_hour: bool = False,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1112,6 +1174,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
+        short_injections: Final[
+            dict[int, ChatCompletionCachedContent]
+        ] = {}  # mutable-ok: track only successful injections in config order
 
         limit_reached = False
         for point in points:
@@ -1137,6 +1202,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 )
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
+                    if not openai_dialect and control.get("ttl") != "1h":
+                        short_injections[target_index] = control
 
             if limit_reached:
                 break
@@ -1146,6 +1213,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 "AnthropicCacheControlHook: Reached the provider limit of %s cache breakpoints. Skipping further injection.",
                 MAX_CACHE_CONTROL_BLOCKS,
             )
+
+        if short_injections:
+            last_one_hour: Final = (
+                len(messages) if trailing_one_hour else _last_one_hour_cache_control_index(messages, client_answers)
+            )
+            for target_index, injected_control in short_injections.items():
+                if target_index < last_one_hour:
+                    AnthropicCacheControlHook._safe_insert_cache_control_in_message(
+                        messages[target_index], _control_with_minimum_ttl(injected_control, True)
+                    )
 
         return messages
 
@@ -1401,6 +1478,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         injection_points: Sequence[CacheControlInjectionPoint],
         openai_dialect: bool = False,
         external_breakpoints: int = 0,
+        trailing_one_hour: bool = False,
     ) -> tuple[list[dict[str, object]], str | list | None, list[CacheControlInjectionPoint]]:
         """Apply cache control injection for the Anthropic-native v1/messages endpoint.
 
@@ -1431,43 +1509,54 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         max_blocks: Final = MAX_CACHE_CONTROL_BLOCKS - reserved_blocks
 
         message_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages)
-        system_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints((), processed_system)
-
-        if system_points and processed_system is not None and message_blocks + system_blocks < max_blocks:
-            system_already_has_cc: Final = isinstance(processed_system, list) and any(
-                _carries_cache_breakpoint(b) for b in processed_system
-            )
-            if not system_already_has_cc:
-                control: Final = system_points[0].get("control") or ChatCompletionCachedContent(type="ephemeral")
-                if isinstance(processed_system, str):
-                    processed_system = [
-                        AnthropicCacheControlHook._system_block_with_breakpoint(
-                            AnthropicSystemMessageContent(type="text", text=processed_system), control, openai_dialect
-                        )
-                    ]
-                    system_blocks += 1
-                elif len(processed_system) > 0 and isinstance(processed_system[-1], dict):
-                    processed_system[-1] = AnthropicCacheControlHook._system_block_with_breakpoint(
-                        processed_system[-1], control, openai_dialect
-                    )
-                    system_blocks += 1
+        system_blocks: Final = AnthropicCacheControlHook.count_request_cache_breakpoints((), processed_system)
+        system_target: Final = isinstance(processed_system, str) or (
+            isinstance(processed_system, list) and bool(processed_system) and isinstance(processed_system[-1], dict)
+        )
+        inject_system: Final = (
+            bool(system_points) and system_target and not system_blocks and message_blocks < max_blocks
+        )
 
         for i, msg in enumerate(processed_messages):
             content = msg.get("content")
             if isinstance(content, str):
                 processed_messages[i] = {**msg, "content": [{"type": "text", "text": content}]}
 
-        processed_messages = AnthropicCacheControlHook._apply_message_injections(
+        injected_messages: Final = AnthropicCacheControlHook._apply_message_injections(
             points=message_points,
             messages=cast(list[AllMessageValues], processed_messages),
-            max_blocks=max_blocks - system_blocks,
+            max_blocks=max_blocks - system_blocks - int(inject_system),
             openai_dialect=openai_dialect,
+            trailing_one_hour=trailing_one_hour,
         )
+        later_one_hour: Final = not openai_dialect and (
+            trailing_one_hour
+            or (
+                bool(system_points or remaining_points)
+                and _last_one_hour_cache_control_index(injected_messages, frozenset()) >= 0
+            )
+        )
+        if inject_system:
+            control: Final = _control_with_minimum_ttl(
+                system_points[0].get("control"),
+                later_one_hour,
+            )
+            if isinstance(processed_system, str):
+                processed_system = [
+                    AnthropicCacheControlHook._system_block_with_breakpoint(
+                        AnthropicSystemMessageContent(type="text", text=processed_system), control, openai_dialect
+                    )
+                ]
+            elif isinstance(processed_system, list):
+                processed_system[-1] = AnthropicCacheControlHook._system_block_with_breakpoint(
+                    processed_system[-1], control, openai_dialect
+                )
         forwarded_points: Final = AnthropicCacheControlHook._points_with_a_slot_left(
             remaining_points,
-            AnthropicCacheControlHook.count_request_cache_breakpoints(processed_messages, processed_system)
+            AnthropicCacheControlHook.count_request_cache_breakpoints(injected_messages, processed_system)
             + external_breakpoints,
             openai_dialect,
+            later_one_hour or any(map(_block_has_one_hour_cache_control, _as_object_list(processed_system) or ())),
         )
 
         return processed_messages, processed_system, list(forwarded_points)
@@ -1870,6 +1959,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             external_breakpoints=AnthropicCacheControlHook.count_external_cache_breakpoints_on_messages_route(
                 tools, cache_control, kwargs
             ),
+            trailing_one_hour=_attribute_or_key(cache_control, "ttl") == "1h",
         )
         breakpoints_added: Final = (
             AnthropicCacheControlHook.count_request_cache_breakpoints(messages, system) - breakpoints_before

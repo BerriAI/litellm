@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall, ChatCompletionCachedContent
 from litellm.types.utils import ChatCompletionMessageToolCall, LlmProviders, Message
 from litellm.utils import ProviderConfigManager
 
@@ -1988,7 +1988,9 @@ def test_cache_control_hook_reserves_slot_for_tool_config_point():
     )
 
     assert _count_cache_control(processed) == 3
-    assert non_default_params["cache_control_injection_points"] == [{"location": "tool_config"}]
+    assert non_default_params["cache_control_injection_points"] == [
+        {"location": "tool_config", "control": {"type": "ephemeral", "ttl": "1h"}}
+    ]
 
 
 @pytest.mark.asyncio
@@ -3254,6 +3256,81 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
             custom_llm_provider="anthropic",
             tools=tools,
         )
+
+    @pytest.mark.parametrize("route", ["messages", "chat"])
+    def test_injected_short_marks_inherit_only_a_later_one_hour_mark(self, route: str) -> None:
+        one_hour: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
+        explicit_short: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "5m"}
+        turns: Final[list[AllMessageValues]] = [
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "reply", "cache_control": one_hour}]},
+            {"role": "user", "content": [{"type": "text", "text": "last"}]},
+        ]
+        points: Final = [
+            {"location": "message", "role": "system"},
+            {"location": "message", "index": -3, "control": explicit_short},
+            {"location": "message", "index": -1, "control": explicit_short},
+        ]
+        params: Final = {"cache_control_injection_points": copy.deepcopy(points)}
+        if route == "messages":
+            processed, system = self._inject(turns, params)
+        else:
+            system_message: Final[AllMessageValues] = {"role": "system", "content": [{"type": "text", "text": "sys"}]}
+            leading, *processed = self._chat(params, [system_message, *turns])
+            system = leading["content"]
+
+        assert system == [{"type": "text", "text": "sys", "cache_control": one_hour}]
+        assert processed == [
+            {"role": "user", "content": [{"type": "text", "text": "first", "cache_control": one_hour}]},
+            turns[1],
+            {"role": "user", "content": [{"type": "text", "text": "last", "cache_control": explicit_short}]},
+        ]
+
+    @pytest.mark.parametrize("route", ["messages", "chat"])
+    def test_tool_and_system_points_inherit_a_later_configured_one_hour_mark(self, route: str) -> None:
+        one_hour: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
+        points: Final = [
+            {"location": "tool_config"},
+            {"location": "message", "role": "system"},
+            {"location": "message", "index": -1, "control": one_hour},
+        ]
+        request_params: Final = {"cache_control_injection_points": points}
+        if route == "messages":
+            processed, system = self._inject(self.V1_MESSAGES, request_params)
+            params = request_params
+        else:
+            _, chat_messages, params = AnthropicCacheControlHook().get_chat_completion_prompt(
+                model="anthropic/claude-sonnet-4-6",
+                messages=[
+                    {"role": "system", "content": [{"type": "text", "text": "sys"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                ],
+                non_default_params=request_params,
+                prompt_id=None,
+                prompt_variables=None,
+                dynamic_callback_params={},
+            )
+            leading, *processed = chat_messages
+            system = leading["content"]
+
+        assert system == [{"type": "text", "text": "sys", "cache_control": one_hour}]
+        assert processed == [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": one_hour}]}]
+        assert params["cache_control_injection_points"] == [{"location": "tool_config", "control": one_hour}]
+
+    @pytest.mark.parametrize("route", ["messages", "chat"])
+    def test_injected_points_inherit_the_automatic_breakpoint_ttl(self, route: str) -> None:
+        one_hour: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}
+        params: Final = {"cache_control_injection_points": self.CONFIGURED, "cache_control": one_hour}
+        if route == "messages":
+            _, system = self._inject(self.V1_MESSAGES, params)
+        else:
+            leading, _ = self._chat(
+                params, [{"role": "system", "content": [{"type": "text", "text": "sys"}]}, self.CLEAN_MESSAGES[1]]
+            )
+            system = leading["content"]
+
+        assert system == [{"type": "text", "text": "sys", "cache_control": one_hour}]
+        assert params["cache_control"] == one_hour
 
     def test_chat_tail_point_applies_when_client_marked_the_system_block(self):
         messages: list[AllMessageValues] = [
