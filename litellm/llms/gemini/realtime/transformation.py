@@ -71,6 +71,7 @@ from litellm.types.realtime import (
     RealtimeResponseTransformInput,
     RealtimeResponseTypedDict,
 )
+from litellm.types.utils import Usage
 from litellm.utils import get_empty_usage
 
 from ..common_utils import encode_unserializable_types, get_api_key_from_env
@@ -1405,9 +1406,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return latest
         return carried if latest is None else _summed_usage_metadata(carried, latest)
 
+    def _bill_grounding(self, usage: Usage, frame_grounding_metadata: Sequence[Mapping[str, object]]) -> None:
+        grounding_metadata: Final = (*self._carried_grounding_metadata, *frame_grounding_metadata)
+        self._carried_grounding_metadata = ()
+        if grounding_metadata:
+            VertexGeminiConfig.set_grounding_usage_counters(usage, grounding_metadata)
+
     def _end_response(self) -> None:
         self._in_progress_response_id = None
-        self._awaiting_response = False
         self._held_answer_started = False
         self._user_turn_in_thinking_pause = False
         self._output_index = 0
@@ -1679,12 +1685,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     {**cast(dict, message), "usageMetadata": resolved_usage_metadata},
                 ),
             )
-            grounding_metadata: Final = (*self._carried_grounding_metadata, *_grounding_metadata_from_frame(message))
-            self._carried_grounding_metadata = ()
-            if grounding_metadata:
-                VertexGeminiConfig._set_grounding_usage_counters(  # pyright: ignore[reportPrivateUsage]  # shared with the chat path; no public alias exists yet
-                    _chat_completion_usage, grounding_metadata
-                )
+            self._bill_grounding(_chat_completion_usage, _grounding_metadata_from_frame(message))
         else:
             _chat_completion_usage = get_empty_usage()
 
@@ -1917,7 +1918,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
-        if realtime_response_transform_input["current_response_id"] is not None:
+        if realtime_response_transform_input["current_response_id"] is None and _carries_model_output(server_frame):
             self._awaiting_response = False
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
@@ -2198,6 +2199,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             },
                         ),
                     )
+                    self._bill_grounding(_tool_call_chat_completion_usage, ())
                 else:
                     _tool_call_chat_completion_usage = get_empty_usage()
                 tool_call_responses_api_usage = (

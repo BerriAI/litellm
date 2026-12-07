@@ -8536,3 +8536,47 @@ async def test_response_cancel_with_no_gemini_live_answer_on_the_way_leaves_the_
         1,
         "response.done",
     ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_drops_a_gemini_live_answer_asked_for_while_the_previous_one_was_playing(monkeypatch):
+    """A question typed while an older answer is still playing stays cancellable after that older
+    answer ends, until its own answer starts."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    assert _events_sent_to_client(streaming) == before_answer
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_turns_searches(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps({"serverContent": {"groundingMetadata": {"webSearchQueries": ["weather in Chennai"]}}}),
+        json.dumps(
+            {
+                "toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+    )
+
+    tool_call_done: Final = _events_sent_to_client(streaming)[-1]["response"]
+    assert (
+        [item["name"] for item in tool_call_done["output"]],
+        tool_call_done["usage"]["total_tokens"],
+        tool_call_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == (["get_weather"], 42, 1), tool_call_done
