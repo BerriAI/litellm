@@ -57,7 +57,6 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         }
     )
     FORWARDED_REQUEST_FIELDS: Final[tuple[str, ...]] = (
-        "conversation_history",
         "expressiveness",
         "phoneme_hints",
         "prompt_cache_key",

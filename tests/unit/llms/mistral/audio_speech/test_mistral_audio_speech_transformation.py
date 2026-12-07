@@ -321,14 +321,12 @@ def test_speech_sends_the_documented_mistral_fields_in_the_request_body(
 ) -> None:
     monkeypatch.setenv("MISTRAL_API_KEY", "<MISTRAL_API_KEY>")
     route: Final = _mistral_speech_route(respx_mock)
-    conversation_history: Final = [{"role": "user", "audio": {"data": "dXNlci10dXJu"}}]
     phoneme_hints: Final = {"LiteLLM": ["l", "aɪ", "t"]}
 
     litellm.speech(
         model="mistral/voxtral-mini-tts-3-0",
         input="hello from litellm",
         voice="en_paul_neutral",
-        conversation_history=conversation_history,
         expressiveness=2.0,
         phoneme_hints=phoneme_hints,
         prompt_cache_key="greeting",
@@ -339,7 +337,6 @@ def test_speech_sends_the_documented_mistral_fields_in_the_request_body(
         "model": "voxtral-mini-tts-3-0",
         "input": "hello from litellm",
         "voice_id": "en_paul_neutral",
-        "conversation_history": conversation_history,
         "expressiveness": 2.0,
         "phoneme_hints": phoneme_hints,
         "prompt_cache_key": "greeting",
@@ -358,6 +355,7 @@ def test_speech_keeps_undocumented_and_internal_kwargs_out_of_the_mistral_reques
         input="hello from litellm",
         voice="en_paul_neutral",
         metadata={"internal": "value"},
+        conversation_history=[{"role": "user", "audio": {"data": "dXNlci10dXJu"}}],
         watermarking=None,
         not_a_mistral_field="value",
     )
