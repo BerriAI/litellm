@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Loader2, Plug } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -21,9 +21,11 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
   const [catalog, setCatalog] = useState<MCPServer[] | "loading" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
   const [toolStates, setToolStates] = useState<Record<string, ToolState | undefined>>({});
+  const pendingDiscovery = useRef(new Map<string, ReturnType<typeof listMCPTools>>());
 
   useEffect(() => {
     let cancelled = false;
+    const pending = pendingDiscovery.current;
 
     fetchMCPServers(accessToken).then(
       (data) => {
@@ -37,6 +39,7 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
 
     return () => {
       cancelled = true;
+      pending.clear();
     };
   }, [accessToken, attempt]);
 
@@ -48,22 +51,25 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, selectedServers, onCha
       return;
     }
 
+    const pending = pendingDiscovery.current;
+    if (pending.has(id)) return;
+    const request = listMCPTools(accessToken, id);
+    pending.set(id, request);
     setToolStates((current) => ({ ...current, [id]: "checking" }));
-    try {
-      const result = await listMCPTools(accessToken, id);
-      if (result?.error || !result?.tools?.length) {
-        const reason = result?.details?.detail?.error ?? result?.error;
-        let failure: ToolState = "noTools";
-        if (reason === "unreachable") failure = "unreachable";
-        else if (result?.error) failure = result.status === 403 ? "accessDenied" : "toolsUnavailable";
-        setToolStates((current) => ({ ...current, [id]: failure }));
-        return;
-      }
+    const result = await request.catch(() => null);
+    if (pending.get(id) !== request) return;
+    pending.delete(id);
+
+    if (result?.tools?.length && !result.error) {
       setToolStates((current) => ({ ...current, [id]: undefined }));
       onChange((current) => (current.includes(name) ? current : [...current, name]));
-    } catch {
-      setToolStates((current) => ({ ...current, [id]: "toolsUnavailable" }));
+      return;
     }
+    const reason = result?.details?.detail?.error ?? result?.error;
+    let failure: ToolState = result ? "noTools" : "toolsUnavailable";
+    if (reason === "unreachable") failure = "unreachable";
+    else if (result?.error) failure = result.status === 403 ? "accessDenied" : "toolsUnavailable";
+    setToolStates((current) => ({ ...current, [id]: failure }));
   };
 
   return (

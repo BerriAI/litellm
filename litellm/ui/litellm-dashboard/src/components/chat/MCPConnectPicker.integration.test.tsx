@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import MCPConnectPicker from "./MCPConnectPicker";
 import { fetchMCPServers, listMCPTools } from "../networking";
@@ -28,11 +28,12 @@ const servers = [
   },
 ] as MCPServer[];
 
-describe("MCPConnectPicker logos", () => {
-  afterEach(() => {
-    setServerRootPath("/");
-  });
+afterEach(() => {
+  vi.resetAllMocks();
+  setServerRootPath("/");
+});
 
+describe("MCPConnectPicker logos", () => {
   it("resolves backend logo_url values through the Logo component", async () => {
     setServerRootPath("/litellm");
     vi.mocked(fetchMCPServers).mockResolvedValue(servers);
@@ -61,11 +62,11 @@ const lens: MCPServer = {
   mcp_info: { server_name: "lens", display_name: "LiteLLM Lens" },
 };
 
-function ChatTools() {
+function ChatTools({ open = true }: { open?: boolean }) {
   const [selected, setSelected] = React.useState<string[]>([]);
   return (
     <>
-      <MCPConnectPicker accessToken="example" selectedServers={selected} onChange={setSelected} />
+      {open && <MCPConnectPicker accessToken="example" selectedServers={selected} onChange={setSelected} />}
       <output aria-label="Selected routing names">{selected.join(",")}</output>
     </>
   );
@@ -124,6 +125,25 @@ describe("selecting chat tools", () => {
     pending.resolve(catalog);
     expect(await screen.findByRole("switch", { name: "lens", checked: true })).toBeChecked();
     expect(screen.getByLabelText("Selected routing names")).toHaveTextContent("external_logo,lens");
+  });
+
+  it("keeps Lens off when a closed picker finishes discovery after the retry failed", async () => {
+    vi.mocked(fetchMCPServers).mockResolvedValue([lens]);
+    const first = Promise.withResolvers<{ tools: { name: string }[] }>();
+    vi.mocked(listMCPTools).mockReturnValueOnce(first.promise).mockResolvedValueOnce({ error: "server_error" });
+    const { rerender } = render(<ChatTools />);
+
+    fireEvent.click(await screen.findByText("LiteLLM Lens"));
+    fireEvent.click(screen.getByText("LiteLLM Lens"));
+    expect(listMCPTools).toHaveBeenCalledTimes(1);
+    rerender(<ChatTools open={false} />);
+    rerender(<ChatTools />);
+    fireEvent.click(await screen.findByText("LiteLLM Lens"));
+    expect(await screen.findByText("Couldn’t load these tools. Try again.")).toBeVisible();
+
+    await act(async () => first.resolve({ tools: [{ name: "list_traces" }] }));
+    expect(screen.getByRole("switch", { name: "LiteLLM Lens" })).not.toBeChecked();
+    expect(screen.getByLabelText("Selected routing names")).toBeEmptyDOMElement();
   });
 
   it("distinguishes a failed catalog request from having no available integrations", async () => {
